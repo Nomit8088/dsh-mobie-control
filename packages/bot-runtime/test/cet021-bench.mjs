@@ -1052,6 +1052,7 @@ async function probeDispatchPrefix(h, configProfile) {
   const [gitlab, dispatch, status] = PROBE_TURNS;
   const t1 = await h.runTurn(thread, gitlab.text, {
     plan: [["bot_gitlab_read", { request: { action: "get_issue", instanceId: GL_INST_1, projectId: "team/cetus", iid: 7 } }]],
+    reply: "第 7 号议题已查阅。",
   });
   const t2 = await h.runTurn(thread, dispatch.text, { advanceMs: dispatch.advanceMs, plan: [
     ["bot_dsh_read", { action: "preflight_dispatch", hostQuery: "Mac mini", workspaceQuery: "dsh-mobie-control" }],
@@ -1060,6 +1061,10 @@ async function probeDispatchPrefix(h, configProfile) {
   const t3 = await h.runTurn(thread, status.text, status);
   assert.ok([t1, t2, t3].every(t => t.terminal?.status === "completed"));
   assert.equal(t1.gitlabDelta, 1);
+  const previous = t2.calls[0].messages.filter(m => m.role !== "system");
+  assert.deepEqual(previous.map(m => m.role), ["user", "assistant", "user"]);
+  assert.deepEqual(previous[1].content.map(p => [p.type, p.text]), [["text", t1.terminal.text]]);
+  assert.equal(t2.gitlabDelta, 0);
   assert.ok(t2.previewsDelta === 1 && completePreflight(t2.dshReads[0]?.result));
   assert.equal(t2.diagnostics.preflight.length, 1);
   assert.equal(t2.diagnostics.preflight[0].partial, false);
@@ -1502,9 +1507,10 @@ async function runLayerB() {
         const cachedInputTokens = usage?.cachedInputTokens;
         const reads = dshCalls.slice(beforeReads);
         const previews = previewsOpened - beforePreviews;
+        const gitlabDelta = gitlabCalls.length - beforeGitlab;
         const preflightOk = preflightSuccesses > beforePreflights;
         const pathOk = spec.id === "warm_dsh_dispatch"
-          ? preflightOk && reads.length === 1 && previews === 1
+          ? preflightOk && reads.length === 1 && previews === 1 && gitlabDelta === 0 && !toolsStarted.includes("bot_gitlab_read")
           : spec.id === "warm_followup_status"
             ? !toolsStarted.length && !reads.length && !previews && /report\.md/i.test(terminal?.text ?? "")
             : gitlabCalls.slice(beforeGitlab).some(c => c.valid) && !previews;
@@ -1521,6 +1527,7 @@ async function runLayerB() {
           requests: obs?.steps.length || null,
           cacheHitRate: inputTokens > 0 && cachedInputTokens != null ? round(cachedInputTokens / inputTokens) : null,
           toolsStarted,
+          gitlabDelta,
           dshCalls: reads,
           previewsOpened: previews,
           preflightOk,

@@ -16,20 +16,25 @@ function memoryVersion(item: BotMemoryItem) {
 
 /** Rebuild from the current authorized topic. The text-only index does not record tool dependencies. */
 export function createContextAccess(
-  messages: readonly (ThreadMessageSnapshot & { readonly content: unknown })[],
+  messages: readonly (ThreadMessageSnapshot & { readonly content: unknown; readonly external?: boolean })[],
   threadId: string,
   scopedMemory?: { memory: BotSpaceMemory; accountId: string },
+  historyScope?: string,
 ): ContextAccess {
   const answers = new Map<string, string>();
   const writes = new Set<string>();
   let external = true;
   let usedTool = false;
+  let ownerTextOnly: string | undefined;
   for (const message of messages) {
     if (message.role === "user") {
+      // A follow-up may quote a prior tool answer even if it never calls a tool itself.
+      const meta = (message.content as { metadata?: Record<string, unknown> } | undefined)?.metadata;
+      ownerTextOnly = meta?.botToolContext === true && (!historyScope || meta.botHistoryScope !== historyScope) ? message.text : undefined;
       external = usedTool = false;
       continue;
     }
-    if (message.role !== "assistant" || !message.content) external = true;
+    if (message.role !== "assistant" || !message.content || message.external) external = true;
     if (external) continue;
     const content = message.content as { parts?: unknown; toolInvocations?: unknown };
     const parts = Array.isArray(content) ? content : content.parts;
@@ -47,10 +52,14 @@ export function createContextAccess(
       }
       const result = call.result;
       if (!external && (result?.saved === true || result?.updated === true) && result.item?.source === "tool") {
+        if (ownerTextOnly !== undefined) {
+          const { content, key, tags } = result.item;
+          if (!Array.isArray(tags) || ![content, ...(key ? [key] : []), ...tags].every(s => typeof s === "string" && ownerTextOnly!.includes(s))) continue;
+        }
         writes.add(memoryVersion(result.item));
       }
     }
-    if (!external && !usedTool) answers.set(message.id, message.text.trim());
+    if (!external && !usedTool && ownerTextOnly === undefined) answers.set(message.id, message.text.trim());
   }
   return {
     history: hit => hit.role === "user" || (hit.role === "assistant" && hit.threadId === threadId && answers.get(hit.messageId) === hit.content),

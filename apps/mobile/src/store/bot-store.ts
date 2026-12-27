@@ -278,7 +278,7 @@ import { approvalOptions, sameApproval } from "../chat/private-approval.ts";
 import { PrivateStepStore } from "./private-steps.ts";
 import { ReplyActions } from "./reply-actions.ts";
 import { newer, privateTopic, readPrivateRecords } from "./private-records.ts";
-import { PrivateDispatchController } from "./private-dispatch.ts";
+import { PrivateDispatchController, type PrivateDispatchOptions } from "./private-dispatch.ts";
 import { supportsBotDispatchConfig } from "../transport/bot-connection.ts";
 import { requestedConnector, type ConnectorRequest } from "./bot-connector-guide.ts";
 import { BotKnowledgeStore } from "./bot-knowledge.ts";
@@ -1059,6 +1059,8 @@ function mergeTaskListPage(existing: readonly BotTaskView[], incoming: readonly 
   return out;
 }
 
+type PrivateDispatchHandlers = Pick<PrivateDispatchOptions, "onOpenFile" | "onOpenWorkbench" | "onError">;
+
 export class BotStore {
   readonly groups: BotGroupStore;
   /** Gateway Skill resources of the current account, scoped to the same login and registration. */
@@ -1187,7 +1189,7 @@ export class BotStore {
         return this.replyTopic(this.currentThreadId(conn));
       },
       now: () => this.now(),
-      onOpenFile: coord => this.privateDispatchHandlers.onOpenFile?.(coord),
+      onOpenFile: (coord, retry) => this.privateDispatchHandlers.onOpenFile?.(coord, retry),
       onOpenWorkbench: coord => this.privateDispatchHandlers.onOpenWorkbench?.(coord),
       onError: message => this.privateDispatchHandlers.onError?.(message),
       onTaskUpdated: task => {
@@ -1271,16 +1273,8 @@ export class BotStore {
   readonly privateSteps = new PrivateStepStore();
   readonly replyActions = new ReplyActions();
   readonly privateDispatch: PrivateDispatchController;
-  private privateDispatchHandlers: {
-    onOpenFile?: (coord: { hostId: string; sessionId: string; seq: number; index: number; name: string }) => void;
-    onOpenWorkbench?: (coord: { hostId: string; hostName: string; sessionId: string; workspaceName: string }) => void;
-    onError?: (message: string) => void;
-  } = {};
-  setPrivateDispatchHandlers(handlers: {
-    onOpenFile?: (coord: { hostId: string; sessionId: string; seq: number; index: number; name: string }) => void;
-    onOpenWorkbench?: (coord: { hostId: string; hostName: string; sessionId: string; workspaceName: string }) => void;
-    onError?: (message: string) => void;
-  }): void {
+  private privateDispatchHandlers: PrivateDispatchHandlers = {};
+  setPrivateDispatchHandlers(handlers: PrivateDispatchHandlers): void {
     this.privateDispatchHandlers = handlers;
   }
   private actionScope: string | null = null;

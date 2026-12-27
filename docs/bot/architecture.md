@@ -760,11 +760,13 @@ App 与节点协商 `bot/v1/mail-connection` 与握手上下文中的 `mailConne
 
 [预算](../../packages/bot-runtime/src/engine/context-budget.ts)按模型窗口预留输出和工具结果。优先读取 `p2.modelWindows` 中的完整模型 ID，其次解析末尾 `@128k` 等容量标记（每 k 为 1,000，推导值限制在 4,096 至 1,000,000），否则使用 `memory.hotWindowTokens`（默认 40,000）。预算关闭沿用原热窗口。换题保留获准原话中的长期禁止、隐私、语言和格式要求与来源，明确的同类偏好更新可替换旧偏好。引文与代码示例不建立偏好。必要信息放不下时在模型请求前提示分批。
 
+[私聊工具轮](../../packages/bot-runtime/test/cet071-tool-history.test.mjs)可能将工具调用与最终回答存入同一条 Mastra 消息，也可能在审批后另存一条回答。引擎在用户消息元数据中记录本轮授权范围摘要以及是否使用过工具轮历史。后续请求核对账号、Bot、话题、空间、授权版本、回合完成状态与消息归属，确认调用已结束且结果配对，再取最后一次工具调用之后的回答正文。热窗口和预算模式均对问答一起裁剪。`bot-turn-history-window` 只替换当次请求里召回的消息，不修改原始记录。原始工具数据、独立里程碑和无从核验的旧回复不带入新请求。
+
 稳定前缀开启时，交互请求的 `system` 保留 L1、人格、置顶记忆（`pinnedBudgetTokens` 默认 1,800）、静态工具指引和 UTC 日期。召回记忆、历史摘要、待确认卡及近期派发事实计入输入预算，按轮暂存于内存。`processLLMRequest` 在历史之后、当前用户消息正文之前加入标注为不可信参考资料的文本段，不可覆盖 L1。只修改请求副本，不新增角色，不写入 Mastra 历史，轮次结束清除。跨 UTC 日、置顶记忆变化或授权工具集变化仍可能改变前缀。
 
 内部 `onTurnDiagnostics` 按轮提供首次路由模式、域名类别、装配前后工具数、最新派发是否已核实终态及该轮额外 DSH 读取次数。启用预算时还报告窗口来源、固定输入与置顶正文估算、召回及历史条数、预留量和超限原因。预检数组记录主机、工作区、并发会话与目录阶段耗时（毫秒）、候选数、部分成功及警告代码。跳过的阶段省略，不输出提示、服务标识或凭据，不进入 `/bot/v1`。
 
-从根目录运行 `node packages/bot-runtime/test/cet021-bench.mjs` 比较四种配置。Layer A 用脚本模型检查两类 Bot 的冷闲聊、多 MCP、漏挂与误挂，以及 GitLab 查询、DSH 派发、终态追问中第二、三轮的 `system + tools` 字节。真实供应商命中需另行授权，沿用 `CET021_LIVE_*` 和 `--live-only`，结合 `turn3CacheHitRate`、`extraDshReadsOnTerminal` 与逐轮用量判断。
+从根目录运行 `node packages/bot-runtime/test/cet021-bench.mjs` 比较四种配置。Layer A 用脚本模型检查两类 Bot 的冷闲聊、多 MCP、漏挂与误挂，以及 GitLab 查询、DSH 派发、终态追问中第二、三轮的 `system + tools` 字节。派发轮还核对上一轮问答顺序。真实供应商命中需另行授权，沿用 `CET021_LIVE_*` 和 `--live-only`。核对 `warm_dsh_dispatch` 的 `gitlabDelta` 为零且未启动 `bot_gitlab_read`，再比较各轮步数、用量、耗时、`turn3CacheHitRate` 与 `extraDshReadsOnTerminal`。
 
 V2 普通派发优先用 `bot_dsh_read` 的 `preflight_dispatch` 在授权主机交集内预检。唯一在线目标和工作区确定后并发读取近期会话与模型目录，歧义时返回候选，缺失或读取失败时标记 `partial` 并提示原因。派发仍需确认卡。已核实终态的状态和交付清单追问优先按话题账本直答，仅进行中、待核实或明确索取实时细节时补读。
 

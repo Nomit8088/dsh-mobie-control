@@ -82,27 +82,27 @@ test("dirty entries are dropped without taking the good rows down", () => {
       42,
       "string",
       [],
-      { id: "no-role", content: [{ type: "text", text: "x" }] },
-      { id: "bad-role", role: "assistant", content: [{ type: "text", text: "模型说的话" }], source: { kind: "user" } },
-      { id: "", role: "user", content: [{ type: "text", text: "空 id" }] },
-      { id: "no-content", role: "user" },
-      { id: "empty-content", role: "user", content: [] },
-      { id: "blank-text", role: "user", content: [{ type: "text", text: "   " }] },
-      { id: "whitespace-id", role: "user", content: [{ type: "text", text: "ok" }], source: undefined },
+      message("no-role", "x", { role: undefined }),
+      message("bad-role", "模型说的话", { role: "assistant" }),
+      message("", "空 id"),
+      message("   ", "空白 id"),
+      message("no-content", "", { content: undefined }),
+      message("empty-content", "", { content: [] }),
+      message("blank-text", "   "),
+      message("no-source", "来源缺失", { source: undefined }),
+      message("bad-source", "来源异常", { source: { rpcId: "r_1" } }),
     ],
     "next-step": [],
   });
   assert.equal(view.status, "ready");
-  // `whitespace-id` keeps its id (only surrounding whitespace is trimmed) and has
-  // valid text; everything malformed is gone.
-  assert.deepEqual(view.items.map((item) => item.id).sort(), ["good", "whitespace-id"]);
+  assert.deepEqual(view.items.map((item) => item.id), ["good"]);
 });
 
 test("attachment-only messages retain a label, mixed content stays non-editable and reasoning stays hidden", () => {
   const view = parseInboxProjection({
     "next-turn": [
       { id: "img", role: "user", content: [{ type: "image", attachment: { id: "a1" } }], source: { kind: "user" } },
-      { id: "file", role: "user", content: [{ type: "text", text: "看看" }, { type: "file", attachment: { name: "notes.md", path: "/private" } }] },
+      { id: "file", role: "user", content: [{ type: "text", text: "看看" }, { type: "file", attachment: { name: "notes.md", path: "/private" } }], source: { kind: "user" } },
       { id: "reason", role: "user", content: [{ type: "reasoning", text: "思考" }], source: { kind: "user" } },
       { id: "mixed", role: "user", content: [{ type: "reasoning", text: "思考" }, { type: "text", text: "真正的文本" }], source: { kind: "user" } },
       { id: "weird", role: "user", content: [{ type: "text", text: 42 }, { type: "text" }, null], source: { kind: "user" } },
@@ -159,7 +159,21 @@ test("the client requestId is correlated only from a user source", () => {
   assert.equal(byId.get("with-rpc").rpcId, "r_abc12345");
   assert.equal(byId.get("plain").rpcId, undefined);
   assert.equal(byId.get("empty-rpc").rpcId, undefined);
-  assert.equal(byId.get("model-source").rpcId, undefined);
+  assert.equal(byId.has("model-source"), false);
+});
+
+test("only ordinary user inputs count, even when their text matches an internal notice", () => {
+  const text = "Agent worker sent a message: 继续";
+  const hidden = ["agent-message", "subagent-settled", "tool-jobs", "user-approval", "user-question-reply", "team-message", "future-source"]
+    .map(kind => message(kind, text, { source: { kind, rpcId: "r_1" } }));
+  const inbox = { "next-turn": hidden.slice(0, 3), "next-step": hidden.slice(3) };
+  assert.deepEqual(parseInboxProjection(inbox), { status: "ready", items: [] });
+  // Trimming the prompt ID would target the hidden agent-message instead.
+  const id = " agent-message ";
+  inbox["next-turn"].splice(1, 0, message(id, text));
+  const view = parseSessionQueue({ kind: "sequenced", asOfSeq: 8, values: { inbox } });
+  assert.deepEqual(view.items, [{ id, text, target: "next-turn", textOnly: true }]);
+  assert.equal(queueStripSummary(view, 0, { online: true, supported: true }), "1 条排队");
 });
 
 test("the parser is total: hostile values never throw", () => {

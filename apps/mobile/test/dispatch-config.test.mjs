@@ -296,6 +296,36 @@ test("Round 3 Issue 3: delayed inspect/file/workbench/calls responses are droppe
   }
 });
 
+test("CET-070: revocation updates an existing receipt without a revision bump and an old preview cannot retry across topics", async () => {
+  if (!DISPATCH_CONFIG) return;
+  const calls = [];
+  let retry;
+  const conn = {
+    context: makeContext(), isOpen: () => true,
+    async rpc(method, args) {
+      calls.push([method, args.ref]);
+      return { kind: "file", hostId: HOST_1, sessionId: "s1", seq: 11, index: 0, name: "A.md" };
+    },
+  };
+  const ctrl = new PrivateDispatchController({
+    requests: new PrivateRequests(makeMemStore()), getConnection: () => conn,
+    getOwnerKeys: () => ({ scope: SCOPE, login: LOGIN }), getTopic: () => ({ threadId: "th_A" }),
+    onOpenFile: (_, reopen) => { retry = reopen; },
+  });
+  const task = { attemptId: "att_A", dispatchId: "dp_A", revision: 2, files: [{ ref: "f_1", name: "A.md" }], canOpenWorkbench: true };
+  ctrl.ingestTasks([task]);
+  await ctrl.openFile("dp_A", "att_A", "f_1");
+  ctrl.ingestTasks([{ ...task, files: [], canOpenWorkbench: false }]);
+  ctrl.ingestTasks([{ ...task, revision: 1, receiptMessageId: "late" }]);
+  assert.deepEqual(ctrl.getSnapshot().tasks.att_A.files, []);
+  assert.equal(ctrl.getSnapshot().tasks.att_A.canOpenWorkbench, false);
+  ctrl.ingestTasks([task]);
+  assert.deepEqual(ctrl.getSnapshot().tasks.att_A.files, task.files);
+  ctrl.reset();
+  await retry();
+  assert.deepEqual(calls, [["bot/private/resolve", "f_1"]]);
+});
+
 test("Round 3 Issue 4: failed inspect retains confirm journal entry; PrivateRequests never silently evicts unresolved confirm entries", async () => {
   const store = makeMemStore();
   const requests = new PrivateRequests(store);

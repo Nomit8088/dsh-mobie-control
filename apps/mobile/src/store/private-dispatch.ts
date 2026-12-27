@@ -139,7 +139,7 @@ export interface PrivateDispatchOptions {
   readonly getOwnerKeys: () => { readonly scope: string; readonly login: string } | null;
   readonly getTopic: () => BotPrivateTopic | null;
   readonly now?: () => number;
-  readonly onOpenFile?: (coord: Extract<DispatchResolveResult, { kind: "file" }>) => void;
+  readonly onOpenFile?: (coord: Extract<DispatchResolveResult, { kind: "file" }>, retry: () => Promise<void>) => void;
   readonly onOpenWorkbench?: (coord: Extract<DispatchResolveResult, { kind: "workbench" }>) => void;
   readonly onError?: (message: string) => void;
   /** Fired when a task with a new revision or receipt message id is ingested or inspected. */
@@ -304,9 +304,14 @@ export class PrivateDispatchController {
         this.#tasks.set(next.attemptId, next);
         updated.push(next);
         changed = true;
-      } else if (next.receiptMessageId && next.receiptMessageId !== prev.receiptMessageId) {
+      } else if (next.revision === prev.revision && next.receiptMessageId && next.receiptMessageId !== prev.receiptMessageId) {
         this.#tasks.set(next.attemptId, next);
         updated.push(next);
+        changed = true;
+      } else if (next.revision === prev.revision && (next.canOpenWorkbench !== prev.canOpenWorkbench
+        || next.files?.length !== prev.files?.length)) {
+        // Host visibility can change without a new task revision or receipt.
+        this.#tasks.set(next.attemptId, next);
         changed = true;
       }
     }
@@ -1334,17 +1339,23 @@ export class PrivateDispatchController {
 
   async resolveFile(dispatchId: string, attemptId: string, fileRef: string): Promise<void> {
     const scope = this.#captureScope();
+    const conn = this.#activeConn();
+    const res = await conn.rpc("bot/private/resolve", {
+      schemaVersion: 1, ...this.#topic(), kind: "file", ref: fileRef, dispatchId, attemptId,
+    }) as DispatchResolveResult;
+    if (!this.#sameScope(scope) || !conn.isOpen()) return;
+    if (res.kind !== "file") throw new BotError("confirm/not-found");
+    if (!this.#opts.onOpenFile) throw new BotError("internal/error", "当前入口不支持读取交付文件");
+    this.#opts.onOpenFile(res, async () => {
+      if (this.#sameScope(scope)) await this.openFile(dispatchId, attemptId, fileRef);
+    });
+  }
+
+  /** UI actions report errors here. Callers awaiting resolveFile retain the original RPC rejection. */
+  async openFile(dispatchId: string, attemptId: string, fileRef: string): Promise<void> {
+    const scope = this.#captureScope();
     try {
-      const conn = this.#activeConn();
-      const topic = this.#topic();
-      const res = await conn.rpc("bot/private/resolve", {
-        schemaVersion: 1, ...topic, kind: "file", ref: fileRef, dispatchId, attemptId,
-      }) as DispatchResolveResult;
-      if (!this.#sameScope(scope)) return;
-      if (res.kind === "file") {
-        if (!this.#opts.onOpenFile) this.#opts.onError?.("当前入口不支持读取交付文件");
-        else this.#opts.onOpenFile(res);
-      }
+      await this.resolveFile(dispatchId, attemptId, fileRef);
     } catch (error) {
       if (!this.#sameScope(scope)) return;
       this.#opts.onError?.(this.#formatDispatchError(error, "无法读取交付文件，请稍后重试").message);

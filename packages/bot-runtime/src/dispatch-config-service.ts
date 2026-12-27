@@ -973,16 +973,20 @@ export class DispatchConfigService {
     return { schemaVersion: 1, state: "recorded", ref };
   }
 
+  private wireTask(session: BotAuthenticatedSession, intent: StoredIntent): DispatchWireTask {
+    // A grant for a different computer cannot authorize this receipt, even after an async inspect.
+    const visible = session.context.dshDispatch === true && this.deps.dsh.canSee(session, intent.target.hostId);
+    return this.deps.ledger.dispatchConfig.toWireTask(intent, visible, dispatchReceiptsEnabled(session));
+  }
+
   /** Tasks projection embedded in `bot/private/records` when `dispatchConfig` is negotiated. */
   tasksForRecords(session: BotAuthenticatedSession, topic: BotPrivateTopic, limit = 50): DispatchWireTask[] {
     if (!dispatchConfigEnabled(session)) return [];
     const owner = ownerOf(session);
     this.#rememberOwner(owner);
-    const canOpenWorkbench = session.context.dshDispatch === true && this.deps.dsh.usable(session);
-    const includeReceipt = dispatchReceiptsEnabled(session);
     return this.deps.ledger.dispatchConfig
       .listTasksForTopic(owner, makeTopic(topic), Math.min(50, Math.max(1, limit)))
-      .map(intent => this.deps.ledger.dispatchConfig.toWireTask(intent, canOpenWorkbench, includeReceipt));
+      .map(intent => this.wireTask(session, intent));
   }
 
   async rpc(session: BotAuthenticatedSession, method: BotDispatchConfigMethod, raw: unknown, signal: AbortSignal): Promise<unknown> {
@@ -1783,15 +1787,13 @@ export class DispatchConfigService {
       },
     });
 
-    const canOpenWorkbench = session.context.dshDispatch === true && this.deps.dsh.usable(session);
-    const includeReceipt = dispatchReceiptsEnabled(session);
     if (replayed) {
       return {
         schemaVersion: 1,
         operationId: args.operationId,
         dispatchId: intent.dispatchId,
         attemptId: intent.attemptId,
-        task: this.deps.ledger.dispatchConfig.toWireTask(intent, canOpenWorkbench, includeReceipt),
+        task: this.wireTask(session, intent),
       };
     }
 
@@ -1822,7 +1824,7 @@ export class DispatchConfigService {
       operationId: args.operationId,
       dispatchId: latest.dispatchId,
       attemptId: latest.attemptId,
-      task: this.deps.ledger.dispatchConfig.toWireTask(latest, canOpenWorkbench, includeReceipt),
+      task: this.wireTask(session, latest),
     };
   }
 
@@ -2007,10 +2009,8 @@ export class DispatchConfigService {
     if (!intent || dispatchTopicKey(intent.topic) !== dispatchTopicKey(makeTopic(args))) {
       throw new BotError("confirm/not-found");
     }
-    const canOpenWorkbench = session.context.dshDispatch === true && this.deps.dsh.usable(session);
-    const includeReceipt = dispatchReceiptsEnabled(session);
     if (!this.deps.dsh.supportsDispatchConfig) {
-      return { schemaVersion: 1, task: this.deps.ledger.dispatchConfig.toWireTask(intent, canOpenWorkbench, includeReceipt) };
+      return { schemaVersion: 1, task: this.wireTask(session, intent) };
     }
     try {
       const reply = await this.deps.dsh.configInspect(session, intent.target.hostId, intent.route, {
@@ -2071,12 +2071,12 @@ export class DispatchConfigService {
       await this.#maybeEmitMilestone(session, owner, updated, now);
       this.#syncWatchForIntent(session, owner, updated, intent.route === "personal" && !session.leaseExpiresAt);
       const latest = this.deps.ledger.dispatchConfig.getIntentByDispatch(owner, intent.dispatchId) ?? updated;
-      return { schemaVersion: 1, task: this.deps.ledger.dispatchConfig.toWireTask(latest, canOpenWorkbench, includeReceipt) };
+      return { schemaVersion: 1, task: this.wireTask(session, latest) };
     } catch {
       const updated = this.deps.ledger.dispatchConfig.updateIntentPhase(owner, intent.dispatchId, {
         freshness: "offline",
       }, now);
-      return { schemaVersion: 1, task: this.deps.ledger.dispatchConfig.toWireTask(updated, canOpenWorkbench, includeReceipt) };
+      return { schemaVersion: 1, task: this.wireTask(session, updated) };
     }
   }
 

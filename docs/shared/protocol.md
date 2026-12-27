@@ -1166,7 +1166,9 @@ DSH 的 `present` 工具会把「最终交付文件」以 `deliverables/presente
 
 follow 流只转发 `event` 与 `assistant` 帧，不推送 projection 变更。托管 App 以快照或 `session/projections` 的 `inbox`（及其 `asOfSeq`）为基线，按 DSH `inboxProjectionDefinition` 的规则把之后的 `agent/inbox/spliced` 实时事件折叠进队列：排队发送、插入当前回合（next-turn 移到 next-step）、步骤或回合边界的认领以及移除，各自对应一次 splice。快照记录已包含在基线中，不再重复折叠；`asOfSeq` 早于已折叠位置的读取不覆盖队列。splice 无法应用或缺少基线时，队列标为未知并重读 `session/projections`。
 
-当前队列写方法为 `session/queue/update {sessionId, itemId, action}`，能力位 `session/queue` 依赖宿主 `updateQueue`。共享调用还需原 `operationId`。`itemId` 是宿主队列 UserMessage 的真实 MessageId，手机本地乐观行不得当作已确认 itemId。
+App 在完整原始列表上应用 splice，再仅将 `role=user` 且 `source.kind=user` 的普通输入计入可操作队列。`source.rpcId` 可缺省，仅用于关联请求。内部通知、提问回执、来源缺失或未知的条目不提供队列操作。聊天记录仍可展示用户对提问的回答。
+
+当前队列写方法为 `session/queue/update {sessionId, itemId, action}`，能力位 `session/queue` 依赖宿主 `updateQueue`。共享调用还需原 `operationId`。`itemId` 是宿主队列 UserMessage 的真实 MessageId，手机本地乐观行不得当作已确认 itemId。App 发出请求前复核目标仍在当前可操作队列中，编辑只接受纯文本项。
 
 - `action: {kind:"remove"}` 移除仍在等待的项目。
 - `action: {kind:"steer"}` 只适用于仍运行回合的 next-turn 项；宿主确认是否可打断。
@@ -1202,6 +1204,7 @@ follow 流只转发 `event` 与 `assistant` 帧，不推送 projection 变更。
 - `annotate` 接受任务树、任务或报告 `target` 及 `text`。`control` 只接受任务树或任务，另传 `intent`（`pause` 或 `resume`）。两者正文上限 4000 个 UTF-16 代码单元。`priority` 传 `tree`、`task` 和 `priority`（P0 至 P3 或 `null` 清除显式设置）。
 - 讨论保存、智能体通知与控制生效分别判断。`notification: unknown` 可能出现在已保存讨论的成功响应中。`control.delivery: accepted` 表示送达，实际效果核对 `control.outcome` 和任务状态。暂停不调用回合停止。
 - 子代理消息仅接受非空文本，最多 16000 个 UTF-16 代码单元。收件箱回执不代表子代理已经处理消息。遇到 `operation/unknown` 或断线丢失回执时，按原会话刷新核对，禁止自动重放。`operationId` 不保证跨进程永久去重。
+- `team/mode` 在实时流与历史中都只推进事件序号，不显示聊天行。该事件可以早于持久化，开关是否生效由会话详情回读确认，写入失败或结果未确认的提示保留。
 
 ### 5.15 主会话回合结束通知
 
@@ -2510,6 +2513,8 @@ P8 [共享类型、配方目录和严格校验](../../packages/mobile-protocol/s
 **离线核实。** `status` 增加 `contact`、`lastContactAt`、`offlineMs`、`occupied`、`sealed`、`revision` 和可选 `evidence`。签名投递携带 `journalRequired: true` 时禁止缺日志重建。原主机重联后先重新对账。主机以 `host-control` 证明向 `/api/v1/bridge/resources/environments/setup/evidence` 提交 `operationId, runId, hostId, instanceId, revision, evidenceId, recipeDigest, approvalId, journalSeq, lockGeneration, sealedAt, conclusion`，只接受 `stopped-verified`。证据有效期 120 秒。旧投递、继续、取消及回执在封存后失效。本人以同源 Web 会话与 CSRF 向 `/api/v1/me/resources/environments/setup/attest` 提交新操作号、运行号、主机、实例、最新修订、证据号和 `confirmed: true`。核对成功转 `abandoned`，不清理本机资源。两个操作均绑定当前身份并按操作号幂等，重联、配置变化或过期后须重新核实。登录授权只在主机内存中，线协议仍仅通过 `resume` 表达本人继续。
 
 ## CET-055 派发前模型与思考强度（`bot/v1/dispatch-config` & `dispatch/config-v1`）
+
+节点按原目标电脑的当前授权生成派发回执。不可见时 `files` 为空，`canOpenWorkbench` 为 `false` 且省略 `workbenchRef`。授权变化可以不改变任务修订号。查看文件和重试均经 `bot/private/resolve` 校验，具体边界见[安全模型](security.md)。
 
 两段独立协商、默认启用并可分别关闭，契约见 [bot-dispatch-config.ts](../../packages/mobile-protocol/src/bot-dispatch-config.ts)：
 

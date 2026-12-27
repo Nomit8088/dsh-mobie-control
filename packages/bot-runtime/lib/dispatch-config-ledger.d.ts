@@ -223,7 +223,7 @@ export declare class DispatchConfigLedger {
      * `assistant_turn_bindings`, `private_operations`, and `turn_evidence` (never guessed).
      */
     readAssistantTurnIds(botId: string, accountId: string, threadId: string, messageIds: readonly string[]): Map<string, string>;
-    toWireTask(intent: StoredIntent, canOpenWorkbench: boolean, includeReceipt?: boolean): DispatchWireTask;
+    toWireTask(intent: StoredIntent, hostVisible: boolean, includeReceipt?: boolean): DispatchWireTask;
     private describeStatus;
 }
 export { randomId as newDispatchOpaqueId, randomSendReqId as newDispatchSendRequestId };

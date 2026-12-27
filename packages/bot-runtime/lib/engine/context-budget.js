@@ -86,6 +86,14 @@ export function selectContextMemories(items, query, scene = "chat") {
     }
     return selected.sort((a, b) => a.memoryId.localeCompare(b.memoryId));
 }
+function toolPart(part) {
+    return typeof part?.type === "string" && part.type.startsWith("tool-");
+}
+function hasTools(message) {
+    const content = message.content;
+    const parts = Array.isArray(content) ? content : content?.parts;
+    return message.role === "tool" || !!content?.toolInvocations || (Array.isArray(parts) && parts.some(toolPart));
+}
 // Mastra stores completed inline invocations. Split adapter messages must also balance within one turn.
 function completeExchange(messages) {
     const calls = new Set();
@@ -113,6 +121,8 @@ function completeExchange(messages) {
                     return false;
                 result = true;
             }
+            else if (toolPart(part))
+                return false;
         }
         if (message.role === "tool" && !result)
             return false;
@@ -123,6 +133,75 @@ function completeExchange(messages) {
             return false;
     }
     return open.size === 0;
+}
+function turnsOf(messages) {
+    const turns = [];
+    for (const message of messages) {
+        if (!turns.length || message.role === "user")
+            turns.push([]);
+        turns.at(-1).push(message);
+    }
+    return turns;
+}
+/** Project a completed tool turn as a question and answer. Never pass the stored tool payload to Mastra. */
+export function projectToolHistory(messages, availableIds, scopeKey, completed) {
+    const history = [];
+    const replies = new Map();
+    for (const turn of turnsOf(messages)) {
+        const owner = turn[0];
+        const metadata = owner.content?.metadata;
+        if (!turn.some(hasTools) && (!metadata?.botToolContext || turn.some(m => m.external))) {
+            for (const message of turn) {
+                if (message.external)
+                    break;
+                history.push(message);
+            }
+            continue;
+        }
+        if (owner.role !== "user" || hasTools(owner))
+            continue;
+        history.push(owner);
+        const reply = turn.at(-1);
+        if (metadata?.botHistoryScope !== scopeKey || reply.role !== "assistant" || !turn.every(m => availableIds.has(m.id))
+            || !completeExchange(turn) || !completed(owner.id, reply.id))
+            continue;
+        const parts = reply.content?.parts;
+        if (!Array.isArray(parts))
+            continue;
+        // Approval resume can place the final step in a separate assistant row.
+        const lastTool = parts.findLastIndex(toolPart);
+        const text = parts.slice(lastTool + 1).filter(p => p?.type === "text" && typeof p.text === "string").map(p => p.text).join("");
+        if (!text.trim())
+            continue;
+        const content = { format: 2, parts: [{ type: "text", text }] };
+        replies.set(reply.id, { userId: owner.id, content });
+        history.push({ ...reply, text, content });
+    }
+    return { history, replies };
+}
+/** Legacy rolling window. A tool answer and its question always enter or leave together. */
+export function selectHotHistory(history, replies, availableIds, covered, budget) {
+    const kept = new Set();
+    for (let i = history.length - 1; i >= 0; i--) {
+        const m = history[i];
+        if (!availableIds.has(m.id) || covered.has(m.id))
+            continue;
+        let cost = estimateTextTokens(m.text) + 8;
+        const reply = replies.get(m.id);
+        if (reply) {
+            const owner = history[--i];
+            if (covered.has(owner.id))
+                continue;
+            cost += estimateTextTokens(owner.text) + 8;
+        }
+        if ((kept.size > 0 || reply) && cost > budget)
+            break;
+        budget -= cost;
+        kept.add(m.id);
+        if (reply)
+            kept.add(reply.userId);
+    }
+    return kept;
 }
 // Only authorized text and source IDs. Never include tool arguments, outputs or reasoning in summaries.
 function excerpt(messages, exact) {
@@ -140,13 +219,8 @@ export function selectContextHistory(input) {
     if (capacity < 0 || ![windowTokens, remainingTokens, fixedTokens, outputTokens, toolResultTokens, maxMessages]
         .every(n => Number.isSafeInteger(n) && n >= 0))
         return overflow;
-    const turns = [];
+    const turns = turnsOf(messages);
     const recalled = availableIds ?? new Set(messages.slice(Math.max(0, messages.length - maxMessages)).map(m => m.id));
-    for (const message of messages) {
-        if (!turns.length || message.role === "user")
-            turns.push([]);
-        turns.at(-1).push(message);
-    }
     const matches = relevance(query);
     const lookup = quote.test(query);
     const topicChange = (dining.test(query) || resetTopic.test(query)) && !lookup;

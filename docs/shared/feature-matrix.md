@@ -109,6 +109,20 @@ Windows 上使用 Node.js 26.15.1、pnpm 11.7.0、Playwright 1.65.1 和 Chrome 1
 
 下节 P2 历史夹具复现 B10 输入 5591。原夹具缺在线证据，当前两档均不写。仅补在线证据后输入 5607/5607/2625，模型请求 5/5/3，按服务方法计读 6/14/8，均入队一次。该计数与逐个模拟 Bridge 请求的表格分开。单目标聚合比 B10 多一次个人发现，用于写前复核。
 
+## 交付文件、工具轮历史和工作台事件（CET-070 至 CET-073）
+
+2026-12-27 在 `0d6461c9` 工作区验证。Windows 使用 Node.js 26.15.1，隔离的 Ubuntu 22.04 使用 Node.js 24.22.3、Git 2.56.1 和 Playwright Chromium 1255。两端均使用 pnpm 11.7.0。未更改协议字段或产品版本。
+
+| 事项 | 自动化结果 | 待现场核对 |
+| --- | --- | --- |
+| CET-070 [派发回执与撤权](../../packages/bot-runtime/test/dispatch-config-round2.test.mjs) | Linux 原文件 4/4 通过。控制器与服务均拒绝旧文件引用，另一台电脑的授权不影响结果。[预览](../../apps/mobile/test/private-approval.test.mjs)覆盖重试重新解析、撤权关闭和拒绝旧资源读取。Windows 原生 SQLite 临时库清理仍可遇到文件占用。 | 两台实际电脑仅撤销原机权限，在手机上核对旧卡、正在预览的文件和重试。 |
+| CET-071 [工具轮历史](../../packages/bot-runtime/test/cet071-tool-history.test.mjs) | 新增 14 项通过。`node packages/bot-runtime/test/cet021-bench.mjs --live` 离线层 100/100，采用 `estimateTextTokens`。另以脚本响应分别接入 Chat 和 Responses 本地 HTTP 回环，各四档配置均收到上一轮问答，派发轮 GitLab 新增读取为零。 | `CET021_LIVE_*` 未配置，真实 Magpie 层跳过。待实测原三条路由的重复读取、请求步数、输入量和耗时。 |
+| CET-072、CET-073 [工作台队列与团队](../../apps/mobile/test/platform-business.queue.test.mjs) | 对照 DSH `0.3.0-rc.4` 的消息来源和事件时序。已验证内部通知不计数、混合队列编辑和介入、重连恢复、模式切换静默、失败回读及未知事件降级。 | 在真机确认实际通知送达、权限变更、开关持久化和重新进入会话的显示。 |
+
+`pnpm test:bot` 在 Linux 通过 2327 项、失败 0 项。两项可选 Chrome 用例在 Windows 补跑通过。`pnpm test:app` 通过 2329 项、失败 0 项，因缺少真实会话样本跳过 1 项。Bot 构建、工作区与 App 类型检查、Android JS 导出通过。未构建 APK，未安装或部署。
+
+`pnpm verify` 首次在 Bridge 的换行断言与回环超时处中止。隔离副本使用 Git 原始换行并降低并发后，Bridge 套件通过 1378 项、跳过 17 项，兼容探针 49 项通过。后续分模块检查中，Gateway 首轮失败的浏览器及环境用例已分别在 Windows Chrome 与 Linux Chromium 复测通过。Windows 下受符号链接权限影响的部署用例在 Linux 通过，Caddy TLS 在 Windows 通过。
+
 ## Bot 请求授权与上下文
 
 2026-12-19 在 `989afa3` 加工作树增量上，使用隔离账本、脚本模型、本地 WebSocket 和两种 HTTP 回环适配器验证[请求和补载](../../packages/bot-runtime/test/p2-engine.test.mjs)、[调度限制](../../packages/bot-runtime/test/p2-dsh-engine.test.mjs)、[双账号连接](../../packages/bot-runtime/test/p2-transport.test.mjs)与[来源过滤](../../packages/bot-runtime/test/p2-access.test.mjs)。动态选择、预算和稳定前缀默认关闭。个人私聊人格可回退。App 通过独立副本 Android JS 导出。真实模型生成、人工盲评、供应商缓存、计费、真机与真实外部调用仍待授权验证。

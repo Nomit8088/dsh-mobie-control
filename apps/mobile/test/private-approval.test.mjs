@@ -242,6 +242,54 @@ test("仅历史列表可选已拒绝记录，详情晚到时撤权不露出正�
   assert.equal(unavailable, 1);
 });
 
+test("CET-070 交付文件重试须重新解析，失权关闭预览并拒绝旧重试", async t => {
+  const active = snapshot();
+  const registration = { registrationId: "reg" };
+  const coord = { hostId: "h1", sessionId: "s1", name: "report.md", seq: 11, index: 0 };
+  let granted = true, reads = 0, retries = 0, closed = 0;
+  const business = {
+    getSnapshot: () => ({ active: { hostId: "h1" }, sessionId: "s1", caps: ["file/resource"], preview: { name: "report.md" } }),
+    readFile: async () => { if (++reads === 1) throw new Error("offline"); },
+    readPreviewResources: async () => assert.fail("revoked preview must not request linked files"),
+    closeFile: () => closed++,
+  };
+  const state = { routes: [{ name: "bot_chat", ...target }], deps: {
+    botStore: { getSnapshot: () => ({ active, personal: {} }), isCurrentDshConnection: ctx => ctx === active.context },
+    platformAccount: { getAuthorizedSession: noop, currentGeneration: () => 1 },
+    platformOverlay: { getApprovedRegistration: () => registration, getReadyRegistrationId: () => registration.registrationId },
+    platformBusiness: business,
+  } };
+  const render = mount(t, "screens/AppNavigator", "AppNavigator", {
+    "AppStoreProvider.tsx": { useAppStoreApi: () => ({ getState: () => state }), useAppStore: selector => selector(state) },
+    "react-native": { AppState: { currentState: "active", addEventListener: () => ({ remove: noop }) }, BackHandler: { addEventListener: () => ({ remove: noop }) } },
+    "platform-computers.ts": { computerPresentation: () => ({ title: "电脑" }), emptyComputers: noop },
+    "platform-transport.ts": { platformGenerationMatches: (a, b) => a === b },
+    "bot-dsh-view.ts": { openBotDshReceipt: async () => "opened" },
+  });
+  const open = render().find(row => row.type === "BotChatScreen").props.onOpenDshFile;
+  const preview = () => render().find(row => row.type === "DeliverablePreviewModal")?.props;
+  const retry = async () => { retries++; };
+  open(coord, () => granted, retry);
+  await new Promise(resolve => setImmediate(resolve));
+  const failed = preview();
+  assert.equal(failed.error.message, "offline");
+  assert.equal(failed.textPreview, null);
+  failed.onRetry();
+  assert.equal(retries, 1);
+  assert.equal(reads, 1);
+  assert.equal(preview(), undefined);
+  open(coord, () => granted, retry);
+  await new Promise(resolve => setImmediate(resolve));
+  const shown = preview();
+  assert.equal(shown.textPreview.name, "report.md");
+  granted = false;
+  assert.deepEqual(await shown.loadResources(["image.png"]), {});
+  assert.equal(preview(), undefined);
+  assert.equal(closed, 2);
+  shown.onRetry();
+  assert.equal(retries, 1);
+});
+
 function fixture(t, cold = false, hint = false) {
   const active = snapshot();
   active.connectionState = cold ? "connecting" : "connected";

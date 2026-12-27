@@ -2614,13 +2614,12 @@ export class PlatformBusinessStore {
     const guard = this.selection(active, sessionId);
     const operationId = await this.operationId();
     guard.check();
-    if (expected) {
-      const queue = this.chatReducer?.getState().queue;
-      const item = queue?.status === "ready" && queue.items.find(row => row.id === itemId);
-      if (!item || item.id !== expected.id || item.target !== expected.target || item.text !== expected.text
-        || item.textOnly !== expected.textOnly || (action.kind === "edit" && !item.textOnly)) {
-        throw new PlatformBusinessRpcError("session/queue-item-not-found");
-      }
+    const queue = this.chatReducer?.getState().queue;
+    const item = queue?.status === "ready" && queue.items.find(row => row.id === itemId);
+    if (!item || (normalized.kind === "edit" && !item.textOnly)
+      || (expected && (item.id !== expected.id || item.target !== expected.target || item.text !== expected.text
+        || item.textOnly !== expected.textOnly))) {
+      throw new PlatformBusinessRpcError("session/queue-item-not-found");
     }
     const result = await guard.settle(active.rpc.request("session/queue/update", {
       sessionId, operationId, itemId, action: normalized,

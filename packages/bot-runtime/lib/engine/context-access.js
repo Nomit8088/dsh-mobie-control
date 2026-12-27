@@ -2,17 +2,21 @@ function memoryVersion(item) {
     return JSON.stringify([item.scope, item.botId, item.memoryId, item.updatedAt, item.category, item.content, item.key, item.tags]);
 }
 /** Rebuild from the current authorized topic. The text-only index does not record tool dependencies. */
-export function createContextAccess(messages, threadId, scopedMemory) {
+export function createContextAccess(messages, threadId, scopedMemory, historyScope) {
     const answers = new Map();
     const writes = new Set();
     let external = true;
     let usedTool = false;
+    let ownerTextOnly;
     for (const message of messages) {
         if (message.role === "user") {
+            // A follow-up may quote a prior tool answer even if it never calls a tool itself.
+            const meta = message.content?.metadata;
+            ownerTextOnly = meta?.botToolContext === true && (!historyScope || meta.botHistoryScope !== historyScope) ? message.text : undefined;
             external = usedTool = false;
             continue;
         }
-        if (message.role !== "assistant" || !message.content)
+        if (message.role !== "assistant" || !message.content || message.external)
             external = true;
         if (external)
             continue;
@@ -34,10 +38,15 @@ export function createContextAccess(messages, threadId, scopedMemory) {
             }
             const result = call.result;
             if (!external && (result?.saved === true || result?.updated === true) && result.item?.source === "tool") {
+                if (ownerTextOnly !== undefined) {
+                    const { content, key, tags } = result.item;
+                    if (!Array.isArray(tags) || ![content, ...(key ? [key] : []), ...tags].every(s => typeof s === "string" && ownerTextOnly.includes(s)))
+                        continue;
+                }
                 writes.add(memoryVersion(result.item));
             }
         }
-        if (!external && !usedTool)
+        if (!external && !usedTool && ownerTextOnly === undefined)
             answers.set(message.id, message.text.trim());
     }
     return {

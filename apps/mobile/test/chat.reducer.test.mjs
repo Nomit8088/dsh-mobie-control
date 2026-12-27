@@ -126,6 +126,19 @@ test("snapshot rebuild keeps unknown placeholders and counts truncated events fr
   assert.equal(state.truncatedEvents, 1);
 });
 
+test("team/mode is silent on history, snapshot and live delivery without suppressing future team events", () => {
+  const reducer = build();
+  const mode = (seq, enabled) => event("team/mode", seq, 100 + seq, { enabled });
+  reducer.applySnapshot(snapshot({ cursor: 3, records: [mode(2, false), userMessage(3, 103, "hello")], hasMore: true }), "s");
+  reducer.prependHistory(page([mode(1, true)]));
+  applyEvents(reducer, [mode(4, true), mode(5, false), event("team/future", 6, 106, {})]);
+  const state = reducer.getState();
+  assert.equal(state.lastSeq, 6);
+  assert.equal(state.unknownEvents, 1);
+  assert.deepEqual(itemSeqs(state), [3, 6]);
+  assert.equal(state.items[1].eventType, "team/future");
+});
+
 test("live surfaceOp.replace deletes the sourceEventSeqs range then inserts the new node", () => {
   const reducer = build();
   reducer.applySnapshot(snapshot({

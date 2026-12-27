@@ -110,6 +110,7 @@ export declare class DispatchConfigService {
     private assertAccess;
     /** Lookup helper for `bot/private/lookup` dispatch namespaces. */
     lookup(session: BotAuthenticatedSession, args: BotDispatchLookupArgs): BotDispatchLookupResult;
+    private wireTask;
     /** Tasks projection embedded in `bot/private/records` when `dispatchConfig` is negotiated. */
     tasksForRecords(session: BotAuthenticatedSession, topic: BotPrivateTopic, limit?: number): DispatchWireTask[];
     rpc(session: BotAuthenticatedSession, method: BotDispatchConfigMethod, raw: unknown, signal: AbortSignal): Promise<unknown>;

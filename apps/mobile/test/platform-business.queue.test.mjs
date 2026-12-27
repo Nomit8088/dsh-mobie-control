@@ -6,8 +6,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { chatTurnActive } from "../src/chat/index.ts";
-import { assistantChunk, assistantStart, snapshot, userMessage } from "../../../tools/reducer-fixtures/build.mjs";
-import { connectShared, fixture, ok } from "./platform-business-harness.mjs";
+import { assistantChunk, assistantStart, event, snapshot, userMessage } from "../../../tools/reducer-fixtures/build.mjs";
+import { connectExclusive, connectShared, fixture, ok } from "./platform-business-harness.mjs";
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -38,7 +38,7 @@ test("managed send accepts content parts, queue actions, and clears the stream a
         values: {
           inbox: {
             "next-turn": [{ id: "m1", role: "user", content: [{ type: "text", text: "排队" }], source: { kind: "user" } }],
-            "next-step": [],
+            "next-step": [{ id: "notice", role: "user", content: [{ type: "text", text: "通知" }], source: { kind: "tool-jobs" } }],
           },
         },
       });
@@ -49,10 +49,15 @@ test("managed send accepts content parts, queue actions, and clears the stream a
   await store.sendMessage(" hello ");
   await store.sendMessage([{ type: "text", text: " caption " }, { type: "image", attachmentId: "att-1" }], "steer");
   await assert.rejects(store.sendMessage([]), { code: "authority/unavailable" });
-  await store.updateQueue("m1", { kind: "remove" });
-  await store.updateQueue("m1", { kind: "edit", content: [{ type: "text", text: " 改后 " }] });
-  await store.updateQueue("m1", { kind: "steer" });
   await store.refreshProjections();
+  for (const action of [{ kind: "remove" }, { kind: "edit", content: [{ type: "text", text: "修改" }] }, { kind: "steer" }]) {
+    await assert.rejects(store.updateQueue("notice", action), { code: "session/queue-item-not-found" });
+  }
+  const expected = store.getSnapshot().chat.queue.items[0];
+  await assert.rejects(store.updateQueue("m1", { kind: "remove" }, { ...expected, text: "旧正文" }), { code: "session/queue-item-not-found" });
+  await store.updateQueue("m1", { kind: "remove" }, expected);
+  await store.updateQueue("m1", { kind: "edit", content: [{ type: "text", text: " 改后 " }] }, expected);
+  await store.updateQueue("m1", { kind: "steer" }, expected);
 
   const send = calls.filter((call) => call.method === "session/send").map((call) => call.args);
   assert.equal(send.length, 2);
@@ -114,4 +119,63 @@ test("a live inbox splice updates a known queue and re-reads an unknown one", as
   await delay(120);
   assert.equal(calls.filter((method) => method === "session/projections").length, 1);
   assert.deepEqual(store.getSnapshot().chat?.queue, { status: "ready", items: [] });
+});
+
+test("mixed inbox splices keep host offsets and Team metadata stays silent after reconnect", async (t) => {
+  const f = fixture();
+  const prompt = userMessage(8, 108, "追加").data;
+  const notice = (id, kind) => ({ id, role: "user", source: { kind }, content: [{ type: "text", text: kind }] });
+  const reports = [notice("a", "agent-message"), notice("b", "agent-message"), notice("c", "subagent-settled"), notice("d", "tool-jobs")];
+  const policy = notice("p", "user-approval");
+  const inbox = { "next-step": reports, "next-turn": [] };
+  const records = [userMessage(1, 100, "原始请求")];
+  let enabled = false;
+  const { store, transport } = await connectExclusive(t, f, { rpc: ({ method }) => {
+    switch (method) {
+      case "host/info": return ok({ caps: [...CAPS, "session/team/get"] });
+      case "session/list": return ok({ items: [{ sessionId: "S" }] });
+      case "session/team/get": return ok({ sessionId: "S", enabled });
+      case "session/subscribe": return ok({ subId: "sub-S", snapshot: snapshot({
+        cursor: records.length, records, projections: { asOfSeq: records.length, values: { inbox } },
+      }) });
+      case "session/unsubscribe": return ok({});
+      default: throw new Error(method);
+    }
+  } });
+  await store.openHistory("S");
+  await store.loadTeam();
+  assert.deepEqual(store.getSnapshot().chat.queue, { status: "ready", items: [] });
+  const push = (type, data) => {
+    const seq = records.length + 1;
+    const next = event(type, seq, 100 + seq, data);
+    records.push(next);
+    transport.sockets.at(-1).push({ t: "event", subId: "sub-S", sessionId: "S", seq, event: next });
+  };
+  push("team/mode", { enabled: true });
+  push("command/run", { commandId: "switch", name: "permission", source: { kind: "user" } });
+  push("permission/preset", { preset: "default" });
+  push("approval/policy", { policy: "ask" });
+  push("agent/inbox/spliced", { target: "next-step", start: 4, inserted: [policy] });
+  push("command/done", { commandId: "switch", kind: "success" });
+  push("agent/inbox/spliced", { target: "next-step", start: 2, inserted: [prompt] });
+  push("agent/inbox/spliced", { target: "next-step", start: 0, removedCount: 2, inserted: [] });
+  inbox["next-step"] = [prompt, ...reports.slice(2), policy];
+  await delay(120);
+  const check = () => {
+    const { chat, team } = store.getSnapshot();
+    assert.equal(chat.lastSeq, records.length);
+    assert.equal(chat.unknownEvents, 0);
+    assert.deepEqual(chat.items.map(row => row.text), ["原始请求"]);
+    assert.deepEqual(chat.queue.items, [{ id: prompt.id, text: "追加", target: "next-step", textOnly: true }]);
+    assert.equal(team.enabled, enabled);
+  };
+  check();
+  store.disconnect();
+  enabled = true;
+  assert.deepEqual(await store.connect({ hostId: f.verifiedBinding.hostId, registrationId: f.registrationId }), { ok: true });
+  await store.loadCapabilities();
+  await store.listSessions();
+  await store.openHistory("S");
+  await store.loadTeam();
+  check();
 });

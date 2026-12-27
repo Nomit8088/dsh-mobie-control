@@ -1046,7 +1046,7 @@ export class DispatchConfigLedger {
         catch { /* Optional table absent in isolated unit fixtures. */ }
         return out;
     }
-    toWireTask(intent, canOpenWorkbench, includeReceipt = false) {
+    toWireTask(intent, hostVisible, includeReceipt = false) {
         const statusText = this.describeStatus(intent);
         return {
             dispatchId: intent.dispatchId,
@@ -1065,7 +1065,7 @@ export class DispatchConfigLedger {
             origin: intent.origin,
             ...(intent.queueItemId && intent.queueRevision ? { queue: { itemId: intent.queueItemId, revision: intent.queueRevision, executeBy: intent.executeBy } } : {}),
             statusText,
-            ...(canOpenWorkbench && intent.boundSessionId ? { workbenchRef: `wb_${intent.attemptId}` } : {}),
+            ...(hostVisible && intent.boundSessionId ? { workbenchRef: `wb_${intent.attemptId}` } : {}),
             actualTruncated: intent.actualTruncated,
             requested: intent.requested,
             ...(intent.applied ? { applied: intent.applied } : {}),
@@ -1078,8 +1078,8 @@ export class DispatchConfigLedger {
             ...(intent.verifiedAt ? { verifiedAt: intent.verifiedAt } : {}),
             ...(intent.progress ? { progress: intent.progress } : {}),
             ...(intent.evidenceRef ? { evidenceRef: intent.evidenceRef } : {}),
-            files: intent.files.map(f => ({ ref: f.ref, name: f.name })),
-            canOpenWorkbench: Boolean(canOpenWorkbench && intent.boundSessionId),
+            files: hostVisible ? intent.files.map(f => ({ ref: f.ref, name: f.name })) : [],
+            canOpenWorkbench: Boolean(hostVisible && intent.boundSessionId),
             ...(intent.reasonCode ? { reasonCode: intent.reasonCode } : {}),
             ...(includeReceipt && intent.receiptMessageId ? { receiptMessageId: intent.receiptMessageId } : {}),
         };

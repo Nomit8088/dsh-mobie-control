@@ -399,6 +399,7 @@ test("Round 2 E2E: PrivateDispatchController -> DispatchConfigService across two
     const session = makeSession({ deviceId, loginSessionId });
     const reqs = new PrivateRequests(makeMemStore());
     const openedFiles = [];
+    let retryFile;
     const openedWorkbenches = [];
     const errors = [];
     const conn = {
@@ -414,11 +415,11 @@ test("Round 2 E2E: PrivateDispatchController -> DispatchConfigService across two
       getOwnerKeys: () => ({ scope: sha256(loginSessionId), login: sha256(deviceId) }),
       getTopic: () => ({ threadId: THREAD }),
       now: () => clock.now,
-      onOpenFile: coord => openedFiles.push(coord),
+      onOpenFile: (coord, retry) => { openedFiles.push(coord); retryFile = retry; },
       onOpenWorkbench: coord => openedWorkbenches.push(coord),
       onError: message => errors.push(message),
     });
-    return { session, ctrl, openedFiles, openedWorkbenches, errors };
+    return { session, ctrl, openedFiles, openedWorkbenches, errors, get retryFile() { return retryFile; } };
   };
 
   const clientA = makeClient("dev_A", "login_A");
@@ -477,11 +478,23 @@ test("Round 2 E2E: PrivateDispatchController -> DispatchConfigService across two
     await assert.rejects(service.rpc(clientA.session, "bot/private/resolve", {
       schemaVersion: 1, threadId: THREAD, kind: "file", ref, dispatchId: task1.dispatchId, attemptId: task1.attemptId,
     }, new AbortController().signal), { code: "permission/denied" });
-    await clientA.ctrl.resolveFile(task1.dispatchId, task1.attemptId, ref);
+    await assert.rejects(clientA.ctrl.resolveFile(task1.dispatchId, task1.attemptId, ref), { code: "permission/denied" });
+    await clientA.retryFile();
     assert.equal(clientA.openedFiles.length, 1);
     assert.equal(clientA.errors.length, 1);
     assert.match(clientA.errors[0], /授权/);
+    // HOST_2 is still available. It cannot make HOST_1's old receipt actionable.
+    const receipt = () => service.tasksForRecords(clientB.session, { threadId: THREAD }).find(t => t.attemptId === task1.attemptId);
+    assert.deepEqual(receipt().files, []);
+    assert.equal(receipt().canOpenWorkbench, false);
+    assert.equal(receipt().workbenchRef, undefined);
+    await assert.rejects(service.rpc(clientB.session, "bot/private/resolve", {
+      schemaVersion: 1, threadId: THREAD, kind: "workbench", ref: inspected1.workbenchRef, attemptId: task1.attemptId,
+    }, new AbortController().signal), { code: "permission/denied" });
     dsh.restoreHost(HOST_1);
+    assert.equal(receipt().files[0].ref, ref);
+    await clientA.retryFile();
+    assert.equal(clientA.openedFiles.length, 2);
   } else {
     // Default-off client fails closed without calling server.
     await clientA.ctrl.openFromOrigin({ kind: "message", turnId: "t1", userMessageId: "user:t1" });

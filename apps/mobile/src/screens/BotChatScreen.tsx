@@ -215,7 +215,7 @@ export interface BotChatScreenProps {
   approvalNavigation?: ApprovalNavigation | undefined;
   personalScope?: number;
   onOpenDshReceipt: (receipt: BotDshDispatchReceipt, options?: { interactionKey?: string }) => void;
-  onOpenDshFile?: (coord: { hostId: string; sessionId: string; seq: number; index: number; name: string }, isCallerCurrent: () => boolean) => void;
+  onOpenDshFile?: (coord: { hostId: string; sessionId: string; seq: number; index: number; name: string }, isCallerCurrent: () => boolean, retry: () => Promise<void>) => void;
 }
 
 const noSubscription = () => () => {};
@@ -674,7 +674,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
         }
         showToast("当前账号无权打开该电脑会话", "warn");
       },
-      onOpenFile: coord => {
+      onOpenFile: (coord, retry) => {
         if (!dshAuthorized || !dshHosts?.has(coord.hostId)) {
           showToast("当前账号无权读取该交付文件", "warn");
           return;
@@ -683,13 +683,16 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
           showToast("当前入口不支持读取交付文件", "warn");
           return;
         }
-        const expectedThreadId = botStore.getSnapshot().active?.activeThreadId ?? null;
-        onOpenDshFile(coord, () => dshAuthorized && !!dshHosts?.has(coord.hostId)
-          && (botStore.getSnapshot().active?.activeThreadId ?? null) === expectedThreadId);
+        onOpenDshFile(coord, () => {
+          const access = botStore.getSnapshot().active?.dshAccess;
+          return access?.context === dshContext && access.hosts.has(coord.hostId)
+            && (!dshSpace || (access.hosts === botHosts
+              && botStore.spaces.getSnapshot().items.find(item => item.spaceId === dshSpace)?.revision === spaceRevision));
+        }, retry);
       },
     });
     return () => botStore.setPrivateDispatchHandlers({});
-  }, [botStore, dshAuthorized, dshContext, dshHosts, dshSpace, onOpenDshReceipt, onOpenDshFile, showToast]);
+  }, [botStore, botHosts, dshAuthorized, dshContext, dshHosts, dshSpace, spaceRevision, onOpenDshReceipt, onOpenDshFile, showToast]);
 
   // Foreground read-only polling for active dispatched tasks so status & verification update automatically without manual taps.
   const activeInspectTargets = useMemo(() => {

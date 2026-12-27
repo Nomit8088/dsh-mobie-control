@@ -987,12 +987,13 @@ export function AppNavigator() {
     loading: boolean;
     error: string | null;
     isCurrent: () => boolean;
-    isCallerCurrent: () => boolean;
+    retry: () => Promise<void>;
   } | null>(null);
   const dispatchFileAttempt = useRef<object | null>(null);
   const openDshFile = (
     coord: { hostId: string; sessionId: string; seq: number; index: number; name: string },
     isCallerCurrent: () => boolean,
+    retry: () => Promise<void>,
   ) => {
     if (!platformAccount || !botStore || AppState.currentState !== "active" || route.name !== "bot_chat") return;
     const activeBot = botStore.getSnapshot().active;
@@ -1020,7 +1021,7 @@ export function AppNavigator() {
     dispatchFileAttempt.current = attempt;
     const isCurrent = () => dispatchFileAttempt.current === attempt && currentBot()
       && platformOverlay?.getApprovedRegistration() === registered && platformOverlay.getReadyRegistrationId() === registrationId;
-    setDispatchFileModal({ coord, loading: true, error: null, isCurrent, isCallerCurrent });
+    setDispatchFileModal({ coord, loading: true, error: null, isCurrent, retry });
     void (async () => {
       try {
         const opened = await openBotDshReceipt(business, {
@@ -1030,7 +1031,7 @@ export function AppNavigator() {
           workspaceName: coord.name,
         }, registrationId, isCurrent);
         if (!isCurrent()) {
-          business.closeFile();
+          if (dispatchFileAttempt.current === attempt) business.closeFile();
           return;
         }
         if (opened !== "opened") {
@@ -1041,8 +1042,10 @@ export function AppNavigator() {
         }
         await business.readFile({ seq: coord.seq, index: coord.index }, "preview");
         if (!isCurrent()) {
-          business.closeFile();
-          setDispatchFileModal(prev => dispatchFileAttempt.current === attempt ? null : prev);
+          if (dispatchFileAttempt.current === attempt) {
+            business.closeFile();
+            setDispatchFileModal(null);
+          }
           return;
         }
         setDispatchFileModal(prev => prev && dispatchFileAttempt.current === attempt
@@ -1057,13 +1060,21 @@ export function AppNavigator() {
       }
     })();
   };
+  const closeDispatchFile = useCallback(() => {
+    dispatchFileAttempt.current = null;
+    business?.closeFile();
+    setDispatchFileModal(null);
+  }, [business]);
+  const watchFileAccess = useCallback((listener: () => void) => {
+    if (!botStore || !dispatchFileModal) return () => {};
+    const unsubscribeBot = botStore.subscribe(listener);
+    const unsubscribeSpaces = botStore.spaces.subscribe(listener);
+    return () => { unsubscribeBot(); unsubscribeSpaces(); };
+  }, [botStore, dispatchFileModal]);
+  const fileAuthorized = useSyncExternalStore(watchFileAccess, () => dispatchFileModal?.isCurrent() ?? false);
   useEffect(() => {
-    if (dispatchFileModal && (route.name !== "bot_chat" || !dispatchFileModal.isCurrent())) {
-      dispatchFileAttempt.current = null;
-      business?.closeFile();
-      setDispatchFileModal(null);
-    }
-  }, [route.name, dispatchFileModal, business]);
+    if (dispatchFileModal && !fileAuthorized) closeDispatchFile();
+  }, [dispatchFileModal, fileAuthorized, closeDispatchFile]);
 
   const page = route.name !== "home" ? route.name : homeVisible ? "home" : newSession ? "draft" : "session";
   const depth = route.name === "home" ? Number(!homeVisible) : routes.length - 1;
@@ -1148,11 +1159,12 @@ export function AppNavigator() {
           approvalNavigation={openingBot?.routes === routes && openingBot.sequence === locating?.sequence ? locating : undefined}
           onOpenDshReceipt={openDshReceipt}
           onOpenDshFile={openDshFile} />
-        {dispatchFileModal && business && businessState && (() => {
+        {dispatchFileModal && fileAuthorized && business && businessState && (() => {
           const matchedSession = businessState.active?.hostId === dispatchFileModal.coord.hostId
             && businessState.sessionId === dispatchFileModal.coord.sessionId;
-          const fileBytes = matchedSession ? businessState.fileBytes : null;
-          const textPreview = matchedSession ? businessState.preview : null;
+          const ready = matchedSession && !dispatchFileModal.loading && !dispatchFileModal.error;
+          const fileBytes = ready ? businessState.fileBytes : null;
+          const textPreview = ready ? businessState.preview : null;
           return (
             <DeliverablePreviewModal
               visible
@@ -1162,16 +1174,15 @@ export function AppNavigator() {
               textPreview={textPreview}
               loading={dispatchFileModal.loading && !dispatchFileModal.error}
               error={dispatchFileModal.error ? { message: dispatchFileModal.error, retry: true } : null}
-              loadResources={matchedSession && businessState.caps.includes("file/resource") ? paths => business.readPreviewResources(paths) : undefined}
+              loadResources={ready && businessState.caps.includes("file/resource")
+                ? async paths => dispatchFileModal.isCurrent() ? business.readPreviewResources(paths) : {}
+                : undefined}
               onRetry={() => {
-                const { coord, isCallerCurrent } = dispatchFileModal;
-                openDshFile(coord, isCallerCurrent);
+                if (!dispatchFileModal.isCurrent()) return;
+                closeDispatchFile();
+                void dispatchFileModal.retry();
               }}
-              onClose={() => {
-                dispatchFileAttempt.current = null;
-                business.closeFile();
-                setDispatchFileModal(null);
-              }}
+              onClose={closeDispatchFile}
             />
           );
         })()}

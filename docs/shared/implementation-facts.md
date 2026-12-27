@@ -44,6 +44,8 @@
 
 ## 会话控制与事件
 
+- Windows 安装版 DSH `0.3.0-rc.4` 的 `dsh-api-session-controller` 将非空输入标为 `source.kind=user`，空重试标为 `retry`。子代理发信和结束、后台任务、审批策略变化也能写入 `UserMessage`，来源分别为 `agent-message`、`subagent-settled`、`tool-jobs`、`user-approval`。App 按来源生成[可操作队列](protocol.md#513-运行中发送与队列更新)，保留原始列表供增量更新。
+- 同版 `dsh-agent-team` 的 `setEnabled` 在开关变化时先追加 `team/mode {enabled}`，再等待持久化。App 对该事件静默处理，沿用[会话协作](protocol.md#工作台会话协作)的状态回读。
 - `ctx.sessions` 用于声明会话扩展。Bridge 的业务调用使用 `ctx.sessionController`。从 Cordis 服务取出方法时保留接收者；可选服务按运行时能力检查。
 - `prompt` 成功表示受理，生成和工具执行另由事件驱动。`cancel` 停止当前回合。`page` 提供持久事件分页，`follow` 先交付基线，再推送新事件与当前 assistant 流。后者是按回合/流和代次分段的临时投影，完整历史以持久事件为准。
 - 重连从新快照和可读分页恢复。宿主不公开支持按任意 `lastSeq` 订阅历史尾部；流断口用新流基线处理。`control` 和 `projections` 提供当前状态，API 的字段及可选行为见[业务协议](protocol.md)。

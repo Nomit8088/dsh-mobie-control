@@ -72,7 +72,9 @@ import { createContextAccess, projectGroupContext, type ContextAccess } from "./
 import { ActionTools } from "./action-tools.ts";
 import { dependencyMounted, discovery, guardTools, projectMcp, readSources, selectWriteServer, stableTools } from "./turn-capabilities.ts";
 import { asksTaskStatus, instructionOf, negated, permitsDelegation, requestedRoute, turnIntent } from "./turn-intent.ts";
-import { selectContextHistory, selectContextMemories, contextCacheKey } from "./context-budget.ts";
+import {
+  contextCacheKey, projectToolHistory, selectContextHistory, selectContextMemories, selectHotHistory, type ToolReply,
+} from "./context-budget.ts";
 import { appConnectorAccessForSchedule, type AppConnectorAccess } from "../app-connector-access.ts";
 import type { BotAppConnections } from "../app-connections.ts";
 import { readReplyIssue, replyIssueAvailable, replyIssueRequest, replyReadLabels, verifiedIssue, type ReplyIssue } from "../reply-action-read.ts";
@@ -979,9 +981,8 @@ export class MastraEngine implements BotEngine {
   readonly #activeTurns = new Map<string, ActiveTurnHandle>();
   readonly #activeErasures = new Set<string>();
   readonly #historyWindowTurns = new Map<string, {
-    readonly keptIds?: ReadonlySet<string>;
-    readonly coveredMessageIds: ReadonlySet<string>;
-    readonly hotWindowTokens: number;
+    readonly keptIds: ReadonlySet<string>;
+    readonly replies: ReadonlyMap<string, ToolReply>;
   }>();
   readonly #backgroundTasks = new Set<Promise<void>>();
   readonly #attachmentTurns = new Map<string, {
@@ -1175,39 +1176,18 @@ export class MastraEngine implements BotEngine {
             if (!state) return messageList;
             const remembered = messageList.get?.remembered?.db?.() ?? [];
             if (remembered.length === 0) return messageList;
-
-            if (state.keptIds) {
-              const ids = remembered.filter((m: any) => !state.keptIds!.has(m.id)).map((m: any) => m.id);
-              if (ids.length) messageList.removeByIds(ids, { pruned: true });
-              return messageList;
-            }
+            const recalled = new Set(remembered.map((m: { id: string }) => m.id));
             const toPrune: string[] = [];
-            const remaining: typeof remembered = [];
+            for (const [id, reply] of state.replies) {
+              if (!recalled.has(id) || !recalled.has(reply.userId)) toPrune.push(id, reply.userId);
+            }
             for (const msg of remembered) {
-              if (state.coveredMessageIds.has(msg.id)) {
-                toPrune.push(msg.id);
-              } else {
-                remaining.push(msg);
-              }
+              if (!state.keptIds.has(msg.id)) toPrune.push(msg.id);
+              // get.remembered.db() exposes this request's MessageList rows, separate from stored history.
+              const reply = state.replies.get(msg.id);
+              if (reply) msg.content = reply.content;
             }
-
-            // Enforce hotWindowTokens budget over remaining remembered history (drop oldest first;
-            // always retain at least the most recent remembered exchange if present).
-            let usedTokens = 0;
-            const keptIds = new Set<string>();
-            for (let i = remaining.length - 1; i >= 0; i--) {
-              const msg = remaining[i]!;
-              const cost = estimateTextTokens(extractMessageText(msg)) + 8;
-              if (keptIds.size > 0 && usedTokens + cost > state.hotWindowTokens) break;
-              usedTokens += cost;
-              keptIds.add(msg.id);
-            }
-            for (const msg of remaining) {
-              if (!keptIds.has(msg.id)) toPrune.push(msg.id);
-            }
-            if (toPrune.length > 0) {
-              messageList.removeByIds(toPrune, { pruned: true });
-            }
+            if (toPrune.length) messageList.removeByIds(toPrune, { pruned: true });
             return messageList;
           },
         },
@@ -2884,15 +2864,14 @@ export class MastraEngine implements BotEngine {
       const memoryEventCollector = createTurnMemoryEventCollector();
 
       let threadSummary: string | undefined;
-      let history: (ThreadMessageSnapshot & { content: unknown })[] = [];
+      let existingMessages: (ThreadMessageSnapshot & { content: unknown })[] = [];
       const scopedMemory = spaceRoute || groupGlobalOnly ? { memory: this.#ledger.spaceMemory, accountId: scope.accountId } : undefined;
-      let contextAccess = createContextAccess([], threadId, scopedMemory);
       let recent: BotDshDispatchReceipt | undefined;
       let superseded: BotDshDispatchReceipt | undefined;
       let availableIds = new Set<string>();
       if (memory) {
         // L3 dynamic token rolling compression leaves raw history in mastra.sqlite.
-        const existingMessages = await this.loadChronologicalThreadMessages(threadId, memory.resource);
+        existingMessages = await this.loadChronologicalThreadMessages(threadId, memory.resource);
         priorMessageIds = new Set(existingMessages.map(message => message.id));
         // P7: a bound topic must not carry stored messages from before its binding into the space.
         const boundAt = spaceRoute?.mode === "primary" ? spaceRoute.boundAt : null;
@@ -2916,44 +2895,14 @@ export class MastraEngine implements BotEngine {
               recent = sameSpace && receipt.dshDispatches.length === 1 ? receipt.dshDispatches[0] : undefined;
               superseded = undefined;
             }
-            if (m.role !== "user" && (m.id.startsWith("search:") || receipt?.dshDispatches?.length || receipt?.connectorHints?.length || receipt?.sources?.length)) {
-              Object.assign(m, { role: "tool", content: {}, text: "" });
+            if (m.role !== "user" && (receipt?.dshDispatches?.length || receipt?.connectorHints?.length || receipt?.sources?.length)) {
+              Object.assign(m, { external: true });
             }
           }
         }
-        contextAccess = createContextAccess(existingMessages, threadId, scopedMemory);
         availableIds = new Set(existingMessages.slice(-this.#memoryConfig.hotMaxMessages).map(m => m.id));
-        const excluded = new Set<string>();
-        let external = false;
-        for (const message of existingMessages) {
-          if (message.role === "user") { external = false; continue; }
-          // Persisted tool results have no live grant binding. Keep the user's own message, never replay
-          // an unverified receipt or the assistant text derived from that interaction.
-          external ||= message.role === "tool" || /"(?:tool-invocation|tool-call|tool-result|toolInvocations)"/.test(JSON.stringify(message.content));
-          if (external) excluded.add(message.id);
-        }
-        history = existingMessages.filter(m => !excluded.has(m.id));
-        if (!budget) {
-          const compaction = await prepareThreadHotContext({
-            botId: scope.botId,
-            accountId: scope.accountId,
-            threadId,
-            allMessages: history.map(({ id, role, text, createdAt }) => ({ id, role, text, createdAt })),
-            threadStore: this.#ledger.threads,
-            ...(spaceRoute ? { space: { spaceId: spaceRoute.spaceId } } : {}),
-            options: {
-              hotWindowTokens: this.#memoryConfig.hotWindowTokens,
-              hotMaxMessages: this.#memoryConfig.hotMaxMessages,
-              summarizeWithModel: this.#options.summarizeThreadWithModel,
-            },
-            now: this.#now(),
-          });
-          this.#historyWindowTurns.set(turnId, {
-            coveredMessageIds: new Set([...compaction.coveredMessageIds, ...excluded]),
-            hotWindowTokens: this.#memoryConfig.hotWindowTokens,
-          });
-          threadSummary = compaction.summary?.summaryText;
-        }
+        // Standalone receipts and direct read actions have no corresponding authored question or model reply.
+        existingMessages = existingMessages.filter(m => m.role !== "assistant" || !/^(?:drec|search|action):/.test(m.id));
       }
 
       // Topic-switch suggestion: interactive single-Bot chats on a negotiated App, guarded per thread.
@@ -3046,6 +2995,13 @@ export class MastraEngine implements BotEngine {
         spaceRoute?.resources, grant(), allowConnectors && input.connectorVersion?.(),
         allowConnectors && input.appConnectorActor && this.#options.appConnections?.turnVersion?.(input.appConnectorActor)]);
       const initialVersion = version();
+      const policyRevision = () => {
+        const live = memory && this.#admission?.checkAccountBotAccess?.(scope.botId, scope.accountId);
+        if (live && !live.allowed) throw new BotError("permission/denied");
+        return live?.accountPolicy?.policyRevision;
+      };
+      const initialPolicy = policyRevision();
+      let usesToolHistory = false;
       const checkServers = (ids: readonly string[]) => {
         if (!ids.length) return;
         const live = input.listUserMcpServers?.() ?? [];
@@ -3063,7 +3019,8 @@ export class MastraEngine implements BotEngine {
         if (initialGrant) assertAccess?.("dshDispatch");
         if (allowConnectors && (input.connectorVersion || input.appConnectorActor)) assertAccess?.("connectors");
         if (version() !== initialVersion) throw new BotError("permission/denied", "turn authorization changed");
-        checkServers(loadedServers);
+        if (usesToolHistory && policyRevision() !== initialPolicy) throw new BotError("permission/denied", "history authorization changed");
+        checkServers(usesToolHistory ? servers.map(s => s.serverId) : loadedServers);
       };
       handle.spaceCheck = checkTurn;
       const instruction = instructionOf(text);
@@ -3100,6 +3057,10 @@ export class MastraEngine implements BotEngine {
       const capabilityKey = contextCacheKey({ ...scope, spaceId: spaceRoute?.spaceId ?? null, threadId,
         permissionVersion: JSON.stringify([initialVersion, disabledSkillIds, servers.map(s => [s.serverId, s.revision, s.readable])]),
         model: effectiveModel, tools: [] });
+      // Unlike the tool set selected for one request, the underlying grants must still match on follow-up.
+      const historyScope = nodeSha256Hex(Buffer.from(JSON.stringify([capabilityKey, scope.capabilityPacks, initialPolicy,
+        spaceRoute?.grant.key, profile?.revision, botComputerSettings?.revision])));
+      const contextAccess = createContextAccess(existingMessages, threadId, scopedMemory, historyScope);
       const scopeKey = JSON.stringify([scope.nodeId, scope.accountId, scope.botId, capabilityKey]);
       const previous = dynamic ? this.#actions.preload(scopeKey, text) : undefined;
       const publicSearch = turnIntent(instruction) === "external" && /联网|网页|网上|web search/iu.test(instruction);
@@ -3221,6 +3182,31 @@ export class MastraEngine implements BotEngine {
       const scene = projection.intent === "chat" ? "chat" : /完整|报告|分析|复杂/u.test(text) ? "complex" : "work";
       assertAccess?.();
       turnController.signal.throwIfAborted();
+
+      const bindings = memory && this.#ledger.dispatchConfig.readAssistantTurnIds(scope.botId, scope.accountId, threadId,
+        existingMessages.filter(m => m.role === "assistant" && availableIds.has(m.id)).map(m => m.id));
+      const { history, replies } = projectToolHistory(existingMessages, availableIds, historyScope, (ownerId, id) => {
+        const original = bindings?.get(id);
+        return !!original && ownerId === `user:${original}` && this.#ledger.getTurnById(original)?.status === "completed";
+      });
+      let keptIds: ReadonlySet<string> | undefined;
+      if (memory && !budget) {
+        const compaction = await prepareThreadHotContext({
+          botId: scope.botId, accountId: scope.accountId, threadId,
+          // Rolling summaries outlive grants. Keep tool-derived text only in the authorized hot window.
+          allMessages: history.filter(m => !replies.has(m.id)).map(({ id, role, text, createdAt }) => ({ id, role, text, createdAt })),
+          threadStore: this.#ledger.threads,
+          ...(spaceRoute ? { space: { spaceId: spaceRoute.spaceId } } : {}),
+          options: {
+            hotWindowTokens: this.#memoryConfig.hotWindowTokens,
+            hotMaxMessages: this.#memoryConfig.hotMaxMessages,
+            summarizeWithModel: this.#options.summarizeThreadWithModel,
+          },
+          now: this.#now(),
+        });
+        keptIds = selectHotHistory(history, replies, availableIds, compaction.coveredMessageIds, this.#memoryConfig.hotWindowTokens);
+        threadSummary = compaction.summary?.summaryText;
+      }
 
       const labels = attachmentContent?.labels ?? [];
       const authoredMessage = {
@@ -3353,8 +3339,13 @@ export class MastraEngine implements BotEngine {
             overflowReason: !selection.overflow ? "none" : daily ? "daily_quota" : "model_window" };
         }
         if (selection.overflow) throw new BotError("turn/quota-exceeded", "无法完整保留当前资料和约束，请缩小范围或分批发送。");
-        this.#historyWindowTurns.set(turnId, { keptIds: selection.keptIds, coveredMessageIds: new Set(), hotWindowTokens: windowTokens });
+        keptIds = selection.keptIds;
         threadSummary = selection.summary;
+      }
+      if (memory && keptIds) {
+        this.#historyWindowTurns.set(turnId, { keptIds, replies });
+        usesToolHistory = [...replies.keys()].some(id => keptIds.has(id) || (budget && threadSummary?.includes(id)));
+        Object.assign(authoredMessage.metadata, { botHistoryScope: historyScope, botToolContext: usesToolHistory });
       }
       const refreshPrompt = () => {
         const parts = prompt();

@@ -4,9 +4,8 @@
  * DSH folds every durable `agent/inbox/spliced` event into an `inbox` session
  * projection whose value is `{"next-turn": UserMessage[], "next-step":
  * UserMessage[]}` (`@deepseek-ai/dsh-agent-loop` `inboxProjectionDefinition`).
- * The phone already receives that whole `values` map through
- * `session/projections` — it was simply never read, which is the direct reason
- * the queue UI "was never implemented".
+ * The wire lists include internal notices. Only ordinary user prompts belong
+ * in the phone's editable queue.
  *
  * Two hard rules shape this module:
  *
@@ -28,7 +27,7 @@
  * tested directly under `node --test` (RN component trees are not testable).
  */
 
-import { extractUserAttachments } from "./parse.ts";
+import { asRecord, extractUserAttachments } from "./parse.ts";
 
 /** Which inbox list a queued message sits in. */
 export type QueueTarget = "next-turn" | "next-step";
@@ -63,8 +62,8 @@ export interface QueuedMessageView {
  *  - `unknown`: the projection was readable but did not carry a usable `inbox`
  *    (cold/unattached session, migration, older host). The queue exists but is
  *    unknowable right now — copy must say so, and stale rows must be dropped.
- *  - `ready`: the host reported a well-formed inbox. `items: []` is then a real,
- *    authoritative "nothing is queued".
+ *  - `ready`: the host reported a well-formed inbox. `items: []` means there
+ *    are no identifiable user prompts to show.
  */
 export type SessionQueueView =
   | { status: "unsupported" }
@@ -76,12 +75,6 @@ const TARGET_ORDER: readonly QueueTarget[] = ["next-step", "next-turn"];
 
 /** Upstream `InboxTarget` keys, verbatim. */
 const INBOX_KEYS: readonly QueueTarget[] = ["next-turn", "next-step"];
-
-function asRecord(value: unknown): Record<string, unknown> | undefined {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined;
-}
 
 /**
  * Join the text blocks of one message.
@@ -103,19 +96,6 @@ function textOf(content: unknown): string {
 }
 
 /**
- * Read the optional client requestId out of `source`.
- *
- * Upstream records `source = {kind:'user', rpcId}` for prompts submitted through
- * the RPC path, but treats `rpcId` as optional, so its absence is normal and
- * simply means "cannot correlate this row with an optimistic entry".
- */
-function rpcIdOf(source: unknown): string | undefined {
-  const record = asRecord(source);
-  if (record === undefined || record.kind !== "user") return undefined;
-  return typeof record.rpcId === "string" && record.rpcId.length > 0 ? record.rpcId : undefined;
-}
-
-/**
  * Parse one inbox list into views, dropping anything unusable.
  *
  * `seen` carries ids across BOTH lists: upstream guarantees a `MessageId` is
@@ -127,18 +107,17 @@ function parseList(value: unknown, target: QueueTarget, seen: Set<string>): Queu
   const out: QueuedMessageView[] = [];
   for (const raw of value) {
     const message = asRecord(raw);
-    if (message === undefined) continue;
-    // `role` is the one cheap discriminator that this really is a user prompt.
-    // An assistant/tool message in the inbox would be a host bug; skip it rather
-    // than render model output as the user's own queued text.
-    if (message.role !== "user") continue;
-    const id = typeof message.id === "string" ? message.id.trim() : "";
-    if (id.length === 0 || seen.has(id)) continue;
+    if (message?.role !== "user") continue;
+    // DSH also queues notices as UserMessage. Keep them in the raw lists for splice offsets.
+    const source = asRecord(message.source);
+    if (source?.kind !== "user") continue;
+    const id = message.id;
+    if (typeof id !== "string" || !id.trim() || seen.has(id)) continue;
     const labels = extractUserAttachments({ content: message.content }).map(a => `[${a.kind === "image" ? "图片" : "文件"}] ${a.name}`);
     const text = [...labels, textOf(message.content)].filter(Boolean).join("\n");
     if (text.length === 0) continue;
     seen.add(id);
-    const rpcId = rpcIdOf(message.source);
+    const rpcId = typeof source.rpcId === "string" && source.rpcId.length > 0 ? source.rpcId : undefined;
     const textOnly = Array.isArray(message.content) && message.content.every((part) => {
       const block = asRecord(part);
       return block?.type === "text" && typeof block.text === "string";

@@ -9,7 +9,7 @@ const limits = {
   complex: { memory: 1200, recent: 12000, summary: 2000 },
 };
 export type ContextScene = keyof typeof limits;
-type Message = ThreadMessageSnapshot & { readonly content?: unknown };
+type Message = ThreadMessageSnapshot & { readonly content?: unknown; readonly external?: boolean };
 
 const prohibition = /禁止|不得|不许|不准|不能|不要|不允许|请?勿|严禁|避免|未经|切忌|不可|别(?:再|把|将|向|发|公|提|泄|透|说|写|上|下|用|给|在|告|改|动|分享|展示|暴露)|保密|不(?:要|可)?(?:透露|公开|泄露|外传|分享|披露)|\b(?:never|avoid|without|do not|don['’]t|refrain from|keep .{0,60}private|confidential)\b/i;
 const restriction = /必须|只(?:能|许|允许|用|读)|务必|限制|不超过|最多|至少|确认后|先问|过敏|忌口|不吃|\b(?:must|only|allerg\w*)\b/i;
@@ -91,6 +91,16 @@ export function selectContextMemories(items: readonly BotMemoryItem[], query: st
   return selected.sort((a, b) => a.memoryId.localeCompare(b.memoryId));
 }
 
+function toolPart(part: { type?: unknown } | null) {
+  return typeof part?.type === "string" && part.type.startsWith("tool-");
+}
+
+function hasTools(message: Message) {
+  const content = message.content as { parts?: unknown; toolInvocations?: unknown } | undefined;
+  const parts = Array.isArray(content) ? content : content?.parts;
+  return message.role === "tool" || !!content?.toolInvocations || (Array.isArray(parts) && parts.some(toolPart));
+}
+
 // Mastra stores completed inline invocations. Split adapter messages must also balance within one turn.
 function completeExchange(messages: readonly Message[]): boolean {
   const calls = new Set<string>();
@@ -112,7 +122,7 @@ function completeExchange(messages: readonly Message[]): boolean {
       } else if (part?.type === "tool-result") {
         if (!open.delete(part.toolCallId)) return false;
         result = true;
-      }
+      } else if (toolPart(part)) return false;
     }
     if (message.role === "tool" && !result) return false;
     if (content?.toolInvocations && (!Array.isArray(content.toolInvocations) || content.toolInvocations.some(invocation => {
@@ -121,6 +131,75 @@ function completeExchange(messages: readonly Message[]): boolean {
     }))) return false;
   }
   return open.size === 0;
+}
+
+function turnsOf(messages: readonly Message[]) {
+  const turns: Message[][] = [];
+  for (const message of messages) {
+    if (!turns.length || message.role === "user") turns.push([]);
+    turns.at(-1)!.push(message);
+  }
+  return turns;
+}
+
+export interface ToolReply {
+  readonly userId: string;
+  readonly content: { format: 2; parts: [{ type: "text"; text: string }] };
+}
+
+/** Project a completed tool turn as a question and answer. Never pass the stored tool payload to Mastra. */
+export function projectToolHistory(messages: readonly Message[], availableIds: ReadonlySet<string>, scopeKey: string,
+  completed: (userId: string, assistantId: string) => boolean) {
+  const history: Message[] = [];
+  const replies = new Map<string, ToolReply>();
+  for (const turn of turnsOf(messages)) {
+    const owner = turn[0]!;
+    const metadata = (owner.content as { metadata?: Record<string, unknown> } | undefined)?.metadata;
+    if (!turn.some(hasTools) && (!metadata?.botToolContext || turn.some(m => m.external))) {
+      for (const message of turn) {
+        if (message.external) break;
+        history.push(message);
+      }
+      continue;
+    }
+    if (owner.role !== "user" || hasTools(owner)) continue;
+    history.push(owner);
+    const reply = turn.at(-1)!;
+    if (metadata?.botHistoryScope !== scopeKey || reply.role !== "assistant" || !turn.every(m => availableIds.has(m.id))
+      || !completeExchange(turn) || !completed(owner.id, reply.id)) continue;
+    const parts = (reply.content as { parts?: unknown } | undefined)?.parts;
+    if (!Array.isArray(parts)) continue;
+    // Approval resume can place the final step in a separate assistant row.
+    const lastTool = parts.findLastIndex(toolPart);
+    const text = parts.slice(lastTool + 1).filter(p => p?.type === "text" && typeof p.text === "string").map(p => p.text).join("");
+    if (!text.trim()) continue;
+    const content: ToolReply["content"] = { format: 2, parts: [{ type: "text", text }] };
+    replies.set(reply.id, { userId: owner.id, content });
+    history.push({ ...reply, text, content });
+  }
+  return { history, replies };
+}
+
+/** Legacy rolling window. A tool answer and its question always enter or leave together. */
+export function selectHotHistory(history: readonly Message[], replies: ReadonlyMap<string, ToolReply>,
+  availableIds: ReadonlySet<string>, covered: ReadonlySet<string>, budget: number) {
+  const kept = new Set<string>();
+  for (let i = history.length - 1; i >= 0; i--) {
+    const m = history[i]!;
+    if (!availableIds.has(m.id) || covered.has(m.id)) continue;
+    let cost = estimateTextTokens(m.text) + 8;
+    const reply = replies.get(m.id);
+    if (reply) {
+      const owner = history[--i]!;
+      if (covered.has(owner.id)) continue;
+      cost += estimateTextTokens(owner.text) + 8;
+    }
+    if ((kept.size > 0 || reply) && cost > budget) break;
+    budget -= cost;
+    kept.add(m.id);
+    if (reply) kept.add(reply.userId);
+  }
+  return kept;
 }
 
 interface HistoryInput {
@@ -157,12 +236,8 @@ export function selectContextHistory(input: HistoryInput) {
   if (capacity < 0 || ![windowTokens, remainingTokens, fixedTokens, outputTokens, toolResultTokens, maxMessages]
     .every(n => Number.isSafeInteger(n) && n >= 0)) return overflow;
 
-  const turns: Message[][] = [];
+  const turns = turnsOf(messages);
   const recalled = availableIds ?? new Set(messages.slice(Math.max(0, messages.length - maxMessages)).map(m => m.id));
-  for (const message of messages) {
-    if (!turns.length || message.role === "user") turns.push([]);
-    turns.at(-1)!.push(message);
-  }
   const matches = relevance(query);
   const lookup = quote.test(query);
   const topicChange = (dining.test(query) || resetTopic.test(query)) && !lookup;

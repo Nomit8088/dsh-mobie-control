@@ -247,7 +247,7 @@ export function TaskReceipt({
                 accessibilityLabel={task.files.length === 1 ? `查看文件 ${task.files[0]!.name}` : "查看交付文件"}
                 onPress={() => {
                   if (task.files.length === 1) {
-                    void controller.resolveFile(task.dispatchId, task.attemptId, task.files[0]!.ref);
+                    void controller.openFile(task.dispatchId, task.attemptId, task.files[0]!.ref);
                   } else {
                     controller.toggleTaskExpanded(task.attemptId);
                   }
@@ -562,7 +562,7 @@ export function TaskReceipt({
                     key={file.ref}
                     label={`查看 · ${file.name}`}
                     size="sm"
-                    onPress={() => void controller.resolveFile(task.dispatchId, task.attemptId, file.ref)}
+                    onPress={() => void controller.openFile(task.dispatchId, task.attemptId, file.ref)}
                   />
                 ))}
               </View>

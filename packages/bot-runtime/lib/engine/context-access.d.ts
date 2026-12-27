@@ -11,8 +11,9 @@ export interface ContextAccess {
 /** Rebuild from the current authorized topic. The text-only index does not record tool dependencies. */
 export declare function createContextAccess(messages: readonly (ThreadMessageSnapshot & {
     readonly content: unknown;
+    readonly external?: boolean;
 })[], threadId: string, scopedMemory?: {
     memory: BotSpaceMemory;
     accountId: string;
-}): ContextAccess;
+}, historyScope?: string): ContextAccess;
 export declare function projectGroupContext(group: GroupExecutionContext, store: BotGroupStore): GroupExecutionContext;

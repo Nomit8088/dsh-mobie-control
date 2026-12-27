@@ -20,9 +20,27 @@ declare const limits: {
 export type ContextScene = keyof typeof limits;
 type Message = ThreadMessageSnapshot & {
     readonly content?: unknown;
+    readonly external?: boolean;
 };
 /** Call once on the union of currently authorized memory tiers. Preserve the original objects. */
 export declare function selectContextMemories(items: readonly BotMemoryItem[], query: string, scene?: ContextScene): BotMemoryItem[];
+export interface ToolReply {
+    readonly userId: string;
+    readonly content: {
+        format: 2;
+        parts: [{
+            type: "text";
+            text: string;
+        }];
+    };
+}
+/** Project a completed tool turn as a question and answer. Never pass the stored tool payload to Mastra. */
+export declare function projectToolHistory(messages: readonly Message[], availableIds: ReadonlySet<string>, scopeKey: string, completed: (userId: string, assistantId: string) => boolean): {
+    history: Message[];
+    replies: Map<string, ToolReply>;
+};
+/** Legacy rolling window. A tool answer and its question always enter or leave together. */
+export declare function selectHotHistory(history: readonly Message[], replies: ReadonlyMap<string, ToolReply>, availableIds: ReadonlySet<string>, covered: ReadonlySet<string>, budget: number): Set<string>;
 interface HistoryInput {
     /** Chronological, already authorized for this request. Never reuse a previous selection or stored summary. */
     readonly messages: readonly Message[];
