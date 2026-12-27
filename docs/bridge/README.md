@@ -1,6 +1,6 @@
 # Bridge 文档
 
-当前源码仅支持 DSH `0.4.0-rc.1`，尚未发布兼容的市场包。Bridge 将手机业务请求适配到宿主的会话、工作区、审批及可选服务。新设备经 Gateway 登记，托管 App 通过内嵌 Tailnet 直连 `/mobile/v3`。
+Bridge `2.1.0` 仅支持 DSH `0.4.0-rc.1`。Bridge 将手机业务请求适配到宿主的会话、工作区、审批及可选服务。新设备经 Gateway 登记，托管 App 通过内嵌 Tailnet 直连 `/mobile/v3`。
 
 - [模块说明](../../packages/dsh-mobile-bridge/README.md)
 - [构建、安装、配置与排障](development.md)

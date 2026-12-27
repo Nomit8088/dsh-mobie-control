@@ -1,6 +1,6 @@
 # Bridge 依赖的 DSH 宿主行为
 
-当前源码仅支持 DSH `0.4.0-rc.1`、Cordis `4.3.0` 和 JSONL `0.4.0-rc.1`。CET-076 在 `da7c0146` 上开发，尚未发行。下文标注旧版本的观测仅供追溯。升级时核对实际安装产物、运行时服务和完整实例域。[兼容](compatibility.md) · [Bridge 开发](../bridge/development.md)
+Bridge `2.1.0` 仅支持 DSH `0.4.0-rc.1`、Cordis `4.3.0` 和 JSONL `0.4.0-rc.1`。CET-076 的适配提交为 `917703a0`。下文标注旧版本的观测仅供追溯。升级时核对实际安装产物、运行时服务和完整实例域。[兼容](compatibility.md) · [Bridge 开发](../bridge/development.md)
 
 启动检查分三层。启动器检查 `engines.dsh`，Bridge 另查 `profileContext.installAnchor`，历史域提供方还检查实际 JSONL 服务。插件管理器显示已启用时仍要检查运行阶段、监听状态与身份绑定。共存时服务名是 `sessionPersistence`，需同时验证安装包导出的类、所属 fiber 和物理根。若验证失败，保留宿主历史服务并拒发身份。`reflect._getImpl` 属于私有实现，升级应重跑真实共存、接管和卸载测试。
 

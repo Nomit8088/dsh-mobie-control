@@ -2,7 +2,7 @@
 
 ## Bridge 宿主适配 CET-076
 
-本轮基于 `da7c0146` 及工作树改动。[Bridge 源码](../../packages/dsh-mobile-bridge/src/host-version.ts)仅适配 DSH `0.4.0-rc.1`（RC1），**尚未发布**。源码版本仍为 `2.0.0`。该版本号和 tag 已用于 DSH `0.3.0-rc.4` 的[旧发行](../releases.md#bridge-原生市场发行)，不能将旧包安装到 RC1。切换前按[接入与迁移指南](../bridge/development.md#rc1-接入与迁移)核实历史目录、实际加载的版本和备份。
+[Bridge 2.1.0](../../packages/dsh-mobile-bridge/src/host-version.ts) 仅适配 DSH `0.4.0-rc.1`（RC1），适配提交为 `917703a0`。[旧发行 2.0.0](../releases.md#bridge-原生市场发行) 面向 DSH `0.3.0-rc.4`，不能安装到 RC1。切换前按[接入与迁移指南](../bridge/development.md#rc1-接入与迁移)核实历史目录、实际加载的版本和备份。
 
 | 范围 | 已验证结果与边界 |
 | --- | --- |
@@ -208,7 +208,7 @@ Android [Bot 私聊回复与阅读定位](../app/development.md#私聊回复与�
 
 [个人队列](protocol.md#个人工作台队列)、工作区调度和 DSH Web 面板处于隔离候选验证阶段。此前在 DSH `0.3.0-rc.4` 的隔离 Web 与 Chromium 上验证了加载及队列操作，授权和节点使用测试数据。当前 [RC1 实装](#bridge-宿主适配-cet-076)未覆盖这组联合验收。真实 Android 设备、本人审批和实际网络下的多端联合验收仍待完成。
 
-当前源码为 App 0.7.16 / Android versionCode 42、Bridge 2.0.0、Gateway 0.2.0、Bot Runtime 0.1.0。环境结论以目标部署、实际宿主和设备记录为准。[发布规范](../releases.md)
+当前源码为 App 0.7.16 / Android versionCode 42、Bridge 2.1.0、Gateway 0.2.0、Bot Runtime 0.1.0。环境结论以目标部署、实际宿主和设备记录为准。[发布规范](../releases.md)
 
 ## 三端弱网恢复
 

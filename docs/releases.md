@@ -6,7 +6,7 @@
 
 | 产品 | 包 | 当前源码版本 | Tag |
 | --- | --- | --- | --- |
-| DSH 插件 | `@dsh-mobile/bridge` | 2.0.0 | `bridge/v2.0.0` |
+| DSH 插件 | `@dsh-mobile/bridge` | 2.1.0 | `bridge/v2.1.0` |
 | Android App | `@dsh-mobile/mobile` | 0.7.16 / versionCode 42 | `app/v0.7.16` |
 | Gateway | `@dsh-mobile/gateway` | 0.2.0 | `gateway/v0.2.0` |
 
@@ -83,7 +83,7 @@ prepare 的 `checks: not-run` 表示仅做版本/Git 预检，不是测试通过
 
 ## Bridge 原生市场发行
 
-**当前适配尚未发行。** 现行工具仅接受 DSH `0.4.0-rc.1`。源码仍标为 Bridge `2.0.0`，该产品版本和 tag 已被旧发行占用。正式分发前须另选更高且未占用的 Bridge 版本，重新构建、验证、固定发行提交并签发新清单。旧制品不得重签、覆盖或通过版本豁免安装。上线前先按[网关运维](gateway/operations.md#升级中心和离线登记)核清旧候选和在途操作。
+**Bridge 2.1.0** 和现行工具仅接受 DSH `0.4.0-rc.1`。协议仍为 `mobile/v3`。旧制品不得重签、覆盖或通过版本豁免安装。上线前先按[网关运维](gateway/operations.md#升级中心和离线登记)核清旧候选和在途操作。
 
 **历史查证。** [Bridge 2.0.0 正式发行](https://github.com/Nomit8088/dsh-mobie-control/releases/tag/bridge/v2.0.0)面向 DSH `0.3.0-rc.4`。`bridge/v2.0.0` 标记[源码](https://github.com/Nomit8088/dsh-mobie-control/commit/2c78a6e5688190217de9b2a95eac9cb20745d6d5)。当时的 [cetus-market 索引](https://github.com/Nomit8088/dsh-mobie-control/blob/4bcbd610ff26934c7e9b5ff499ae9ec3a69a12ab/index.json)指向 `cetus-bridge` 分支中[独立编译的分发目录](https://github.com/Nomit8088/dsh-mobie-control/tree/41e55011397c893d80ae6266f53c046edca7fa0d/bridge)。该清单有效期至 `2027-01-25T06:08:17.082Z`，即使尚未过期也不适用于 RC1。保留的 `0.2.0` 分发提交 `6475dca4` 仅对应源码 `06d19458`，当时未签发或上架该版。
 

@@ -28,7 +28,7 @@ Cetus 是一个面向 DSH 工作台和个人 Bot 的 Android 客户端。你可�
 
 ### DSH 工作台
 
-当前 Bridge 源码仅适配 DSH `0.4.0-rc.1`（RC1），**适配包尚未发布**。市场上的 Bridge `2.0.0` 仅适用于 DSH `0.3.0-rc.4`，不能装到 RC1。升级前请查阅[接入与迁移指南](docs/bridge/development.md#rc1-接入与迁移)。
+Bridge `2.1.0` 仅适配 DSH `0.4.0-rc.1`（RC1）。旧版 Bridge `2.0.0` 仅适用于 DSH `0.3.0-rc.4`，不能装到 RC1。升级前请查阅[接入与迁移指南](docs/bridge/development.md#rc1-接入与迁移)。
 
 - **会话与工作区**支持跨电脑切换、按工作区筛选和搜索、流式对话、历史分页与本机加密文字缓存。宿主提供相应能力时，可从手机切换模型和权限预设、调用命令与技能、引用文件，以及查看工作区文件树和 Git Diff。
 - **待处理事项**可以从工作台进入具体会话，核对并回答 DSH 的审批与提问。符合宿主能力和会话权限时，可查看计划、子代理及后台任务。独占实例所有者可按能力切换 Agent Team 或直接联系可接续子代理。本次验证的 RC1 实例未提供[时间线与分层报告](docs/app/usage.md#任务进度和会话活动)。手机工作台暂不开放 DSH 原生定时计划管理。断线后通过原会话或原操作核对结果。
@@ -151,7 +151,7 @@ pnpm install --frozen-lockfile
 
 | 产品 | 当前源码版本 | Tag 规则 |
 | --- | --- | --- |
-| DSH Bridge | 2.0.0（RC1 适配未发布，[发行前须升版](docs/releases.md#bridge-原生市场发行)） | `bridge/vX.Y.Z` |
+| DSH Bridge | [2.1.0](docs/releases.md#bridge-原生市场发行) | `bridge/vX.Y.Z` |
 | Android App | 0.7.16 / Android versionCode 42 | `app/vX.Y.Z` |
 | Gateway | 0.2.0 | `gateway/vX.Y.Z` |
 

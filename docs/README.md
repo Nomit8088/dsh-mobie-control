@@ -4,7 +4,7 @@
 
 ## 模块指南
 
-接入 **DSH `0.4.0-rc.1`（RC1）** 前，请先看[迁移步骤](bridge/development.md#rc1-接入与迁移)和[实装验证范围](shared/feature-matrix.md#bridge-宿主适配-cet-076)。当前适配尚未发布，[已签发的 Bridge 2.0.0](releases.md#bridge-原生市场发行)只用于 DSH `0.3.0-rc.4`。
+使用 [Bridge 2.1.0](releases.md#bridge-原生市场发行) 接入 **DSH `0.4.0-rc.1`（RC1）** 前，请先看[迁移步骤](bridge/development.md#rc1-接入与迁移)和[实装验证范围](shared/feature-matrix.md#bridge-宿主适配-cet-076)。旧包 2.0.0 只用于 DSH `0.3.0-rc.4`。
 
 | 模块 | 使用与维护 | 变更记录 |
 | --- | --- | --- |
