@@ -1,6 +1,8 @@
 /** Shared Bot identities, signed envelopes, and business data types. */
 import { type BotCliConnectorsContext } from "./bot-cli-connectors.ts";
-import { type BotComputerContext } from "./bot-computer.ts";
+import type { BotComputerContext } from "./bot-computer.ts";
+import type { BotReviewStage } from "./bot-auto-review.ts";
+import { isModelId, isSha256Hex } from "./bot-fields.ts";
 import { type BotDshDispatchReceipt, type BotDshHostSummary } from "./bot-dsh.ts";
 import { type BotMailConnectionContext } from "./bot-mail.ts";
 import { type BotMcpConnectionsContext } from "./bot-mcp.ts";
@@ -112,6 +114,7 @@ export interface BotModelMetadata {
     readonly source: BotModelSource;
 }
 export interface BotNodeCapabilitiesReport {
+    readonly localReview?: true;
     readonly webSearch: boolean;
     readonly webRead: boolean;
     readonly browser: boolean;
@@ -125,6 +128,8 @@ export interface BotNodeCapabilitiesReport {
     readonly multiUserGroups?: boolean;
     /** P6/P7: node routes spaces and validates the signed `spaces` account section. */
     readonly spaces?: boolean;
+    /** Node supports the hub's expanded Obsidian grants in signed space policies. */
+    readonly knowledgeHub?: boolean;
 }
 export interface BotAccountPermissions {
     readonly search: boolean;
@@ -811,7 +816,14 @@ export interface BotSharedGroupScope {
     readonly groupEpoch: number;
     readonly memberEpoch: number;
 }
+export interface BotLocalReviewSettings {
+    readonly revision: number;
+    readonly enabled: boolean;
+    readonly reviewerKey: string | null;
+    readonly accountIds: readonly string[];
+}
 export interface BotNodePolicySnapshot {
+    readonly localReview?: BotLocalReviewSettings;
     readonly schemaVersion: 1;
     readonly nodeId: string;
     readonly policyRevision: number;
@@ -1072,8 +1084,10 @@ export interface BotContextV1 {
     readonly taskCommandRead?: true;
     /** P7: negotiated `bot/v1/spaces`; topic routing and `bot/space/*` are available. */
     readonly spaces?: true;
-    /** P6: negotiated `bot/v1/knowledge` (requires `spaces`); `bot/knowledge/*` are available. */
+    /** P6 knowledge operations require `spaces`. */
     readonly knowledge?: true;
+    /** Catalog, settings and confirmed writes require explicit `bot/v1/knowledge-hub` acceptance. */
+    readonly knowledgeHub?: true;
     /** Explicit admin computer control state. Requires {@link BOT_CAP_COMPUTER} plus node and account double-lock. */
     readonly computer?: BotComputerContext;
     /** Explicit node support. Requires {@link BOT_CAP_TURN_STATUS}. */
@@ -1089,6 +1103,8 @@ export interface BotContextV1 {
     /** Private extensions require explicit acceptance. Legacy nodes echo unrecognized caps. */
     readonly privateRecords?: true;
     readonly privateApproval?: true;
+    readonly autoReview?: BotReviewStage;
+    readonly reviewRouting?: true;
     readonly replyActions?: true;
     readonly dispatchConfig?: true;
     /** Explicit node support. Requires {@link BOT_CAP_AGENT_PROFILE}. */
@@ -1150,10 +1166,9 @@ export declare const isLeaseId: Check;
 export declare const isOperationId: Check;
 export declare const isChallengeId: Check;
 export declare const isDeviceId: Check;
-export declare const isSha256Hex: Check;
+export { isModelId, isSha256Hex };
 export declare const isSpkiB64: Check;
 export declare const isCapName: Check;
-export declare const isModelId: Check;
 export declare const checkArray: <T = unknown>(check: Check, key?: (item: T) => string, max?: number) => Check;
 export declare const checkLifetime: (v: {
     issuedAt: number;
@@ -1177,6 +1192,7 @@ export declare function sameBotSharedGroupScope(a: BotSharedGroupScope | undefin
 export declare function isBotSharedGroupTitle(value: unknown): value is string;
 export declare function isBotSharedGroupBotIds(value: unknown): value is readonly string[];
 export declare function checkBotSharedGroupPolicy(value: unknown): value is BotSharedGroupPolicy;
+export declare function checkBotLocalReviewSettings(v: unknown): v is BotLocalReviewSettings;
 export declare const checkBotSigned: Check;
 export declare const parseBotBinding: (v: unknown) => BotBinding | null;
 export declare const parseBotLease: (v: unknown) => BotLease | null;

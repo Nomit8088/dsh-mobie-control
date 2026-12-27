@@ -114,6 +114,15 @@ export class NotificationService {
                 this.removeFromReplay(state, sessionId);
         }
     }
+    retireDeletedSession(sessionId) {
+        for (let i = this.ring.length - 1; i >= 0; --i) {
+            if (this.ring[i].sessionId === sessionId)
+                this.ring.splice(i, 1);
+        }
+        for (const state of new Set([...this.scopedRecipients.values(), ...this.scopedConnections.values()])) {
+            this.removeFromReplay(state, sessionId);
+        }
+    }
     dispose() {
         this.stopped = true;
         this.subscribers.clear();

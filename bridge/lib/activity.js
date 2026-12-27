@@ -1,19 +1,19 @@
 /**
  * Activity adapters verified against installed DSH declarations:
  * dsh-subagent SubagentRuntime.listDescendants/prompt, dsh-jobs JobRegistry
- * list/get/readAt/kill, dsh-api-session-controller page/follow subagent address.
+ * list/get/readAt/kill, dsh-api-session-controller events subagent address.
  * Only an explicit user prompt may wake a child. Reads never activate Agents,
  * consume jobs.read, or retain a follow.
  */
 import { Buffer } from "node:buffer";
 import { BridgeError, DEFAULT_LIMITS, isSessionActivitySendArgs, isSessionActivitySendValue } from "#protocol";
-import { fitSnapshotToBudget, mapUpstreamError } from "./sessions.js";
+import { fitSnapshotToBudget, mapUpstreamError, validEventPage } from "./sessions.js";
 const MAX_ROWS = 128;
 const MAX_OUTPUT_BYTES = 64 * 1024;
 function object(value) {
     return typeof value === "object" && value !== null && !Array.isArray(value) ? value : undefined;
 }
-function integer(value) { return Number.isSafeInteger(value) && Number(value) >= 0; }
+function integer(value) { return Number.isSafeInteger(value) && Number(value) >= 0 && !Object.is(value, -0); }
 function boundedInt(value, fallback, max, zero = false) {
     if (value === undefined)
         return fallback;
@@ -33,6 +33,26 @@ function prefixBytes(value, bytes) {
         while (end > 0 && (buffer[end] & 0xc0) === 0x80)
             end -= 1;
     return buffer.subarray(0, end).toString("utf8");
+}
+function readablePath(root, row, catalog, canRead) {
+    if (row.depth > catalog.size)
+        return;
+    const path = [];
+    let id = row.id;
+    for (let depth = row.depth; depth > 0; depth--) {
+        const member = catalog.get(id);
+        if (!member || member.depth !== depth || id === root || (canRead && !canRead(id)))
+            return;
+        if (member !== row && member.mode !== "continuable" && member.mode !== "one-shot")
+            return;
+        path.push(id);
+        id = member.parentSessionId;
+    }
+    if (id === root && (!canRead || canRead(root)))
+        return path.reverse();
+}
+function visibleJob(job, sessionId) {
+    return job.owner === sessionId && job.attached !== true;
 }
 export class ActivityService {
     controller;
@@ -54,18 +74,23 @@ export class ActivityService {
         return typeof value?.listDescendants === "function" ? value : undefined;
     }
     get canSendSubagent() { return typeof this.subagents()?.prompt === "function"; }
+    get canReadSubagentHistory() {
+        return typeof this.controller?.events === "function" && typeof this.controller.projections === "function" && !!this.subagents();
+    }
     jobs() {
         const value = this.service("jobs");
         return typeof value?.list === "function" && typeof value?.get === "function" ? value : undefined;
     }
     get support() {
-        const jobs = this.jobs();
+        const jobs = typeof this.controller?.projections === "function" ? this.jobs() : undefined;
         return { subagents: this.subagents() !== undefined, jobs: jobs !== undefined, jobOutput: typeof jobs?.readAt === "function", jobKill: typeof jobs?.kill === "function" };
     }
     get budget() { return Math.max(512, Math.floor((this.options.maxFrameBytes ?? DEFAULT_LIMITS.maxFrameBytes) * 0.75)); }
     signal() { return AbortSignal.timeout(this.options.timeoutMs ?? 15_000); }
     /** Cold-safe existence check. No prompt, resolveAgent, or Agent activation. */
     async assertSession(sessionId) {
+        if (typeof this.controller?.projections !== "function")
+            throw new BridgeError("activity/unavailable");
         try {
             const value = await this.controller.projections({ sessionId }, this.signal());
             if (value === null)
@@ -78,27 +103,41 @@ export class ActivityService {
     async catalog(sessionId, subagents = this.subagents(), signal = this.signal()) {
         if (subagents === undefined)
             throw new BridgeError("activity/unavailable");
+        let rows;
         try {
-            return await subagents.listDescendants(sessionId, signal);
+            rows = await subagents.listDescendants(sessionId, signal);
         }
         catch (error) {
             if (unavailable(error))
                 throw new BridgeError("activity/unavailable");
             throw mapUpstreamError(error);
         }
-    }
-    async descendants(sessionId) {
-        const rows = await this.catalog(sessionId);
-        return rows.flatMap((row) => {
-            if (typeof row.id !== "string" || typeof row.parentId !== "string" || !integer(row.depth) || row.depth === 0)
-                return [];
+        const result = new Map();
+        const seen = new Set();
+        const history = this.canReadSubagentHistory;
+        for (const row of rows) {
+            if (typeof row?.id !== "string" || !row.id)
+                continue;
+            if (seen.has(row.id)) {
+                result.delete(row.id);
+                continue;
+            }
+            seen.add(row.id);
+            if (typeof row.parentId !== "string" || !integer(row.depth) || !row.depth)
+                continue;
             const diagnostic = row.kind === "diagnostic" && ["corrupt", "unsupported", "unavailable"].includes(String(row.reason)) ? row.reason : undefined;
-            const mode = ["one-shot", "continuable", "external"].includes(String(row.mode)) ? row.mode : "unknown";
-            return [{ id: row.id, parentSessionId: row.parentId, depth: row.depth, mode, ...(text(row.label) === undefined ? {} : { label: text(row.label) }), activity: row.activity === "running" || row.activity === "inactive" ? row.activity : "unknown", hasChildren: row.hasChildren === true, historyAvailable: diagnostic === undefined && mode !== "external", ...(diagnostic === undefined ? {} : { diagnostic }) }];
-        });
+            if (row.kind !== "child" && !diagnostic)
+                continue;
+            const mode = !diagnostic && (row.mode === "one-shot" || row.mode === "continuable" || row.mode === "external") ? row.mode : "unknown";
+            result.set(row.id, { id: row.id, parentSessionId: row.parentId, depth: row.depth, mode,
+                ...(text(row.label) === undefined ? {} : { label: text(row.label) }),
+                activity: row.activity === "running" || row.activity === "inactive" ? row.activity : "unknown", hasChildren: row.hasChildren === true,
+                historyAvailable: history && (mode === "one-shot" || mode === "continuable"), ...(diagnostic === undefined ? {} : { diagnostic }) });
+        }
+        return result;
     }
     jobView(value, sessionId) {
-        if (value.owner !== sessionId || typeof value.id !== "string")
+        if (!visibleJob(value, sessionId) || typeof value.id !== "string")
             throw new BridgeError("activity/not-owned");
         const output = object(value.output);
         if (!["running", "stopping", "completed", "killed", "failed"].includes(String(value.status)) || !integer(value.startedAt) || !integer(output?.total) || !integer(output?.earliest))
@@ -113,7 +152,10 @@ export class ActivityService {
         // Registry calls are additionally owner-scoped. Its unowned-job visibility is
         // deliberately narrower here: mobile session pages require an exact owner.
         try {
-            return this.jobView(jobs.get(jobId, sessionId), sessionId);
+            const job = jobs.get(jobId, sessionId);
+            if (job.id !== jobId)
+                throw new BridgeError("activity/not-owned");
+            return this.jobView(job, sessionId);
         }
         catch (error) {
             if (error instanceof BridgeError)
@@ -122,13 +164,15 @@ export class ActivityService {
         }
     }
     async list(args, scope) {
+        scope?.authorize();
         await this.assertSession(args.sessionId);
         scope?.authorize();
         const support = this.support;
         let subagents = [];
         if (support.subagents) {
             try {
-                subagents = await this.descendants(args.sessionId);
+                const catalog = await this.catalog(args.sessionId);
+                subagents = [...catalog.values()].filter(row => readablePath(args.sessionId, row, catalog, scope && (id => scope.canRead(id))));
             }
             catch (error) {
                 if (unavailable(error))
@@ -138,13 +182,11 @@ export class ActivityService {
             }
         }
         scope?.authorize();
-        if (scope)
-            subagents = subagents.filter((row) => scope.canRead(row.id) && scope.canRead(row.parentSessionId));
         const jobsService = this.jobs();
         let jobs = [];
         if (jobsService !== undefined) {
             try {
-                jobs = jobsService.list(args.sessionId).filter((job) => job.owner === args.sessionId).map((job) => this.jobView(job, args.sessionId));
+                jobs = jobsService.list(args.sessionId).filter(job => visibleJob(job, args.sessionId)).map(job => this.jobView(job, args.sessionId));
             }
             catch (error) {
                 throw mapUpstreamError(error);
@@ -167,56 +209,59 @@ export class ActivityService {
             boundedInt(args.throughSeq, 0, Number.MAX_SAFE_INTEGER, true);
         if (args.beforeSeq !== undefined) {
             boundedInt(args.beforeSeq, 0, Number.MAX_SAFE_INTEGER, true);
-            if (args.throughSeq === undefined)
-                throw new BridgeError("protocol/args-invalid", "throughSeq is required for pagination");
+            if (args.throughSeq === undefined || args.beforeSeq > args.throughSeq)
+                throw new BridgeError("protocol/args-invalid");
         }
         // Re-read the authoritative catalog on every request, including pagination.
-        const row = (await this.descendants(args.sessionId)).find((entry) => entry.id === args.childSessionId);
+        if (!this.canReadSubagentHistory)
+            throw new BridgeError("activity/history-unavailable");
+        const signal = this.signal();
+        const catalog = await this.catalog(args.sessionId, this.subagents(), signal);
+        const row = catalog.get(args.childSessionId);
         authorize?.();
-        if (canRead && (row === undefined || !canRead(row.id) || !canRead(row.parentSessionId)))
-            throw new BridgeError("session/not-found");
-        if (row === undefined)
-            throw new BridgeError("activity/not-owned");
+        if (!row || !readablePath(args.sessionId, row, catalog, canRead))
+            throw new BridgeError(canRead ? "session/not-found" : "activity/not-owned");
         if (!row.historyAvailable)
             throw new BridgeError("activity/history-unavailable");
         const address = { kind: "subagent", parentSessionId: row.parentSessionId, childSessionId: row.id, mode: row.mode };
-        let cursor = args.throughSeq;
-        let records;
-        let hasMore;
+        // RC1 validates that this child's descriptor follows the inherited prefix, which can contain queued input.
+        let projection;
         try {
-            if (cursor === undefined) {
-                const abort = new AbortController();
-                const signal = AbortSignal.any([abort.signal, this.signal()]);
-                const iterator = this.controller.follow({ address, maxMessages }, signal)[Symbol.asyncIterator]();
-                try {
-                    const first = await iterator.next();
-                    const frame = first.value;
-                    if (first.done || frame?.type !== "snapshot" || !integer(frame.cursor) || !Array.isArray(frame.records))
-                        throw new BridgeError("activity/history-unavailable");
-                    cursor = frame.cursor;
-                    records = frame.records;
-                    hasMore = frame.hasMore === true;
-                }
-                finally {
-                    abort.abort();
-                    await iterator.return?.();
-                }
-            }
-            else {
-                const page = await this.controller.page({ address, throughSeq: cursor, ...(args.beforeSeq === undefined ? {} : { beforeSeq: args.beforeSeq }), maxMessages }, this.signal());
-                records = page.records;
-                hasMore = page.hasMore;
-            }
+            projection = object(await this.controller.projections({ sessionId: row.id }, signal));
+        }
+        catch {
+            throw new BridgeError("activity/history-unavailable");
+        }
+        authorize?.();
+        const identity = object(object(projection?.values)?.subagent);
+        if (projection?.kind !== "sequenced" || !integer(projection.asOfSeq) || identity?.mode !== row.mode ||
+            !integer(identity.seq) || identity.seq > projection.asOfSeq)
+            throw new BridgeError("activity/history-unavailable");
+        const { throughSeq, beforeSeq } = args;
+        let page;
+        try {
+            page = await this.controller.events({ address, maxMessages, ...(throughSeq === undefined ? {} : { throughSeq }),
+                ...(beforeSeq === undefined ? {} : { beforeSeq }) }, signal);
         }
         catch (error) {
-            throw mapUpstreamError(error);
+            if (object(error)?.code === "gateway/bad-request")
+                throw new BridgeError("protocol/args-invalid");
+            throw new BridgeError("activity/history-unavailable");
         }
-        if (!integer(cursor))
-            throw new BridgeError("activity/history-unavailable", "snapshot has no valid cursor");
-        const fitted = fitSnapshotToBudget("activity", { cursor, records: [...records], hasMore, projections: {} }, this.budget);
+        authorize?.();
+        const descriptor = identity.seq;
+        if (!this.canReadSubagentHistory || signal.aborted || !validEventPage(page, throughSeq, beforeSeq) || page.cursor < descriptor) {
+            throw new BridgeError("activity/history-unavailable");
+        }
+        const cursor = page.cursor;
+        const records = page.records.filter(record => record.event.seq > descriptor);
+        const hasMore = page.hasMore && records.length > 0 && records[0].event.seq > descriptor + 1;
+        const fitted = fitSnapshotToBudget("activity", { cursor, records, hasMore, projections: {} }, this.budget);
+        if (fitted.hasMore && !fitted.records.length)
+            throw new BridgeError("transport/frame-too-large");
         return { sessionId: args.sessionId, childSessionId: args.childSessionId, cursor, records: fitted.records, hasMore: fitted.hasMore, truncated: fitted.records.length < records.length || fitted.records.some((record) => record.truncated === true) };
     }
-    async sendSubagent(args, authorize, canRead, connectionSignal) {
+    async sendSubagent(args, authorize, canRead, connectionSignal, captureSubagent) {
         if (!isSessionActivitySendArgs(args))
             throw new BridgeError("protocol/args-invalid");
         const { sessionId, childSessionId, operationId, text } = args;
@@ -224,31 +269,27 @@ export class ActivityService {
         const subagents = this.subagents();
         if (typeof subagents?.prompt !== "function")
             throw new BridgeError("activity/unavailable");
+        if (!captureSubagent)
+            throw new BridgeError("permission/denied");
         const signal = AbortSignal.any([connectionSignal, this.signal()]);
         signal.throwIfAborted();
         // A prompt addresses the child directly. Check the entire path against a fresh
         // catalog, including hidden intermediates, before passing that id to the host.
-        const rows = await this.catalog(sessionId, subagents, signal);
+        const catalog = await this.catalog(sessionId, subagents, signal);
         authorize();
-        const catalog = new Map();
-        for (const row of rows) {
-            if (typeof row?.id === "string")
-                catalog.set(row.id, catalog.has(row.id) ? null : row);
-        }
-        let id = childSessionId;
-        const target = catalog.get(id);
-        if (target?.mode !== "continuable" || !integer(target.depth) || !target.depth || target.depth > rows.length)
+        const target = catalog.get(childSessionId);
+        const path = target?.mode === "continuable" && readablePath(sessionId, target, catalog, canRead);
+        if (!path)
             throw new BridgeError("activity/not-owned");
-        for (let depth = target.depth; depth > 0; depth--) {
-            const row = catalog.get(id);
-            if (row?.kind !== "child" || row.depth !== depth || typeof row.parentId !== "string" || id === sessionId || !canRead(id)
-                || (row.mode !== "continuable" && row.mode !== "one-shot"))
+        signal.throwIfAborted();
+        const checkEnvironment = await captureSubagent(path);
+        const check = () => {
+            authorize();
+            if (!canRead(sessionId) || !path.every(canRead))
                 throw new BridgeError("activity/not-owned");
-            id = row.parentId;
-        }
-        if (id !== sessionId || !canRead(sessionId))
-            throw new BridgeError("activity/not-owned");
-        authorize();
+            checkEnvironment();
+        };
+        check();
         signal.throwIfAborted();
         let receipt;
         try {
@@ -264,7 +305,7 @@ export class ActivityService {
                 default: throw new BridgeError("operation/unknown");
             }
         }
-        authorize();
+        check();
         const value = { sessionId, childSessionId, messageId: receipt?.messageId };
         if (!isSessionActivitySendValue(value))
             throw new BridgeError("operation/unknown");
@@ -275,11 +316,14 @@ export class ActivityService {
         const maxBytes = Math.min(boundedInt(args.maxBytes, MAX_OUTPUT_BYTES, MAX_OUTPUT_BYTES), Math.max(256, Math.floor(this.budget / 8)));
         if (maxBytes < 4)
             throw new BridgeError("protocol/args-invalid", "maxBytes must be at least 4");
-        const jobs = this.jobs();
-        if (typeof jobs?.readAt !== "function")
+        authorize?.();
+        if (!this.support.jobOutput)
             throw new BridgeError("activity/unavailable");
         await this.assertSession(args.sessionId);
         authorize?.();
+        const jobs = this.jobs();
+        if (typeof jobs?.readAt !== "function")
+            throw new BridgeError("activity/unavailable");
         const job = this.ownedJob(jobs, args.sessionId, args.jobId);
         let read;
         try {
@@ -342,11 +386,14 @@ export class ActivityService {
     async kill(args, authorize) {
         if (args.reason !== undefined && args.reason.length > 512)
             throw new BridgeError("protocol/args-invalid");
-        const jobs = this.jobs();
-        if (typeof jobs?.kill !== "function")
+        authorize?.();
+        if (!this.support.jobKill)
             throw new BridgeError("activity/unavailable");
         await this.assertSession(args.sessionId);
         authorize?.();
+        const jobs = this.jobs();
+        if (typeof jobs?.kill !== "function")
+            throw new BridgeError("activity/unavailable");
         this.ownedJob(jobs, args.sessionId, args.jobId);
         try {
             return { sessionId: args.sessionId, jobId: args.jobId, status: jobs.kill(args.jobId, args.sessionId, args.reason) };

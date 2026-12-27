@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { createRequire } from "node:module";
-import { BOT_CAP_DSH_TIMELINE_READ, BOT_DSH_CONFIG, BOT_DSH_CONFIG_HEADER, BOT_DSH_CONFIG_ROUTE_HEADER, BOT_DSH_DISPATCH_WATCH, BOT_DSH_DISPATCH_WATCH_HEADER, BOT_DSH_OBSERVE, BOT_DSH_OBSERVE_HEADER, BOT_DSH_TIMELINE_HEADER, botDshConfigConnectionScopeDigest, botDshConfigScopeDigest, botDshTimelineConnectionScopeDigest, BOT_DSH_PATH, botTaskProofSigningBytes, parseBotTaskOffer, parseBotTaskHello, BridgeError, CLOSE_CODES, DEFAULT_LIMITS, MAX_INBOUND_FRAME_BYTES, OUTBOUND_BUFFER_MAX_BYTES, botDshProofSigningBytes, isTailnetHost, makeResError, parseBotDshEndpoint, parseBotDshHello, parseBotDshOffer, parsePlatformCanonicalWire, platformCanonicalJson, platformExact, } from "#protocol";
+import { BOT_CAP_DSH_TIMELINE_READ, BOT_DSH_CONFIG, BOT_DSH_CONFIG_HEADER, BOT_DSH_CONFIG_ROUTE_HEADER, BOT_DSH_DISPATCH_WATCH, BOT_DSH_DISPATCH_WATCH_HEADER, BOT_DSH_KNOWLEDGE, BOT_DSH_KNOWLEDGE_HEADER, BOT_DSH_OBSERVE, BOT_DSH_OBSERVE_HEADER, BOT_DSH_TIMELINE_HEADER, botDshConfigConnectionScopeDigest, botDshConfigScopeDigest, botDshTimelineConnectionScopeDigest, BOT_DSH_PATH, botTaskProofSigningBytes, parseBotTaskOffer, parseBotTaskHello, BridgeError, CLOSE_CODES, DEFAULT_LIMITS, MAX_INBOUND_FRAME_BYTES, OUTBOUND_BUFFER_MAX_BYTES, botDshProofSigningBytes, isTailnetHost, makeResError, parseBotDshEndpoint, parseBotDshHello, parseBotDshOffer, parsePlatformCanonicalWire, platformCanonicalJson, platformExact, } from "#protocol";
 import { sha256Hex, verifyEd25519 } from "./platform-http.js";
 import { agreeBindRefusal, bindRefusalProofSigningBytes, parseBindRefusalHello, parseBindRefusalOffer, BIND_REFUSAL_VERSION, } from "#protocol/task-journal";
 const require = createRequire(import.meta.url);
@@ -24,6 +24,7 @@ export class BotDshHandshake {
     transcript;
     observeScope;
     timelineScope;
+    knowledgeScope;
     configScope;
     configLease;
     configMandatory = false;
@@ -52,7 +53,7 @@ export class BotDshHandshake {
         }
         return this.admission.recheckBotDsh(lease);
     }
-    offer(raw, allowObserve = false, allowConfig = false) {
+    offer(raw, allowObserve = false, allowConfig = false, allowKnowledge = false, allowTimeline = false) {
         const v3 = this.tasks && this.bindRefusal ? parseBindRefusalOffer(raw) : null;
         const offer = v3 ?? (this.tasks ? parseBotTaskOffer(raw) : parseBotDshOffer(raw));
         if (!offer || this.transcript)
@@ -60,7 +61,10 @@ export class BotDshHandshake {
         const observe = 'observe' in offer ? offer.observe : undefined;
         const timeline = 'timeline' in offer ? offer.timeline : undefined;
         const config = 'config' in offer ? offer.config : undefined;
-        if ((observe && (!allowObserve || this.tasks)) || (timeline && (!allowObserve || this.tasks || offer.lease.payload.policyRevision === undefined))) {
+        const knowledge = 'knowledge' in offer ? offer.knowledge : undefined;
+        if (knowledge && (!allowKnowledge || !config || observe || timeline || this.tasks))
+            return this.rejected('protocol/bad-frame');
+        if ((observe && (!allowObserve || this.tasks)) || (timeline && (!allowObserve || !allowTimeline || this.tasks || offer.lease.payload.policyRevision === undefined))) {
             return this.rejected('protocol/bad-frame');
         }
         if (config && (!allowConfig || this.tasks || offer.lease.purpose !== "bot-dsh-lease" || offer.lease.payload.policyRevision === undefined)) {
@@ -105,6 +109,7 @@ export class BotDshHandshake {
             lease: offer.lease, digest, nonce, v3: Boolean(v3),
             ...(observe ? { observeScope: sha256Hex(platformCanonicalJson([offer.lease.payload.authEpoch, observe.scopeDigest])) } : {}),
             ...(timeline ? { timelineScope: botDshTimelineConnectionScopeDigest(offer.lease.payload.authEpoch, timeline.scopeDigest, sha256Hex) } : {}),
+            ...(knowledge ? { knowledgeScope: knowledge.scopeDigest } : {}),
             ...(config && configScope && ordinaryDigest ? { configLease: config.configLease, configScope, ordinaryDigest } : {}),
         };
         this.configMandatory = Boolean(decision.configMandatory);
@@ -144,6 +149,8 @@ export class BotDshHandshake {
             this.observeScope = transcript.observeScope;
         if (transcript.timelineScope)
             this.timelineScope = transcript.timelineScope;
+        if (transcript.knowledgeScope)
+            this.knowledgeScope = transcript.knowledgeScope;
         if (transcript.configScope && transcript.configLease) {
             this.configScope = transcript.configScope;
             this.configLease = transcript.configLease;
@@ -175,10 +182,13 @@ export class BotDshTransport {
             this.wss.on('headers', headers => {
                 if (options.allowObserve) {
                     headers.push(`${BOT_DSH_OBSERVE_HEADER}: ${BOT_DSH_OBSERVE}`);
-                    headers.push(`${BOT_DSH_TIMELINE_HEADER}: ${BOT_CAP_DSH_TIMELINE_READ}`);
+                    if (options.timelineAvailable?.())
+                        headers.push(`${BOT_DSH_TIMELINE_HEADER}: ${BOT_CAP_DSH_TIMELINE_READ}`);
                 }
                 if (options.allowConfig) {
                     headers.push(`${BOT_DSH_CONFIG_HEADER}: ${BOT_DSH_CONFIG}`);
+                    if (options.allowKnowledge)
+                        headers.push(`${BOT_DSH_KNOWLEDGE_HEADER}: ${BOT_DSH_KNOWLEDGE}`);
                     if (options.configRoute)
                         headers.push(`${BOT_DSH_CONFIG_ROUTE_HEADER}: ${options.configRoute}`);
                     if (options.allowDispatchWatch)
@@ -401,7 +411,8 @@ class BotDshConnection {
     }
     handleHandshake(raw) {
         if (!this.offered) {
-            const reply = this.handshake.offer(raw, this.transport.options.allowObserve, this.transport.options.allowConfig);
+            const { allowObserve, allowConfig, allowKnowledge } = this.transport.options;
+            const reply = this.handshake.offer(raw, allowObserve, allowConfig, allowKnowledge, this.transport.options.timelineAvailable?.());
             this.send(platformCanonicalJson(reply));
             if (reply.t === "platform/bot-rejected")
                 this.close(CLOSE_CODES.authFailed, reply.code);
@@ -433,6 +444,7 @@ class BotDshConnection {
                     schemaVersion: 1,
                     ...(this.handshake.observeScope ? { observe: BOT_DSH_OBSERVE } : {}),
                     ...(this.handshake.timelineScope ? { timeline: BOT_CAP_DSH_TIMELINE_READ } : {}),
+                    ...(this.handshake.knowledgeScope ? { knowledge: BOT_DSH_KNOWLEDGE } : {}),
                     ...(this.handshake.configScope ? { config: BOT_DSH_CONFIG } : {}),
                 }));
     }
@@ -446,6 +458,7 @@ class BotDshConnection {
             taskWrites: this.handshake.taskWrites,
             ...(this.handshake.observeScope ? { observeScope: this.handshake.observeScope } : {}),
             ...(this.handshake.timelineScope ? { timelineScope: this.handshake.timelineScope } : {}),
+            ...(this.handshake.knowledgeScope ? { knowledgeScope: this.handshake.knowledgeScope } : {}),
             ...(this.handshake.configScope && this.handshake.configLease ? {
                 configScope: this.handshake.configScope,
                 configLease: this.handshake.configLease,

@@ -4,29 +4,30 @@ import { open } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import { environmentReadiness } from "#protocol";
 import { environmentRootIdentity, parseEnvironmentMapping, probeEnvironment } from "./environment-probe.js";
+import { localSessionEnvironment, localWorkspaceEnvironment } from "./workspace-environment.js";
 // The registered workspace can remain unchanged when the session switches its working directory.
-export function sessionReady(query, controller) {
-    return async (sessionId, path) => {
+export function sessionReady(query, controller, registry, host) {
+    return async (sessionId, path, workspaceId) => {
         try {
             const signal = AbortSignal.timeout(3000);
-            const observation = await query()?.observeSession(sessionId, { signal });
+            const expected = localWorkspaceEnvironment(registry(), workspaceId);
+            if (!expected || expected.path !== path)
+                return false;
+            const observation = await query()?.observeSession(sessionId, { signal, projectionMode: 'none' });
             if (!observation)
                 return false;
-            let cursor;
             try {
-                const values = observation.projections?.values;
-                if (observation.header.id !== sessionId || observation.header.cwd !== path || !values
-                    || (values.workingDirectory ?? observation.header.cwd) !== path)
+                const current = () => localSessionEnvironment(registry(), sessionId, observation, host)?.identity === expected.identity;
+                if (signal.aborted || observation.source !== 'live' || !current())
                     return false;
-                cursor = observation.cursor;
+                const state = await controller.state({ sessionId }, signal);
+                return !signal.aborted && state.cursor === observation.cursor && state.running === false
+                    && state.active === true && Array.isArray(state.queue) && state.queue.length === 0
+                    && Array.isArray(state.pendingInput) && state.pendingInput.length === 0 && current();
             }
             finally {
                 observation[Symbol.dispose]();
             }
-            const state = await controller.state({ sessionId }, signal);
-            return Number.isSafeInteger(cursor) && state.cursor === cursor && state.running === false
-                && state.active === true && Array.isArray(state.queue) && state.queue.length === 0
-                && Array.isArray(state.pendingInput) && state.pendingInput.length === 0;
         }
         catch {
             return false;
@@ -126,7 +127,7 @@ export function taskEnvironments(channel, refresh, file, pathFor, readyForSessio
                     work === project.root ? null : trees?.identity, project])).digest('hex');
                 result.set(id, { projectId: instance.projectId, versionFamily: template.versionFamily, environmentRevision, policyRevision,
                     identity, actions, current,
-                    sessionReady: sid => readyForSession(sid, work) });
+                    sessionReady: sid => readyForSession(sid, work, id) });
             }
             catch { /* Inaccessible or replaced workspace. Never return filesystem diagnostics. */ }
             return probe;

@@ -1,9 +1,10 @@
 import { BridgeError, type SessionSummary, type WorkspaceListValue } from "#protocol";
 import { type ManualOrderStore } from "./sessions.ts";
+import { type EnvironmentHost, type LocalEnvironment } from "./workspace-environment.ts";
 /** Minimal shape of `ctx.workspaceRegistry` (a Workspace entity accessor). */
 interface WorkspaceEntityLike {
     readonly id: string;
-    readonly path: string;
+    readonly defaultEnvironmentId: string;
     readonly title: string;
     readonly createdAt: string;
     readonly updatedAt: string;
@@ -12,6 +13,18 @@ interface WorkspaceEntityLike {
 export interface WorkspaceRegistryLike {
     list(): WorkspaceEntityLike[];
     get(id: string): WorkspaceEntityLike | undefined;
+    resolveBySession(sessionId: string): WorkspaceEntityLike | undefined;
+    readonly environments: {
+        mainDirectory(id: string): string;
+        get(id: string): {
+            readonly id: string;
+            readonly updatedAt?: string;
+            readonly resources: readonly {
+                kind: "dir";
+                path: string;
+            }[];
+        } | undefined;
+    };
     readonly archivedSessionIds: readonly string[];
     /**
      * Registry-global pin set, most recently pinned first (protocol §5.8.4).
@@ -84,6 +97,7 @@ export interface WorkspaceControllerLike {
     }): Promise<unknown>;
 }
 export interface WorkspaceServiceOptions {
+    host?: EnvironmentHost;
     /** Fully qualified path whose Workspace new phone sessions join by default. */
     defaultWorkspacePath?: string;
     /** Create the default Workspace directory (recursively) when it is missing. */
@@ -103,8 +117,6 @@ export declare class WorkspaceService {
     private readonly registry;
     private readonly controller;
     private readonly options;
-    /** Canonical path → workspaceId, filled after a successful ensureDefault. */
-    private defaultWorkspaceId;
     private ensurePromise;
     constructor(registry: WorkspaceRegistryLike | undefined, controller: WorkspaceControllerLike | undefined, options?: WorkspaceServiceOptions);
     /** True when this host can serve workspace grouping at all (protocol §3.5). */
@@ -118,12 +130,13 @@ export declare class WorkspaceService {
      * controller keeps grouping working while the five capabilities stay hidden.
      */
     get organizationAvailable(): boolean;
-    /** Adopt an existing absolute host directory; the controller canonicalizes it. */
+    /** The controller reuses the first match, so refuse ambiguity both before and after the write. */
     create(request: {
         path: string;
     }): Promise<{
         workspaceId: string;
     }>;
+    private register;
     rename(request: {
         workspaceId: string;
         title: string;
@@ -221,9 +234,14 @@ export declare class WorkspaceService {
      * hide every pin affordance rather than render an empty one.
      */
     pinnedSessionIds(): readonly string[] | undefined;
-    /** Canonical directory for one workspace. Undefined when that id is not registered. */
+    localWorkspaceEnvironment(workspaceId: string): LocalEnvironment | undefined;
+    localSessionEnvironment(sessionId: string, source: unknown): LocalEnvironment | undefined;
+    captureSessionEnvironment(sessionId: string): Promise<LocalEnvironment>;
+    environmentCurrent(sessionId: string, expected: LocalEnvironment): boolean;
+    /** Single-root consumers cannot use a multi-directory default as an execution boundary. */
     pathFor(workspaceId: string): string | undefined;
-    /** Resolve an exact registered path without creating or opening a directory. */
+    private matches;
+    /** Resolve an exact registered path without changing its registration. */
     idForRegisteredPath(path: string): string;
     /**
      * Project every Workspace plus the archived set and the configured default.
@@ -248,20 +266,11 @@ export declare class WorkspaceService {
     ownershipIndex(): Map<string, string>;
     /** Workspace id for one session, when it is accounted. */
     workspaceIdFor(sessionId: string): string | undefined;
-    /** Registry lookup of the configured default path (synchronous, no I/O). */
-    private resolveFromRegistry;
-    /**
-     * Resolve (creating if necessary) the Workspace new sessions should join.
-     *
-     * `workspaceController.create({path})` is idempotent for an existing canonical
-     * path (§L6), so resolving on demand is cheap and safe. When the directory is
-     * missing and `ensureDefaultWorkspace` is false, this fails loudly with
-     * `workspace/default-unavailable` rather than silently dropping the session
-     * into "Ungrouped" — a misconfiguration must not look like normal operation.
-     */
+    /** Display only an unambiguous single-root default, without creating or caching a registration. */
+    private defaultFromRegistry;
+    /** Concurrent callers can share one registration. No ID survives a change to the registry. */
     resolveDefault(): Promise<string>;
     private ensureDefault;
-    private unavailableError;
 }
 /**
  * Map one Workspace-organization failure onto the phone-facing code for the verb

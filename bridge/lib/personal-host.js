@@ -1,21 +1,14 @@
 import { DatabaseSync } from 'node:sqlite';
 import { isAbsolute, join, relative, sep } from 'node:path';
-import { realpathSync, statSync } from 'node:fs';
 import { BridgeError } from "#protocol";
 import { snapshotTaskSession, traceTaskInput } from "./task-host-trace.js";
 import { sha256Hex } from "./platform-http.js";
-import { personalWorkspace } from "./personal-workspace.js";
+import { dispatchEnvironment, personalWorkspace } from "./personal-workspace.js";
+import { directoryIdentity } from "./workspace-environment.js";
 import { exchangePanel } from "./personal-panel.js";
 function known(ok) {
     if (!ok)
         throw new BridgeError('operation/unknown');
-}
-function physical(path) {
-    const root = realpathSync.native(path);
-    known(root === path);
-    const stat = statSync(root, { bigint: true });
-    known(stat.isDirectory());
-    return `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`;
 }
 function contains(parent, child) {
     const suffix = relative(parent.normalize().toLowerCase(), child.normalize().toLowerCase());
@@ -79,8 +72,10 @@ export class PersonalHost {
       ) STRICT`);
     }
     close() { this.db.close(); }
-    reserve(id, subject, digest) {
-        const result = this.db.prepare('INSERT OR IGNORE INTO personal_intents(id,subject,digest) VALUES(?,?,?)').run(id, subject, digest);
+    reserve(id, subject, digest, environmentIdentity) {
+        // The open result stores its session ID. A send pins the environment alongside its text digest.
+        const result = this.db.prepare('INSERT OR IGNORE INTO personal_intents(id,subject,digest,result) VALUES(?,?,?,?)')
+            .run(id, subject, digest, environmentIdentity ?? null);
         known(result.changes === 1);
     }
     async control(scope, grant, request, deps) {
@@ -91,67 +86,72 @@ export class PersonalHost {
             return personalWorkspace(grant, request, workspaces, authorize);
         if (request.action === 'open') {
             const { workspaceId, requestId } = request;
-            const path = workspaces.pathFor(workspaceId);
-            if (!path)
+            const environment = workspaces.localWorkspaceEnvironment(workspaceId);
+            if (!environment)
                 throw new BridgeError('workspace/not-found');
-            const stamp = physical(path);
+            const stamp = environment.identity;
+            const current = () => {
+                authorize();
+                known(workspaces.localWorkspaceEnvironment(workspaceId)?.identity === stamp);
+            };
+            const verify = async (id) => {
+                const actual = await dispatchEnvironment(workspaces, id, deps.agent(id)?.session);
+                current();
+                known(actual?.identity === stamp && workspaces.workspaceIdFor(id) === workspaceId && !workspaces.archivedSessionIds().includes(id));
+            };
             const id = key('open', requestId);
             const existing = this.db.prepare('SELECT subject,digest,result FROM personal_intents WHERE id=?').get(id);
             if (existing) {
-                known(existing.subject === workspaceId && existing.digest === stamp && typeof existing.result === 'string'
-                    && workspaces.workspaceIdFor(existing.result) === workspaceId && !workspaces.archivedSessionIds().includes(existing.result));
+                known(existing.subject === workspaceId && existing.digest === stamp && typeof existing.result === 'string');
+                await verify(existing.result);
                 return { workspaceId, sessionId: existing.result };
             }
             const previous = workspaces.ownershipIndex();
             this.reserve(id, workspaceId, stamp);
-            const { sessionId } = await sessions.create({ workspaceId }, true, authorize);
-            authorize();
-            known(!previous.has(sessionId) && workspaces.workspaceIdFor(sessionId) === workspaceId
-                && workspaces.pathFor(workspaceId) === path && physical(path) === stamp);
+            const { sessionId } = await sessions.create({ workspaceId }, true, current);
+            current();
+            known(!previous.has(sessionId));
+            await verify(sessionId);
             this.db.prepare('UPDATE personal_intents SET result=? WHERE id=?').run(sessionId, id);
             return { workspaceId, sessionId };
         }
         const { sessionId } = request;
         const workspaceId = workspaces.workspaceIdFor(sessionId);
-        const path = workspaceId && workspaces.pathFor(workspaceId);
-        if (!workspaceId || !path || workspaces.archivedSessionIds().includes(sessionId))
+        if (!workspaceId || workspaces.archivedSessionIds().includes(sessionId))
             throw new BridgeError('session/not-found');
-        const stamp = physical(path);
+        const environment = await dispatchEnvironment(workspaces, sessionId, deps.agent(sessionId)?.session);
+        authorize();
+        known(environment && environment.workspaceId === workspaceId);
+        const { path, identity: stamp } = environment;
+        known(workspaces.localWorkspaceEnvironment(workspaceId)?.identity === stamp);
         const target = await sessions.resolveAgent(sessionId);
-        authorize();
         const session = target.session;
-        const signal = AbortSignal.timeout(5000);
-        const { items } = await controller.list({}, signal);
-        authorize();
-        const projections = await controller.projections({ sessionId }, signal);
-        authorize();
-        const sample = await controller.state({ sessionId }, signal);
-        authorize();
-        const events = snapshotTaskSession(session, sessionId);
-        const stillCurrent = () => {
+        const current = () => {
             authorize();
             known(deps.agent(sessionId) === target && target.session === session && session.id === sessionId
                 && workspaces.workspaceIdFor(sessionId) === workspaceId && !workspaces.archivedSessionIds().includes(sessionId)
-                && workspaces.pathFor(workspaceId) === path && physical(path) === stamp && session.header?.cwd === path
-                && projections.values && (projections.values.workingDirectory ?? path) === path
-                && projections.asOfSeq === sample.cursor && sample.cursor === session.seq - 1);
+                && workspaces.localSessionEnvironment(sessionId, session)?.identity === stamp);
+        };
+        current();
+        const signal = AbortSignal.timeout(5000);
+        const { items } = await controller.list({}, signal);
+        current();
+        const sample = await controller.state({ sessionId }, signal);
+        const stillCurrent = () => {
+            current();
+            known(sample.cursor === session.seq - 1);
         };
         stillCurrent();
+        const events = snapshotTaskSession(session, sessionId);
         known(events && sample.active === true && Array.isArray(sample.queue) && Array.isArray(sample.pendingInput)
             && (target.status === 'idle' || target.status === 'running') && sample.running === (target.status === 'running')
             && sample.queue.length === target.inbox.nextTurn.length + target.inbox.nextStep.length);
         const nativePending = sample.queue.length > 0;
         const waiting = sample.pendingInput.length > 0 || deps.pending(sessionId);
-        const overlaps = (candidate) => {
-            if (typeof candidate !== 'string' || !isAbsolute(candidate))
-                return true;
-            try {
-                const other = realpathSync.native(candidate);
-                return contains(path, other) || contains(other, path) || physical(other) === stamp;
-            }
-            catch {
-                return true;
-            }
+        const overlaps = (other) => {
+            const original = directoryIdentity(path);
+            const candidate = directoryIdentity(other);
+            return !original || !candidate || original === candidate || contains(path, other) || contains(other, path);
         };
         const occupancy = () => {
             if (this.dispatching.has(stamp) || [...this.dispatching.values()].some(overlaps))
@@ -169,9 +169,11 @@ export class PersonalHost {
                 return 'unknown';
             // Session summaries can omit live children. Jobs can outlive their owner's turn.
             const rows = new Map();
-            const ownership = workspaces.ownershipIndex();
-            for (const id of ownership.keys())
+            for (const id of workspaces.ownershipIndex().keys())
                 rows.set(id, {});
+            for (const job of unowned)
+                if (typeof job.owner === 'string')
+                    rows.set(job.owner, {});
             for (const row of items)
                 if (typeof row.sessionId === 'string')
                     rows.set(row.sessionId, row);
@@ -185,17 +187,15 @@ export class PersonalHost {
                 const occupied = active ? 'conflict' : jobOccupancy(id, other, deps.jobs);
                 if (!occupied)
                     continue;
-                const workspace = ownership.get(id);
-                const header = other?.session?.header;
-                const projected = row.projections?.values;
-                const paths = [workspace && workspaces.pathFor(workspace), row.cwd, header?.cwd, projected?.workingDirectory].filter(p => p !== undefined);
-                if (!paths.length || paths.some(overlaps))
+                // A list row cannot establish a running peer's execution roots or host.
+                const peer = other && workspaces.localSessionEnvironment(id, other.session);
+                if (!peer || overlaps(peer.path))
                     return occupied;
             }
             return undefined;
         };
         const last = events.findLast(e => e.type === 'turn/start' || e.type === 'turn/end');
-        let state = waiting ? 'waiting' : sample.running ? 'running' : occupancy()
+        const state = waiting ? 'waiting' : sample.running ? 'running' : occupancy()
             ?? (!last ? 'idle' : last.type === 'turn/end' ? terminal(last.data.reason) : 'unknown');
         const cursor = sha256Hex(JSON.stringify([scope, grant.botId, workspaceId, stamp, sessionId, sample.cursor, state, nativePending, last]));
         if (request.action === 'observe') {
@@ -205,9 +205,9 @@ export class PersonalHost {
                 location: sha256Hex(JSON.stringify([workspaceId, stamp])) };
             if (request.requestId) {
                 const id = key('send', request.requestId);
-                const prior = this.db.prepare('SELECT subject,digest FROM personal_intents WHERE id=?').get(id);
-                const legacyMatch = prior?.subject === sessionId && typeof prior.digest === 'string';
-                const configMatch = !prior ? deps.lookupConfigIntent?.(request.requestId, sessionId) : undefined;
+                const prior = this.db.prepare('SELECT subject,digest,result FROM personal_intents WHERE id=?').get(id);
+                const legacyMatch = prior?.subject === sessionId && prior.result === stamp && typeof prior.digest === 'string';
+                const configMatch = !prior ? deps.lookupConfigIntent?.(request.requestId, sessionId, stamp) : undefined;
                 const rpcId = legacyMatch ? `personal_${id}` : configMatch?.rpcId;
                 const digest = legacyMatch ? prior.digest : configMatch?.digest;
                 const trace = rpcId && digest
@@ -234,6 +234,7 @@ export class PersonalHost {
                         observation.state = 'waiting';
                 }
             }
+            stillCurrent();
             if (request.view && request.view.hostId !== grant.hostId)
                 throw new BridgeError('permission/denied');
             const command = exchangePanel(scope, grant.botId, sessionId, request.view, request.ack);
@@ -244,6 +245,7 @@ export class PersonalHost {
         if (request.action === 'stop') {
             known(sample.running && last?.type === 'turn/start');
             await sessions.cancel({ sessionId }, stillCurrent);
+            current();
             return { accepted: true };
         }
         if (waiting || nativePending || sample.running || state === 'unknown' || state === 'conflict' || this.dispatching.has(stamp)) {
@@ -258,8 +260,9 @@ export class PersonalHost {
         this.dispatching.set(stamp, path);
         try {
             stillCurrent();
-            this.reserve(id, sessionId, digest);
-            await sessions.prompt({ sessionId, requestId: rpcId, mode: 'queue', content: [{ type: 'text', text: request.text }] }, authorize);
+            this.reserve(id, sessionId, digest, stamp);
+            await sessions.prompt({ sessionId, requestId: rpcId, mode: 'queue', content: [{ type: 'text', text: request.text }] }, current);
+            current();
             return { accepted: true };
         }
         finally {

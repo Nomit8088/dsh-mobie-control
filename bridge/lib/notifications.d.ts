@@ -41,6 +41,7 @@ export declare class NotificationService {
     private removeFromReplay;
     retireSession(connectionId: string, sessionId: string): void;
     retireRecipientSession(accountId: string, sessionId: string): void;
+    retireDeletedSession(sessionId: string): void;
     dispose(): void;
     private publishScoped;
     onSessionEvent(input: unknown, raw: unknown): void;

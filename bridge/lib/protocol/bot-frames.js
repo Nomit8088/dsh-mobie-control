@@ -13,6 +13,7 @@ import { BOT_CAP_MAIL_CONNECTION, isBotMailConnectionContext, parseBotMailConnec
 import { BOT_CAP_CTEAM_CONNECTION, BOT_CAP_GITLAB_CONNECTION, BOT_CAP_OBSIDIAN_CONNECTION, parseBotCTeamConnectionRequest, parseBotGitLabConnectionRequest, parseBotObsidianConnectionRequest, } from "./bot-app-connections.js";
 import { BOT_CAP_DSH_DISPATCH, parseBotDshDispatches, parseBotDshConnectionRequest, } from "./bot-dsh.js";
 import { BOT_CAP_PERSONAL, parsePersonalRequest } from "./personal.js";
+import { BOT_CAP_AUTO_REVIEW, BOT_CAP_REVIEW_ROUTING } from "./bot-auto-review.js";
 import { BOT_CAP_COMPUTER, checkBotComputerStateFrame, isBotComputerContext, parseBotComputerControlArgs, parseBotComputerSettingsSetArgs, parseBotComputerStreamCloseArgs, } from "./bot-computer.js";
 import { BOT_CAP_TURN_SOURCES, isBotConnectorHints, isBotTurnSources, } from "./bot-turn-sources.js";
 import { BOT_CAP_GROUPS, BOT_CAP_GROUP_SENDER_NAME, BOT_GROUP_RPC_METHODS, checkBotGroupPushFrame, isBotGroupRpcMethod, isBotGroupsContext, parseBotGroupRpcArgs, } from "./bot-groups.js";
@@ -26,7 +27,7 @@ import { BOT_CAP_PRIVATE_RECORDS, BOT_CAP_PRIVATE_APPROVAL, BOT_CAP_PRIVATE_LEGA
 import { BOT_CAP_DISPATCH_CONFIG, BOT_DISPATCH_CONFIG_RPC_METHODS, isBotDispatchConfigMethod, isBotDispatchLookupArgs, isBotDispatchPreviewChanged, isBotDispatchTaskChanged, parseBotDispatchConfigRpcArgs, parseBotDispatchLookupArgs, } from "./bot-dispatch-config.js";
 import { BOT_CAP_COORD_PLAN, BOT_CAP_COORD_TOPICS, BOT_CAP_COORD_VIEW, BOT_CAP_PENDING_DISPATCH, BOT_CAP_TASK_PUSH, BOT_COORD_RPC_METHODS, isBotCoordChanged, isBotCoordMethod, parseBotCoordRpcArgs } from "./bot-coord.js";
 import { BOT_CAP_SPACES, BOT_SPACE_RPC_METHODS, isBotSpaceId, isBotSpaceRpcMethod, isBotTurnSpaceRoute, parseBotSpaceRpcArgs } from "./bot-spaces.js";
-import { BOT_CAP_KNOWLEDGE, BOT_KNOWLEDGE_RPC_METHODS, isBotKnowledgeRpcMethod, parseBotKnowledgeRpcArgs } from "./bot-knowledge.js";
+import { BOT_CAP_KNOWLEDGE, BOT_CAP_KNOWLEDGE_HUB, BOT_KNOWLEDGE_RPC_METHODS, isBotKnowledgeRpcMethod, parseBotKnowledgeRpcArgs } from "./bot-knowledge.js";
 import { BOT_CAP_TASKS, BOT_CAP_TASKS_VIEW, BOT_CAP_TASK_INTERACTIONS, BOT_CAP_TASK_FILES, BOT_CAP_TASK_FILE_REFS, BOT_CAP_TASK_QUEUE, BOT_CAP_TASKS_EXECUTE, BOT_CAP_TASK_ANCHORS, BOT_CAP_TASK_COMMAND_READ, TASK_RPC_METHODS, isTaskRpcMethod, checkTaskArgs } from "./bot-tasks.js";
 export const BOT_RPC_METHODS = [
     ...TASK_RPC_METHODS,
@@ -351,7 +352,7 @@ const checkBotChatFeatures = v => platformExact(v, {
 const checkBotContextV1 = v => {
     if (!isPlainRecord(v))
         return false;
-    const { modelEfforts, selectedReasoningEffort, modelOptions, googleConnection, cliConnectors, mcpConnections, mailConnection, gitlabConnection, cteamConnection, obsidianConnection, pendingDispatch, coordView, coordTopics, coordPlan, taskPush, dshDispatch, routeOptions, personal, tasks, tasksView, taskInteractions, taskFiles, taskFileRefs, taskQueue, tasksExecute, taskAnchors, taskCommandRead, spaces, knowledge, computer, chatFeatures, turnStatus, recentHistory, turnSources, memory, threadsSummary, privateRecords, privateApproval, replyActions, dispatchConfig, agentProfile, skills, managedSkillSpaceId, groups, groupSenderName, multiUserGroups, ...rest } = v;
+    const { modelEfforts, selectedReasoningEffort, modelOptions, googleConnection, cliConnectors, mcpConnections, mailConnection, gitlabConnection, cteamConnection, obsidianConnection, pendingDispatch, coordView, coordTopics, coordPlan, taskPush, dshDispatch, routeOptions, personal, tasks, tasksView, taskInteractions, taskFiles, taskFileRefs, taskQueue, tasksExecute, taskAnchors, taskCommandRead, spaces, knowledge, knowledgeHub, computer, chatFeatures, turnStatus, recentHistory, turnSources, memory, threadsSummary, privateRecords, privateApproval, autoReview, reviewRouting, replyActions, dispatchConfig, agentProfile, skills, managedSkillSpaceId, groups, groupSenderName, multiUserGroups, ...rest } = v;
     if (!checkBotContextBase(rest))
         return false;
     const context = rest;
@@ -413,6 +414,9 @@ const checkBotContextV1 = v => {
         return false;
     if (Object.hasOwn(v, "knowledge") && (knowledge !== true || spaces !== true || !context.negotiatedCaps.includes(BOT_CAP_KNOWLEDGE)))
         return false;
+    if (Object.hasOwn(v, "knowledgeHub") && (knowledgeHub !== true || knowledge !== true || !context.negotiatedCaps.includes(BOT_CAP_KNOWLEDGE_HUB)
+        || context.botId === BOT_SHARED_GROUP_ANCHOR || context.threadId.startsWith("group:") || isBotCoordTopicId(context.threadId)))
+        return false;
     if (Object.hasOwn(v, "computer") && (!context.negotiatedCaps.includes(BOT_CAP_COMPUTER) || !isBotComputerContext(computer)))
         return false;
     if (Object.hasOwn(v, "turnStatus") && (turnStatus !== true || !context.negotiatedCaps.includes(BOT_CAP_TURN_STATUS)))
@@ -430,6 +434,13 @@ const checkBotContextV1 = v => {
         return false;
     if (Object.hasOwn(v, "privateApproval") && (privateApproval !== true || privateRecords !== true
         || !context.negotiatedCaps.includes(BOT_CAP_PRIVATE_APPROVAL)))
+        return false;
+    if (Object.hasOwn(v, "autoReview") && ((autoReview !== "shadow" && autoReview !== "enforce")
+        || privateApproval !== true || !computer || isBotCoordTopicId(context.threadId)
+        || !context.negotiatedCaps.includes(BOT_CAP_AUTO_REVIEW)))
+        return false;
+    if (Object.hasOwn(v, "reviewRouting") && (reviewRouting !== true || !autoReview
+        || !context.negotiatedCaps.includes(BOT_CAP_REVIEW_ROUTING)))
         return false;
     if (Object.hasOwn(v, "replyActions") && (replyActions !== true || privateRecords !== true
         || isBotCoordTopicId(context.threadId) || !context.negotiatedCaps.includes(BOT_CAP_REPLY_ACTIONS)))

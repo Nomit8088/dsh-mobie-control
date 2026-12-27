@@ -43,8 +43,9 @@ export declare class FilePreviewService {
     private readonly now;
     private readonly files;
     private readonly fs;
-    private readonly converter;
-    constructor(files: FileService, fs: FileSystemLike, converter?: OfficeConverterLike, now?: () => number);
+    private readonly resolveKit;
+    constructor(files: FileService, fs: FileSystemLike, converter?: OfficeConverterLike | (() => OfficeConverterLike | undefined), now?: () => number);
+    get generation(): string | undefined;
     get pdfAvailable(): boolean;
     private start;
     private source;

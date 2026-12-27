@@ -19,6 +19,9 @@ export interface ExtensionRpcContext {
     shared: boolean;
     listScope: SessionListScope | undefined;
     objectGuard: (() => void) | undefined;
+    captureLocalScope(sessionId: string, authorize: () => void): Promise<{
+        check: () => void;
+    }>;
     handleNasRequest(connection: MobileConnection, frame: ReqFrame): Promise<ResFrame>;
     interactionGuard(connection: MobileConnection, capability: string): () => void;
     pluginSessionGuard(connection: MobileConnection, sessionId: string, guard: () => void, allowArchived: boolean): () => Promise<void>;

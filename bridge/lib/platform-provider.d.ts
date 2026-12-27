@@ -22,9 +22,10 @@ interface ListedSession {
 interface Backend {
     identity: symbol;
     list(): Promise<readonly ListedSession[]>;
-    locate?(header: ListedSession["header"]): {
-        path?: string;
-    } | undefined;
+    capabilities(): {
+        delete: boolean;
+    };
+    reserveDeletion(id: string): Promise<unknown>;
     name?: string;
     root?: string;
 }
@@ -41,7 +42,6 @@ interface Fiber {
 }
 interface ServiceImpl {
     value: Backend;
-    fiber?: Fiber;
     ctx?: {
         fiber: Fiber;
     };
@@ -63,8 +63,6 @@ export type ProviderReader = {
     reflect?: PluginContext["reflect"];
 };
 export declare function implementationOwner(impl: ServiceImpl | undefined): Fiber | undefined;
-/** Normalize listed sessions to the location-bearing shape catalogs verify. */
-export declare function withSessionLocations(rows: readonly ListedSession[], locate: Backend["locate"]): readonly ListedSession[];
 export declare function apply(ctx: PluginContext, config: {
     runtimeRoot: string;
     root: string;

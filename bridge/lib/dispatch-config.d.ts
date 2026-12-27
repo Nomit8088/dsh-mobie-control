@@ -9,12 +9,7 @@ export interface DispatchConfigDeps {
         get(name: string): unknown;
     };
     sessions: SessionService;
-    controller: SessionControllerLike & {
-        projections?(req: {
-            sessionId: string;
-        }, signal: AbortSignal): Promise<unknown>;
-        modelCatalog?(): Promise<unknown>;
-    };
+    controller: SessionControllerLike;
     workspaces: WorkspaceService;
     agent(id: string): TaskAgentLike | undefined;
     pending(id: string): boolean;
@@ -57,13 +52,15 @@ export declare class DispatchConfigService {
      * Read-only lookup used by PersonalHost.observe() to correlate a CET-055 personal
      * dispatch's `sendRequestId` with the exact `rpc_id` and `text_digest` written to `dispatch_config_intents`.
      */
-    lookupPersonalIntent(owner: string, sessionId: string, sendRequestId: string): {
+    lookupPersonalIntent(owner: string, sessionId: string, sendRequestId: string, environmentIdentity: string): {
         rpcId: string;
         digest: string;
     } | undefined;
     /** Verify that an authenticated config scope owns the exact dispatch/session requested for watch. */
-    verifyWatchTarget(owner: string, dispatchId: string, attemptId: string, sendRequestId: string, sessionId: string): boolean;
+    verifyWatchTarget(owner: string, dispatchId: string, attemptId: string, sendRequestId: string, sessionId: string, deps: DispatchConfigDeps): boolean;
     private optionalService;
+    private workspaceIdentity;
+    private verifySession;
     private loadFullCatalog;
     private readColdOrLiveSelection;
     private assertConfigLease;
@@ -89,6 +86,7 @@ export declare class DispatchWatchRegistry {
     register(scope: BotDshRequestScope, rawArgs: unknown, verify: (owner: string, dispatchId: string, attemptId: string, sendRequestId: string, sessionId: string) => boolean, authorize: () => void): DshDispatchWatchReply;
     unregister(scope: BotDshRequestScope, rawArgs: unknown): DshDispatchUnwatchReply;
     removeConnection(connectionId: string): void;
+    removeSession(sessionId: string): void;
     clear(): void;
     private removeKey;
     private emit;

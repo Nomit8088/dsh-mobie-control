@@ -247,7 +247,7 @@ export declare const BOT_KNOWLEDGE_PROVIDERS: readonly ["notion", "obsidian"];
 export type BotKnowledgeProvider = (typeof BOT_KNOWLEDGE_PROVIDERS)[number];
 export declare const BOT_KNOWLEDGE_ACTIONS: readonly ["read", "sync", "write", "manage"];
 export type BotKnowledgeAction = (typeof BOT_KNOWLEDGE_ACTIONS)[number];
-/** Actions each provider can ever carry. Obsidian stays read-only on the node. */
+/** Upper bound only. The Gateway gates expanded Obsidian grants on node support. */
 export declare const BOT_KNOWLEDGE_PROVIDER_ACTIONS: Readonly<Record<BotKnowledgeProvider, readonly BotKnowledgeAction[]>>;
 /** Account-level connectors a space may additionally bind. Unbound connectors are not mounted in routed turns. */
 export declare const BOT_SPACE_CONNECTOR_IDS: readonly ["google", "mail", "cli", "mcp", "gitlab", "cteam"];

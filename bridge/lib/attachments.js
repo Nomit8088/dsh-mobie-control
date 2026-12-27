@@ -417,7 +417,7 @@ export class AttachmentService {
     }
     retireSession(accountId, sessionId) {
         for (const record of this.uploads.values()) {
-            if (record.accountId !== accountId || record.sessionId !== sessionId)
+            if (record.sessionId !== sessionId || (accountId !== undefined && record.accountId !== accountId))
                 continue;
             record.aborted = true;
             this.remove(record);
@@ -486,7 +486,7 @@ export class AttachmentService {
         else
             record.receiptId = receiptId;
         this.attachmentIds.set(attachmentId, record);
-        this.log("info", "attachment committed uploadId=" + record.uploadId + " attachmentId=" + attachmentId + " kind=" + record.kind + " bytes=" + record.byteLength);
+        this.log("info", "attachment committed kind=" + record.kind + " bytes=" + record.byteLength);
         return committed;
     }
     requireRecord(uploadId, scope) {
@@ -527,7 +527,7 @@ export class AttachmentService {
         for (const record of [...this.uploads.values()]) {
             if (record.state !== "expired" && now >= record.expiresAt) {
                 this.expire(record);
-                this.log("info", "attachment expired uploadId=" + record.uploadId + (record.attachmentId === undefined ? "" : " attachmentId=" + record.attachmentId));
+                this.log("info", "attachment expired");
             }
         }
         for (const record of [...this.uploads.values()]) {

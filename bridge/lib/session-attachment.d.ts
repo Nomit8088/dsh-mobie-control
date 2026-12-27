@@ -1,13 +1,13 @@
 import { type SessionAttachmentArgs, type SessionAttachmentValue, type SessionRecord } from "#protocol";
 type ImageRef = Pick<SessionAttachmentValue, "attachmentId" | "mediaType" | "bytes" | "width" | "height">;
 export interface SessionAttachmentControllerLike {
-    page(request: Record<string, unknown>, signal: AbortSignal): Promise<{
+    events(request: Record<string, unknown>, signal: AbortSignal): Promise<{
+        cursor: number;
         records: readonly SessionRecord[];
         hasMore: boolean;
     }>;
     attachment?(args: {
         sessionId: string;
-        attachmentId: string;
         attachment: ImageRef;
     }): Promise<{
         attachment: unknown;

@@ -15,6 +15,9 @@ export const BOT_DSH_MAX_RECEIPTS_PER_TURN = 8;
 export const BOT_DSH_OBSERVE = 'coord/observe-v1';
 export const BOT_DSH_OBSERVE_HEADER = 'x-cetus-observe';
 export const BOT_DSH_TIMELINE_HEADER = 'x-cetus-dsh-timeline-read';
+export const BOT_DSH_KNOWLEDGE = "knowledge/host-v1";
+export const BOT_DSH_KNOWLEDGE_HEADER = "x-cetus-knowledge-host";
+export const BOT_DSH_KNOWLEDGE_METHOD = "knowledge/host";
 export const BOT_DSH_METHODS = [
     "workspace/list", "session/list", "session/list/page", "session/search", "session/history",
     "session/activity", "session/settings/get", "pending/snapshot", "session/create", "session/send", "session/stop", "personal/control", "coord/observe",
@@ -72,12 +75,14 @@ export function parseBotDshSignedLease(v) {
 const digest = (v) => typeof v === 'string' && /^[a-f0-9]{64}$/u.test(v);
 const observeCapability = (v) => v === BOT_DSH_OBSERVE;
 const timelineCapability = (v) => v === BOT_CAP_DSH_TIMELINE_READ;
+const knowledgeCapability = (v) => v === BOT_DSH_KNOWLEDGE;
 const configCapability = (v) => v === BOT_DSH_CONFIG;
 const offerFields = {
     t: (t) => t === "platform/bot-offer", schemaVersion: version, lease: (l) => parseBotDshSignedLease(l) !== null, connectionNonce: nonce,
 };
 const observeField = (o) => platformExact(o, { capability: observeCapability, scopeDigest: digest });
 const timelineField = (o) => platformExact(o, { capability: timelineCapability, scopeDigest: digest });
+const knowledgeField = (o) => platformExact(o, { capability: knowledgeCapability, scopeDigest: digest });
 const configField = (o) => platformExact(o, {
     capability: configCapability,
     configLease: (l) => parseBotDshConfigSignedLease(l) !== null,
@@ -90,15 +95,17 @@ export const parseBotDshOffer = (v) => platformParseData(v, value => {
         ...offerFields,
         ...(Object.hasOwn(value, "observe") ? { observe: observeField } : {}),
         ...(Object.hasOwn(value, "timeline") ? { timeline: timelineField } : {}),
+        ...(Object.hasOwn(value, "knowledge") ? { knowledge: knowledgeField } : {}),
         ...(Object.hasOwn(value, "config") ? { config: configField } : {}),
     });
 });
-export function isBotDshAccepted(v, observe, timeline = false, config = false) {
+export function isBotDshAccepted(v, observe, timeline = false, config = false, knowledge = false) {
     const fields = {
         t: (t) => t === 'platform/bot-accepted',
         schemaVersion: version,
         ...(observe ? { observe: observeCapability } : {}),
         ...(timeline ? { timeline: timelineCapability } : {}),
+        ...(knowledge ? { knowledge: knowledgeCapability } : {}),
         ...(config ? { config: configCapability } : {}),
     };
     return platformExact(v, fields);

@@ -1,6 +1,22 @@
 /** Shared bridge types and deployment constants. */
-export declare const BRIDGE_VERSION = "2.0.0";
+export declare const BRIDGE_VERSION = "2.1.0";
 export declare const PLUGIN_NAME = "dsh-mobile-bridge";
+export interface KnowledgeRepository {
+    readonly accountId: string;
+    readonly nodeId: string;
+    readonly hostId: string;
+    readonly grantEpoch: number;
+    readonly botId: string;
+    readonly spaceId: string;
+    readonly libraryId: string;
+    readonly root: string;
+    readonly remoteUrl: string;
+    readonly branch: string;
+    readonly notesSubdir?: string;
+    readonly authorizationEnv?: string;
+    readonly allowWrite?: boolean;
+    readonly allowPull?: boolean;
+}
 export interface BridgeConfig {
     /** Concrete local address to bind; defaults to a local Tailscale IP. */
     host?: string;
@@ -59,6 +75,8 @@ export interface BridgeConfig {
     platformId?: string;
     /** Optional Tailnet DNS name for the Bot DSH endpoint. */
     botDshTailnetHost?: string;
+    /** Dedicated operator-provisioned checkouts. Neither pairing nor a dispatch lease adds a repository. */
+    knowledgeRepositories?: readonly KnowledgeRepository[];
     /** Separate fixed-owner opt-in. A Bot lease alone never grants personal control. */
     personalBot?: {
         accountId: string;

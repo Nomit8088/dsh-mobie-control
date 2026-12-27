@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { BridgeError, DEFAULT_LIMITS, SESSION_ATTACHMENT_LIMITS as LIMITS, makeResOk, parseSessionAttachmentArgs } from "#protocol";
+import { validEventPage } from "./sessions.js";
 const codeOf = (error) => typeof error === "object" && error !== null && "code" in error ? String(error.code) : "";
 function imageRef(value, id) {
     const ref = value;
@@ -26,15 +27,21 @@ export class SessionAttachmentService {
         this.maxFrameBytes = maxFrameBytes;
         this.now = now;
     }
-    get available() { return !this.disposed && typeof this.controller?.attachment === "function" && typeof this.controller.page === "function"; }
-    // rc.4 reads a supplied reference without checking membership. Only trust image blocks in this session's user messages.
-    async reference({ sessionId, attachmentId }, current) {
-        const signal = AbortSignal.timeout(15_000);
+    get available() { return !this.disposed && typeof this.controller?.attachment === "function" && typeof this.controller.events === "function"; }
+    // RC1 attachment() reads a supplied reference without checking Session membership.
+    async reference({ sessionId, attachmentId }, current, cancellation) {
+        const signal = AbortSignal.any([cancellation, AbortSignal.timeout(15_000)]);
+        let throughSeq;
         let beforeSeq;
         for (;;) {
             signal.throwIfAborted();
-            const page = await this.controller.page({ address: { kind: "session", sessionId }, beforeSeq, maxMessages: 200 }, signal);
+            const page = await this.controller.events({ address: { kind: "session", sessionId }, maxMessages: 200,
+                ...(throughSeq === undefined ? {} : { throughSeq, beforeSeq }) }, signal);
             current();
+            signal.throwIfAborted();
+            if (!validEventPage(page, throughSeq, beforeSeq))
+                throw new BridgeError("session/attachment-read-failed");
+            throughSeq = page.cursor;
             for (const { event } of page.records) {
                 if (event.type !== "user/message")
                     continue;
@@ -48,10 +55,7 @@ export class SessionAttachmentService {
             }
             if (!page.hasMore)
                 throw new BridgeError("session/attachment-invalid");
-            const oldest = page.records[0]?.event.seq;
-            if (!Number.isSafeInteger(oldest) || oldest < 1 || (beforeSeq !== undefined && oldest >= beforeSeq))
-                throw new BridgeError("session/attachment-read-failed");
-            beforeSeq = oldest;
+            beforeSeq = page.records[0].event.seq;
         }
     }
     key(ctx, args) {
@@ -82,11 +86,11 @@ export class SessionAttachmentService {
             throw new BridgeError("session/attachment-unavailable");
         if (this.pending.size >= LIMITS.maxInFlight)
             throw new BridgeError("session/attachment-busy");
-        const operation = { connectionId: ctx.connectionId, sessionId: args.sessionId, cancelled: false };
+        const operation = { connectionId: ctx.connectionId, sessionId: args.sessionId, abort: new AbortController() };
         this.pending.add(operation);
         const current = () => {
             ctx.authorize();
-            if (this.disposed || operation.cancelled)
+            if (!this.available || operation.abort.signal.aborted)
                 throw new BridgeError("session/attachment-unavailable");
         };
         try {
@@ -96,9 +100,9 @@ export class SessionAttachmentService {
             if (image === undefined) {
                 let loaded;
                 try {
-                    const attachment = await this.reference(args, current);
+                    const attachment = await this.reference(args, current, operation.abort.signal);
                     current();
-                    loaded = await this.controller.attachment({ sessionId: args.sessionId, attachmentId: args.attachmentId, attachment });
+                    loaded = await this.controller.attachment({ sessionId: args.sessionId, attachment });
                 }
                 catch (error) {
                     current();
@@ -156,7 +160,7 @@ export class SessionAttachmentService {
                 this.cache.delete(key);
         for (const item of this.pending)
             if (item.connectionId === connectionId)
-                item.cancelled = true;
+                item.abort.abort();
     }
     retireSession(connectionId, sessionId) {
         for (const [key, value] of this.cache)
@@ -164,12 +168,12 @@ export class SessionAttachmentService {
                 this.cache.delete(key);
         for (const item of this.pending)
             if (item.connectionId === connectionId && item.sessionId === sessionId)
-                item.cancelled = true;
+                item.abort.abort();
     }
     dispose() {
         this.disposed = true;
         this.cache.clear();
         for (const item of this.pending)
-            item.cancelled = true;
+            item.abort.abort();
     }
 }

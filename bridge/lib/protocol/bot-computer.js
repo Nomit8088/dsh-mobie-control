@@ -1,6 +1,7 @@
 /** Shared cross-platform contracts and strict validators for Admin Mac Computer Control (`bot/v1/computer`). */
 import { isPlatformBase64url, platformExact, platformInteger } from "./platform.js";
 import { isTailnetHost } from "./tailnet.js";
+import { BOT_LOCAL_REVIEW_STATES, MAC_BROWSER_REVIEW_VALUES, isBotAutoReviewSettings, isMacBrowserRef, isMacBrowserUuid } from "./bot-auto-review.js";
 export const BOT_CAP_COMPUTER = "bot/v1/computer";
 export const BOT_COMPUTER_STREAM_PATH = "/computer/v1/stream";
 export const BOT_COMPUTER_CONTROL_MODES = ["idle", "bot_active", "human_takeover", "yielding"];
@@ -15,7 +16,10 @@ export const MAC_BROWSER_PHONE_ACTIONS = [
 export const MAC_BROWSER_ACTIONS = [
     ...MAC_BROWSER_PHONE_ACTIONS, "snapshot", "click", "fill", "type", "select", "press", "scroll", "wait", "screenshot", "download", "upload",
 ];
+const reviewOptions = new Set(Object.values(MAC_BROWSER_REVIEW_VALUES).flat());
 export function parseMacBrowserAction(value, source) {
+    if (source !== "runtime" && source !== "phone")
+        return null;
     return parseSnapshot(value, v => {
         if (!isPlainObj(v) || typeof v.action !== "string")
             return false;
@@ -23,6 +27,13 @@ export function parseMacBrowserAction(value, source) {
         const allowed = phone ? MAC_BROWSER_PHONE_ACTIONS : MAC_BROWSER_ACTIONS;
         if (!allowed.includes(v.action) || (!phone && ["clear", "settings", "restart", "status"].includes(v.action)))
             return false;
+        if (Object.hasOwn(v, "approvalToken")) {
+            return !phone && (v.action === "click" || v.action === "select") && platformExact(v, {
+                action: x => x === v.action, ref: isMacBrowserRef, approvalToken: isMacBrowserUuid, approved: x => x === true,
+                ...(Object.hasOwn(v, "tabId") ? { tabId: isMacBrowserUuid } : {}),
+                ...(v.action === "select" ? { text: (x) => typeof x === "string" && reviewOptions.has(x) } : {}),
+            });
+        }
         const checks = {
             url: x => isSafeText(x, 4096), tabId: x => isSafeText(x, 128),
         };
@@ -219,9 +230,11 @@ export function parseBotComputerContext(value) {
     return parseSnapshot(value, isBotComputerContext);
 }
 export function isBotComputerSettings(value) {
-    return platformExact(value, {
+    return isPlainObj(value) && platformExact(value, {
         enabled: isBool,
         execPolicy: isBotComputerExecPolicy,
+        ...(Object.hasOwn(value, "autoReview") ? { autoReview: isBotAutoReviewSettings } : {}),
+        ...(Object.hasOwn(value, "localReviewState") ? { localReviewState: v => BOT_LOCAL_REVIEW_STATES.includes(v) } : {}),
         revision: v => isPosInt(v),
     });
 }
@@ -234,12 +247,14 @@ export function parseBotComputerSettingsSetArgs(value) {
             return false;
         const hasEnabled = Object.hasOwn(v, "enabled");
         const hasPolicy = Object.hasOwn(v, "execPolicy");
-        if (!hasEnabled && !hasPolicy)
+        const hasReview = Object.hasOwn(v, "autoReview");
+        if (!hasEnabled && !hasPolicy && !hasReview)
             return false;
         return platformExact(v, {
             ...(hasEnabled ? { enabled: isBool } : {}),
             ...(hasPolicy ? { execPolicy: isBotComputerExecPolicy } : {}),
-            ...(Object.hasOwn(v, "expectedRevision") ? { expectedRevision: x => isPosInt(x) } : {}),
+            ...(hasReview ? { autoReview: isBotAutoReviewSettings } : {}),
+            ...(hasReview || Object.hasOwn(v, "expectedRevision") ? { expectedRevision: x => isPosInt(x) } : {}),
         });
     });
 }

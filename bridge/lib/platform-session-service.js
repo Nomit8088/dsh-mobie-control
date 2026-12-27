@@ -201,6 +201,26 @@ export class PlatformSessionService {
             throw error;
         }
     }
+    /** Only the host's confirmed deletion set can retire live grants. The replay ledger survives. */
+    retireDeletedSessions(sessionIds) {
+        if (!this.authority.isLoaded || !this.authority.current.sessions)
+            return;
+        const gone = new Set(sessionIds);
+        const removed = this.readState(this.authority.current)?.catalog.filter(row => gone.has(row.acl.sessionId));
+        if (!removed?.length)
+            return;
+        this.authority.mutate(draft => {
+            const state = draft.sessions;
+            state.catalog = state.catalog.filter(row => !gone.has(row.acl.sessionId));
+        });
+        for (const entry of removed)
+            for (const id of Object.keys(entry.grants)) {
+                try {
+                    this.options.onRecipientRetired?.(entry.acl.sessionId, id);
+                }
+                catch { /* One closed recipient must not block the rest. */ }
+            }
+    }
     /** List fences track this account's effective visibility, avoiding unrelated retirement. */
     listRevision(actor) {
         const snapshot = this.authority.current;

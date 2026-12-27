@@ -8,7 +8,6 @@ export interface ControlSessionControllerLike {
     projections?(request: {
         sessionId: string;
     }, signal: AbortSignal): Promise<unknown>;
-    modelCatalog?(): Promise<unknown>;
     selectModel?(request: ModelSelection & {
         sessionId: string;
     }): Promise<unknown>;

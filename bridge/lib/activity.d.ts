@@ -29,6 +29,7 @@ export interface ActivityOptions {
     maxFrameBytes?: number;
     timeoutMs?: number;
 }
+export type CaptureSubagent = (children: readonly string[]) => Promise<() => void>;
 export declare class ActivityService {
     private readonly controller;
     private readonly options;
@@ -36,6 +37,7 @@ export declare class ActivityService {
     private service;
     private subagents;
     get canSendSubagent(): boolean;
+    get canReadSubagentHistory(): boolean;
     private jobs;
     get support(): SessionActivityValue["support"];
     private get budget();
@@ -43,7 +45,6 @@ export declare class ActivityService {
     /** Cold-safe existence check. No prompt, resolveAgent, or Agent activation. */
     private assertSession;
     private catalog;
-    private descendants;
     private jobView;
     private ownedJob;
     list(args: {
@@ -59,7 +60,7 @@ export declare class ActivityService {
         beforeSeq?: number;
         maxMessages?: number;
     }, authorize?: () => void, canRead?: (sessionId: string) => boolean): Promise<SessionActivityHistoryValue>;
-    sendSubagent(args: unknown, authorize: () => void, canRead: (sessionId: string) => boolean, connectionSignal: AbortSignal): Promise<SessionActivitySendValue>;
+    sendSubagent(args: unknown, authorize: () => void, canRead: (sessionId: string) => boolean, connectionSignal: AbortSignal, captureSubagent?: CaptureSubagent): Promise<SessionActivitySendValue>;
     output(args: {
         sessionId: string;
         jobId: string;

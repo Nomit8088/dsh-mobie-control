@@ -1,5 +1,9 @@
 import { platformParseData } from "./platform-data.js";
-import { BOT_KNOWLEDGE_PROVIDERS, isBotSpaceId } from "./bot-spaces.js";
+import { isBotVaultPath } from "./bot-app-connections.js";
+import { BOT_DSH_MAX_HOSTS } from "./bot-dsh.js";
+import { BOT_KNOWLEDGE_PROVIDERS, BOT_SPACE_ID_MAX, isBotSpaceId } from "./bot-spaces.js";
+import { isBotCoordTopicId } from "./bot-threads.js";
+import { utf8 } from "./util.js";
 /**
  * P6 knowledge libraries per space (design 08). Optional capability `bot/v1/knowledge`, offered only
  * together with `bot/v1/spaces` and only when the node configuration enables knowledge; the accepted
@@ -14,6 +18,23 @@ import { BOT_KNOWLEDGE_PROVIDERS, isBotSpaceId } from "./bot-spaces.js";
  * as `permission/denied` with message `knowledge/<reason>` (see {@link BOT_KNOWLEDGE_REASONS}).
  */
 export const BOT_CAP_KNOWLEDGE = "bot/v1/knowledge";
+export const BOT_CAP_KNOWLEDGE_HUB = "bot/v1/knowledge-hub";
+export const BOT_KNOWLEDGE_HUB_RPC_METHODS = [
+    "bot/knowledge/catalog",
+    "bot/knowledge/register",
+    "bot/knowledge/forget",
+    "bot/knowledge/default",
+    "bot/knowledge/settings",
+    "bot/knowledge/browse",
+    "bot/knowledge/status",
+    "bot/knowledge/pull",
+    "bot/knowledge/preview",
+    "bot/knowledge/confirm",
+    "bot/knowledge/receipt",
+];
+export function isBotKnowledgeHubRpcMethod(method) {
+    return typeof method === "string" && BOT_KNOWLEDGE_HUB_RPC_METHODS.includes(method);
+}
 export const BOT_KNOWLEDGE_RPC_METHODS = [
     "bot/knowledge/list",
     "bot/knowledge/connection",
@@ -23,6 +44,7 @@ export const BOT_KNOWLEDGE_RPC_METHODS = [
     "bot/knowledge/sync",
     "bot/knowledge/template/preview",
     "bot/knowledge/template/confirm",
+    ...BOT_KNOWLEDGE_HUB_RPC_METHODS,
 ];
 export function isBotKnowledgeRpcMethod(method) {
     return typeof method === "string" && BOT_KNOWLEDGE_RPC_METHODS.includes(method);
@@ -41,6 +63,8 @@ export const BOT_KNOWLEDGE_REASONS = [
 export const BOT_KNOWLEDGE_TEMPLATES = ["inbox", "ideas", "learning", "plans"];
 export const BOT_KNOWLEDGE_CONNECTION_ACTIONS = ["view", "connect", "disconnect"];
 export const BOT_KNOWLEDGE_MAX_LIBRARIES = 32;
+/** Owner registrations plus preconfigured libraries across spaces. */
+export const BOT_KNOWLEDGE_MAX_CATALOG = 2 * BOT_KNOWLEDGE_MAX_LIBRARIES;
 export const BOT_KNOWLEDGE_MAX_ROOTS = 64;
 export const BOT_KNOWLEDGE_MAX_ITEMS = 100;
 export const BOT_KNOWLEDGE_TITLE_MAX = 512;
@@ -66,12 +90,31 @@ const nonNegative = v => typeof v === "number" && Number.isSafeInteger(v) && v >
 const positive = v => nonNegative(v) && v >= 1;
 const threadId = v => isBotSpaceId(v) && !v.startsWith("group:");
 const title = v => typeof v === "string" && v.length <= BOT_KNOWLEDGE_TITLE_MAX && !/[\p{Cc}\p{Cs}]/u.test(v);
-const text = (max, min = 0) => v => typeof v === "string" && v.length >= min && v.length <= max && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\p{Cs}]/u.test(v);
+const text = (max, min = 0) => (v) => typeof v === "string" && v.length >= min && v.length <= max && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\p{Cs}]/u.test(v);
 /** Note paths and page IDs: printable, no traversal, bounded. */
 export function isBotKnowledgeRef(value) {
     return typeof value === "string" && value.length >= 1 && value.length <= 1024 && value.trim() === value
         && !/[\p{Cc}\p{Cs}\\]/u.test(value) && !value.split("/").some(part => part === "" || part === "." || part === "..");
 }
+export function isBotKnowledgeCommit(value) {
+    return typeof value === "string" && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(value);
+}
+export function isBotKnowledgeBranch(value) {
+    return typeof value === "string" && value.length <= 200 && value !== "HEAD" && !value.includes("..")
+        && value.split("/").every(part => /^\w[\w.-]*$/u.test(part) && !part.endsWith(".") && !part.endsWith(".lock"));
+}
+/** Both Git writers must be able to address the exact path shown at confirmation. */
+export function isKnowledgeWritePath(v) {
+    if (!isBotVaultPath(v) || utf8(v).length > 1024 || v.split("/").length > 48)
+        return false;
+    return v.split("/").every(part => {
+        const key = part.normalize("NFKC").toLowerCase();
+        return utf8(part).length <= 255 && !/\p{Default_Ignorable_Code_Point}/u.test(key)
+            && !key.startsWith(".") && key !== "skills" && key !== "git~1"
+            && !/^(?:con|prn|aux|nul|com\d|lpt\d)(?:\.|$)/u.test(key);
+    });
+}
+export const isKnowledgeWriteText = text(BOT_KNOWLEDGE_CONTENT_MAX, 1);
 const cursor = v => typeof v === "string" && v.length >= 1 && v.length <= 512 && /^[\w.:@+/=-]+$/.test(v);
 const actions = v => Array.isArray(v) && v.length <= 4 && v.every(oneOf(["read", "sync", "write", "manage"]))
     && new Set(v).size === v.length;
@@ -79,6 +122,40 @@ const root = v => exact(v, { rootId: isBotSpaceId, title });
 const rootList = v => Array.isArray(v) && v.length <= BOT_KNOWLEDGE_MAX_ROOTS && v.every(root)
     && new Set(v.map(r => r.rootId)).size === v.length;
 const library = { threadId, spaceId: isBotSpaceId, libraryId: isBotSpaceId };
+const privateThread = v => threadId(v) && !isBotCoordTopicId(v);
+const hubLibrary = { ...library, threadId: privateThread };
+const optionalSpace = { spaceId: isBotSpaceId };
+const defaultSpaceId = v => v === null || isBotSpaceId(v);
+const label = v => typeof v === "string" && v.length >= 1 && v.length <= BOT_SPACE_ID_MAX
+    && v.trim() === v && !/[\p{Cc}\p{Cf}\p{Cs}]/u.test(v);
+const hostId = v => typeof v === "string" && /^h_[a-f0-9]{32}$/u.test(v);
+const settings = { mode: oneOf(["read", "bot", "dsh"]), autoSync: bool, suggest: bool };
+const markdown = /\.md$/iu;
+const draft = {
+    ref: (v) => isBotKnowledgeRef(v) && (markdown.test(v) ? isKnowledgeWritePath(v) : isBotSpaceId(v)),
+    title: (v) => title(v) && v.trim().length > 0,
+    text: isKnowledgeWriteText,
+};
+/** Syntax only. The node enforces the connector allowlist and pins the approved address. */
+function remoteUrl(value) {
+    if (typeof value !== "string" || value.length > BOT_KNOWLEDGE_URL_MAX
+        || !/^https:\/\/[a-z0-9.-]+(?::\d+)?\/(?:[\w.-]+\/)*[\w.-]+\/?$/u.test(value))
+        return false;
+    const url = new URL(value);
+    return url.href === value && !/^[\d.]+$/.test(url.hostname)
+        && /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(url.hostname);
+}
+function registration(value) {
+    if (!record(value))
+        return false;
+    const input = { threadId: privateThread, label };
+    if (value.provider === "notion")
+        return exact(value, { ...input, provider: oneOf(["notion"]) }, optionalSpace);
+    return exact(value, { ...input, provider: oneOf(["obsidian"]), remoteUrl, branch: isBotKnowledgeBranch }, {
+        ...optionalSpace, notesSubdir: isBotVaultPath, intranet: bool,
+        token: v => typeof v === "string" && /^[\x21-\x7e]{1,2048}$/u.test(v),
+    });
+}
 export function checkBotKnowledgeLibraryView(value) {
     if (!exact(value, {
         libraryId: isBotSpaceId,
@@ -124,6 +201,31 @@ export function parseBotKnowledgeRpcArgs(method, value) {
             return parse(value, v => exact(v, {
                 ...library, previewId: isBotSpaceId, decision: oneOf(["approve", "cancel"]),
             }));
+        case "bot/knowledge/catalog":
+            return parse(value, v => exact(v, { threadId: privateThread }, optionalSpace));
+        case "bot/knowledge/register":
+            return parse(value, registration);
+        case "bot/knowledge/forget":
+            return parse(value, v => exact(v, { threadId: privateThread, libraryId: isBotSpaceId, expectedRevision: positive }, optionalSpace));
+        case "bot/knowledge/default":
+            return parse(value, v => exact(v, { threadId: privateThread, defaultSpaceId }, optionalSpace));
+        case "bot/knowledge/settings":
+            return parse(value, v => exact(v, { ...hubLibrary, ...settings, expectedRevision: positive }));
+        case "bot/knowledge/browse":
+            return parse(value, v => exact(v, hubLibrary, { prefix: isBotKnowledgeRef, cursor }));
+        case "bot/knowledge/status":
+            return parse(value, v => exact(v, hubLibrary));
+        case "bot/knowledge/pull":
+            return parse(value, v => exact(v, { ...hubLibrary, hostId, baseVersion: isBotKnowledgeCommit }));
+        case "bot/knowledge/preview":
+            return parse(value, v => exact(v, { ...hubLibrary, ...draft }, { hostId })
+                && (!Object.hasOwn(v, "hostId") || markdown.test(v.ref)));
+        case "bot/knowledge/confirm":
+            return parse(value, v => exact(v, {
+                ...hubLibrary, previewId: isBotSpaceId, decision: oneOf(["approve", "cancel"]),
+            }));
+        case "bot/knowledge/receipt":
+            return parse(value, v => exact(v, { ...hubLibrary, previewId: isBotSpaceId }));
         default:
             return null;
     }
@@ -172,3 +274,83 @@ export function parseBotKnowledgeTemplateConfirmResponse(value) {
     return parse(value, v => exact(v, { state: oneOf(["written", "cancelled", "unknown"]) }, { pageId: isBotSpaceId })
         && (Object.hasOwn(v, "pageId") === (v.state === "written")));
 }
+function catalogItem(value) {
+    if (!exact(value, {
+        libraryId: isBotSpaceId, provider: oneOf(BOT_KNOWLEDGE_PROVIDERS), label, ...settings, revision: positive, managed: bool,
+    }, { branch: isBotKnowledgeBranch, notesSubdir: isBotVaultPath }))
+        return false;
+    const item = value;
+    if (item.provider === "notion")
+        return !item.autoSync && item.mode !== "dsh" && item.branch === undefined && item.notesSubdir === undefined;
+    return !item.managed || item.mode !== "bot";
+}
+export function parseBotKnowledgeCatalogResponse(value) {
+    return parse(value, v => exact(v, {
+        items: list => Array.isArray(list) && list.length <= BOT_KNOWLEDGE_MAX_CATALOG && list.every(catalogItem)
+            && new Set(list.map(item => item.libraryId)).size === list.length,
+        notionAvailable: bool,
+    }, { defaultSpaceId: isBotSpaceId }));
+}
+export function parseBotKnowledgeRegisterResponse(value) {
+    return parse(value, v => exact(v, { item: catalogItem }));
+}
+export const parseBotKnowledgeSettingsResponse = parseBotKnowledgeRegisterResponse;
+export function parseBotKnowledgeForgetResponse(value) {
+    return parse(value, v => exact(v, { removed: flag => flag === true }));
+}
+export function parseBotKnowledgeDefaultResponse(value) {
+    return parse(value, v => exact(v, { defaultSpaceId }));
+}
+const entry = v => exact(v, { kind: oneOf(["folder", "note"]), ref: isBotKnowledgeRef, title });
+export function parseBotKnowledgeBrowseResponse(value) {
+    return parse(value, v => exact(v, {
+        items: list => Array.isArray(list) && list.length <= BOT_KNOWLEDGE_MAX_ITEMS && list.every(entry)
+            && new Set(list.map(item => item.ref)).size === list.length,
+        freshness: oneOf(["fresh", "stale"]),
+    }, { nextCursor: cursor, lastSyncedAt: nonNegative }));
+}
+const host = v => exact(v, {
+    hostId, label: x => title(x) && x.length > 0,
+    state: oneOf(["current", "behind", "dirty", "offline", "unknown", "conflict"]),
+}, { commit: isBotKnowledgeCommit });
+const event = v => exact(v, { at: nonNegative, state: isBotSpaceId }, { commit: isBotKnowledgeCommit });
+export function parseBotKnowledgeStatusResponse(value) {
+    return parse(value, v => exact(v, {
+        hosts: list => Array.isArray(list) && list.length <= BOT_DSH_MAX_HOSTS && list.every(host)
+            && new Set(list.map(item => item.hostId)).size === list.length,
+        events: list => Array.isArray(list) && list.length <= BOT_KNOWLEDGE_MAX_ITEMS && list.every(event),
+    }, { botCommit: isBotKnowledgeCommit, remoteCommit: isBotKnowledgeCommit, lastSyncedAt: nonNegative }));
+}
+export function parseBotKnowledgePullResponse(value) {
+    return parse(value, v => exact(v, { state: oneOf(["pulled"]), commit: isBotKnowledgeCommit })
+        || exact(v, { state: oneOf(["conflict", "failed", "unknown"]) }));
+}
+export function parseBotKnowledgePreviewResponse(value) {
+    return parse(value, v => {
+        if (!exact(v, {
+            previewId: isBotSpaceId, libraryId: isBotSpaceId, ...draft, mode: oneOf(["bot", "dsh"]), baseVersion: isBotSpaceId, expiresAt: positive,
+        }, { hostId }))
+            return false;
+        const preview = v;
+        if (preview.mode === "bot")
+            return preview.hostId === undefined;
+        return preview.hostId !== undefined && markdown.test(preview.ref) && isBotKnowledgeCommit(preview.baseVersion);
+    });
+}
+export function parseBotKnowledgeConfirmResponse(value) {
+    return parse(value, v => {
+        if (!exact(v, {
+            previewId: isBotSpaceId, state: oneOf(["cancelled", "written", "pushed", "indexed", "conflict", "unknown", "pending", "failed"]),
+        }, { commit: isBotKnowledgeCommit, pageId: isBotSpaceId }))
+            return false;
+        const result = v;
+        if (result.state === "written")
+            return result.pageId !== undefined && result.commit === undefined;
+        if (result.pageId !== undefined)
+            return false;
+        if (result.state === "pushed" || result.state === "indexed")
+            return result.commit !== undefined;
+        return result.state === "unknown" || result.commit === undefined;
+    });
+}
+export const parseBotKnowledgeReceiptResponse = parseBotKnowledgeConfirmResponse;

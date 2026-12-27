@@ -14,6 +14,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, realpathSync, statSync } from "node:fs";
 import { isAbsolute, join, relative, sep } from "node:path";
 import { TaskResourceClaims, canonicalTaskResource, } from "./task-resource-claims.js";
+import { localSessionEnvironment, localWorkspaceEnvironment } from "./workspace-environment.js";
 /** Platforms on which the built-in observers were exercised. Windows is not verified. */
 export const TASK_RESOURCE_OBSERVER_PLATFORMS = Object.freeze(["darwin"]);
 const ID = /^[\w.:@+-]{1,256}$/;
@@ -98,10 +99,19 @@ export function createTaskResourceInventory(options) {
             return undefined;
         }
     };
-    const resolve = (entry) => {
-        const workspace = options.workspaceRegistry()?.get(entry.workspaceId);
-        if (!workspace || typeof workspace.path !== "string")
+    const resolve = (entry, sessionId) => {
+        const registry = options.workspaceRegistry();
+        const workspace = localWorkspaceEnvironment(registry, entry.workspaceId);
+        if (!workspace)
             return undefined;
+        if (sessionId !== undefined) {
+            const attached = options.agents()?.get(sessionId)?.session;
+            const session = options.host.get("sessions")?.get(sessionId);
+            if (!session || !registry?.get(entry.workspaceId)?.sessionIds.includes(sessionId) || registry.archivedSessionIds.includes(sessionId)
+                || (attached && attached !== session)
+                || localSessionEnvironment(registry, sessionId, session, options.host)?.identity !== workspace.identity)
+                return undefined;
+        }
         const mapped = directoryIdentity(entry.directory);
         if (!mapped || mapped !== directoryIdentity(workspace.path))
             return undefined;
@@ -113,10 +123,7 @@ export function createTaskResourceInventory(options) {
             const entry = entries()?.get(target.workspaceId);
             if (!entry)
                 return null;
-            const workspace = options.workspaceRegistry()?.get(target.workspaceId);
-            if (!workspace?.sessionIds.includes(target.sessionId))
-                return null;
-            return resolve(entry) ?? null;
+            return resolve(entry, target.sessionId) ?? null;
         },
         workspaceResources(workspaceId) {
             const entry = entries()?.get(workspaceId);
@@ -127,10 +134,7 @@ export function createTaskResourceInventory(options) {
                 const entry = entries()?.get(target.workspaceId);
                 if (!entry || entry.revision !== target.mapRevision)
                     return false;
-                const workspace = options.workspaceRegistry()?.get(entry.workspaceId);
-                if (workspace?.id !== entry.workspaceId || !workspace.sessionIds.includes(target.sessionId))
-                    return false;
-                const resources = resolve(entry);
+                const resources = resolve(entry, target.sessionId);
                 const keys = resources && canonicalKeys(resources);
                 const held = canonicalKeys(claim.resources);
                 return !!keys && !!held && keys.length === held.length && keys.every((key, i) => key === held[i]);
@@ -230,11 +234,13 @@ export function createInProcessDshObserver(options) {
                 return "unknown";
             const dirs = claim.resources.flatMap(r => (r.kind === "directory" ? [r.path] : []));
             for (const workspace of registry.list()) {
-                if (!overlapsDirectory(workspace.path, dirs))
-                    continue;
                 for (const id of workspace.sessionIds) {
                     const agent = agents.get(id);
                     if (!agent)
+                        continue;
+                    // An unverified live writer could overlap even if the workspace's main directory does not.
+                    const local = localSessionEnvironment(registry, id, agent.session, options.host);
+                    if (local && !overlapsDirectory(local.path, dirs))
                         continue;
                     if (agent.status !== "idle")
                         return "busy";
@@ -253,9 +259,11 @@ export function createInProcessDshObserver(options) {
             const agent = agents.get(record.sessionId);
             if (!agent)
                 return "unknown";
-            const workspaces = options.workspaceRegistry()?.list().filter(w => w.sessionIds.includes(record.sessionId));
+            const registry = options.workspaceRegistry();
+            const local = localSessionEnvironment(registry, record.sessionId, agent.session, options.host);
             const directories = claim.resources.filter(r => r.kind === "directory");
-            const identity = workspaces?.length === 1 && directoryIdentity(workspaces[0].path);
+            const identity = local?.workspaceId && registry?.get(local.workspaceId)?.sessionIds.includes(record.sessionId)
+                && !registry.archivedSessionIds.includes(record.sessionId) && directoryIdentity(local.path);
             if (!identity || directories.length !== 1 || !("path" in directories[0])
                 || directoryIdentity(directories[0].path) !== identity)
                 return "unknown";

@@ -1,3 +1,7 @@
+/**
+ * Session list projection, container ordering, summary mapping, and search cursor helpers
+ * extracted from sessions.ts to keep SessionService focused on orchestration and streams.
+ */
 import { BridgeError, type SessionSummary } from "#protocol";
 export declare const RAW_LIST_TTL_MS = 30000;
 export declare const MAX_RAW_LIST_CACHE_ROWS = 20000;
@@ -29,25 +33,6 @@ export interface ListSnapshot {
     items: SessionSummary[];
     cursors: Map<string, number>;
 }
-export interface SearchPage {
-    items: SessionSummary[];
-    hasMore: boolean;
-    nextCursor?: string;
-}
-export interface SearchProviderPosition {
-    cursor: string | undefined;
-    count: number;
-    digest: string;
-}
-export interface SearchContinuation {
-    key: string;
-    scopeKey: string;
-    connectionId?: string;
-    expiresAt: number;
-    position: SearchProviderPosition;
-    remainingIds: string[];
-}
-export declare function advanceSearchPosition(position: SearchProviderPosition, ids: readonly string[], cursor: string | undefined): SearchProviderPosition;
 export declare class SessionSearchCursorError extends BridgeError {
     readonly retryable = true;
     constructor();

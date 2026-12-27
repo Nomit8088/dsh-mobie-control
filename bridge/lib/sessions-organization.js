@@ -2,7 +2,6 @@
  * Session list projection, container ordering, summary mapping, and search cursor helpers
  * extracted from sessions.ts to keep SessionService focused on orchestration and streams.
  */
-import { createHash } from "node:crypto";
 import { BridgeError, isPlatformSessionId, } from "#protocol";
 export const RAW_LIST_TTL_MS = 30_000;
 export const MAX_RAW_LIST_CACHE_ROWS = 20_000;
@@ -191,13 +190,6 @@ export function projectSessionOrder(items, pinnedSessionIds, savedOrders) {
         }
     }
     return [...pinned, ...projected];
-}
-export function advanceSearchPosition(position, ids, cursor) {
-    return {
-        cursor,
-        count: position.count + ids.length,
-        digest: createHash("sha256").update(JSON.stringify([position.digest, ids])).digest("base64url"),
-    };
 }
 export class SessionSearchCursorError extends BridgeError {
     retryable = true;

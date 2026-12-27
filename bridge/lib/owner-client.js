@@ -141,11 +141,11 @@ export class OwnerEventClient {
             if (this.socket === socket && !this.stopped)
                 this.handleMessage(data.toString());
         });
-        socket.on("close", (code, reason) => {
+        socket.on("close", (code) => {
             if (this.socket === socket)
-                this.handleClose(code, reason.toString());
+                this.disconnect("socket-close-" + code);
         });
-        socket.on("error", (error) => this.deps.log("warn", "owner $events socket error: " + error.message));
+        socket.on("error", () => this.deps.log("warn", "owner $events socket error"));
         await new Promise((resolve, reject) => {
             const timer = setTimeout(() => reject(new BridgeError("internal/upstream-timeout", "owner $events socket open timed out")), 10_000);
             socket.once("open", () => {
@@ -178,24 +178,31 @@ export class OwnerEventClient {
             this.deps.log("warn", "owner $events received non-JSON frame");
             return;
         }
-        if (decoded.streamId !== this.streamId)
+        if (!decoded || !this.streamId || decoded.streamId !== this.streamId)
             return;
         if (decoded.type === "item") {
             const value = decoded.value;
-            if (value === undefined)
+            if (!value || typeof value !== "object")
                 return;
             if (value.type === "ready") {
-                this.clientId = String(value.clientId);
+                if (this.clientId !== undefined || typeof value.clientId !== "string" || !value.clientId) {
+                    this.disconnect("invalid-ready");
+                    return;
+                }
+                this.clientId = value.clientId;
                 this.generation += 1;
                 this.callbacks.onReady({ clientId: this.clientId, host: value.host, generation: this.generation });
                 return;
             }
-            if (value.type === "waterfall") {
+            if (!this.ready)
+                return;
+            if (value.type === "waterfall" && typeof value.eventId === "string" && value.eventId &&
+                typeof value.agentId === "string" && value.agentId && value.request && typeof value.request === "object" && !Array.isArray(value.request)) {
                 this.callbacks.onWaterfall(value);
                 return;
             }
-            if (value.type === "cancel") {
-                this.callbacks.onCancel(String(value.eventId));
+            if (value.type === "cancel" && typeof value.eventId === "string" && value.eventId) {
+                this.callbacks.onCancel(value.eventId);
                 return;
             }
             if (value.type === "emit") {
@@ -203,20 +210,18 @@ export class OwnerEventClient {
             }
             return;
         }
-        if (decoded.type === "error") {
-            this.deps.log("warn", "owner $events stream error: " + JSON.stringify(decoded.error ?? {}));
-            this.scheduleReconnect("stream-error");
-            return;
-        }
-        if (decoded.type === "end") {
-            this.scheduleReconnect("stream-end");
-        }
+        if (decoded.type === "error" || decoded.type === "end")
+            this.disconnect("stream-" + decoded.type);
     }
-    handleClose(code, reason) {
+    disconnect(reason) {
+        const socket = this.socket;
         this.clientId = undefined;
         this.socket = undefined;
-        this.callbacks.onDisconnect?.(code + " " + reason);
-        this.scheduleReconnect("socket-close");
+        this.streamId = undefined;
+        this.cookie = undefined;
+        socket?.terminate();
+        this.callbacks.onDisconnect?.(reason);
+        this.scheduleReconnect(reason);
     }
     scheduleReconnect(reason) {
         if (this.stopped || this.reconnectTimer !== undefined || this.connecting !== undefined)
@@ -225,11 +230,11 @@ export class OwnerEventClient {
         this.reconnectCount += 1;
         this.lastDisconnect = reason;
         this.reconnectDelay = Math.min(RECONNECT_MAX_MS, Math.round(this.reconnectDelay * 1.8));
-        this.deps.log("warn", "owner $events disconnected (" + reason + "); reconnecting in " + delay + "ms");
+        this.deps.log("warn", "owner $events disconnected, reconnecting in " + delay + "ms");
         this.reconnectTimer = setTimeout(() => {
             this.reconnectTimer = undefined;
-            this.connect().catch((error) => {
-                this.deps.log("warn", "owner $events reconnect failed: " + (error instanceof Error ? error.message : String(error)));
+            this.connect().catch(() => {
+                this.deps.log("warn", "owner $events reconnect failed");
                 this.scheduleReconnect("reconnect-failed");
             });
         }, delay);
@@ -237,6 +242,7 @@ export class OwnerEventClient {
     /** Answer one forwarded event. HTTP ok only means the Host received the frame. */
     async respond(eventId, outcome) {
         const clientId = this.clientId;
+        const generation = this.generation;
         const cookie = this.cookie;
         if (this.stopped || !this.ready || clientId === undefined || cookie === undefined)
             throw new BridgeError("interaction/unavailable", "owner event client is not ready");
@@ -251,11 +257,16 @@ export class OwnerEventClient {
         };
         const response = await fetch(origin + "/api/$events/result", {
             method: "POST",
+            redirect: "error",
             signal: AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(10_000)]),
             headers: { cookie, "content-type": "application/json" },
             body: JSON.stringify(body),
         });
         const text = await response.text();
+        if (!this.ready || this.generation !== generation)
+            throw new BridgeError("interaction/unavailable", "owner event stream changed");
+        if (!response.ok)
+            throw new BridgeError("internal/upstream-error", "$events/result returned HTTP " + response.status);
         let decoded;
         try {
             decoded = JSON.parse(text);
@@ -263,10 +274,14 @@ export class OwnerEventClient {
         catch {
             throw new BridgeError("internal/upstream-error", "$events/result returned non-JSON (HTTP " + response.status + ")");
         }
-        const result = decoded.result;
-        if (result?.ok !== true) {
-            return { ok: false, error: result?.error ?? { code: "internal/upstream-error", message: text.slice(0, 200) } };
+        const result = decoded?.result;
+        if (decoded?.type !== "server-response" || decoded.rpcId !== rpcId || typeof result?.ok !== "boolean") {
+            throw new BridgeError("internal/upstream-error", "invalid $events/result response");
         }
-        return { ok: true };
+        if (!result.ok && (typeof result.error?.code !== "string" || typeof result.error.message !== "string" ||
+            !result.error.details || typeof result.error.details !== "object" || Array.isArray(result.error.details))) {
+            throw new BridgeError("internal/upstream-error", "invalid $events/result error");
+        }
+        return { ok: result.ok };
     }
 }
