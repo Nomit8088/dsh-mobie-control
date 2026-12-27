@@ -132,6 +132,19 @@ CETUS_GRADLE_MIRROR=https://mirrors.cloud.tencent.com/gradle \
 
 [业务 store](../../apps/mobile/src/store/platform-business.ts)校验独立 binding，完成 `/mobile/v3` 握手与持久 scope 接线后才发布连接。同一 boot 内可复用有效的已验证时间锚，失效时重新同步签名时间。回到前台时检查已有连接是否仍获授权，距离上次有效响应达到 5 秒时探活，沿用两次心跳未响应才关闭的策略。电脑列表刷新与已知电脑的重连并行，重拨仍需当前手机登记和握手授权。账号页诊断区提供可信时间、绑定、租约、WSS、业务握手和前台探活的耗时。接口及错误见[共享协议](../shared/protocol.md)。
 
+### 工作台历史与检索回归
+
+按[宿主版本](../shared/compatibility.md#工作台宿主版本与升级)核对 `host/info`。在[业务状态](../../apps/mobile/src/store/platform-business.ts)中，先还原复用的记录，再校验订阅截点。空快照仅在 `records: []`、`hasMore: false` 时可用 `cursor: -1`。连续事件从 `0` 开始。检查[聊天状态](../../apps/mobile/src/chat/reducer.ts)、[只读历史和缓存](../../apps/mobile/src/chat/transcript.ts)保留空截点，[队列投影](../../apps/mobile/src/ui/codex/session-metrics.ts)的旧 `asOfSeq: -1` 不得覆盖首条事件。还要覆盖非负截点且首屏全部被裁剪的情形，翻页仍用最早事件的排他上界。
+
+列表按 `session/list` 和 `workspace/list` 协调。顶栏[搜索](../../apps/mobile/src/ui/codex/PlatformBusinessPanel.tsx)单独协商 `session/search`，按[检索与续查规则](../shared/protocol.md#会话搜索与续查)原样传递游标。验证归档条件、换机或断线、分页失效、撤权后旧响应晚到和宿主检索失败。失败时不合并本页，不将错误当成零匹配。可从仓库根目录运行以下回归。
+
+```powershell
+node --test apps/mobile/test/platform-business*.test.mjs apps/mobile/test/platform-session-windows.test.mjs apps/mobile/test/platform-recent.test.mjs apps/mobile/test/chat.metrics.test.mjs apps/mobile/test/chat.queue-live.test.mjs apps/mobile/test/chat.transcript.test.mjs
+node --test tools/bridge-probe/phase-c-fixed-owner-integration.test.mjs
+```
+
+第二条使用固定所有者本地回环夹具。实际宿主与 Android 真机还需分别验证首次发送、重新同步、上翻历史、共享授权变更和入口显隐，见[界面回归](ui-regression.md)及[现状表](../shared/feature-matrix.md)。
+
 ### 会话切换和路径探测
 
 同一工作台连接的[最近会话](../../apps/mobile/src/store/platform-business/session-windows.ts)最多保留 3 份首屏记录及连续旧页，每份记录的 JSON 合计上限为 512 × 1024 个 UTF-16 代码单元。离开时保留最多 300 条、总长不超过 256 × 1024 个代码单元的用户和助手文字。切回时仅将文字交给 `previewChat`，真实 `history` 仍为空。列表的后台刷新和上一会话的订阅不会阻塞点按。迟到订阅只释放自己的 `subId`。收到新快照后，只有命中[首屏记录复用](../shared/protocol.md#572-首屏记录复用)且分页边界吻合才拼接已读旧页。重拨后重新获取完整首屏。
@@ -159,7 +172,7 @@ CETUS_GRADLE_MIRROR=https://mirrors.cloud.tencent.com/gradle \
 - 输入区模型面板经 `control/catalog`、`session/settings/get` 读取当前会话和可选模型，经 `session/settings/update` 读回设置后的实际值。光标附近的 `/` 和 `@` 按 DSH 的触发语法打开候选。命令通过 `command/list` 和 `command/execute` 读取和执行，`skill/list` 读取技能，草稿保存单个技能名，发送时在正文首行添加宿主识别的 `/名称`。`session/references/list` 返回宿主引用候选，按会话和连接代次校验，候选请求随草稿变化取消。`/compact` 有独立执行时限和会话内结果对账。回合 diff 按原生 `workspace/changes` 事件查询，单文件 patch 在展开时读取。手机附件按 `attachment` 能力启用，上传方法仍为 `attachment/*`。参见[会话控制协议](../shared/protocol.md#51-方法总表按实际能力协商的业务白名单)。
 - [离线演示](../../apps/mobile/src/screens/ChatDemoScreen.tsx)从登录页进入，以本机合成事件驱动正式 reducer、聊天组件和交付查看器。它覆盖工具详情、Markdown、实时思考、模拟审批和示例文件预览。
 - 平台通知随当前 scope 和连接代次校验，补收事件静默对账。收到的回合结算也用于当前电脑的近期结果，系统通知权限单独控制。通知提供打开 App 的入口，审批和提问在会话内结算。后台接线受当前登录与原生运行代次约束。Android 通知、锁屏及冷启动行为须用目标设备核对。[通知运行时](../../apps/mobile/src/native/platform-notification-runtime.ts) · [App 入口](../../apps/mobile/index.ts)
-- 定时计划与插件调用使用各自的请求契约。`schedule/run` 与插件调用返回 `unknown` 时保留原请求结果，不自动重试。
+- 当前 RC1 连接不协商 `schedule/*`。首页仅在 `schedule/read` 可用时提供工作台定时计划入口。保留旧契约夹具，独立验证插件调用，结果为 `unknown` 时不自动重试。
 
 ## 设置、账号与电脑管理
 
@@ -207,6 +220,8 @@ pwsh -File apps/mobile/modules/dsh-mobile-native/scripts/test-tailnet-tls.ps1
 - 宿主机开发服务预览（`dev-preview/v1`）：仅在独占模式且 Bridge 声明能力时于会话详情开放「本地网页预览」（[DevPreviewSheet](../../apps/mobile/src/ui/codex/DevPreviewSheet.tsx) / [DevPreviewModal](../../apps/mobile/src/ui/codex/DevPreviewModal.tsx)）。因 Android `WebView` 不走内嵌 Tailnet SOCKS5 且不认自签名 SPKI，原生 [DevPreviewLocalProxy.kt](../../apps/mobile/modules/dsh-mobile-native/android/src/main/java/dev/dshmobile/nativemod/DevPreviewLocalProxy.kt) 为每次预览绑定一次性 `127.0.0.1:<ephemeralPort>` 本地转发桥（经单次 Bootstrap Nonce 换 `HttpOnly` Cookie，并复用 `PinnedClientCache` + `TailnetSocketFactory` 加密转发 HTTP 与 HMR WebSocket）；[withLoopbackCleartext.js](../../apps/mobile/plugins/withLoopbackCleartext.js) 仅对 `127.0.0.1` 放行回环明文以兼容 Release APK；一键「截屏发给 Agent」通过 [DevPreviewScreenshot.kt](../../apps/mobile/modules/dsh-mobile-native/android/src/main/java/dev/dshmobile/nativemod/DevPreviewScreenshot.kt)（API 26+ 优先 `PixelCopy`，回退 `WebView.draw`）写入 `Paths.cache` 并复用 `createScreenshotAttachment` 归一化加入当前草稿附件区，由用户补充说明后手动发送。
 
 ## 交付物与离线查看器
+
+[交付物读取](../../apps/mobile/src/store/platform-business/files.ts)在共享电脑上检查 `file/stat.inWorkspace === true`。缺失或为 `false` 时预期本地 `file/workspace-unverified`，不发内容读取、转换或关联资源请求。另测跳过 `file/stat` 直接请求上述内容，越界时 Bridge 应返回 `permission/denied`。独享电脑仍可预览已声明的工作区外文件。[工作区边界](../shared/protocol.md#5114-威胁模型与安全规则) · [App 回归](../../apps/mobile/test/platform-business-store.test.mjs)
 
 会话详情的 Markdown 导出渲染当前已加载的用户和助手消息，复用离线查看器预览。点击「保存 .md」会通过 App 保存助手打开 Android 目录选择器。选择位置后，App 重新核对当前会话再写入 Markdown。[App 保存助手](../../apps/mobile/src/preview/save-to-phone.ts)[会话页面](../../apps/mobile/src/screens/PlatformChatScreen.tsx)
 

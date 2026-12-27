@@ -73,16 +73,16 @@ function fixture(t, admission = fixtureAdmission) {
   return { root, feedRoot, settings, key, publicKey, start, close, store: () => store };
 }
 
-function registerBridge(target = 'universal', version = '1.2.3', sha256 = digest('fixture')) {
+function registerBridge(target = 'universal', version = '1.2.3', sha256 = digest('fixture'), dsh = '0.4.0-rc.1') {
   const data = { reference: `@dsh-mobile/bridge@${version}`, target, sha256, sizeBytes: 7 };
   const body = { v: RELEASE_MANIFEST_VERSION, product: 'bridge', version, ...data,
-    compatibility: { protocol: 'mobile/v3', dsh: '0.3.0-rc.4' }, issuedAt, expiresAt: issuedAt + 3600000 };
+    compatibility: { protocol: 'mobile/v3', dsh }, issuedAt, expiresAt: issuedAt + 3600000 };
   const sig = sign(null, releaseManifestContext(body), offline.privateKey).toString('base64url');
   return { kind: 'package', ...data, manifest: { ...body, sig: { alg: 'Ed25519', sig } } };
 }
 
 function bridgeInput(version = '1.2.3', artifacts = [registerBridge('universal', version)]) {
-  return { product: 'bridge', version, artifacts, compatibility: { protocol: 'mobile/v3', dsh: '0.3.0-rc.4' },
+  return { product: 'bridge', version, artifacts, compatibility: { protocol: 'mobile/v3', dsh: '0.4.0-rc.1' },
     upgradeInstructions: 'Install the pinned package from the local administrator tool.' };
 }
 
@@ -508,6 +508,26 @@ function previousKeys(db) {
     COMMIT; PRAGMA foreign_keys=ON;`);
 }
 
+test('Bridge rejects old drafts and retains a previously signed release only as historical evidence', t => {
+  const f = fixture(t);
+  const catalog = f.start();
+  const { db } = f.store();
+  const old = registerBridge('npm', '1.0.0', digest('old'), '0.3.0-rc.4');
+  const { compatibility, version, expiresAt } = old.manifest;
+  const bytes = JSON.stringify(old.manifest, null, 2);
+  db.prepare(`INSERT INTO platform_releases(release_id,product,version,compatibility,created_by,created_at,validated_at,expires_at,status,published_at)
+    VALUES ('previous','bridge',?,?,'actor',1,2,?,'published',3)`).run(version, JSON.stringify(compatibility), expiresAt);
+  db.prepare(`INSERT INTO platform_release_artifacts(release_id,target,kind,reference,sha256,size_bytes,manifest)
+    VALUES ('previous',?,?,?,?,?,?)`).run(old.target, old.kind, old.reference, old.sha256, old.sizeBytes, bytes);
+  db.exec("UPDATE platform_release_feeds SET live_release_id='previous' WHERE product='bridge'");
+  const previous = catalog.getRelease('previous');
+  assert.deepEqual(previous.artifacts[0].manifest, old.manifest);
+  assert.equal(catalog.signatureStatus(previous), 'invalid');
+  assert.equal(queryUpgrades([], catalog, undefined, Date.now()).bridge.candidate, null);
+  assert.throws(() => catalog.createDraft({ ...bridgeInput('1.2.3', []), compatibility }, actor, authorize), codeIs('release/compatibility-required'));
+  assert.equal(db.prepare("SELECT manifest FROM platform_release_artifacts WHERE release_id='previous'").get().manifest, bytes);
+});
+
 // Produce a populated pre-P1 image under its original root binding. No database or witness is relocated.
 function legacyCatalog(db) {
   previousKeys(db);
@@ -575,7 +595,9 @@ for (const version of [24, 25]) test(`production-shaped v${version}: catalog mig
     assert.equal(catalog.list().feeds.length, 4);
     assert.equal(catalog.getOperation('op_old').phase, 'prepared');
     catalog.recover();
-    assert.equal(catalog.getOperation('op_old').phase, 'reconciled');
+    assert.equal(catalog.getOperation('op_old').phase, 'failed');
+    assert.equal(catalog.getOperation('op_old').error, 'release/offline-manifest-invalid');
+    assert.equal(catalog.list().feeds.find(f => f.product === 'bridge').releaseId, null);
     assert.equal(catalog.signatureStatus(catalog.getRelease('legacy_bridge')), 'missing');
     assert.equal(catalog.list().feeds.find(f => f.product === 'gateway').frozen, true);
     t.diagnostic(`v${version} releases/operations/admission/config/old feeds/artifacts/indexes ${before.map(a => a.length)}; feeds 3 -> 4`);
@@ -584,7 +606,7 @@ for (const version of [24, 25]) test(`production-shaped v${version}: catalog mig
   const result = maintainControl(f.settings, { execute: true, vacuum: true, offline: true });
   t.diagnostic(JSON.stringify(result));
   catalog = f.start();
-  assert.equal(catalog.getOperation('op_old').phase, 'reconciled');
+  assert.equal(catalog.getOperation('op_old').phase, 'failed');
   assert.equal(catalog.list().feeds[0].frozen, false);
   assert.equal(f.store().db.prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
   assert.deepEqual(f.store().db.prepare('PRAGMA foreign_key_check').all(), []);

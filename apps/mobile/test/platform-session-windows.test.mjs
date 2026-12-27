@@ -25,6 +25,53 @@ async function connect(t, reply, resume = true) {
   return { ...result, calls, diagnostics };
 }
 
+test("an empty RC1 subscription starts before event zero", async t => {
+  const replies = [full("old", "old text"), ...["empty", "current"].map(subId => ok({ subId,
+    snapshot: snapshot({ cursor: -1, projections: { asOfSeq: -1, values: {} } }),
+  }))];
+  const { store, calls, transport } = await connect(t, () => replies.shift());
+  await store.openHistory("A");
+  store.closeSelection();
+  const reopening = store.openHistory("A");
+  assert.equal(store.getSnapshot().previewChat.items[0].text, "old text");
+  await reopening;
+  assert.equal(store.getSnapshot().previewChat, undefined);
+  assert.deepEqual(store.getSnapshot().history, page([]));
+  assert.deepEqual(store.getSnapshot().chat.items, []);
+  await store.loadOlderHistory();
+  assert.equal(calls.some(row => row.method === "session/history"), false);
+  store.closeSelection();
+  await store.openHistory("A");
+  assert.deepEqual(calls.filter(row => row.method === "session/subscribe").map(row => row.args.resume?.count), [undefined, 1, undefined]);
+  assert.equal(store.getSnapshot().chat.cursor, -1);
+  assert.equal(store.getSnapshot().chat.lastSeq, -1);
+  assert.equal(store.getSnapshot().chat.projectionAsOfSeq, -1);
+  for (const seq of [0, 0, 1]) transport.sockets[0].push({ t: "event", sessionId: "A", subId: "current", seq,
+    event: userMessage(seq, 100 + seq, `message ${seq}`) });
+  await t.waitFor(() => assert.equal(store.getSnapshot().chat.lastSeq, 1));
+  const { history, chat } = store.getSnapshot();
+  assert.deepEqual(history.records.map(row => row.event.seq), [0, 1]);
+  assert.deepEqual(chat.items.map(row => row.text), ["message 0", "message 1"]);
+  assert.equal(chat.resyncRequired, 0);
+});
+
+test("only a complete empty snapshot can use cursor -1 and event coordinates stay nonnegative", async t => {
+  let opening;
+  const { store, calls } = await connect(t, () => ok({ subId: "invalid", snapshot: opening }));
+  const invalid = [
+    { cursor: -2 }, { cursor: -0.5 }, { cursor: -1, hasMore: true },
+    { cursor: -1, records: [userMessage(0, 100, "ahead")] },
+    { cursor: 0, records: [userMessage(-1, 100, "negative")] },
+    { cursor: 0, records: [userMessage(1, 100, "ahead")] },
+  ];
+  for (const row of invalid) {
+    opening = snapshot(row);
+    await assert.rejects(store.openHistory("A"), { code: "protocol/bad-frame" });
+    assert.equal(store.getSnapshot().history, null);
+  }
+  assert.equal(calls.filter(row => row.method === "session/unsubscribe").length, invalid.length);
+});
+
 test("A → B → A renders text before the round trip, reuses authenticated pages and never enables writes early", async t => {
   const release = Promise.withResolvers();
   const { store, transport, calls, diagnostics } = await connect(t, async ({ method, args }, count) => {

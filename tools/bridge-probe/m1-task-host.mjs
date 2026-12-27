@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict';
 import { appendFileSync, readFileSync } from 'node:fs';
 import { mkdir, realpath, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -10,6 +11,7 @@ import {
 } from '../../packages/dsh-mobile-bridge/lib/task-resource-adapter.js';
 import { syntheticRepo } from '../../packages/dsh-mobile-bridge/test/fixtures/synthetic-repo.mjs';
 import { GIT, makeFence } from '../../packages/dsh-mobile-bridge/test/task-resource-adapter.fixture.mjs';
+import { taskContext, taskRegistry, taskSession, taskWorkspace } from '../../packages/dsh-mobile-bridge/test/fixtures/task-environment.mjs';
 
 // The verified P2 plan, registry, live idle agents and OS exclusion proof are synthetic.
 // Git identity, mapping, session checks, resource claims and host command journal run unchanged.
@@ -40,14 +42,22 @@ export async function openHost(dir, { hostId, accountId, now, authEpoch, grantEp
   const agents = new Map();
   function attach(id, events) {
     histories.set(id, events);
-    agents.set(id, { status: 'idle', inbox: { nextTurn: [], nextStep: [] },
-      session: { id, inheritedEventCount: 0, get seq() { return events.length; }, snapshotEvents: (offset = 0) => events.slice(offset) } });
+    agents.set(id, { id, status: 'idle', inbox: { nextTurn: [], nextStep: [] },
+      session: { ...taskSession(id, root), id, inheritedEventCount: 0, get seq() { return events.length; }, snapshotEvents: (offset = 0) => events.slice(offset) } });
   }
   for (const [id, events] of histories) attach(id, events);
-  const workspace = { id: 'ws', path: root, title: 'Untrusted title', sessionIds: [...histories.keys()] };
-  const registry = { list: () => [workspace], get: id => id === 'ws' ? workspace : undefined, archivedSessionIds: [] };
+  const workspace = { ...taskWorkspace('ws', [...histories.keys()], root), title: 'Untrusted title' };
+  const registry = taskRegistry([workspace]);
+  const sessions = { get: id => agents.get(id)?.session,
+    async flush(session) {
+      if (sessions.get(session.id) !== session) return false;
+      await writeFile(join(dir, 'fixture-history.json'), JSON.stringify([...histories]), { flush: true });
+      return true;
+    } };
+  const ctx = taskContext(sessions);
   const query = { async observeSession(id) {
-    return { header: { id, cwd: root }, cursor: 0, projections: { values: { workingDirectory: root } }, [Symbol.dispose]() {} };
+    const session = sessions.get(id);
+    return { source: 'live', header: session.header, cursor: session.seq - 1, data: session.readonlyView(), [Symbol.dispose]() {} };
   } };
   // Append-only synthetic business sink. No request-id uniqueness constraint masks duplicates.
   const sink = join(dir, 'effects.jsonl');
@@ -59,11 +69,13 @@ export async function openHost(dir, { hostId, accountId, now, authEpoch, grantEp
   const controller = {
     async state({ sessionId }) {
       const active = agents.has(sessionId);
-      return { cursor: 0, running: false, pendingInput: [], active, queue: active ? [] : null };
+      return { cursor: sessions.get(sessionId).seq - 1, running: false, pendingInput: [], active, queue: active ? [] : null };
     },
-    async create({ sessionId }) {
+    async create({ sessionId, workspaceId, ...other }) {
+      assert.equal(workspaceId, workspace.id);
+      assert.deepEqual(other, {});
       calls.creates.push(sessionId);
-      workspace.sessionIds.push(sessionId);
+      registry.get(workspaceId).sessionIds.push(sessionId);
       attach(sessionId, []);
       return { sessionId };
     },
@@ -85,13 +97,14 @@ export async function openHost(dir, { hostId, accountId, now, authEpoch, grantEp
     },
   };
   const environments = taskEnvironments({ authority: () => ({ ...authority, hostId, time: { trusted: true, now } }) },
-    async probe => { await probe(structuredClone(plan)); }, file, id => registry.get(id)?.path, sessionReady(() => query, controller));
+    async probe => { await probe(structuredClone(plan)); }, file, id => registry.environments.mainDirectory(registry.get(id)?.defaultEnvironmentId),
+    sessionReady(() => query, controller, () => registry, ctx));
   const adapter = assembleSyntheticTaskResourceClaims({
     assembly: 'synthetic-test', ledgerPath: join(dir, 'claims.sqlite'), machineId: 'synthetic',
-    workspaceRegistry: () => registry, fence: fence.fence,
+    host: ctx, agents: () => agents, workspaceRegistry: () => registry, fence: fence.fence,
     // Model a supported host in this synthetic stack. The observer still checks the real Git worktree.
     observers: [createGitWorktreeObserver({ git: GIT, platform: 'darwin' }), createInProcessDshObserver({
-      workspaceRegistry: () => registry, agents: () => agents, runOf(id) {
+      host: ctx, workspaceRegistry: () => registry, agents: () => agents, runOf(id) {
         const row = host.resourceClaimRecords().find(r => r.requestId === id);
         return row && { sessionId: row.sessionId, settled: row.releasable };
       },
@@ -100,13 +113,8 @@ export async function openHost(dir, { hostId, accountId, now, authEpoch, grantEp
   });
   const host = new CordisTaskHost({
     hostId, dbPath: join(dir, 'host.sqlite'), now: () => now, controlPollAgeMs: () => 0, grant: () => grantEpoch,
-    workspaceRegistry: () => registry, agents: () => agents, sessionController: controller,
-    sessions: () => ({ get: id => agents.get(id)?.session,
-      async flush(session) {
-        if (agents.get(session.id)?.session !== session) return false;
-        await writeFile(join(dir, 'fixture-history.json'), JSON.stringify([...histories]), { flush: true });
-        return true;
-      } }),
+    host: ctx, workspaceRegistry: () => registry, agents: () => agents, sessionController: controller,
+    sessionQuery: () => query, sessions: () => sessions,
     taskEnvironments: environments, resourceClaims: adapter.resourceClaims,
   });
   await host.recover();

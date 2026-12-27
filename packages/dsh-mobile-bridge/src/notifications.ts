@@ -123,6 +123,14 @@ export class NotificationService {
       if (state.recipient?.accountId === accountId) this.removeFromReplay(state, sessionId);
     }
   }
+  retireDeletedSession(sessionId: string): void {
+    for (let i = this.ring.length - 1; i >= 0; --i) {
+      if (this.ring[i].sessionId === sessionId) this.ring.splice(i, 1);
+    }
+    for (const state of new Set([...this.scopedRecipients.values(), ...this.scopedConnections.values()])) {
+      this.removeFromReplay(state, sessionId);
+    }
+  }
   dispose(): void {
     this.stopped = true;
     this.subscribers.clear();

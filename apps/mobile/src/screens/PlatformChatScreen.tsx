@@ -22,7 +22,7 @@ import { messageText } from "../chat/message-quote.ts";
 import { fullAnswers } from "../chat/answer-copy.ts";
 import { decodeQuotes, encodeQuotes, hasQuote, quotePreview, type ChatQuote } from "../chat/quote-cards.ts";
 import { QuoteCards } from "../ui/codex/QuoteCards.tsx";
-import { orderPendingCards, pendingMatches, transcriptRows, type TranscriptRow } from "../chat/transcript.ts";
+import { historyCursor, orderPendingCards, pendingMatches, transcriptRows, type TranscriptRow } from "../chat/transcript.ts";
 import type { ChatAttachmentView, ChatItem, ChatToolItem } from "../contracts/chat.ts";
 import type { SpeechSession, SpeechSnapshot } from "../contracts/speech.ts";
 import { deliverablePreviewAction } from "../preview/deliverable-view.ts";
@@ -358,8 +358,7 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   const fallbackChat = useMemo(() => {
     if (state.chat !== null || state.history === null) return null;
     const reducer = createChatReducer(sessionId);
-    const cursor = state.history.records.reduce((max, { event }) => Math.max(max, event.seq), 0);
-    reducer.applySnapshot({ ...state.history, cursor, projections: {} }, sessionId);
+    reducer.applySnapshot({ ...state.history, cursor: historyCursor(state.history), projections: {} }, sessionId);
     return reducer.getState();
   }, [state.chat, state.history, sessionId]);
   const chatForRows = state.chat ?? fallbackChat ?? state.previewChat ?? null;

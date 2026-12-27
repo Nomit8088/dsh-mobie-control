@@ -1,19 +1,7 @@
-/**
- * Workspace classification and default-Workspace resolution for the phone.
- *
- * DSH facts this module is built on (docs/shared/implementation-facts.md §L):
- *  - `ctx.workspaceRegistry.list()` is a SYNCHRONOUS in-memory projection that
- *    performs no persistence reads (§L6), so `workspace/list` needs no
- *    subscription, cache or incremental reconciliation;
- *  - session ownership is fixed at creation and there is no cross-workspace
- *    attach verb (§L1), so this module never moves sessions;
- *  - DSH's own "default Workspace" is a first-use/empty-history concept with no
- *    public id accessor (§L5/§L8), so the phone default comes from bridge config.
- *
- * Everything here degrades gracefully: when the host composes no workspace
- * controller (non-web profiles, §L9) the capability is simply not advertised.
- */
-import { isAbsolute } from "node:path";
+/** RC1 groups Sessions by registry identity. A default directory can belong to several workspaces. */
+import { lstatSync, realpathSync } from "node:fs";
+import { mkdir } from "node:fs/promises";
+import { dirname, isAbsolute, resolve } from "node:path";
 import {
   BridgeError,
   type SessionSummary,
@@ -27,11 +15,20 @@ import {
   reorderContainer,
   type ManualOrderStore,
 } from "./sessions.ts";
+import {
+  captureSessionEnvironment,
+  directoryIdentity,
+  environmentCurrent,
+  localSessionEnvironment,
+  localWorkspaceEnvironment,
+  type EnvironmentHost,
+  type LocalEnvironment,
+} from "./workspace-environment.ts";
 
 /** Minimal shape of `ctx.workspaceRegistry` (a Workspace entity accessor). */
 interface WorkspaceEntityLike {
   readonly id: string;
-  readonly path: string;
+  readonly defaultEnvironmentId: string;
   readonly title: string;
   readonly createdAt: string;
   readonly updatedAt: string;
@@ -41,6 +38,11 @@ interface WorkspaceEntityLike {
 export interface WorkspaceRegistryLike {
   list(): WorkspaceEntityLike[];
   get(id: string): WorkspaceEntityLike | undefined;
+  resolveBySession(sessionId: string): WorkspaceEntityLike | undefined;
+  readonly environments: {
+    mainDirectory(id: string): string;
+    get(id: string): { readonly id: string; readonly updatedAt?: string; readonly resources: readonly { kind: "dir"; path: string }[] } | undefined;
+  };
   readonly archivedSessionIds: readonly string[];
   /**
    * Registry-global pin set, most recently pinned first (protocol §5.8.4).
@@ -73,6 +75,7 @@ export interface WorkspaceControllerLike {
 }
 
 export interface WorkspaceServiceOptions {
+  host?: EnvironmentHost;
   /** Fully qualified path whose Workspace new phone sessions join by default. */
   defaultWorkspacePath?: string;
   /** Create the default Workspace directory (recursively) when it is missing. */
@@ -94,9 +97,7 @@ export class WorkspaceService {
   private readonly registry: WorkspaceRegistryLike | undefined;
   private readonly controller: WorkspaceControllerLike | undefined;
   private readonly options: WorkspaceServiceOptions;
-  /** Canonical path → workspaceId, filled after a successful ensureDefault. */
-  private defaultWorkspaceId: string | undefined;
-  private ensurePromise: Promise<string | undefined> | undefined;
+  private ensurePromise: Promise<string> | undefined;
 
   constructor(
     registry: WorkspaceRegistryLike | undefined,
@@ -110,12 +111,15 @@ export class WorkspaceService {
 
   /** True when this host can serve workspace grouping at all (protocol §3.5). */
   get available(): boolean {
-    return this.registry !== undefined;
+    const registry = this.registry;
+    return typeof registry?.list === "function" && typeof registry.get === "function" &&
+      typeof registry.resolveBySession === "function" && typeof registry.environments?.mainDirectory === "function" &&
+      typeof registry.environments.get === "function";
   }
 
   /** True only when the composed host supports all registration mutations. */
   get managementAvailable(): boolean {
-    return this.registry !== undefined && typeof this.controller?.create === "function" &&
+    return this.available && typeof this.controller?.create === "function" &&
       typeof this.controller.rename === "function" && typeof this.controller.delete === "function";
   }
 
@@ -127,7 +131,7 @@ export class WorkspaceService {
    */
   get organizationAvailable(): boolean {
     const controller = this.controller;
-    return this.registry !== undefined && controller !== undefined &&
+    return this.available && controller !== undefined &&
       typeof controller.archiveSession === "function" &&
       typeof controller.unarchiveSession === "function" &&
       typeof controller.pinSession === "function" &&
@@ -135,13 +139,28 @@ export class WorkspaceService {
       typeof controller.insertSessionBefore === "function";
   }
 
-  /** Adopt an existing absolute host directory; the controller canonicalizes it. */
+  /** The controller reuses the first match, so refuse ambiguity both before and after the write. */
   async create(request: { path: string }): Promise<{ workspaceId: string }> {
     this.requireManagement();
     const path = this.validateText(request.path, "path", 4096);
-    if (!isAbsolute(path)) throw new BridgeError("workspace/invalid-path", "an absolute host directory is required");
-    const result = await this.controller!.create({ path });
-    return { workspaceId: this.validateText(result.workspace.workspaceId, "workspaceId", 256) };
+    if (!qualifiedPath(path)) throw new BridgeError("workspace/invalid-path");
+    let canonical: string;
+    try { canonical = realpathSync.native(path); } catch { throw new BridgeError("workspace/invalid-path"); }
+    return { workspaceId: await this.register(canonical) };
+  }
+
+  private async register(path: string): Promise<string> {
+    const before = this.matches(path);
+    const stamp = directoryIdentity(path);
+    if (!this.controller || before.length > 1 || !stamp) throw new BridgeError("workspace/invalid-path");
+    const result = await this.controller.create({ path });
+    const workspaceId = this.validateText(result.workspace.workspaceId, "workspaceId", 256);
+    const matches = this.matches(path);
+    if (result.workspace.path !== path || matches.length !== 1 || matches[0].id !== workspaceId
+      || (before.length && before[0].id !== workspaceId) || directoryIdentity(path) !== stamp) {
+      throw new BridgeError("workspace/invalid-path");
+    }
+    return workspaceId;
   }
 
   async rename(request: { workspaceId: string; title: string }): Promise<{ workspaceId: string }> {
@@ -149,7 +168,8 @@ export class WorkspaceService {
     const workspaceId = this.requireWorkspace(request.workspaceId);
     const title = this.validateText(request.title, "title", 256);
     const result = await this.controller!.rename!({ workspaceId, title });
-    return { workspaceId: this.validateText(result.workspace.workspaceId, "workspaceId", 256) };
+    if (result.workspace.workspaceId !== workspaceId) throw new BridgeError("internal/upstream-error");
+    return { workspaceId };
   }
 
   /** Delete the registration only; never remove directories or Session history. */
@@ -158,7 +178,6 @@ export class WorkspaceService {
     const workspaceId = this.requireWorkspace(request.workspaceId);
     const result = await this.controller!.delete!({ workspaceId });
     if (result.deleted !== true) throw new BridgeError("workspace/delete-failed", "workspace deletion was not confirmed");
-    if (this.defaultWorkspaceId === workspaceId) this.defaultWorkspaceId = undefined;
     return { workspaceId };
   }
 
@@ -295,14 +314,8 @@ export class WorkspaceService {
           sessionId,
           ...(beforeSessionId === undefined ? {} : { beforeSessionId }),
         });
-      } catch (error) {
-        this.options.log?.(
-          "warn",
-          "session/reorder: host registry order not updated for " +
-            sessionId +
-            ": " +
-            (error instanceof Error ? error.message : String(error)),
-        );
+      } catch {
+        this.options.log?.("warn", "session/reorder: host registry order not updated");
       }
     }
     return { workspaceId: key, sessionIds: this.scopedIdList(next, "sessionIds", scope) };
@@ -375,20 +388,40 @@ export class WorkspaceService {
     return this.registry?.pinnedSessionIds;
   }
 
-  /** Canonical directory for one workspace. Undefined when that id is not registered. */
-  pathFor(workspaceId: string): string | undefined {
-    if (this.registry === undefined) throw new BridgeError("workspace/unavailable");
-    const found = this.registry.list().find((workspace) => String(workspace.id) === workspaceId);
-    return found === undefined || found.path.length === 0 ? undefined : found.path;
+  localWorkspaceEnvironment(workspaceId: string): LocalEnvironment | undefined {
+    return localWorkspaceEnvironment(this.registry, workspaceId);
   }
 
-  /** Resolve an exact registered path without creating or opening a directory. */
+  localSessionEnvironment(sessionId: string, source: unknown): LocalEnvironment | undefined {
+    return localSessionEnvironment(this.registry, sessionId, source, this.options.host);
+  }
+
+  captureSessionEnvironment(sessionId: string): Promise<LocalEnvironment> {
+    return captureSessionEnvironment(this.registry, sessionId, this.options.host);
+  }
+
+  environmentCurrent(sessionId: string, expected: LocalEnvironment): boolean {
+    return environmentCurrent(this.registry, sessionId, expected, this.options.host);
+  }
+
+  /** Single-root consumers cannot use a multi-directory default as an execution boundary. */
+  pathFor(workspaceId: string): string | undefined {
+    if (!this.available) throw new BridgeError("workspace/unavailable");
+    return this.localWorkspaceEnvironment(workspaceId)?.path;
+  }
+
+  private matches(path: string): WorkspaceEntityLike[] {
+    const registry = this.registry;
+    if (!registry || !this.available) throw new BridgeError("workspace/unavailable");
+    return registry.list().filter(workspace => samePath(registry.environments.mainDirectory(workspace.defaultEnvironmentId), path));
+  }
+
+  /** Resolve an exact registered path without changing its registration. */
   idForRegisteredPath(path: string): string {
-    if (!this.registry) throw new BridgeError("workspace/unavailable");
     const target = this.validateText(path, "path", 4096);
-    const matches = this.registry.list().filter(workspace => workspace.path === target);
-    if (matches.length !== 1 || !isAbsolute(target)) throw new BridgeError("workspace/not-found");
-    return String(matches[0]!.id);
+    const matches = this.matches(target);
+    if (matches.length !== 1 || this.pathFor(matches[0].id) !== target) throw new BridgeError("workspace/not-found");
+    return matches[0].id;
   }
 
   /**
@@ -406,37 +439,39 @@ export class WorkspaceService {
    * caller already materialized, so no second upstream read is introduced.
    */
   list(visibleSessions: readonly SessionSummary[], canRead?: (sessionId: string) => boolean): WorkspaceListValue {
-    if (this.registry === undefined) throw new BridgeError("workspace/unavailable");
+    const registry = this.registry;
+    if (!registry || !this.available) throw new BridgeError("workspace/unavailable");
     const counts = new Map<string, number>();
     const running = new Map<string, number>();
     for (const session of visibleSessions) {
-      const workspaceId = session.workspaceId;
-      if (workspaceId === undefined || (canRead && !canRead(session.sessionId))) continue;
+      if (canRead && !canRead(session.sessionId)) continue;
+      const workspaceId = registry.resolveBySession(session.sessionId)?.id;
+      if (workspaceId === undefined) continue;
       counts.set(workspaceId, (counts.get(workspaceId) ?? 0) + 1);
       if (session.running === true) running.set(workspaceId, (running.get(workspaceId) ?? 0) + 1);
     }
-    const items: WorkspaceSummary[] = this.registry.list().map((workspace) => ({
-      workspaceId: String(workspace.id),
+    const items: WorkspaceSummary[] = registry.list().map((workspace) => ({
+      workspaceId: workspace.id,
       title: workspace.title,
-      path: canRead && !counts.has(String(workspace.id)) ? "" : workspace.path,
-      sessionCount: counts.get(String(workspace.id)) ?? 0,
+      path: canRead && !counts.has(workspace.id) ? "" : registry.environments.mainDirectory(workspace.defaultEnvironmentId),
+      sessionCount: counts.get(workspace.id) ?? 0,
       // Always emitted, zero included: the host CAN see every workspace, so a
       // zero is a fact here, unlike the absent-field case on an older bridge.
-      runningCount: running.get(String(workspace.id)) ?? 0,
+      runningCount: running.get(workspace.id) ?? 0,
       createdAt: workspace.createdAt,
       updatedAt: workspace.updatedAt,
     }));
     // Read from the registry, not from ensureDefault: a bridge that never served
     // a create must still report a default it could resolve synchronously.
-    const resolved = this.resolveFromRegistry();
+    const resolved = this.defaultFromRegistry();
     const pinned = this.pinnedSessionIds();
     return {
       items,
-      archivedSessionIds: [...this.registry.archivedSessionIds].filter((id) => canRead?.(id) ?? true),
+      archivedSessionIds: [...registry.archivedSessionIds].filter((id) => canRead?.(id) ?? true),
       // Only when the registry really exposes a pin set; a host without one must
       // not look like a host with an empty one (§5.8.4).
       ...(pinned === undefined ? {} : { pinnedSessionIds: [...pinned].filter((id) => canRead?.(id) ?? true) }),
-      ...(resolved === undefined ? {} : { defaultWorkspaceId: resolved }),
+      ...(resolved === undefined || (canRead && !counts.has(resolved)) ? {} : { defaultWorkspaceId: resolved }),
     };
   }
 
@@ -447,13 +482,11 @@ export class WorkspaceService {
    */
   ownershipIndex(): Map<string, string> {
     const index = new Map<string, string>();
-    if (this.registry === undefined) return index;
+    if (!this.registry || !this.available) return index;
     for (const workspace of this.registry.list()) {
-      const workspaceId = String(workspace.id);
       for (const sessionId of workspace.sessionIds) {
-        // First writer wins: a session is accounted exactly once (§L1 invariant),
-        // and this keeps the index stable if the upstream data ever disagrees.
-        if (!index.has(String(sessionId))) index.set(String(sessionId), workspaceId);
+        const owner = this.registry.resolveBySession(sessionId);
+        if (owner) index.set(sessionId, owner.id);
       }
     }
     return index;
@@ -461,79 +494,55 @@ export class WorkspaceService {
 
   /** Workspace id for one session, when it is accounted. */
   workspaceIdFor(sessionId: string): string | undefined {
-    return this.ownershipIndex().get(sessionId);
+    return this.available ? this.registry!.resolveBySession(sessionId)?.id : undefined;
   }
 
-  /** Registry lookup of the configured default path (synchronous, no I/O). */
-  private resolveFromRegistry(): string | undefined {
-    if (!this.configured || this.registry === undefined) return undefined;
+  /** Display only an unambiguous single-root default, without creating or caching a registration. */
+  private defaultFromRegistry(): string | undefined {
     const path = this.options.defaultWorkspacePath;
-    if (path === undefined) return undefined;
-    for (const workspace of this.registry.list()) {
-      if (samePath(workspace.path, path)) return String(workspace.id);
-    }
-    return this.defaultWorkspaceId;
+    if (!path || !qualifiedPath(path)) return undefined;
+    const matches = this.matches(resolve(path));
+    if (matches.length !== 1) return undefined;
+    const [workspace] = matches;
+    const environment = this.registry!.environments.get(workspace.defaultEnvironmentId);
+    if (environment?.id !== workspace.defaultEnvironmentId || environment.resources.length !== 1) return undefined;
+    const [root] = environment.resources;
+    return root.kind === "dir" && samePath(root.path, resolve(path)) ? workspace.id : undefined;
   }
 
-  /**
-   * Resolve (creating if necessary) the Workspace new sessions should join.
-   *
-   * `workspaceController.create({path})` is idempotent for an existing canonical
-   * path (§L6), so resolving on demand is cheap and safe. When the directory is
-   * missing and `ensureDefaultWorkspace` is false, this fails loudly with
-   * `workspace/default-unavailable` rather than silently dropping the session
-   * into "Ungrouped" — a misconfiguration must not look like normal operation.
-   */
+  /** Concurrent callers can share one registration. No ID survives a change to the registry. */
   async resolveDefault(): Promise<string> {
     if (!this.configured) throw new BridgeError("workspace/unavailable", "no default workspace is configured");
-    const existing = this.resolveFromRegistry();
-    if (existing !== undefined) return existing;
-    if (this.ensurePromise !== undefined) {
-      const pending = await this.ensurePromise;
-      if (pending !== undefined) return pending;
-      throw this.unavailableError();
-    }
+    if (this.ensurePromise) return this.ensurePromise;
     this.ensurePromise = this.ensureDefault();
     try {
-      const resolved = await this.ensurePromise;
-      if (resolved !== undefined) return resolved;
-      throw this.unavailableError();
+      return await this.ensurePromise;
     } finally {
       this.ensurePromise = undefined;
     }
   }
 
-  private async ensureDefault(): Promise<string | undefined> {
-    const path = this.options.defaultWorkspacePath;
-    if (path === undefined || path.length === 0) return undefined;
-    if (this.controller === undefined) throw new BridgeError("workspace/unavailable");
+  private async ensureDefault(): Promise<string> {
+    const configured = this.options.defaultWorkspacePath!;
     try {
-      if (this.options.ensureDefaultWorkspace === true) {
-        const { mkdir } = await import("node:fs/promises");
+      if (!qualifiedPath(configured) || !this.available) throw new Error();
+      const path = resolve(configured);
+      const [existing] = this.matches(path);
+      if (existing ? this.defaultFromRegistry() !== existing.id : typeof this.controller?.create !== "function") throw new Error();
+      if (this.options.ensureDefaultWorkspace && !lstatSync(path, { throwIfNoEntry: false })) {
+        let ancestor = dirname(path);
+        while (!lstatSync(ancestor, { throwIfNoEntry: false }) && ancestor !== dirname(ancestor)) ancestor = dirname(ancestor);
+        if (!samePath(realpathSync.native(ancestor), ancestor)) throw new Error();
         await mkdir(path, { recursive: true });
       }
-      const value = await this.controller.create({ path });
-      const workspaceId = String(value.workspace.workspaceId);
-      this.defaultWorkspaceId = workspaceId;
-      return workspaceId;
-    } catch (error) {
-      // Any failure to materialize the configured default is the SAME operator
-      // problem (bad path, missing directory, unknown id) and must reach the
-      // phone as one actionable code. Leaking `workspace/invalid-path` would
-      // suggest the phone picked a bad Workspace, which it did not.
-      throw this.unavailableError(error);
+      const canonical = realpathSync.native(path);
+      if (!samePath(canonical, path)) throw new Error();
+      const id = existing?.id ?? await this.register(canonical);
+      if (this.defaultFromRegistry() !== id || this.pathFor(id) !== canonical) throw new Error();
+      return id;
+    } catch {
+      throw new BridgeError("workspace/default-unavailable", "default workspace could not be created or resolved", { path: configured });
     }
-  }
-
-  private unavailableError(cause?: unknown): BridgeError {
-    const detail = cause instanceof Error ? cause.message : cause === undefined ? undefined : String(cause);
-    return new BridgeError(
-      "workspace/default-unavailable",
-      detail === undefined
-        ? "default workspace could not be created or resolved"
-        : "default workspace could not be created or resolved: " + detail,
-      { path: this.options.defaultWorkspacePath ?? "" },
-    );
   }
 }
 
@@ -566,6 +575,10 @@ export function mapOrganizationError(error: unknown, fallback: string): BridgeEr
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
   return typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
+}
+
+function qualifiedPath(path: string): boolean {
+  return isAbsolute(path) && (process.platform !== "win32" || /^[A-Za-z]:[\\/]/.test(path));
 }
 
 /** Compare two directory spellings case-insensitively on Windows. */

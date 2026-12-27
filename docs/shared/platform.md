@@ -159,6 +159,11 @@ Gateway 的授权库和独立见证按固定锁序提交，两者及高水位一
 
 共享模式同时检查当前实例授权和该会话 ACL。管理员可在新鲜的匿名化未分配清单中查看有限元数据并申请首次归属 CAS；内容可见性遵守同一业务授权规则。查询只返回可见会话，附件、交付物、通知和在途结果发布仍复核当前会话资格。共享方法以协商白名单为准。
 
+- [工作区目录](../../packages/dsh-mobile-bridge/src/workspaces.ts)按注册表 `resolveBySession` 归类。共享统计仅计入可读会话，没有可读会话的工作区返回空路径。工作区 ID、标题、默认目录和排序位置都不能授予会话访问权。
+- [共享交付物](security.md#文件凭据与结果)可查询位置。读取文件内容、预览和附属资源时，Bridge 还须确认声明的根文件位于已核实的会话工作区内。
+- [受限搜索](protocol.md#会话搜索与续查)必须将当前可见会话 ID 集合传给已启用的 `sessionSearch.stream`。集合为空时直接返回空页。缺少受限服务就不协商共享搜索，禁止改查整台主机。续查绑定主体、连接、授权修订、查询条件及可见集合，权限变化后重新首查。
+- `workspace/session-stop` 中止相关在途工作并清理临时句柄，保留会话和既有订阅。仅按 `workspace/session-deleted` 明确列出的 ID 退役会话、订阅与当前授权，原操作账本保留。部分删除时不得按原请求名单推断其余会话已经删除。见[生命周期处理](../../packages/dsh-mobile-bridge/src/bridge.ts)。
+
 | 接口 | 当前契约 |
 | --- | --- |
 | `session/access/get` | `{sessionId}`，当前会话访问者可读。 |
@@ -178,6 +183,10 @@ Gateway 的授权库和独立见证按固定锁序提交，两者及高水位一
 `POST /api/v1/app/version-report` 使用 App access Bearer 和 `app-register` 证明上报安装版本。Bridge 和 DSH 版本通过宿主登记上报。版本库存独立于授权。可选接入资源使用 `/api/v1/bridge/resources/{report,poll,ack}`，仅已批准实例可用。`report` 按 `resourceId` 与递增 `reportRevision` 报告 `online`、`offline` 或 `removed`；`poll` 接受空对象读取待处理操作；`ack` 按原操作、账号、资源、动作和修订确认 `applied`、`failed` 或 `unknown`。资源以 host、resource、account 分别授权，独立于实例成员与会话 ACL。接入方在宿主实际执行权限检查并确认结果。见[资源服务](../../packages/gateway/src/platform-resources.ts)。
 
 ## 生产准入与验收
+
+当前未发布的 Bridge 精确匹配 DSH `0.4.0-rc.1`。[平台 provider](../../packages/dsh-mobile-bridge/src/platform-provider.ts)要求启动器 `profileContext.installAnchor` 指向配置的安装根，核实该安装的 Cordis `4.3.0` 上下文和 JSONL `0.4.0-rc.1` 后端。加载前后比对 JSONL 入口摘要并记入身份。该摘要用于识别实际产物，发行签名另行核验。
+
+已有原生 `sessionPersistence` 时，只有实现类、严格可见的服务实例、所属插件、删除与预留接口、规范路径及物理目录全部吻合，provider 才能为该挂载签发身份。核对失败保留现有宿主存储，拒绝授予该身份。原生服务卸载后，先停止旧写者登记并排空，再核实安装与空位，重新挂载使用新代次。版本上报、域名或相同路径字符串均不能替代上述检查。
 
 公网账号、审核、overlay 和发布管理具备实现。固定 owner、共享、模式转换和依赖的业务准入须按当前 provider 与模式门分别判定。正常生产配置不提供隔离测试 provider；共享和模式转换仍受完整宿主协调、持久恢复和独立高水位约束。控制轮询就绪、单进程写者表或部分库存的通过不能授予生产模式能力。
 

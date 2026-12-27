@@ -434,7 +434,7 @@ test('app-events/v1: upgrade coexistence, capability negotiation, zero-content 3
     hostId, hostKey, includePublicKey: true,
     body: {
       hostId, publicKey: rawKey(hostKey.publicKey), displayName: 'Secret Mac Mini', description: '',
-      osVersion: '15.0', dshVersion: '0.3.0-rc.4', bridgeVersion: '0.2.0',
+      osVersion: '15.0', dshVersion: '0.4.0-rc.1', bridgeVersion: '0.2.0',
       fixedOwnerDomainId: domainId,
     },
   })).status, 202);

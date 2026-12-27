@@ -1,6 +1,5 @@
-import { coordinates, taskEnvironments } from "./fixtures/task-environment.mjs";
+import { afterTaskHandles, coordinates, taskContext, taskEnvironments, taskQuery, taskRegistry, taskSession, taskWorkspace } from "./fixtures/task-environment.mjs";
 // R9 / R2 re-review regressions for CordisTaskHost (N-1, N-2, N-3, N-4, N-7, N-8, N-9).
-// Uses the same DSH 0.2.2-rc.4-faithful in-memory fixture as task-cordis-host.test.mjs.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -12,9 +11,9 @@ import { CordisTaskHost } from "../lib/task-cordis-host.js";
 
 const sha = text => createHash("sha256").update(text, "utf8").digest("hex");
 
-/** Minimal DSH 0.2.2-rc.4-faithful fixture: lazy create, live agents, real backward `page()` semantics. */
+/** Minimal RC1 fixture with lazy create, live agents and backward events. */
 function createDsh() {
-  const ws = { id: "ws_1", path: "/srv/repo", title: "Repo", sessionIds: [] };
+  const ws = taskWorkspace('ws_1');
   const workspaces = new Map([[ws.id, ws]]);
   const archived = new Set();
   const disk = new Map();
@@ -39,7 +38,7 @@ function createDsh() {
     const inbox = { nextTurn: [], nextStep: [] };
     let status = "idle";
     const cancelCalls = [];
-    const session = { id: sid, get seq() { return e.events.length; }, inheritedEventCount: 0, snapshotEvents: (o = 0) => structuredClone(e.events.slice(o)) };
+    const session = { ...taskSession(sid), id: sid, get seq() { return e.events.length; }, inheritedEventCount: 0, snapshotEvents: (o = 0) => structuredClone(e.events.slice(o)) };
     const agent = {
       id: sid, session, cancelCalls,
       get status() { return status; },
@@ -122,8 +121,7 @@ function createDsh() {
       throw err;
     },
     async list() { return { items: ws.sessionIds.map(sessionId => ({ sessionId, ...(forked.has(sessionId) ? { parentSessionId: forked.get(sessionId) } : {}), projections: { values: { title: sessionId } } })) }; },
-    // Real DSH 0.2.2-rc.4 `paginate()` semantics (history.ts): backwards and message-aligned; numeric `cursor`.
-    async page(req) {
+    async events(req) {
       pageCalls.push(structuredClone(req));
       const e = disk.get(req.address.sessionId);
       if (!e || !e.materialized) { const err = new Error("session/not-found"); err.code = "session/not-found"; throw err; }
@@ -149,7 +147,7 @@ function createDsh() {
     ws, workspaces, archived, disk, agents, sessions, pageCalls, forked, makeAgent, entryFor, push,
     sessionController, sessionStore,
     agentRegistry: { get: id => agents.get(id) },
-    workspaceRegistry: { list: () => [...workspaces.values()], get: id => workspaces.get(id), get archivedSessionIds() { return [...archived]; } },
+    sessionQuery: taskQuery(disk), workspaceRegistry: taskRegistry(workspaces, archived),
     setFlushFails(n) { flushFails = n; },
     crash() { agents.clear(); sessions.clear(); for (const [k, v] of [...disk]) if (!v.materialized) disk.delete(k); },
   };
@@ -162,10 +160,11 @@ const cmd = (a, hostId, taskId, kind, payload, revision = 1) => ({ platformId: a
 
 function world(t, overrides = {}) {
   const dir = mkdtempSync(join(tmpdir(), "cordis-r2-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  afterTaskHandles(t, () => rmSync(dir, { recursive: true, force: true }));
   const dsh = createDsh();
   const s = { count:0, workspaces: dsh.workspaces, now: 1_700_000_000_000, mono: 1_000, ready: true, trusted: true, grant: { state: "granted", epoch: 5 }, errors: [], pollAge: 0 };
   const make = (extra = {}) => new CordisTaskHost({
+    host: taskContext(dsh.sessions), sessionQuery: () => dsh.sessionQuery,
     taskEnvironments,
     dbPath: join(dir, "host.sqlite"), hostId: "h_r2",
     sessionController: dsh.sessionController,
@@ -186,7 +185,7 @@ function world(t, overrides = {}) {
 
 async function bindAndSubmit(host, a, s, taskId, text, { expires = 120_000 } = {}) {
   const workspaceId = `ws_${++s.count}`;
-  if (s.count > 1) s.workspaces.set(workspaceId, { id: workspaceId, path: `/srv/${workspaceId}`, title: workspaceId, sessionIds: [] });
+  if (s.count > 1) s.workspaces.set(workspaceId, taskWorkspace(workspaceId));
   const bp = { scope: a, grantId: "g", actions: ["writeCode"], contextId: `b_${taskId}`, contextDigest: sha(`b_${taskId}`),
     expiresAt: s.now + expires, target: { ...coordinates, hostId: "h_r2", workspaceId, grantEpoch: 5 } };
   const bound = await host.run(cmd(a, "h_r2", taskId, "bind", bp), bp, false, () => {}, a);
@@ -349,7 +348,7 @@ test("R2 N-3: a lease re-armed by renewLeases while onLeaseExpired waits for the
   assert.equal(host.activeLeaseCount, 1);
 });
 
-test("R2 N-4: page() fallback walks real DSH backward pages (>1000 messages) and returns the full contiguous log", async t => {
+test("R2 N-4: events() fallback walks real DSH backward pages (>1000 messages) and returns the full contiguous log", async t => {
   const { dsh, s, make } = world(t);
   const host = make();
   t.after(() => host.close());
@@ -372,7 +371,7 @@ test("R2 N-4: page() fallback walks real DSH backward pages (>1000 messages) and
   const mp = { scope: a, grantId: "g", actions: ["inspect"], contextId: "m_long", contextDigest: sha("m_long"), expiresAt: s.now + 120_000,
     target: { ...coordinates, hostId: "h_r2", workspaceId: "ws_1", sessionId: sid, grantEpoch: 5 }, messages: [{ text: "after long history" }] };
   const mcmd = cmd(a, "h_r2", "t_long", "message", mp);
-  // A live agent accepts the prompt; afterwards the host only has the cold page() path.
+  // A live agent accepts the prompt; afterwards the host only has the cold events() path.
   const agent = dsh.makeAgent(sid);
   await dsh.sessionController.prompt({ sessionId: sid, requestId: "seed", mode: "queue", content: [{ type: "text", text: "x" }] });
   agent.inbox.remove(agent.inbox.nextTurn[0].id);
@@ -459,7 +458,7 @@ test("R2 N-9: a root skipped for missing persistence is reported and retried unt
   persistence = {
     async open(_sid, access) {
       return {
-        id: _sid, access, inheritedEventCount: 0,
+        id: _sid, access, header: taskSession(_sid).header, inheritedEventCount: 0,
         async read() { return { events: structuredClone(e.events) }; },
         async append(events) { assert.equal(access, "write"); for (const ev of events) e.events.push(structuredClone(ev)); e.appends.push(events); },
         async flush() {}, async close() {},
@@ -534,7 +533,7 @@ test("R3 N3-2: an unrecoverable root is logged once and retried with exponential
   assert.deepEqual(h2.unrecoveredRootSessions(), [bound.sessionId]);
 });
 
-test("R3 N3-5: the page() fallback fails closed for a forked session instead of counting inherited events as own", async t => {
+test("R3 N3-5: the events() fallback fails closed for a forked session instead of counting inherited events as own", async t => {
   const { dsh, s, make } = world(t);
   const host = make();
   t.after(() => host.close());
@@ -555,9 +554,9 @@ test("R3 N3-5: the page() fallback fails closed for a forked session instead of 
   dsh.sessions.clear();
   dsh.pageCalls.length = 0;
   const st = await host.run(mcmd, undefined, true, () => {}, a);
-  assert.equal(dsh.pageCalls.length, 0, "page() is not trusted for a forked session");
+  assert.equal(dsh.pageCalls.length, 0, "events() is not trusted for a forked session");
   assert.notEqual(st?.phase, "completed");
-  // The same session without a parent is read through page() normally.
+  // The same session without a parent is read through events() normally.
   dsh.forked.delete(sid);
   assert.equal(e.materialized, true);
   const st2 = await host.run(mcmd, undefined, true, () => {}, a);
@@ -670,7 +669,7 @@ test("R4 N4-5: a DSH ordinary fork (no parentSessionId, `session/end-seed {inher
   dsh.sessions.clear();
   const st = await host.run(mcmd, undefined, true, () => {}, a);
   assert.notEqual(st?.phase, "completed", "an inherited completion must not be reported as this session's own");
-  assert.ok(dsh.pageCalls.length >= 1, "page() was consulted (no parentSessionId on an ordinary fork)");
+  assert.ok(dsh.pageCalls.length >= 1, "events() was consulted (no parentSessionId on an ordinary fork)");
 });
 
 test("R11 N5-3: a queued Bot input whose lease expires is removed without cancelling the owner's running turn", async t => {

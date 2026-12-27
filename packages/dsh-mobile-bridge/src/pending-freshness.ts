@@ -4,14 +4,14 @@ import type { WaterfallFrame } from "./owner-client.ts";
 const EVENTS = ["approval/request", "user-questions/request"] as const;
 type Event = typeof EVENTS[number];
 type PendingSource = { getPendingRemoteEvents(): readonly { event: string; agentId: string }[] };
-type Observe = (event: string, handler: (...args: never[]) => unknown, prepend: boolean) => void;
+type Observe = (event: string, handler: (...args: never[]) => unknown, options: { prepend: true }) => void;
 
 function row(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 }
 
 function scope(event: string, agentId: string) { return JSON.stringify([event, agentId]); }
-function fingerprint(event: string, agentId: string, request: Record<string, unknown>) {
+export function fingerprint(event: string, agentId: string, request: Record<string, unknown>) {
   const { agent: _agent, signal: _signal, ...fields } = request;
   return createHash("sha256").update(JSON.stringify([event, agentId, fields])).digest("hex");
 }
@@ -34,7 +34,7 @@ export class PendingFreshness {
   constructor(source: PendingSource, observe: Observe) {
     this.source = source;
     for (const event of EVENTS) {
-      observe(event, (request: unknown, next: () => unknown) => this.observe(event, request, next), true);
+      observe(event, (request: unknown, next: () => unknown) => this.observe(event, request, next), { prepend: true });
     }
   }
 

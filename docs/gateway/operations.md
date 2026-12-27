@@ -256,17 +256,26 @@ node packages/gateway/lib/cli.js audit --limit 50 --data-dir $distribution
 
 ### 升级中心和离线登记
 
-管理员访问 `/console/upgrades` 或使用同一 Web 会话读取 `GET /api/v1/admin/upgrades`。App 统计按已登记手机的版本报告归类，Feed 对账只说明平台发布状态。Bridge 和 Bot Runtime 使用各自当前发布作为候选。发布不会自动下发升级，只有 Bot Runtime 支持管理员另行发起单节点操作。Gateway 仅显示当前版本与 `/healthz/trust` 同源的信任状态，原有 Gateway 发布记录只登记元数据。[管理台实现](../../packages/gateway/src/platform-upgrades.ts)
+管理员访问 `/console/upgrades` 或使用同一 Web 会话读取 `GET /api/v1/admin/upgrades`。App 统计按已登记手机的版本报告归类，Feed 对账只说明平台发布状态。Bridge 仅展示目标为 DSH `0.4.0-rc.1` 的当前发布，Bot Runtime 取本产品的当前发布。发布不会自动下发升级，只有 Bot Runtime 支持管理员另行发起单节点操作。Gateway 仅显示当前版本与 `/healthz/trust` 同源的信任状态，原有 Gateway 发布记录只登记元数据。[管理台实现](../../packages/gateway/src/platform-upgrades.ts)
 
 1. 在隔离发布机按[离线清单指南](../releases.md#bridge-与-bot-runtime-离线清单)签发并验签。以 `CETUS_RELEASE_PUBLIC_KEY` 提供离线发布公钥的原始字节所编码的 base64url 文本。生产设置 `CETUS_BOT_REPOSITORIES=ghcr.io/nomit8088/cetus-bot`。目录支持逗号分隔的完整仓库名，未配置时拒绝准入。宿主机代理仅允许上述私有仓库。Gateway 启动创建发布目录时读取环境值，无需 Registry 凭据。
-2. 在 `/console/releases` 建立对应版本草稿，按原顺序填写协议和能力。Bridge 填精确 `engines.dsh`，本轮支持 `0.3.0-rc.4`。能力栏留空兼容省略 `capabilities` 或显式 `[]` 的 Bridge 清单，签署后不可互改。Bot 填最低数据库版本。每个目标在详情页粘贴完整签名 JSON，再校验、发布。Gateway 不获取包或镜像。签名过期的候选不可用，未发布的可废弃草稿后重新登记。旧无签名 Bridge 记录可查、可对账，不能作为已验签候选。
+2. 在 `/console/releases` 建立对应版本草稿，按原顺序填写协议和能力。Bridge 的 `engines.dsh` 与清单 `compatibility.dsh` 必须同时为 `0.4.0-rc.1`，范围、正式版和其他预发布版本均会被拒绝。能力栏留空兼容省略 `capabilities` 或显式 `[]` 的 Bridge 清单，签署后不可互改。Bot 填最低数据库版本。每个目标在详情页粘贴完整签名 JSON，再校验、发布。Gateway 不获取包或镜像。签名过期的候选不可用，未发布的可废弃草稿后重新登记。
 3. 首次切换前停写并一致备份数据库、见证与发布根。新版在根锁下事务替换发布和 Feed 两张表的产品约束，制品表增加可空 `manifest`，不改变平台 v24/v25。旧程序不理解第四产品，不能直接混跑或换回。保持数据库路径、issuer 和根绑定，恢复前按[回退前检查](#回退前检查)核对高水位。演练命令为 `node --test packages/gateway/test/platform-release.test.mjs packages/gateway/test/platform-maintenance.test.mjs`，测试自行创建隔离数据库和测试密钥。
+
+**切换前先核清旧 Bridge 发布。** 暂停旧包投递，在发布目录、发布回执和目标主机分别核对当前指针、操作 ID 与在途安装。旧记录的原始清单与签名字节留存备查。旧目标即使与主机上报版本相同，也不会进入升级候选。按下表处理，不要改签旧包或授予版本豁免。
+
+| 核查结果 | 操作 |
+| --- | --- |
+| 旧目标仍是草稿 | 核对在途操作和冻结状态后废弃草稿。按[市场发行规范](../releases.md#bridge-原生市场发行)另备兼容包。 |
+| 旧发布在途，实际分发摘要仍等于前值 | 按原 ID 核查回执。恢复时若目标不兼容或缺少有效签名，操作记为 `failed`，错误为 `release/offline-manifest-invalid`，不会切换指针。 |
+| 实际分发摘要已等于当次目标 | 仅补结算。旧发布仍可查证和撤回。若它仍是当前发布，撤回会清空 Bridge 指针，另行核查市场索引和已安装实例。 |
+| 摘要不明、分发源冻结或操作为 `unknown` | 按[发布恢复规则](#管理台发布与撤回)保留证据，暂停重发与切换。 |
 
 ### Bridge 本机确认升级
 
 在 `/console/upgrades` 展开「本机升级核对清单」。Gateway 只展示候选与登记反馈，不向 Bridge 下发升级操作。离线签名覆盖发布清单，包文件名、升级说明和相同版本号都不能证明 Git 市场来源或实际安装。安装树摘要与压缩包摘要也不能直接比较。
 
-1. 记下主机 ID、版本和版本登记时间。候选须已校验、验签有效且高于登记版本。分发源冻结、兼容性未通过、主机离线或失权时暂停。在本机核实健康状态、维护窗口和所有在途任务。页面的「空闲」只反映已接入的活动。
+1. 记下主机 ID、版本和版本登记时间。候选须已校验、验签有效且高于登记版本。分发源冻结、兼容性未通过、主机离线或失权时暂停。主机未报告可识别的 DSH 版本时，兼容性为未知。按[宿主预检说明](../../tools/bridge-probe/README.md#rc1-安装与环境预检)核实目标安装和 profile，再核实健康状态、维护窗口和所有在途任务。页面的「空闲」只反映已接入的活动。
 2. 对照可信发布记录，在目标主机 DSH 插件市场核对 `github.com/Nomit8088/dsh-mobie-control`、完整 40 位发布提交、目录 `bridge`、包名 `@dsh-mobile/bridge`、目标版本及 DSH 兼容版本。旧 `link:`、`file:` 安装先按[迁移说明](../bridge/development.md#原生市场安装与升级)处理。全部核实后由用户在本机确认升级。未启用热重载（HMR）时需重启该 DSH 实例。
 3. 刷新状态，核实同一主机在操作后重新登记了目标版本。管理员接口的 `bridge.instances[].lastReportedAt` 是版本登记时间，`lastSeenAt` 是最近联系时间，`observedAt` 是运行观测时间。联系更新不会刷新登记版本。「登记版本与候选一致」只说明版本号相符。等待新的健康观测，再用已授权手机核验业务。中断或结果不明时先在本机核查，不要盲目重试。
 

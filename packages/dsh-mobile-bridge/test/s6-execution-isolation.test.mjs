@@ -85,7 +85,7 @@ test('S6 physical aliases, child, parent, shared resources and a second connecti
   const { root, wt1, wt2, testDb } = f.tree;
   const child = join(wt1, 'child'), alias = join(root, 'alias');
   mkdirSync(child);
-  symlinkSync(wt1, alias);
+  symlinkSync(wt1, alias, process.platform === 'win32' ? 'junction' : 'dir');
   const second = f.open();
   const dir = path => ({ kind: 'directory', path });
   for (const resources of [[dir(wt1)], [dir(alias)], [dir(child)], [dir(root)], [dir(wt2), { kind: 'databaseFile', path: testDb }],

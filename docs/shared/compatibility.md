@@ -80,7 +80,7 @@ P6 计划扩展 `bot/v1/coord-plan` 默认关闭。升级顺序为共享协议�
 
 ## 个人工作台兼容性
 
-个人模式限 DSH `0.3.0-rc.4`，需配套 Bridge、Bot 节点与 App。缺少协商位时隐藏入口。旧通道不会自动获得新权限，个人操作失败后禁止切回旧写方法。Web 面板依赖主机提供所有者专用的 `connection.fetch` 路由。升级或回退前暂停队列、核对已尝试的消息及新会话，并在停写状态下一致备份节点账本和宿主 `personal-host.sqlite`。旧版无法消费个人队列。保留独立去重证据，避免单边回滚后重复派发。
+个人模式按[工作台宿主版本](#工作台宿主版本与升级)配套升级 Bridge、Bot 节点与 App。缺少协商位时隐藏入口。旧通道不会自动获得新权限，个人操作失败后禁止切回旧写方法。Web 面板依赖主机提供所有者专用的 `connection.fetch` 路由。升级或回退前暂停队列、核对已尝试的消息及新会话，并在停写状态下一致备份节点账本和宿主 `personal-host.sqlite`。旧版无法消费个人队列。保留独立去重证据，避免单边回滚后重复派发。
 
 ## 任务证据升级与回退
 
@@ -175,11 +175,23 @@ P1-G 不改 schema、线格式和能力位，只放宽 Gateway 对当前 `applie
 
 P1-H [个人技能库模式](protocol.md#个人技能库模式)不改 schema、包格式、清单字段、签名用途和 `plan/download/report`。Gateway（`CETUS_SKILL_LIBRARY`）与 Bridge（`platformSkillLibrary`）默认都关闭，关闭时与 P1-G 相同。新增内容都靠协商出现：`x-cetus-skill-library` 请求头不在签名范围内，旧 Gateway 忽略它；`library` 通道、`kind` 和节点 `inventory` 在旧 Gateway 或未开启时按未知路径处理（挑战申请返回 400，直接请求返回 404，都不带资源头），Bridge 据此显示「Gateway 不支持」并保留原有上传与拉取；`list` 的 `library: true` 只在请求带头时返回；`bot/v1/managed-skills-dispatch` 只对协商了它的 App 连接返回 Bot 状态行，旧 App 列表不变。旧节点对新 Gateway 照常拉取，不调用 `inventory`。新节点对旧 Gateway 每轮多一次失败的 `inventory` 请求，状态记为未知。开启库模式要求 Gateway 与 Bridge 同批升级，Bot 节点和 App 可以晚升。库模式下 Bridge 不注册受管提供者，改为写本人用户技能根，这是有意放开的边界，见[安全模型](security.md#skill-资源授权)。回退时先关闭两端开关，用户根中的文件和 Bridge 私有备份保留，关闭开关不会改变 Gateway 数据版本。包格式新增顶层 `README.md` 与 `agents/`、`assets/` 目录：含这些文件的发布只能由当前 Bridge 与 Bot 节点安装，旧消费端会回报 `invalid-bundle` 并保留上一版，因此 Bot 节点需同批升级。技能描述上限从 320 放宽到 1024 个字符，描述超过 320 的发布同样只能由当前消费端安装，旧 App 的 Gateway 技能列表遇到这类项会整页判为格式无效；Bot 帧仍限 320，节点截取后下发。库模式下允许内容含本机路径的包只发给电脑，Bot 节点和非库模式 Bridge 会拒收。
 
-Bridge 声明 DSH `0.3.0-rc.4`（精确预发行版，Node `^24.22.3 || >=26.13.1`）。升级宿主时按[宿主实现事实](implementation-facts.md)与[平台准入](platform.md#生产准入与验收)检查实际服务、已加载产物和物理历史域。平台固定 owner 的 provider 适配按具体版本和运行产物验证，见[Bridge 开发](../bridge/development.md)。
+### 工作台宿主版本与升级
+
+当前 [Bridge](../../packages/dsh-mobile-bridge/package.json) 只支持 DSH `0.4.0-rc.1`，Node 要求为 `^24.22.3 || >=26.13.1`。其他预发行版、正式版及旧宿主均不在支持范围内。固定所有者模式的[持久化服务](../../packages/dsh-mobile-bridge/src/platform-provider.ts)还核对同一安装中的 Cordis `4.3.0`、JSONL `0.4.0-rc.1`、实际服务实例和物理历史目录。每个历史目录只允许一个写入方，无法确认时停止准入，不另开存储或豁免版本检查。
+
+1. 升级前暂停写入、队列与自动任务，核对在途操作，备份相互匹配的宿主配置、历史目录、Bridge 状态及有关台账。
+2. 配套更新宿主、Bridge 和 App。按[宿主实现事实](implementation-facts.md)、[Bridge 开发](../bridge/development.md)及[平台准入](platform.md#生产准入与验收)核实实际加载的版本与服务。先验证空会话、首条消息、历史翻页和受限搜索，再恢复写入。[现状表](feature-matrix.md)区分本地测试与真实环境验收。
+3. 回退时先停写并核对新增记录，按相同时间点恢复原配套程序、设置、历史和台账。保留已尝试操作的身份与去重记录，不能混用两代宿主和插件或并行写同一历史目录。
+
+工作台继续使用 `/mobile/v3`。空会话的订阅截点和空投影允许 `-1`，第一条事件仍为 `0`。旧 App 可能拒绝空快照或漏掉第一条消息。会话历史与订阅请求使用 `maxMessages`，显式传旧的数字 `turnWindow` 会被拒绝。详情见[会话方法](protocol.md#5-会话方法映射到-ctxsessioncontroller)。
+
+### 按连接协商的能力
 
 | 能力 | 缺失时的行为 |
 | --- | --- |
-| 工作区、控制投影、排队、会话目标 | 按各方法的 capability 降级。旧目标投影只读，运行时自动继续状态需要实际 `goals` 服务与 activation。 |
+| 会话检索 | `session/search` 需要已启用的检索服务。受限连接必须能在检索前指定授权会话集合。无法限定时隐藏入口，仍可按权限浏览列表。搜索不完整时显示失败，游标失效后重新搜索。[检索与续查](protocol.md#会话搜索与续查) |
+| 工作区及执行环境 | 按工作区 ID 归组。发送、命令、协作写入及文件读取等操作另验[本机单目录](protocol.md#工作区归属与执行环境)。环境变化、远程或多目录时拒绝相关操作，不能靠相同路径改选工作区。 |
+| 控制投影、排队、会话目标 | 按各方法分别协商。队列更新依赖 `updateQueue`，回执不明时核实原操作和最新队列。旧目标投影只读，运行时自动继续状态需要实际 `goals` 服务与 activation。 |
 | 通知 | `notification/subscribe` 协商后才发送 `notification/event`；使用独立 `hostBootId + seq`，重启或游标越界静默建立新基线。`notification/pending` 只在宿主能区分实时事项及恢复时协商。Android 通知与后台能力由当前 App 运行时和系统权限决定。 |
 | 独立推送 | FCM 路径需 `push/v1`、FCM 配置、支持推送的 Bridge、Android Google Play 服务和逐台偏好；非 FCM 场景可通过 `X-Platform-Push-Version: 2` 协商 `webhook` 通知桥（飞书/企微/钉钉/Bark/Gotify/通用 Webhook），无需 GMS/FCM。不带版本头的旧客户端继续兼容原有 FCM 协商格式；其余组合仍可使用已协商的在线提醒。 |
 | 统一轻量事件流（`app-events/v1`） | 需新版 Gateway 提供 `GET /api/v1/app/events`（`X-Platform-Events-Version: 1` 协商能力）。遇旧 Gateway 返回 `404`/`405`/`501` 时 App 温和降级并停止反复重连，不影响既有实时会话与 FCM/Webhook；无事件流时 App 仍可使用在线提醒与独立推送。 |
@@ -188,10 +200,11 @@ Bridge 声明 DSH `0.3.0-rc.4`（精确预发行版，Node `^24.22.3 || >=26.13.
 | 纯 Bot / 无 GMS 轻量前台保活 | `CetusBackgroundService` 的 `mode = "events"` / `"both"` 与 `showEventNotification` 原生方法需要包含相应 Kotlin 改动的 Android APK。旧 APK 缺少原生方法时 App 保持仅前台事件流与 Webhook 兜底，不启动 Tailscale 也不报错。 |
 | NAS 共享目录 | 需要支持 NAS 的 Gateway、配置挂载的 `mobile/v3` Bridge，以及能识别 `nas/read/v1` 的 App。旧实例上报的资源不自动取得 NAS 权限。 |
 | 自助账号修改 | 新版 Gateway 提供 App 带设备证明的资料和改密接口。旧 Gateway 可继续登录，App 保留缓存资料，原生写入需要更新 Gateway。 |
-| 交付物扩展 | `file/resource` 需要文件服务，`file/preview` 另需 `officeToPdf.convert` 及转换代次。缺少扩展时保留支持的单文件读取。 |
+| 交付物扩展 | `file/resource` 需要文件服务，`file/preview` 另需 `officeKit.convert` 及转换代次。缺少扩展时保留支持的单文件读取。共享电脑的原文件、预览与关联资源须通过 App 和 Bridge 的[工作区检查](protocol.md#5114-威胁模型与安全规则)，旧客户端直接请求也受限。 |
 | [工作台会话协作](protocol.md#工作台会话协作) | 仅独占实例所有者按方法协商，`host/info` 仅返回「握手已协商 ∩ 当前仍可用」的协作能力。旧 Bridge、未协商时间线读取或 DSH 未启用时间线时沿用计划和待办。时间线和 Team 分别协商读取与更新，只有读取时保留只读视图。没有 Team 读取能力时隐藏开关；新建会话草稿的 Team 预设复用现有 `session/team/get` 与 `session/team/update`（不改 `session/create` 线协议），缺少读写能力或非独占模式时隐藏入口，已有离线预设则提示改回默认后发送。缺少 `session/activity/send` 时子代理按原授权只读，后台任务输出与停止仍各自协商。旧 App 可继续使用原目标与活动接口。 |
 | 会话输入控制 | 模型、命令和技能按宿主能力及当前会话权限开放。缺少配置写入能力时可显示已读到的模型，缺少命令执行时目录仅供查看。手机附件需 `attachment` 能力。输入引用、回合差异、工作区累计 Git Diff 与只读文件树分别协商 `session/references/list`、`session/turn-diff`、`workspace/git-diff` 和 `workspace/tree`（后两者限独占连接）。缺少能力时引用面板显示不可用，时间线省略 diff，会话详情自动隐藏工作区变更与文件树入口。压缩时限修复需同时升级 App 和 Bridge。 |
-| 历史消息图片 | `session/attachment` 只在宿主具备对应方法时协商。缺失时保留图片占位和文字。 |
+| 历史消息图片 | `session/attachment` 同时依赖 `events` 与 `attachment`。Bridge 在原会话核实图片引用后才可读取。缺少能力时保留图片占位和文字，上传能力独立协商。 |
+| 会话活动 | 子代理历史须能核实名册、父链及子代理自身事件范围。后台任务按当前会话归属过滤，隐藏附着任务，输出与停止分别协商。 |
 | 宿主机开发预览 | `dev-preview/v1` 仅在独占模式且 Bridge 启用预览时协商。旧 Bridge 未声明时 App 自动隐藏入口；新 Bridge 搭配缺少 `devPreviewStart` 原生方法的旧 APK 时显式提示更新安装包，不回退明文直连或外部浏览器；缺少原生截屏方法时提示使用系统截屏后从相册添加。 |
 | 手机控制 | `device-control/v2` 独立协商，远端执行还需 App 接线及手机自身授权。目前托管 App 的控制入口面向本地助手。 |
 | Android 原生扩展 | 原生模块按实际存在性开放语音、诊断、预览及剪贴板能力。新增原生接线须重建 APK 并按目标设备验证。 |
@@ -215,7 +228,7 @@ Bridge 声明 DSH `0.3.0-rc.4`（精确预发行版，Node `^24.22.3 || >=26.13.
 
 ### 定时计划与插件交互
 
-计划列表/详情、投递历史及启用计划的完整记录 CAS 编辑依赖 DSH 的实际方法。真正暂停/恢复、立即运行和带记录/状态 CAS 的删除需要[锁定版本的 Host 扩展](../../tools/host-extensions/schedule-v1/README.md)。扩展按源哈希校验，回滚时成套恢复宿主产物与持久域，保留未确认操作去重记录。
+RC1 的计划目录覆盖整台电脑，无法据此证明会话归属或满足原协议的完整记录和状态比较要求。[Bridge](../../packages/dsh-mobile-bridge/src/schedules.ts) 不协商 `schedule/*`，App 隐藏工作台「定时计划」。旧版宿主扩展不能用于本版本。独立 Bot 的个人定时任务按自己的能力开放。
 
 `plugin/interactions/v1` 需要 Bridge 的 `mobileInteractions` 服务和可信 provider 注册。缺少能力时保留原工具结果展示。详情见[计划](protocol.md#516-已有定时计划管理)和[插件](protocol.md#517-可信插件交互)。
 

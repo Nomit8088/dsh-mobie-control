@@ -436,6 +436,8 @@ test('fixed owner: whole-domain consent claim, checkpoint, phone binding, busine
   const [row] = app.store.getSnapshot().sessions;
   assert.equal(row.sessionId, 'fixed-owner-fixture-session');
   await app.store.openHistory(row.sessionId);
+  await app.store.refreshHistory();
+  assert.deepEqual(app.historyRequests, [{ address: { kind: 'session', sessionId: row.sessionId }, maxMessages: 40 }]);
   await app.store.sendMessage('exclusive fixture message');
   assert.equal(app.prompts.length, 1);
   await app.rejectNoncanonicalRequest();

@@ -45,10 +45,11 @@ function openHost(t, { tree, dsh, fence, map, name = "a", hostId = `h_${name}`, 
   };
   const adapter = assembleSyntheticTaskResourceClaims({
     assembly: "synthetic-test", ledgerPath: tree.ledgerPath, machineId: MACHINE, map: () => map.value, fence: fence.fence,
-    workspaceRegistry: () => dsh.workspaceRegistry,
-    observers: [createInProcessDshObserver({ workspaceRegistry: () => dsh.workspaceRegistry, agents: () => dsh.agentRegistry, runOf }), ...observers],
+    host: dsh.host, agents: () => dsh.agentRegistry, workspaceRegistry: () => dsh.workspaceRegistry,
+    observers: [createInProcessDshObserver({ host: dsh.host, workspaceRegistry: () => dsh.workspaceRegistry, agents: () => dsh.agentRegistry, runOf }), ...observers],
   });
   host = new CordisTaskHost({
+    host: dsh.host, sessionQuery: () => dsh.sessionQuery,
     taskEnvironments,
     dbPath: join(tree.root, `task-host-${name}.sqlite`), hostId,
     sessionController: dsh.sessionController, sessions: () => dsh.sessionStore, agents: () => dsh.agentRegistry,
@@ -169,11 +170,13 @@ test("M1-C host map: strict parsing; inventory follows the DSH workspace directo
   ]) assert.throws(() => parseTaskResourceMap(bad));
 
   const alias = join(tree.root, "alias");
-  symlinkSync(tree.wt1, alias);
-  const registry = { ws: { id: "ws", path: alias, sessionIds: ["s1"] }, other: { id: "other", path: tree.other, sessionIds: ["s2"] } };
-  const workspaceRegistry = { get: id => registry[id], list: () => Object.values(registry), archivedSessionIds: [] };
+  symlinkSync(tree.wt1, alias, process.platform === 'win32' ? 'junction' : 'dir');
+  const dsh = createDsh({ws:alias,other:tree.other});
+  dsh.addSession('ws','s1');
+  dsh.addSession('other','s2');
   let raw = mapOf({ ws: entry(tree.wt1, [{ kind: "databaseFile", path: tree.testDb }, { kind: "port", port: 40124 }]), other: entry(tree.wt1) });
-  const inv = createTaskResourceInventory({ map: () => (typeof raw === "function" ? raw() : raw), workspaceRegistry: () => workspaceRegistry });
+  const inv = createTaskResourceInventory({ host:dsh.host,agents:()=>dsh.agentRegistry,
+    map: () => (typeof raw === "function" ? raw() : raw), workspaceRegistry: () => dsh.workspaceRegistry });
   const target = (workspaceId, sessionId) => ({ hostId: "h", workspaceId, sessionId });
   const resources = inv.resourcesFor({}, target("ws", "s1"));
   assert.deepEqual(resources, [{ kind: "directory", path: tree.wt1 }, { kind: "databaseFile", path: tree.testDb }, { kind: "port", port: 40124 }]);
@@ -191,7 +194,7 @@ test("M1-C host map: strict parsing; inventory follows the DSH workspace directo
   assert.equal(inv.inventory(claim), "unknown");
   assert.equal(inv.resourcesFor({}, target("ws", "s1")), null);
   raw = saved;
-  registry.ws.path = tree.wt2;
+  dsh.workspaceRegistry.get('ws').resources[0].path = tree.wt2;
   assert.equal(inv.inventory(claim), "unknown");
   assert.equal(inv.resourcesFor({}, target("ws", "s1")), null);
 });
@@ -239,11 +242,11 @@ test("M1-C in-process DSH observer: direct turns and queued input in aliased or 
   const nested = join(tree.wt1, "pkg");
   mkdirSync(nested);
   const alias = join(tree.root, "alias");
-  symlinkSync(tree.wt1, alias);
+  symlinkSync(tree.wt1, alias, process.platform === 'win32' ? 'junction' : 'dir');
   const dsh = createDsh({ ws: tree.wt1, viaAlias: alias, inner: nested, other: tree.other });
   const bot = dsh.addSession("ws", "s_bot");
   const runs = { run_1: { sessionId: "s_bot", settled: false } };
-  const obs = createInProcessDshObserver({ workspaceRegistry: () => dsh.workspaceRegistry, agents: () => dsh.agentRegistry, runOf: id => runs[id] });
+  const obs = createInProcessDshObserver({ host: dsh.host, workspaceRegistry: () => dsh.workspaceRegistry, agents: () => dsh.agentRegistry, runOf: id => runs[id] });
   const claim = { ownerRunId: "run_1", resources: [{ kind: "directory", path: tree.wt1 }] };
   assert.equal(obs.directDsh(claim, "acquire"), "unknown", "idle here proves nothing about other DSH processes");
   assert.equal(obs.run(claim, "acquire"), "notStarted");
@@ -332,7 +335,7 @@ test("M1-C unverified refusals: unknown writers, dirty tree, direct DSH busy, al
   const tree = makeTree(t);
   const state = { nowMs: 1_700_000_000_000, grantEpoch: 3 };
   const alias = join(tree.root, "repo-alias");
-  symlinkSync(tree.wt1, alias);
+  symlinkSync(tree.wt1, alias, process.platform === 'win32' ? 'junction' : 'dir');
   const map = { value: mapOf({ ws: entry(tree.wt1), aliased: entry(alias), loose: entry(tree.other) }) };
   const fence = makeFence();
   const dsh = createDsh({ ws: tree.wt1, aliased: alias, loose: tree.other, unmapped: tree.wt2 });
@@ -481,8 +484,8 @@ test("M1-C killed host process keeps its claim; a second claimant waits; duplica
   dsh.addSession("ws2", "s2");
   const adapter = assembleSyntheticTaskResourceClaims({
     assembly: "synthetic-test", ledgerPath: tree.ledgerPath, machineId: MACHINE, map: () => map.value, fence: fence.fence,
-    workspaceRegistry: () => dsh.workspaceRegistry,
-    observers: [createInProcessDshObserver({ workspaceRegistry: () => dsh.workspaceRegistry, agents: () => dsh.agentRegistry, runOf: () => ({ sessionId: "s2", settled: false }) }),
+    host: dsh.host, agents: () => dsh.agentRegistry, workspaceRegistry: () => dsh.workspaceRegistry,
+    observers: [createInProcessDshObserver({ host: dsh.host, workspaceRegistry: () => dsh.workspaceRegistry, agents: () => dsh.agentRegistry, runOf: () => ({ sessionId: "s2", settled: false }) }),
       createGitWorktreeObserver({ git: GIT })],
   });
   t.after(() => adapter.close());
@@ -524,7 +527,8 @@ for (const scenario of ["missed running sibling", "missed cold sibling", "unknow
     const m = env.message("ws", sid, "attempt");
     if (!scenario.startsWith("missed")) {
       if (scenario === "unknown descendants") fence.fence.descendants = () => "unknown";
-      await assertRefusal(env, m, "unverified", { state: "paused", reason: "ownerRun" });
+      // A fully detached session has no synchronous environment proof for the inventory.
+      await assertRefusal(env, m, "unverified", { state: "paused", reason: persisted ? "inventory" : "ownerRun" });
     } else {
       const acquire = t.mock.method(env.ledger, "acquire");
       await assert.rejects(env.submit(m), { code: "operation/unknown" });

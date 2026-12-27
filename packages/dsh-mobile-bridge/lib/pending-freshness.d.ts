@@ -5,7 +5,10 @@ type PendingSource = {
         agentId: string;
     }[];
 };
-type Observe = (event: string, handler: (...args: never[]) => unknown, prepend: boolean) => void;
+type Observe = (event: string, handler: (...args: never[]) => unknown, options: {
+    prepend: true;
+}) => void;
+export declare function fingerprint(event: string, agentId: string, request: Record<string, unknown>): string;
 /** The owner stream starts with unmarked backlog. Require a matching, still-active local waterfall. */
 export declare class PendingFreshness {
     private generation;

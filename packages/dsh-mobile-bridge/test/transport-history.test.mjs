@@ -153,7 +153,7 @@ for (const maxFrameBytes of [MIB, 64 * 1024]) {
     const records = Array.from({ length: 100 }, (_, index) => ({ type: "event", event: {
       type: "assistant/message", seq: index + 1, time: 1, data: { text: "历史🙂".repeat(1100) },
     } }));
-    const service = new SessionService({ page: async () => ({ records, hasMore: false }) }, { maxFrameBytes });
+    const service = new SessionService({ events: async () => ({ records, cursor: 100, hasMore: true }) }, { maxFrameBytes });
     t.after(() => service.dispose());
     const h = await connect(t, async (_connection, request) => ({ t: "res", id: request.id, ok: true,
       value: await service.page(request.args) }), maxFrameBytes);

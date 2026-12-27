@@ -46,7 +46,9 @@ export interface BridgeContext {
         error(message: string): void;
     };
     /** Cordis event listener: `dispose` for lifecycle, `tools/pre-execute` for the DSH approval hook. */
-    on(event: string, handler: (...args: never[]) => unknown, prepend?: boolean): void;
+    on(event: string, handler: (...args: never[]) => unknown, options?: {
+        prepend?: boolean;
+    }): void;
     /**
      * Optional-service lookup (cordis `ctx.get`). Workspace services exist only on
      * hosts composing the web app (implementation-facts.md §L9), so they are
@@ -99,8 +101,6 @@ export declare class Bridge {
     private admin;
     /** Bearer token guarding every /admin/* route (docs/shared/security.md). */
     private adminToken;
-    private adminTokenPath;
-    private adminTokenCreated;
     private hostIdentity;
     private hostId;
     private hostName;
@@ -113,6 +113,7 @@ export declare class Bridge {
     private started;
     private readonly recentLogs;
     private readonly responseFences;
+    private sessionLifetimes;
     private readonly turnDiffs;
     private workspaceReview;
     private devPreview;
@@ -129,7 +130,7 @@ export declare class Bridge {
     constructor(ctx: BridgeContext, config: BridgeConfig, platformTest?: Pick<PlatformPlaneOptions, "coordinatedTest" | "transport" | "clock" | "now" | "taskWrites"> & {
         taskBindingVerifier?: (actor: Readonly<Record<string, unknown>>, taskId: string, sessionId: string) => boolean;
         timelineBindingVerifier?: (binding: DshTimelineBinding) => boolean;
-        taskResources?: Omit<SyntheticTaskResourceAssembly, "workspaceRegistry">;
+        taskResources?: Omit<SyntheticTaskResourceAssembly, "workspaceRegistry" | "host" | "agents">;
     }, inventory?: Bridge["taskInventory"], taskCommands?: BridgeTaskCommands);
     get hostDescriptor(): HostDescriptor;
     start(): Promise<void>;
@@ -192,6 +193,12 @@ export declare class Bridge {
     private platformSessionFence;
     private platformListScope;
     private retireSessionRecipient;
+    private registerWorkspaceLifecycle;
+    private sessionLifetime;
+    /** Pin exactly the host, effective roots and physical directory checked for this operation. */
+    private captureLocalScope;
+    private forkLocalSession;
+    private createLocalSession;
     private canListSessionReferences;
     private collaborationRejection;
     private canCollaborate;
@@ -261,14 +268,5 @@ export declare class Bridge {
     adminDebug(): Record<string, unknown>;
     private adminInfo;
     private log;
-    /**
-     * Print an operator-facing line to the process stdout.
-     *
-     * `ctx.logger.info` is invisible in a default `dsh web` run (cordis buffers it
-     * and app-boot only surfaces warn/error), so anything the user is expected to
-     * read — above all the entry point they cannot otherwise discover — must go
-     * through `console.log`, the same way `dsh web:` announces its own URL.
-     */
-    private announce;
     stop(): Promise<void>;
 }

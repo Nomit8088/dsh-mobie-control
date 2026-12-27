@@ -10,8 +10,8 @@ const frame = (event, id, agentId = "root", request = { callId: id }) => ({ type
 
 function fixture(t, { replay = [], now } = {}) {
   const listeners = new Map(), reminders = [], pendingFrames = [];
-  const freshness = new PendingFreshness({ getPendingRemoteEvents: () => replay }, (name, handler, prepend) => {
-    assert.equal(prepend, true);
+  const freshness = new PendingFreshness({ getPendingRemoteEvents: () => replay }, (name, handler, options) => {
+    assert.deepEqual(options, { prepend: true });
     listeners.set(name, handler);
   });
   const manager = new PendingManager({
@@ -29,6 +29,26 @@ function fixture(t, { replay = [], now } = {}) {
   };
   return { freshness, manager, reminders, pendingFrames, ready, observe };
 }
+
+test("RC1 observes both waterfalls before the host forwards them and always delegates", async () => {
+  const handlers = new Map();
+  const freshness = new PendingFreshness({ getPendingRemoteEvents: () => [] }, (event, fn, options) => {
+    const chain = [() => {
+      assert.equal(typeof freshness.claim(frame(event, event)), "function");
+      return "forwarded";
+    }];
+    if (options?.prepend) chain.unshift(fn);
+    else chain.push(fn);
+    handlers.set(event, chain);
+  });
+  freshness.beforeOpen();
+  freshness.onReady();
+  for (const event of [approval, question]) {
+    const [first, next] = handlers.get(event);
+    const agent = { id: "root", session: { id: "root", header: { id: "root" } } };
+    assert.equal(await first({ agent, callId: event }, next), "forwarded");
+  }
+});
 
 test("owner backlog, duplicate event IDs, listing and socket recovery never raise fresh pending reminders", t => {
   const replay = frame(approval, "replayed");

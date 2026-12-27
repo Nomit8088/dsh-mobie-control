@@ -287,7 +287,8 @@ export function isAssistantInner(value: unknown): value is AssistantInnerFrame {
 export function isSessionRecord(value: unknown): value is SessionRecord {
   const record = businessRecord(value);
   const event = businessRecord(record?.event);
-  return record?.type === "event" && typeof event?.type === "string" && Number.isSafeInteger(event.seq) && Number.isSafeInteger(event.time);
+  return record?.type === "event" && typeof event?.type === "string" && Number.isSafeInteger(event.seq)
+    && (event.seq as number) >= 0 && Number.isSafeInteger(event.time);
 }
 
 export function isQuestion(value: unknown): value is QuestionItem {

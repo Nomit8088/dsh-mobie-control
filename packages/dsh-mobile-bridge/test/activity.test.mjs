@@ -23,17 +23,23 @@ function fixture(options = {}) {
     kill(id, caller, reason) { calls.push(['kill', id, caller, reason]); return options.killStatus ?? 'requested'; },
   };
   const controller = {
-    projections: async ({ sessionId }) => { calls.push(['projections', sessionId]); return { kind: 'sequenced', asOfSeq: 20, values: {} }; },
+    projections: async ({ sessionId }) => {
+      calls.push(['projections', sessionId]);
+      const mode = rows.find(row => row.id === sessionId)?.mode;
+      return { kind: 'sequenced', asOfSeq: 20, values: mode ? { subagent: { seq: 15, mode } } : {} };
+    },
     resolveAgent() { throw new Error('read-only inspection must not activate an agent'); },
     prompt() { throw new Error('inspection must not prompt'); },
-    follow(request, signal) {
-      calls.push(['follow', request, signal]);
-      return (async function* () {
-        try { yield { type: 'snapshot', cursor: 20, records: [event(18), event(20)], hasMore: true }; }
-        finally { calls.push(['follow-released', signal.aborted]); }
-      })();
+    async events(request, signal) {
+      calls.push(['events', request, signal]);
+      const cursor = request.throughSeq ?? 20;
+      if (request.beforeSeq === undefined) return { cursor, records: [event(18), event(19), event(20)], hasMore: true };
+      const records = Array.from({ length: request.beforeSeq }, (_, seq) => event(seq, seq < 15 ? 'inherited' : 'child'));
+      records[14].event.type = 'session/end-seed';
+      records[14].event.data = { inherited: true };
+      records[15].event.type = 'subagent/descriptor';
+      return { cursor, records, hasMore: false };
     },
-    page: async (request) => { calls.push(['page', request]); return { records: [event(12), event(15)], hasMore: false }; },
   };
   const services = options.services ?? { jobs, subagents: { listDescendants: async (id, signal) => { calls.push(['descendants', id, signal]); return rows; } } };
   const ctx = { sessionController: controller, get: (name) => services[name] };
@@ -51,7 +57,7 @@ test('activity roster reports support, descendants and exact-owned jobs only', a
   assert.equal(value.subagents[2].historyAvailable, false);
   assert.equal(value.subagents[3].diagnostic, 'corrupt');
   assert.equal(value.subagents[3].historyAvailable, false);
-  assert.equal(calls.some(([name]) => name === 'follow'), false);
+  assert.equal(calls.some(([name]) => name === 'events'), false);
 });
 
 test('optional services degrade independently and never block ordinary sessions', async () => {
@@ -69,24 +75,44 @@ test('missing subagent catalog projection is a supported graceful degradation', 
   assert.equal((await service.list({ sessionId: 'parent' })).support.subagents, false);
 });
 
-test('subagent history uses the catalog parent, releases temporary snapshot, and pages at fixed cut', async () => {
+test('subagent events use the direct parent, pin the opening cut and omit the fork prefix', async () => {
   const { service, calls } = fixture();
   const opening = await service.history({ sessionId: 'parent', childSessionId: 'nested' });
   assert.equal(opening.cursor, 20);
   assert.equal(opening.records[0].event.seq, 18);
-  assert.deepEqual(calls.find(([name]) => name === 'follow')[1].address, { kind: 'subagent', parentSessionId: 'child', childSessionId: 'nested', mode: 'one-shot' });
-  assert.deepEqual(calls.find(([name]) => name === 'follow-released'), ['follow-released', true]);
+  assert.equal(opening.hasMore, true);
   const older = await service.history({ sessionId: 'parent', childSessionId: 'nested', throughSeq: 20, beforeSeq: 18, maxMessages: 10 });
   assert.equal(older.cursor, 20);
-  assert.deepEqual(calls.find(([name]) => name === 'page')[1], { address: { kind: 'subagent', parentSessionId: 'child', childSessionId: 'nested', mode: 'one-shot' }, throughSeq: 20, beforeSeq: 18, maxMessages: 10 });
-  assert.equal(calls.filter(([name]) => name === 'follow').length, 1);
+  assert.deepEqual(older.records.map(record => record.event.seq), [16, 17]);
+  assert.equal(older.hasMore, false);
+  assert.equal(older.truncated, false);
+  const address = { kind: 'subagent', parentSessionId: 'child', childSessionId: 'nested', mode: 'one-shot' };
+  assert.deepEqual(calls.filter(([name]) => name === 'events').map(call => call[1]), [
+    { address, maxMessages: 30 }, { address, throughSeq: 20, beforeSeq: 18, maxMessages: 10 },
+  ]);
+});
+
+test('history requires an unbroken visible catalog path and sequenced child identity', async () => {
+  const { service, ctx, calls } = fixture();
+  const args = { sessionId: 'parent', childSessionId: 'nested' };
+  await assert.rejects(service.history(args, undefined, id => id !== 'child'), { code: 'session/not-found' });
+  for (const projection of [null, { kind: 'migration-required', values: { subagent: { seq: 0, mode: 'one-shot' } } },
+    { kind: 'sequenced', asOfSeq: 5, values: { subagent: { seq: 6, mode: 'one-shot' } } },
+    { kind: 'sequenced', asOfSeq: 20, values: { subagent: { seq: 0, mode: 'continuable' } } }]) {
+    ctx.sessionController.projections = async () => projection;
+    await assert.rejects(service.history(args), { code: 'activity/history-unavailable' });
+  }
+  assert.equal(calls.some(([name]) => name === 'events'), false);
+  const malformed = fixture({ rows: [{ kind: 'child', id: 'nested', parentId: 'foreign', depth: 1, mode: 'continuable' }] });
+  await assert.rejects(malformed.service.history(args), { code: 'activity/not-owned' });
+  assert.deepEqual((await malformed.service.list({ sessionId: 'parent' })).subagents, []);
 });
 
 test('foreign, external and diagnostic child histories cannot reach the session reader', async () => {
   const { service, calls } = fixture();
   await assert.rejects(service.history({ sessionId: 'parent', childSessionId: 'unrelated' }), { code: 'activity/not-owned' });
   for (const childSessionId of ['external', 'broken']) await assert.rejects(service.history({ sessionId: 'parent', childSessionId }), { code: 'activity/history-unavailable' });
-  assert.equal(calls.some(([name]) => ['follow', 'page'].includes(name)), false);
+  assert.equal(calls.some(([name]) => name === 'events'), false);
 });
 
 const sendArgs = { sessionId: 'parent', childSessionId: 'child', operationId: 'c8956d81-a714-4cc9-a35d-bfa347bef40e', text: '  请继续\n核对  ' };
@@ -98,14 +124,15 @@ function writableFixture(rows) {
     prompts.push({ request, signal });
     return { messageId: 'message-1' };
   };
-  const send = (args = {}, authorize = () => {}, canRead = () => true) =>
-    service.sendSubagent({ ...sendArgs, ...args }, authorize, canRead, connection.signal);
-  return { service, subagents, send, calls, prompts, connection };
+  const paths = [];
+  const send = (args = {}, authorize = () => {}, canRead = () => true, capture = async path => { paths.push(path); return () => {}; }) =>
+    service.sendSubagent({ ...sendArgs, ...args }, authorize, canRead, connection.signal, capture);
+  return { service, subagents, send, calls, prompts, paths, connection };
 }
 
 test('subagent prompt targets a running or idle local child as the human, with the exact accepted message id', async () => {
   for (const activity of ['running', 'inactive']) {
-    const { service, send, prompts, calls } = writableFixture([
+    const { service, send, prompts, calls, paths } = writableFixture([
       { kind: 'child', id: 'middle', parentId: 'parent', depth: 1, mode: 'one-shot', activity: 'inactive' },
       { kind: 'child', id: 'child', parentId: 'middle', depth: 2, mode: 'continuable', activity },
     ]);
@@ -113,11 +140,37 @@ test('subagent prompt targets a running or idle local child as the human, with t
     const seen = [];
     assert.deepEqual(await send({}, undefined, id => { seen.push(id); return true; }),
       { sessionId: 'parent', childSessionId: 'child', messageId: 'message-1' });
-    assert.deepEqual(seen, ['child', 'middle', 'parent']);
+    assert.deepEqual([...new Set(seen)], ['child', 'middle', 'parent']);
+    assert.deepEqual(paths, [['middle', 'child']]);
     assert.deepEqual(prompts.map(value => value.request), [{ requestId: sendArgs.operationId, childSessionId: 'child', delivery: 'steer', content: [{ type: 'text', text: sendArgs.text }] }]);
     assert.equal(prompts[0].signal, calls[0][2]);
     assert.deepEqual(calls[0].slice(0, 2), ['descendants', 'parent']);
   }
+});
+
+test('subagent sends require a verified environment and check it before dispatch and receipt publication', async () => {
+  const { service, connection, send, prompts, subagents } = writableFixture();
+  await assert.rejects(service.sendSubagent(sendArgs, () => {}, () => true, connection.signal), { code: 'permission/denied' });
+  const drifted = () => { throw new Error('environment changed'); };
+  await assert.rejects(send({}, undefined, undefined, async () => drifted), /environment changed/);
+  assert.equal(prompts.length, 0);
+  let delivered = false;
+  subagents.prompt = async () => { delivered = true; return { messageId: 'm1' }; };
+  await assert.rejects(send({}, undefined, undefined, async () => () => { if (delivered) drifted(); }), /environment changed/);
+  assert.equal(delivered, true);
+});
+
+test('an ancestor archived while resolving the environment stops dispatch', async () => {
+  const { send, prompts } = writableFixture([
+    { kind: 'child', id: 'middle', parentId: 'parent', depth: 1, mode: 'continuable' },
+    { kind: 'child', id: 'child', parentId: 'middle', depth: 2, mode: 'continuable' },
+  ]);
+  let archived = false;
+  await assert.rejects(send({}, undefined, id => !archived || id !== 'middle', async () => {
+    archived = true;
+    return () => {};
+  }), { code: 'activity/not-owned' });
+  assert.equal(prompts.length, 0);
 });
 
 test('a host with only Agent messaging must never impersonate the parent to send a user prompt', async () => {
@@ -182,6 +235,36 @@ test('job output and cancellation reject foreign and globally unowned jobs befor
   assert.equal(calls.some(([name]) => ['readAt', 'kill'].includes(name)), false);
 });
 
+test('RC1 attached jobs stay private until detach and exact ownership is rechecked on every action', async () => {
+  const { service, calls, jobsById } = fixture();
+  const job = jobsById.get('own');
+  const args = { sessionId: 'parent', jobId: 'own' };
+  job.attached = true;
+  assert.deepEqual((await service.list(args)).jobs, []);
+  for (const method of ['output', 'kill']) await assert.rejects(service[method](args), { code: 'activity/not-owned' });
+  assert.equal(calls.some(([name]) => ['readAt', 'kill'].includes(name)), false);
+  delete job.attached;
+  assert.deepEqual((await service.list(args)).jobs.map(item => item.id), ['own']);
+  assert.equal((await service.output(args)).job.id, 'own');
+  assert.equal((await service.kill(args)).status, 'requested');
+  job.id = 'different';
+  for (const method of ['output', 'kill']) await assert.rejects(service[method](args), { code: 'activity/not-owned' });
+  assert.equal(calls.filter(([name]) => ['readAt', 'kill'].includes(name)).length, 2);
+});
+
+test('job support requires session evidence and a registry still present when that evidence arrives', async () => {
+  for (const method of ['output', 'kill']) {
+    const { service, services, ctx, calls } = fixture();
+    ctx.sessionController.projections = async () => { delete services.jobs; return { kind: 'sequenced', asOfSeq: 1, values: {} }; };
+    await assert.rejects(service[method]({ sessionId: 'parent', jobId: 'own' }), { code: 'activity/unavailable' });
+    assert.equal(calls.some(([name]) => ['readAt', 'kill'].includes(name)), false);
+  }
+  const { service, ctx } = fixture();
+  delete ctx.sessionController.projections;
+  assert.equal(service.support.jobOutput, false);
+  assert.equal(service.support.jobKill, false);
+});
+
 test('output reads remain non-consuming, paginate partial chunks and preserve UTF-8 offsets', async () => {
   const { service, calls } = fixture({ output: { chunks: [{ at: 0, text: '你好😀ABC', channel: 'stdout' }], next: 13, lossy: false } });
   const first = await service.output({ sessionId: 'parent', jobId: 'own', maxBytes: 7 });
@@ -209,7 +292,7 @@ test('lossy retention and bounded responses are explicit, including tiny escaped
 
 test('history leaf clipping stays within configured response budget', async () => {
   const { service, ctx } = fixture({ maxFrameBytes: 8192 });
-  ctx.sessionController.page = async () => ({ records: [event(10, 'x'.repeat(100000))], hasMore: false });
+  ctx.sessionController.events = async () => ({ cursor: 20, records: [event(20, 'x'.repeat(100000))], hasMore: true });
   const value = await service.history({ sessionId: 'parent', childSessionId: 'child', throughSeq: 20 });
   assert.equal(value.truncated, true);
   assert.ok(Buffer.byteLength(JSON.stringify(value)) < 8192);
@@ -224,7 +307,9 @@ test('kill forwards exact caller and returns admission without claiming settleme
 test('invalid pagination and output limits fail before service side effects', async () => {
   const { service, calls } = fixture();
   for (const args of [{ from: -1 }, { from: 0.5 }, { maxBytes: 0 }, { maxBytes: 2 }, { maxBytes: 65537 }]) await assert.rejects(service.output({ sessionId: 'parent', jobId: 'own', ...args }), { code: 'protocol/args-invalid' });
-  await assert.rejects(service.history({ sessionId: 'parent', childSessionId: 'child', maxMessages: 101 }), { code: 'protocol/args-invalid' });
+  for (const change of [{ maxMessages: 101 }, { beforeSeq: 10 }, { throughSeq: 10, beforeSeq: 11 }, { throughSeq: -0 }, { throughSeq: 10, beforeSeq: -0 }]) {
+    await assert.rejects(service.history({ sessionId: 'parent', childSessionId: 'child', ...change }), { code: 'protocol/args-invalid' });
+  }
   assert.deepEqual(calls, []);
 });
 
@@ -236,7 +321,7 @@ test('bridge dispatch advertises only available operations and rechecks revoked 
   bridge.platformPlane = { admission: { recheckConnection: () => admitted } };
   const connection = {
     platformPrincipal: { accountId: 'acc_1' }, platformAuthorization: { mode: 'exclusive' },
-    bindingId: 'b1', deviceId: 'd1', authEpoch: 1, capturePublicationGuard: () => () => {}, close() {},
+    bindingId: 'b1', deviceId: 'd1', authEpoch: 1, negotiatedCapabilities: bridge.capabilities(), capturePublicationGuard: () => () => {}, close() {},
   };
   const rpc = (method, args) => bridge.handleRequest(connection, { t: 'req', id: 'r1', method, args });
   assert.ok(bridge.capabilities().includes('session/activity'));
@@ -246,6 +331,12 @@ test('bridge dispatch advertises only available operations and rechecks revoked 
   assert.equal((await rpc('session/job/output', { sessionId: 'parent', jobId: 'own' })).ok, true);
   assert.equal((await rpc('session/job/kill', { sessionId: 'parent', jobId: 'own' })).value.status, 'requested');
   assert.equal((await rpc('session/job/output', { sessionId: 'parent', jobId: 'own', from: 'bad' })).error.code, 'protocol/args-invalid');
+  connection.negotiatedCapabilities = [];
+  for (const method of ['session/job/output', 'session/job/kill']) {
+    const response = await rpc(method, { sessionId: 'parent', jobId: 'own' });
+    assert.equal(response.error?.code, 'protocol/unsupported-capability');
+  }
+  connection.negotiatedCapabilities = bridge.capabilities();
   admitted = { admit: false, code: 'auth/binding-revoked' };
   assert.equal((await rpc('session/job/kill', { sessionId: 'parent', jobId: 'own' })).error.code, 'auth/role-forbidden');
   const missing = new Bridge({ get: () => undefined }, {});
@@ -271,12 +362,27 @@ test('output metadata and escaped text also fit the minimum 1 KiB frame ceiling'
   assert.ok(Buffer.byteLength(JSON.stringify({ t: 'res', id: 'r1', ok: true, value })) < 1024);
 });
 
-test('subagent snapshot failures release their temporary observation', async () => {
-  const { service, ctx, calls } = fixture();
-  ctx.sessionController.follow = (_request, signal) => (async function* () {
-    try { yield { type: 'snapshot', cursor: -1, records: [] }; }
-    finally { calls.push(['failed-follow-released', signal.aborted]); }
-  })();
+test('child history rejects stalled, discontinuous or shifted pages and lost authority', async () => {
+  const { service, ctx } = fixture();
+  const args = { sessionId: 'parent', childSessionId: 'child', throughSeq: 20, beforeSeq: 19 };
+  for (const page of [{ cursor: 21, records: [event(18)], hasMore: true }, { cursor: 20, records: [], hasMore: true },
+    { cursor: 20, records: [event(19)], hasMore: true }, { cursor: 20, records: [event(16), event(18)], hasMore: true }]) {
+    ctx.sessionController.events = async () => page;
+    await assert.rejects(service.history(args), { code: 'activity/history-unavailable' });
+  }
+  let revoked = false;
+  ctx.sessionController.events = async () => { revoked = true; return { cursor: 20, records: [event(18)], hasMore: true }; };
+  await assert.rejects(service.history(args, () => { if (revoked) throw new Error('revoked'); }), /revoked/);
+});
+
+test('missing events withholds only subagent history, even if an obsolete reader exists', async () => {
+  const { service, ctx } = fixture();
+  ctx.sessionController.page = ctx.sessionController.events;
+  delete ctx.sessionController.events;
+  const bridge = new Bridge(ctx, {});
+  assert.equal(bridge.capabilities().includes('session/activity/history'), false);
+  const roster = await service.list({ sessionId: 'parent' });
+  assert.equal(roster.support.subagents, true);
+  assert.equal(roster.subagents[0].historyAvailable, false);
   await assert.rejects(service.history({ sessionId: 'parent', childSessionId: 'child' }), { code: 'activity/history-unavailable' });
-  assert.deepEqual(calls.find(([name]) => name === 'failed-follow-released'), ['failed-follow-released', true]);
 });

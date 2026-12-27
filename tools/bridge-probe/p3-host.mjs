@@ -12,6 +12,7 @@ import WebSocket from 'ws';
 import { startProbeGateway } from './p3-gateway-fixture.mjs';
 import { probeRegistry } from './p3-registry.mjs';
 import { fixture } from './p3-versions.mjs';
+import { checkBridgeRuntime } from './runtime.mjs';
 
 const scratch = realpathSync(process.env.HOME);
 assert.equal(process.platform, 'linux');
@@ -38,15 +39,16 @@ function snapshotFiles(dir) {
   const files = readdirSync(dir, { recursive: true }).sort().filter(p => lstatSync(join(dir, p)).isFile());
   return { count: files.length, digest: hash(JSON.stringify(files.map(p => [p, digest(join(dir, p))]))) };
 }
-const version = read(join(cli, 'package.json'));
-assert.equal(version.name, '@deepseek-ai/dsh');
-assert.equal(version.version, '0.3.0-rc.4');
+const dsh = checkBridgeRuntime(cli);
 const components = ['cordis', 'dsh-plugin-manager', 'dsh-app-boot', 'dsh-session-persistence-jsonl'].map(id => {
   const base = join(cli, 'node_modules/@deepseek-ai', id);
-  return [id, read(join(base, 'package.json')).version, digest(join(base, 'lib/index.js'))];
+  const pkg = read(join(base, 'package.json'));
+  assert.equal(pkg.name, `@deepseek-ai/${id}`);
+  if (id !== 'cordis') assert.equal(pkg.version, dsh);
+  return [id, pkg.version, digest(join(base, 'lib/index.js'))];
 });
 record('environment', { node: process.version, kernel: release(), pnpm: execFileSync('pnpm', ['-v'], { encoding: 'utf8' }).trim(),
-  dsh: version.version, source: 'npm:@deepseek-ai/dsh@0.3.0-rc.4', boot: digest(join(cli, 'lib/profile-boot.js')), components });
+  dsh, source: `npm:@deepseek-ai/dsh@${dsh}`, boot: digest(join(cli, 'lib/profile-boot.js')), components });
 const gitMode = process.argv[3] === 'market';
 const registry = await probeRegistry(join(scratch, 'artifacts'), gitMode);
 const market = gitMode ? await (await import('./p3-market.mjs')).serveMarket(scratch, registry, cli) : null;
@@ -144,6 +146,7 @@ async function readiness(label, localOnly = false) {
   };
   const health = await get('health'), info = await get('info'), debug = await get('debug');
   assert.equal(info.host.hostId, host.hostId);
+  assert.equal(info.host.dshVersion, dsh);
   assert.equal(info.tlsFp, tls.spkiFingerprint);
   let pinned = false;
   const mobile = await new Promise((resolve, reject) => {
@@ -278,7 +281,7 @@ async function noHmrProbe() {
   }
 }
 
-// A separate rc.4 context has neither the Bridge lease nor any Agent in the running profile.
+// A separate context has neither the Bridge lease nor any Agent in the running profile.
 async function independentWriter(host, label = 'cold') {
   const load = createRequire(join(cli, 'package.json'));
   const { Context } = await import(load.resolve('@deepseek-ai/cordis'));

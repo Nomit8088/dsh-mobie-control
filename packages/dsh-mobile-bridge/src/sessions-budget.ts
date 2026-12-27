@@ -167,20 +167,22 @@ export function fitPageToBudget(records: SessionRecord[], budget: number): Sessi
   return [clipRecordTo(kept[0], room, byteLength(kept[0]))];
 }
 
-export function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new BridgeError("internal/upstream-timeout", label)), ms);
-    promise.then(
-      (value) => {
-        clearTimeout(timer);
-        resolve(value);
-      },
-      (error) => {
-        clearTimeout(timer);
-        reject(error);
-      },
-    );
+/** Bound the caller even when a host read ignores cooperative cancellation. */
+export async function withTimeout<T>(promise: Promise<T>, ms: number, label: string, abort = new AbortController()): Promise<T> {
+  const { signal } = abort;
+  const timer = setTimeout(() => abort.abort(new BridgeError("internal/upstream-timeout", label)), ms);
+  let cancel: () => void;
+  const cancelled = new Promise<never>((_, reject) => {
+    cancel = () => reject(signal.reason);
+    if (signal.aborted) cancel();
+    else signal.addEventListener("abort", cancel, { once: true });
   });
+  try {
+    return await Promise.race([promise, cancelled]);
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener("abort", cancel!);
+  }
 }
 
 export function measureOutboundFrameBytes(frame: OutboundFrame): number {

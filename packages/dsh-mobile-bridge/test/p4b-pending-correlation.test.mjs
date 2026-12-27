@@ -1,4 +1,4 @@
-import { coordinates, taskEnvironments } from "./fixtures/task-environment.mjs";
+import { afterTaskHandles, coordinates, taskContext, taskEnvironments, taskReadWorkspaces, taskRegistry, taskSession, taskWorkspace } from "./fixtures/task-environment.mjs";
 import assert from "node:assert/strict";
 import { randomBytes, sign, verify } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -33,6 +33,7 @@ function createPendingHarness(options = {}) {
   const sent = [];
   let ownerOk = true;
   const manager = new PendingManager({
+    activeAgent: id => ({id,session:{id}}),
     owner: { respond: options.ownerImpl ?? (async () => ({ ok: ownerOk })) },
     userQuestions: { answer: options.answerImpl ?? (() => true) },
     sessions: {
@@ -567,6 +568,7 @@ test("TLS /mobile/bot-v2 task/pending works with taskWrites=false, tracks open->
         actor.accountId === f.actor.accountId && actor.nodeId === f.actor.nodeId && taskId === "task_1" && sessionId === "s1",
     },
   );
+  bridge.workspaces = taskReadWorkspaces;
   bridge.pending = h.manager;
 
   const socket = await openTaskSocket(
@@ -732,7 +734,7 @@ test("Bridge.capabilities() advertises CAP_PENDING_INTERACTION_KEY and Bridge.st
   // Verify Bridge with platformTaskDiscoveryEnabled=true & platformTaskWritesEnabled omitted (default OFF)
   // constructs PlatformPlane with taskInteractions=true and taskWrites=false.
   const dir = mkdtempSync(join(tmpdir(), "bridge-p4b-start-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  afterTaskHandles(t, () => rmSync(dir, { recursive: true, force: true }));
   const roBridge = new Bridge(
     { get: () => undefined, logger: { info() {}, warn() {}, error() {} } },
     {
@@ -782,6 +784,7 @@ test("handleTaskRequest rejects approval/respond and question/respond even when 
     undefined,
     adapter,
   );
+  bridge.workspaces = taskReadWorkspaces;
   bridge.pending = h.manager;
 
   // approval/respond and question/respond rejected even with taskWrites=true and task/submit lease.
@@ -839,12 +842,14 @@ test("task/pending fails closed when neither cordisTaskHost nor taskBindingVerif
 
   // No cordisTaskHost and no taskBindingVerifier -> fail closed!
   const noVerifier = new Bridge({ get: () => undefined }, {}, { taskWrites: false, now: () => f.now });
+  noVerifier.workspaces = taskReadWorkspaces;
   noVerifier.pending = h.manager;
   await assert.rejects(noVerifier.handleTaskRequest(scope, frame), denied);
 
   // Verifier returning false or non-boolean truthy value -> fail closed!
   for (const returnVal of [false, 1, "yes", undefined]) {
     const badVerifier = new Bridge({ get: () => undefined }, {}, { taskWrites: false, now: () => f.now, taskBindingVerifier: () => returnVal });
+    badVerifier.workspaces = taskReadWorkspaces;
     badVerifier.pending = h.manager;
     await assert.rejects(badVerifier.handleTaskRequest(scope, frame), denied);
   }
@@ -854,7 +859,7 @@ test("CordisTaskHost binding gate isolates task/pending to active non-withdrawn 
   const f = await createTaskPlaneFixture(t, { taskDiscovery: true, taskWrites: false, taskInteractions: true });
   const dir = mkdtempSync(join(tmpdir(), "bridge-p4b-cordis-"));
   const h = createPendingHarness({ startNow: f.now });
-  t.after(() => {
+  afterTaskHandles(t, () => {
     h.manager.dispose();
     rmSync(dir, { recursive: true, force: true });
   });
@@ -863,12 +868,13 @@ test("CordisTaskHost binding gate isolates task/pending to active non-withdrawn 
   const agents = new Map();
   function attach(id) {
     const events = [];
-    const session = { id, inheritedEventCount: 0, get seq() { return events.length; }, snapshotEvents: () => structuredClone(events) };
+    const session = { ...taskSession(id), id, inheritedEventCount: 0, get seq() { return events.length; }, snapshotEvents: () => structuredClone(events) };
     agents.set(id, { id, session, events, status: "idle", inbox: { nextTurn: [], nextStep: [] } });
   }
   wsSessions.forEach(attach);
   let liveGrant = 8;
   const host = new CordisTaskHost({
+    host: taskContext({get:id=>agents.get(id)?.session}),
     taskEnvironments, agents: () => agents,
     dbPath: join(dir, "task-host.sqlite"),
     hostId: f.hostId,
@@ -896,11 +902,7 @@ test("CordisTaskHost binding gate isolates task/pending to active non-withdrawn 
       get: sid => agents.get(sid)?.session,
       async flush(session) { return agents.get(session.id)?.session === session; },
     }),
-    workspaceRegistry: () => ({
-      list: () => [{ id: "ws1", path: "/work/repo", title: "Repo", sessionIds: wsSessions, createdAt: "now", updatedAt: "now" }],
-      get: (id) => (id === "ws1" ? { id: "ws1", path: "/work/repo", title: "Repo", sessionIds: wsSessions, createdAt: "now", updatedAt: "now" } : undefined),
-      archivedSessionIds: [],
-    }),
+    workspaceRegistry: () => taskRegistry([taskWorkspace('ws1',wsSessions)]),
     authorityReady: () => true,
     time: () => ({ now: f.now, trusted: true }),
     grant: (acc, node) => (acc === f.actor.accountId && node === f.actor.nodeId ? liveGrant : undefined),
@@ -976,6 +978,7 @@ test("CordisTaskHost binding gate isolates task/pending to active non-withdrawn 
 
   // Attach cordisTaskHost and pending to Bridge; call handleTaskRequest with taskWrites=false!
   const bridge = new Bridge({ get: () => undefined }, {}, { taskWrites: false, now: () => f.now });
+  bridge.workspaces = taskReadWorkspaces;
   bridge.pending = h.manager;
   bridge.cordisTaskHost = host;
 

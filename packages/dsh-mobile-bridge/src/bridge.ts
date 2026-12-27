@@ -65,6 +65,8 @@ import { CAP_SESSION_REFERENCES, type AccountContextV2 } from "@dsh-mobile/proto
 import { SessionReferenceService } from "./session-references.ts";
 import { ControlSettingsService } from "./control-settings.ts";
 import { WorkspaceService, type WorkspaceControllerLike, type WorkspaceRegistryLike } from "./workspaces.ts";
+import { scopedCreationError } from "./sessions-organization.ts";
+import { captureSubagentEnvironment, directoryIdentity } from "./workspace-environment.ts";
 import { BridgeStore, identityFromStored, newStoreData, type StoreData } from "./store.ts";
 import { generateTlsMaterial, localTailnetAddresses, pickTailnetAddress, validateTlsMaterial } from "./tls.ts";
 import { BRIDGE_VERSION, plainBridgeConfig, type BridgeConfig, type HostDescriptor } from "./types.ts";
@@ -193,6 +195,18 @@ function taskActor(scope: BotDshRequestScope, value: unknown) {
 }
 
 const BOT_DSH_METHOD_SET: ReadonlySet<string> = new Set(BOT_DSH_METHODS);
+const READ_CAPABILITIES = new Map<string, string>([
+  ['session/history', 'session/history'], [CAP_SESSION_REFERENCES, CAP_SESSION_REFERENCES],
+  ['workspace/tree', CAP_WORKSPACE_TREE], ['workspace/file/read', CAP_WORKSPACE_TREE],
+  ['workspace/git-diff/summary', CAP_WORKSPACE_GIT_DIFF], ['workspace/git-diff/patch', CAP_WORKSPACE_GIT_DIFF],
+  ['session/turn-diff/summary', CAP_SESSION_TURN_DIFF], ['session/turn-diff/patch', CAP_SESSION_TURN_DIFF],
+]);
+const ENVIRONMENT_METHODS = new Set([
+  "session/send", "session/queue/update", "session/settings/update", "command/execute",
+  "session/goal/update", "session/turn-diff/summary", "session/turn-diff/patch",
+  "workspace/git-diff/summary", "workspace/git-diff/patch", "workspace/tree", "workspace/file/read", CAP_SESSION_REFERENCES,
+  "file/list", "file/stat", "file/read", "file/preview/stat", "file/preview/read", "file/resource/stat", "file/resource/read",
+]);
 
 function botDshArgs(args: Record<string, unknown>, ...allowed: string[]): void {
   if (Object.keys(args).some(key => !allowed.includes(key))) throw new BridgeError("protocol/args-invalid");
@@ -265,7 +279,7 @@ export interface BridgeContext {
   emit(server: object, event: "webserver/entry-url", origin: string, entries: WebEntry[]): void;
   logger: { info(message: string): void; warn(message: string): void; error(message: string): void };
   /** Cordis event listener: `dispose` for lifecycle, `tools/pre-execute` for the DSH approval hook. */
-  on(event: string, handler: (...args: never[]) => unknown, prepend?: boolean): void;
+  on(event: string, handler: (...args: never[]) => unknown, options?: { prepend?: boolean }): void;
   /**
    * Optional-service lookup (cordis `ctx.get`). Workspace services exist only on
    * hosts composing the web app (implementation-facts.md §L9), so they are
@@ -319,8 +333,6 @@ export class Bridge {
   private admin: AdminServer | undefined;
   /** Bearer token guarding every /admin/* route (docs/shared/security.md). */
   private adminToken = "";
-  private adminTokenPath = "";
-  private adminTokenCreated = false;
   private hostIdentity: import("@dsh-mobile/protocol").Ed25519Identity | undefined;
   private hostId = "";
   private hostName = "";
@@ -334,6 +346,7 @@ export class Bridge {
   private readonly recentLogs: string[] = [];
 
   private readonly responseFences = new WeakMap<ReqFrame, () => void>();
+  private sessionLifetimes = new Map<string, object>();
   private readonly turnDiffs = new TurnDiffService(() => this.optionalService<WorkspaceChangesLike>("workspaceChanges"));
   private workspaceReview: WorkspaceReviewService | undefined;
   private devPreview: DevPreviewService | undefined;
@@ -344,7 +357,7 @@ export class Bridge {
     taskBindingVerifier?: (actor: Readonly<Record<string, unknown>>, taskId: string, sessionId: string) => boolean;
     timelineBindingVerifier?: (binding: DshTimelineBinding) => boolean;
     /** M1-C: synthetic-test-only P5 resource adapter. Never set by the plugin entry. */
-    taskResources?: Omit<SyntheticTaskResourceAssembly, "workspaceRegistry">;
+    taskResources?: Omit<SyntheticTaskResourceAssembly, "workspaceRegistry" | "host" | "agents">;
   }) | undefined;
 
   private readonly taskCommands?: BridgeTaskCommands;
@@ -357,7 +370,7 @@ export class Bridge {
   constructor(ctx: BridgeContext, config: BridgeConfig, platformTest?: Pick<PlatformPlaneOptions, "coordinatedTest" | "transport" | "clock" | "now" | "taskWrites"> & {
     taskBindingVerifier?: (actor: Readonly<Record<string, unknown>>, taskId: string, sessionId: string) => boolean;
     timelineBindingVerifier?: (binding: DshTimelineBinding) => boolean;
-    taskResources?: Omit<SyntheticTaskResourceAssembly, "workspaceRegistry">;
+    taskResources?: Omit<SyntheticTaskResourceAssembly, "workspaceRegistry" | "host" | "agents">;
   },
     inventory?: Bridge["taskInventory"], taskCommands?: BridgeTaskCommands) {
     this.taskCommands = taskCommands;
@@ -368,7 +381,7 @@ export class Bridge {
     this.ctx = ctx;
     this.goals = new GoalService(ctx, ctx.sessionController);
     this.sessionReferences = new SessionReferenceService(ctx.sessionController, name => this.optionalService(name));
-    this.schedules = new ScheduleService(ctx);
+    this.schedules = new ScheduleService();
     // Volatile schema fields arrive as `{ get() }` accessors; snapshot them so
     // every read below is a plain value. See plainBridgeConfig().
     this.config = { dispatchConfigEnabled: true, dispatchConfigMandatory: false, ...plainBridgeConfig(config) };
@@ -412,8 +425,6 @@ export class Bridge {
     this.hostBootId = newHostBootId();
     const adminToken = await loadOrCreateAdminToken(this.dataDir);
     this.adminToken = adminToken.token;
-    this.adminTokenPath = adminToken.path;
-    this.adminTokenCreated = adminToken.created;
     const tls = data.tls;
     const bindHost = pickTailnetAddress(this.config.host);
     const port = this.config.port ?? 3780;
@@ -444,6 +455,7 @@ export class Bridge {
       this.optionalService<WorkspaceRegistryLike>("workspaceRegistry"),
       this.optionalService<WorkspaceControllerLike>("workspaceController"),
       {
+        host: this.ctx,
         ...(this.config.defaultWorkspacePath === undefined ? {} : { defaultWorkspacePath: this.config.defaultWorkspacePath }),
         ...(this.config.ensureDefaultWorkspace === undefined ? {} : { ensureDefaultWorkspace: this.config.ensureDefaultWorkspace }),
         manualOrder,
@@ -452,6 +464,7 @@ export class Bridge {
     );
     this.workspaces = workspaces;
     if (typeof this.ctx.on === "function") {
+      this.registerWorkspaceLifecycle();
       const notifications = new NotificationService({
         hostBootId: this.hostBootId,
         hostId: this.hostId,
@@ -498,14 +511,8 @@ export class Bridge {
       if (workspaces.configured) {
         void workspaces
           .resolveDefault()
-          .then((workspaceId) => this.log("info", "default workspace resolved: " + workspaceId))
-          .catch((error: unknown) => {
-            this.log(
-              "warn",
-              "configured default workspace is unavailable: " +
-                (error instanceof Error ? error.message : String(error)),
-            );
-          });
+          .then(() => this.log("info", "default workspace resolved"))
+          .catch(() => this.log("warn", "configured default workspace is unavailable"));
       }
     } else {
       this.log("info", "no workspace registry on this host: workspace/list will not be advertised");
@@ -520,9 +527,8 @@ export class Bridge {
       log: (level, message) => this.log(level as "info" | "warn" | "error", message),
     });
     this.titleSummaries = titleSummaries;
-    const scopedSearch = this.optionalService<ScopedSessionSearch>("sessionQuery");
     const sessions = new SessionService(this.ctx.sessionController, {
-      ...(scopedSearch === undefined ? {} : { scopedSearch }),
+      scopedSearch: () => this.optionalService<ScopedSessionSearch>("sessionSearch"),
       maxMessages: this.config.maxMessages ?? 50,
       // Keep the subscribe snapshot under the same ceiling the transport
       // enforces; without this an oversized session aborts the connection.
@@ -547,14 +553,8 @@ export class Bridge {
       manualOrder,
     });
     this.sessions = sessions;
-    this.workspaceReview = new WorkspaceReviewService({
-      resolveSessionCwd: async (sessionId) => {
-        const { items } = await sessions.list({ archived: "show" });
-        const match = items.find((item) => item.sessionId === sessionId);
-        if (!match) throw new BridgeError("session/not-found");
-        return match.cwd;
-      },
-    });
+    const workspaceRoot = async (id: string) => (await workspaces.captureSessionEnvironment(id)).path;
+    this.workspaceReview = new WorkspaceReviewService({ resolveSessionCwd: workspaceRoot });
     this.devPreview = new DevPreviewService({
       enabled: this.config.devPreviewEnabled !== false,
       ...(this.config.devPreviewAllowedPorts === undefined ? {} : { allowedPorts: this.config.devPreviewAllowedPorts }),
@@ -612,6 +612,7 @@ export class Bridge {
     const fs =
       fsCandidate !== undefined &&
       typeof fsCandidate.resolve === "function" &&
+      typeof fsCandidate.lstat === "function" &&
       typeof fsCandidate.readByteRange === "function" &&
       typeof fsCandidate.stat === "function" &&
       typeof fsCandidate.contains === "function" &&
@@ -619,7 +620,7 @@ export class Bridge {
         ? fsCandidate
         : undefined;
     if (fsCandidate !== undefined && fs === undefined) {
-      this.log("warn", "fs service lacks resolve/readByteRange/stat/contains/processPath: deliverable file reads withheld");
+      this.log("warn", "fs service lacks resolve/readByteRange/lstat/stat/contains/processPath: deliverable file reads withheld");
     }
     this.files =
       fs === undefined
@@ -627,6 +628,7 @@ export class Bridge {
         : new FileService({
             fs,
             sessions,
+            workspaceRoot,
             limits: {
               chunkBytes: DEFAULT_LIMITS.fileReadChunkBytes,
               maxBytes: DEFAULT_LIMITS.fileMaxBytes,
@@ -637,9 +639,7 @@ export class Bridge {
             log: (level, message) => this.log(level, message),
           });
 
-    const officeCandidate = this.optionalService<OfficeConverterLike>("officeToPdf");
-    const office = officeCandidate && typeof officeCandidate.convert === "function" && typeof officeCandidate.generation === "string" ? officeCandidate : undefined;
-    this.filePreviews = fs && this.files ? new FilePreviewService(this.files, fs, office) : undefined;
+    this.filePreviews = fs && this.files ? new FilePreviewService(this.files, fs, () => this.optionalService<OfficeConverterLike>('officeKit')) : undefined;
 
     // Device tool channel (protocol §5.12): optional `tools` runtime by the
     // same lazy-lookup rule — a profile without it loads fine and the `device`
@@ -699,7 +699,7 @@ export class Bridge {
         this.deviceControl = undefined;
         this.deviceTools?.dispose();
         this.deviceTools = undefined;
-        this.log("error", "device tool channel disabled: " + (error instanceof Error ? error.message : String(error)));
+        this.log("error", "device tool channel disabled");
       }
     }
 
@@ -709,7 +709,7 @@ export class Bridge {
 
     const pendingSource = this.optionalService<{ getPendingRemoteEvents(): readonly { event: string; agentId: string }[] }>("typertGateway");
     const freshness = typeof pendingSource?.getPendingRemoteEvents === "function" && typeof this.ctx.on === "function"
-      ? new PendingFreshness(pendingSource, (event, handler, prepend) => this.ctx.on(event, handler, prepend)) : undefined;
+      ? new PendingFreshness(pendingSource, (event, handler, options) => this.ctx.on(event, handler, options)) : undefined;
     this.pendingFreshness = freshness;
     const owner = new OwnerEventClient(
       {
@@ -720,7 +720,7 @@ export class Bridge {
       {
         beforeStreamOpen: () => freshness?.beforeOpen(),
         onReady: (info) => {
-          this.log("info", "owner $events ready (clientId " + info.clientId.slice(0, 8) + "…)");
+          this.log("info", "owner $events ready (generation " + info.generation + ")");
           freshness?.onReady();
           pending?.onOwnerReady({ clientId: info.clientId, generation: info.generation });
         },
@@ -736,6 +736,7 @@ export class Bridge {
     pending = new PendingManager({
       owner,
       userQuestions: this.ctx.userQuestions,
+      activeAgent: id => this.optionalService<TaskAgentRegistryLike>("agents")?.get(id),
       sessions,
       broadcast: (frame, sessionId) => {
         for (const connection of this.transport?.readyConnections() ?? []) {
@@ -758,8 +759,8 @@ export class Bridge {
       log: (level, message) => this.log(level, message),
       ...(workspaces.available ? { workspaceIdForSession: (sessionId: string) => workspaces.workspaceIdFor(sessionId) } : {}),
       watchSession: (sessionId: string) => {
-        void sessions.watchInternal(sessionId).catch((error: unknown) => {
-          this.log("warn", "cannot watch session " + sessionId + " for settlement evidence: " + (error instanceof Error ? error.message : String(error)));
+        void sessions.watchInternal(sessionId).catch(() => {
+          this.log("warn", "cannot watch session for settlement evidence");
         });
       },
     });
@@ -774,7 +775,8 @@ export class Bridge {
       const sync = startEnvironmentSync(channel, this.config.platformEnvironmentFile, pathFor);
       this.stopEnvironmentSync = sync;
       environments = taskEnvironments(channel, sync.refresh, this.config.platformEnvironmentFile, pathFor,
-        sessionReady(() => this.optionalService<TaskSessionQuery>("sessionQuery"), this.ctx.sessionController as unknown as TaskSessionState));
+        sessionReady(() => this.optionalService<TaskSessionQuery>("sessionQuery"), this.ctx.sessionController as unknown as TaskSessionState,
+          () => this.optionalService<WorkspaceRegistryLike>("workspaceRegistry"), this.ctx));
       // P8 preview only: no executor, toolbox or occupancy holder is wired, so approved runs stay untouched.
       if (this.config.platformEnvironmentSetupPreview === true) {
         this.stopEnvironmentSetup = startEnvironmentSetup(platformPlane.environmentChannel(), {
@@ -849,6 +851,8 @@ export class Bridge {
       const taskResources = this.composeTaskResourceClaims(() => hostRef);
       this.taskResourceAdapter = taskResources;
       const host = new CordisTaskHost({
+        host: this.ctx,
+        sessionQuery: () => this.optionalService<TaskSessionQuery>("sessionQuery"),
         ...(taskResources ? { resourceClaims: taskResources.resourceClaims } : {}),
         actions: [],
         taskEnvironments: environments,
@@ -878,16 +882,16 @@ export class Bridge {
           return active.expiresAt;
         },
         catalogRevision: () => platformPlane.observedCatalogRevision ?? 0,
-        onError: (phase, sessionId, error) => {
-          this.log("warn", `cordis task ${phase}${sessionId ? ` (${sessionId})` : ""}: ${error instanceof Error ? error.message : String(error)}`);
+        onError: (phase) => {
+          this.log("warn", `cordis task ${phase} failed`);
         },
       });
       hostRef = host;
       this.cordisTaskHost = host;
       await host.recover();
       if (host.isRecovered) {
-        await host.reconcileGrants().catch(error => {
-          this.log("warn", "cordis task startup grant reconciliation failed: " + (error instanceof Error ? error.message : String(error)));
+        await host.reconcileGrants().catch(() => {
+          this.log("warn", "cordis task startup grant reconciliation failed");
         });
       }
       host.startLoops();
@@ -899,6 +903,7 @@ export class Bridge {
     const dispatchConfigEnabled = this.config.dispatchConfigEnabled === true && !this.taskModeActive;
     const expectedConfigRoute: "ordinary" | "personal" = this.config.personalBot ? "personal" : "ordinary";
     const botDshTransport = platformPlane && botEndpointConfigured ? new BotDshTransport({
+      timelineAvailable: () => this.collaboration.supports("session/timeline/get"),
       allowObserve: !this.config.personalBot && !this.taskModeActive && !!this.optionalService<TaskAgentRegistryLike>('agents')?.get
         && !!this.optionalService<TaskSessionStoreLike>('sessions')?.flush,
       allowConfig: dispatchConfigEnabled,
@@ -942,8 +947,8 @@ export class Bridge {
               if (!host.isRecovered) await host.recover();
               await host.reconcileGrants();
             };
-            void run().catch(error => {
-              this.log("warn", "cordis task grant reconciliation failed: " + (error instanceof Error ? error.message : String(error)));
+            void run().catch(() => {
+              this.log("warn", "cordis task grant reconciliation failed");
             });
           }
         } finally {
@@ -984,23 +989,20 @@ export class Bridge {
         devPreviewUpgrade: (request, socket, head) => this.devPreview?.handleUpgrade(request, socket, head) ?? false,
       },
       {
-        onPlatformReady: (connection, principal, context) => {
-          this.log(
-            "info",
-            "platform business authenticated: account=" + principal.accountId + " device=" + principal.deviceId + " mode=" + context.mode,
-          );
+        onPlatformReady: (connection, _principal, context) => {
+          this.log("info", "platform business authenticated mode=" + context.mode);
           pending?.sendSnapshotTo(connection, context.mode === "shared" ? (id) => this.platformCanRead(connection, id) : undefined);
           this.push?.recheck();
           if (context.mode === "exclusive") this.deviceControl?.connect(this.deviceConnection(connection));
         },
         authorizeResponse: (_connection, frame) => this.responseFences.get(frame)?.(),
         onRequest: (connection, frame) => this.handleRequest(connection, frame),
-        onClose: (connection, code, reason) => this.onConnectionClosed(connection, code, reason),
+        onClose: (connection, code) => this.onConnectionClosed(connection, code),
         onDeviceRes: (connection, frame) => { this.deviceTools?.onClientRes(frame, connection.id); this.deviceControl?.onClientRes(frame, connection.id); },
-        onDeviceControlEvent: (connection, frame) => { void this.deviceControl?.onEvent(frame, connection.id).catch((error: unknown) => this.log("warn", "device control event rejected: " + (error instanceof Error ? error.message : String(error)))); },
+        onDeviceControlEvent: (connection, frame) => { void this.deviceControl?.onEvent(frame, connection.id).catch(() => this.log("warn", "device control event rejected")); },
         onDeviceResult: (connection, frame) => this.deviceTools?.onResult(frame, connection.id),
-        onDeviceProgress: (connection, frame) => {
-          this.log("info", "device progress callId=" + frame.callId + " seq=" + frame.seq + " phase=" + String(frame.phase ?? "?") + " from " + connection.id);
+        onDeviceProgress: (_connection, frame) => {
+          this.log("info", "device progress seq=" + frame.seq);
         },
       },
       (level, message) => this.log(level as "info" | "warn" | "error", message),
@@ -1048,7 +1050,7 @@ export class Bridge {
         const botEndpoint = botDshTransport ? botDshEndpointFor(endpointReport.socketUrl, botDns) : null;
         await platformPlane.reportBusinessEndpoint(endpointReport, botEndpoint ?? undefined);
       } catch (error) {
-        this.log("warn", "platform business endpoint report failed: " + (error instanceof Error ? error.message : String(error)));
+        this.log("warn", "platform business endpoint report failed");
       }
     }
 
@@ -1061,15 +1063,9 @@ export class Bridge {
     this.admin = admin;
     try {
       await admin.start(adminHost, adminPort);
-      this.announce("mobile-bridge admin (loopback only): " + admin.url + "/debug?token=" + encodeURIComponent(this.adminToken));
-      if (this.adminTokenCreated) this.log("info", "generated new admin token at " + this.adminTokenPath);
+      this.log("info", "loopback admin ready on port " + adminPort);
     } catch (error) {
-      const detail = error instanceof Error ? error.message : String(error);
-      this.log(
-        "error",
-        "admin port " + adminHost + ":" + adminPort + " is unavailable (" + detail + "); " +
-          "the loopback admin API is off. Change adminPort in the plugin configuration if this one needs it.",
-      );
+      this.log("error", "loopback admin unavailable on port " + adminPort + ". Check adminPort in the plugin configuration.");
     }
 
     if (this.config.platformControlEnabled !== false) {
@@ -1094,7 +1090,7 @@ export class Bridge {
 
     this.startOwnerWithRetry();
 
-    this.log("info", "tailnet bridge ready: " + (this.wsUrl || "(no business endpoint)") + " hostId=" + this.hostId + " tlsFp=" + tls.spkiFingerprint);
+    this.log("info", "tailnet bridge ready on port " + this.boundBridgePort);
   }
 
   private async initializeStore(): Promise<BridgeStore> {
@@ -1131,7 +1127,7 @@ export class Bridge {
       });
       await store.initialize(dataInit);
       data = store.current;
-      this.log("info", "initialized bridge state in " + this.dataDir + " (hostId " + hostId + ")");
+      this.log("info", "initialized bridge state");
     }
     // Persist the boot count so hostBootCount is observable across restarts.
     await store.mutate((state) => {
@@ -1143,8 +1139,8 @@ export class Bridge {
   private startOwnerWithRetry(): void {
     const owner = this.owner;
     if (owner === undefined || this.stopped) return;
-    owner.start().catch((error: unknown) => {
-      this.log("warn", "owner $events client first connect failed: " + (error instanceof Error ? error.message : String(error)) + "; the client keeps retrying in the background");
+    owner.start().catch(() => {
+      this.log("warn", "owner $events client first connect failed, retrying in the background");
     });
   }
 
@@ -1163,7 +1159,7 @@ export class Bridge {
         bootId: this.hostBootId,
       });
     } catch (error) {
-      this.log("warn", "platform provider identity unavailable: " + (error instanceof Error ? error.message : String(error)));
+      this.log("warn", "platform provider identity unavailable");
       return undefined;
     }
   }
@@ -1219,7 +1215,7 @@ export class Bridge {
     try {
       await plane.start();
     } catch (error) {
-      this.log("warn", "platform plane start failed: " + (error instanceof Error ? error.message : String(error)));
+      this.log("warn", "platform plane start failed");
     }
     if (this.config.platformControlEnabled !== false) {
       plane.startNasReporting(this.nas);
@@ -1304,11 +1300,25 @@ export class Bridge {
           throw new BridgeError("permission/denied");
         }
         const taskId = lease.taskId, sessionId = args.sessionId;
+        // A cold target needs a fresh environment cut. Reject revoked grants before opening that cut.
+        const admission = this.cordisTaskHost?.taskSessionReadState(actor, taskId, sessionId);
+        if (admission === 'denied') throw new BridgeError('permission/denied');
+        if (admission === 'unavailable') throw new BridgeError('authority/unavailable');
+        const local = await this.captureLocalScope(sessionId, scope.authorize).catch(error => {
+          if (!this.cordisTaskHost) throw error;
+          scope.authorize();
+          const state = this.cordisTaskHost.taskSessionReadState(actor, taskId, sessionId);
+          if (state === 'denied') throw new BridgeError('permission/denied');
+          if (state === 'gone') throw new BridgeError(TASK_READ_TARGET_GONE);
+          if (state === 'unavailable') throw new BridgeError('authority/unavailable');
+          throw error;
+        });
         // Read methods use the read-only binding gate: it outlives the execution/route expiry, and it separates a
         // definite authority failure (permission/denied) from a target that no longer exists (non-destructive).
         const requireReadable = () => {
+          local.check();
           const state = this.cordisTaskHost
-            ? this.cordisTaskHost.taskSessionReadState(actor, taskId, sessionId)
+            ? this.cordisTaskHost.taskSessionReadState(actor, taskId, sessionId, local.environment.identity)
             : this.taskBindingVerifier?.(actor, taskId, sessionId) === true ? "readable" : "denied";
           if (state === "readable") return;
           if (state === "gone") throw new BridgeError(TASK_READ_TARGET_GONE);
@@ -1345,7 +1355,7 @@ export class Bridge {
           }
           value = await exports.chunk(fileScope, scope.connectionId ?? "task:" + taskId, { sessionId, source, sourceVersion, offset, length });
         }
-        scope.authorize();
+        await local.recheck();
         requireReadable();
         return makeResOk(frame.id, value);
       }
@@ -1430,9 +1440,11 @@ export class Bridge {
     };
     return assembleSyntheticTaskResourceClaims({
       ...options,
+      host: this.ctx,
+      agents: () => this.optionalService<TaskAgentRegistryLike>("agents"),
       workspaceRegistry,
       observers: [
-        createInProcessDshObserver({ workspaceRegistry, agents: () => this.optionalService<TaskAgentRegistryLike>("agents"), runOf }),
+        createInProcessDshObserver({ host: this.ctx, workspaceRegistry, agents: () => this.optionalService<TaskAgentRegistryLike>("agents"), runOf }),
         ...(options.observers ?? []),
       ],
     });
@@ -1644,7 +1656,7 @@ export class Bridge {
       const time = plane.time();
       const policy = plane.authority.effectivePolicy();
       const registry = this.optionalService<import("./workspaces.ts").WorkspaceRegistryLike>("workspaceRegistry");
-      const workspace = registry?.list().find(item => item.id === binding.workspaceId && item.sessionIds.includes(binding.sessionId));
+      const workspace = registry?.resolveBySession(binding.sessionId);
       const grant = policy?.botHostGrants?.find(item => item.accountId === binding.accountId && item.nodeId === binding.nodeId);
       return time.trusted && plane.authority.isLoaded && plane.authority.unavailable === undefined
         && policy !== null && policy !== undefined && policy.hostId === binding.hostId
@@ -1656,7 +1668,7 @@ export class Bridge {
         && binding.hostId === scope.hostId && binding.grantEpoch === scope.grantEpoch
         && binding.bindingRevision > 0 && grant?.grantEpoch === binding.grantEpoch
         && policy.members.some(item => item.accountId === binding.accountId && item.status === "enabled")
-        && workspace !== undefined;
+        && workspace?.id === binding.workspaceId;
     } catch { return false; }
   }
 
@@ -1738,7 +1750,8 @@ export class Bridge {
             jobs: id => this.optionalService<JobsLike>("jobs")?.list(id),
             pending: deps.pending, flush: deps.flush!, approval: deps.approval!,
           });
-          return "observation" in reply ? reply.observation.cursor : undefined;
+          return "observation" in reply && !reply.observation.nativePending
+            && !["waiting", "running", "conflict", "unknown"].includes(reply.observation.state) ? reply.observation.cursor : undefined;
         };
       }
       let cfgValue: unknown;
@@ -1773,7 +1786,7 @@ export class Bridge {
         scope,
         frame.args,
         (owner, dispatchId, attemptId, sendRequestId, sessionId) =>
-          service.verifyWatchTarget(owner, dispatchId, attemptId, sendRequestId, sessionId),
+          service.verifyWatchTarget(owner, dispatchId, attemptId, sendRequestId, sessionId, this.dispatchConfigDeps(sessions, authorizeWatch)),
         authorizeWatch,
       );
       authorizeWatch();
@@ -1782,7 +1795,8 @@ export class Bridge {
     if (!BOT_DSH_METHOD_SET.has(frame.method)) throw new BridgeError("protocol/unknown-method");
     const method = frame.method as BotDshMethod;
     const args = frame.args;
-    const listScope = { key: scope.connectionId, connectionId: scope.connectionId, authorizationRevision: 0,
+    const listScope = { key: JSON.stringify([scope.accountId, scope.nodeId, scope.hostId, scope.connectionId]),
+      connectionId: scope.connectionId, authorizationRevision: scope.grantEpoch ?? 0,
       canRead: () => true, authorize: scope.authorize };
     let value: unknown;
     if (this.config.personalBot && ['session/create','session/send','session/stop'].includes(method)) {
@@ -1860,7 +1874,7 @@ export class Bridge {
         if (request.action === 'discover') {
           const workspaces = this.requireWorkspaces();
           const { defaultWorkspaceId } = workspaces.list([]);
-          value = defaultWorkspaceId && workspaces.pathFor(defaultWorkspaceId) ? {personal:true,defaultWorkspaceId} : {personal:true};
+          value = defaultWorkspaceId && workspaces.localWorkspaceEnvironment(defaultWorkspaceId) ? {personal:true,defaultWorkspaceId} : {personal:true};
           break;
         }
         value = await botDshWrite(async () => {
@@ -1873,13 +1887,14 @@ export class Bridge {
             pending:id => this.requirePending().botSnapshot().items.some(item => item.sessionId === id),
             flush:session => this.optionalService<TaskSessionStoreLike>('sessions')?.flush?.(session),
             lookupConfigIntent: this.config.dispatchConfigEnabled === true
-              ? (sendRequestId, targetSessionId) => {
+              ? (sendRequestId, targetSessionId, environmentIdentity) => {
                 if (typeof scope.hostId !== "string" || typeof scope.grantEpoch !== "number") return undefined;
                 const svc = this.dispatchConfig ??= new DispatchConfigService(this.dataDir);
                 return svc.lookupPersonalIntent(
                   personalConfigOwnerKey(scope.accountId, scope.nodeId, grant.botId, scope.hostId, scope.grantEpoch),
                   targetSessionId,
                   sendRequestId,
+                  environmentIdentity,
                 );
               }
               : undefined,
@@ -1926,9 +1941,10 @@ export class Bridge {
         break;
       }
       case "session/search": {
-        botDshArgs(args, "query", "archived");
+        botDshArgs(args, "query", "archived", "cursor");
         const archived = parseArchivedFilter(args);
-        const result = await sessions.search({ query: requireString(args, "query"), ...(archived === undefined ? {} : { archived }) });
+        const result = await sessions.search({ query: requireString(args, "query"), ...(archived === undefined ? {} : { archived }),
+          ...(args.cursor === undefined ? {} : { cursor: requireString(args, "cursor") }) }, { ...listScope, fullAccess: true });
         value = { ...result, items: result.items.map(botDshSummary) };
         break;
       }
@@ -1973,8 +1989,7 @@ export class Bridge {
         }
         const workspaces = this.requireWorkspaces();
         const workspaceId = cwd === undefined ? explicitWorkspace! : workspaces.idForRegisteredPath(cwd);
-        if (workspaces.pathFor(workspaceId) === undefined) throw new BridgeError("workspace/not-found");
-        const created = await botDshWrite(() => sessions.create({ workspaceId }, true, scope.authorize));
+        const created = await botDshWrite(() => this.createLocalSession({ workspaceId }, true, scope.authorize));
         if (title === undefined) value = { sessionId: created.sessionId, workspaceId };
         else {
           scope.authorize();
@@ -2002,6 +2017,7 @@ export class Bridge {
           throw new BridgeError("protocol/args-invalid", "Bot DSH sends support queued plain text");
         }
         const requestId = dispatchRpcId(scope, send.requestId);
+        const local = await this.captureLocalScope(send.sessionId, scope.authorize);
         const content = send.content.flatMap(part => part.type === "text" ? [{ type: "text" as const, text: part.text }] : []);
         if (scope.observeScope) {
           if (content.length !== 1) throw new BridgeError('protocol/args-invalid');
@@ -2009,7 +2025,7 @@ export class Bridge {
           await observations.reserve(scope, {sessionId:send.sessionId, requestId:send.requestId}, content[0]!.text, this.observationHost(sessions));
           scope.authorize();
         }
-        value = await botDshWrite(() => sessions.prompt({ sessionId: send.sessionId, requestId, mode: "queue", content }, scope.authorize));
+        value = await botDshWrite(() => sessions.prompt({ sessionId: send.sessionId, requestId, mode: "queue", content }, local.check));
         break;
       }
       case "session/stop": {
@@ -2049,13 +2065,36 @@ export class Bridge {
           && !connection.negotiatedCapabilities.includes(frame.method)) throw new BridgeError("protocol/unsupported-capability");
       const guard = connection.capturePublicationGuard();
       let objectGuard = guard;
+      const readCap = READ_CAPABILITIES.get(frame.method);
+      if (readCap) {
+        objectGuard = () => {
+          guard();
+          if (!connection.negotiatedCapabilities.includes(readCap)
+            || (readCap === 'session/history' && typeof this.ctx.sessionController?.events !== 'function')
+            || (readCap === CAP_SESSION_TURN_DIFF && !this.turnDiffs.available)
+            || ((readCap === CAP_WORKSPACE_TREE || readCap === CAP_WORKSPACE_GIT_DIFF) && !this.workspaceReview)) {
+            throw new BridgeError('protocol/unsupported-capability');
+          }
+        };
+        objectGuard();
+        this.responseFences.set(frame, objectGuard);
+      }
+      if (frame.method === 'session/queue/update') {
+        objectGuard = () => {
+          guard();
+          if (!connection.negotiatedCapabilities.includes(CAP_SESSION_QUEUE) || typeof this.ctx.sessionController?.updateQueue !== 'function') {
+            throw new BridgeError('protocol/unsupported-capability');
+          }
+        };
+        objectGuard();
+      }
       const captureSession = (sessionId: string) => {
-        if (!shared) return guard;
+        if (!shared) return objectGuard;
         const fence = this.platformSessionFence(connection, sessionId);
         const previous = objectGuard;
         objectGuard = () => { previous(); fence(); };
         this.responseFences.set(frame, objectGuard);
-        return fence;
+        return objectGuard;
       };
       const listScope = shared && PLATFORM_COLLECTION_METHODS.has(frame.method) ? this.platformListScope(connection) : undefined;
       if (listScope) this.responseFences.set(frame, listScope.authorize);
@@ -2065,6 +2104,35 @@ export class Bridge {
       }
       if (shared && frame.method === "session/reorder" && args.beforeSessionId !== undefined) {
         captureSession(requireString(args, "beforeSessionId"));
+      }
+      if (frame.method.startsWith('file/') && !frame.method.endsWith('/abort')) {
+        const previous = objectGuard;
+        const cap = frame.method.startsWith('file/preview/') ? CAP_FILE_PREVIEW
+          : frame.method.startsWith('file/resource/') ? CAP_FILE_RESOURCE : CAP_FILE;
+        const generation = this.filePreviews?.generation;
+        objectGuard = () => {
+          previous();
+          if (!connection.negotiatedCapabilities.includes(cap)) throw new BridgeError('protocol/unsupported-capability');
+          if (cap === CAP_FILE_PREVIEW && (!generation || generation !== this.filePreviews?.generation)) throw new BridgeError('file/unavailable');
+        };
+        objectGuard();
+      }
+      if (frame.method === "session/job/output" || frame.method === "session/job/kill") {
+        const previous = objectGuard;
+        objectGuard = () => {
+          previous();
+          const support = this.activity.support;
+          if (!connection.negotiatedCapabilities.includes(frame.method)
+            || !(frame.method === "session/job/output" ? support.jobOutput : support.jobKill)) throw new BridgeError("protocol/unsupported-capability");
+        };
+        objectGuard();
+        this.responseFences.set(frame, objectGuard);
+      }
+      const local = ENVIRONMENT_METHODS.has(frame.method)
+        ? await this.captureLocalScope(requireString(args, "sessionId"), objectGuard) : undefined;
+      if (local) {
+        objectGuard = local.check;
+        this.responseFences.set(frame, objectGuard);
       }
       if (shared) {
         const handled = await this.handleSharedBusiness(connection, frame, captureSession);
@@ -2096,7 +2164,7 @@ export class Bridge {
             } } : { authorize: guard }),
         };
       };
-      const fileScope = () => ({ ...this.connectionScope(connection), authorize: objectGuard });
+      const fileScope = () => ({ ...this.connectionScope(connection), requireWorkspace: shared, authorize: objectGuard });
       switch (frame.method) {
         case "host/info":
           return makeResOk(id, {
@@ -2124,7 +2192,7 @@ export class Bridge {
         case CAP_SESSION_REFERENCES: {
           if (!connection.negotiatedCapabilities.includes(CAP_SESSION_REFERENCES)) throw new BridgeError("protocol/unsupported-capability");
           const authorize = () => {
-            guard();
+            objectGuard();
             if (connection.platformAuthorization?.mode !== "exclusive" || !this.canListSessionReferences(connection.platformContext)) {
               throw new BridgeError("protocol/unsupported-capability");
             }
@@ -2142,11 +2210,11 @@ export class Bridge {
           try {
             if (frame.method === "command/execute") {
               return makeResOk(id, await this.requireCommandCatalog().execute(parameters, {
-                authorize: guard, unknownOnError: true, requestScope: principal.accountId,
+                authorize: objectGuard, unknownOnError: true, requestScope: principal.accountId,
               }));
             }
             const patch = parseSettingsPatch(parameters);
-            return makeResOk(id, await this.requireControls().update(patch, guard, () => { settingsDispatched = true; }));
+            return makeResOk(id, await this.requireControls().update(patch, objectGuard, () => { settingsDispatched = true; }));
           } catch (error) {
             if (settingsDispatched || error instanceof BridgeError && error.code === "operation/unknown") {
               throw new BridgeError("operation/unknown", undefined, operationId === undefined ? undefined : { operationId });
@@ -2172,9 +2240,18 @@ export class Bridge {
         }
         case "session/search": {
           const archived = parseArchivedFilter(args);
-          const cursor = shared ? optionalString(args, "cursor") : undefined;
+          if (!connection.negotiatedCapabilities.includes("session/search")) throw new BridgeError("protocol/unsupported-capability");
+          const cursor = optionalString(args, "cursor");
+          const searchScope = listScope ?? { key: JSON.stringify([principal.accountId, principal.registrationId,
+            principal.loginSessionId, connection.id, connection.generation]), connectionId: connection.id,
+            authorizationRevision: principal.policyRevision, fullAccess: true, canRead: () => true, authorize: guard };
+          this.responseFences.set(frame, () => {
+            searchScope.authorize();
+            if (!connection.negotiatedCapabilities.includes('session/search') ||
+              !(shared ? this.sessions?.scopedSearchAvailable : this.sessions?.searchAvailable)) throw new BridgeError('capability/unavailable');
+          });
           return makeResOk(id, await this.requireSessions().search({ query: requireString(args, "query"),
-            ...(archived === undefined ? {} : { archived }), ...(cursor === undefined ? {} : { cursor }) }, listScope));
+            ...(archived === undefined ? {} : { archived }), ...(cursor === undefined ? {} : { cursor }) }, searchScope));
         }
         case "session/create": {
           const cwd = optionalString(args, "cwd");
@@ -2187,11 +2264,11 @@ export class Bridge {
           const workspaceId = await this.resolveCreateWorkspace(explicitWorkspaceId, cwd, allowUngrouped);
           return makeResOk(
             id,
-            await this.requireSessions().create({
+            await this.createLocalSession({
               ...(workspaceId === undefined ? {} : { workspaceId }),
               ...(cwd === undefined ? {} : { cwd }),
               ...(agentPreset === undefined ? {} : { agentPreset }),
-            }),
+            }, false, guard),
           );
         }
         case "session/rename":
@@ -2199,7 +2276,7 @@ export class Bridge {
         case "session/fork": {
           const atSeq = optionalNumber(args, "atSeq");
           const allowMigration = optionalBoolean(args, "allowMigration");
-          return makeResOk(id, await this.requireSessions().fork({ sessionId: requireString(args, "sessionId"), ...(atSeq === undefined ? {} : { atSeq }), ...(allowMigration === undefined ? {} : { allowMigration }) }));
+          return makeResOk(id, await this.forkLocalSession({ sessionId: requireString(args, "sessionId"), ...(atSeq === undefined ? {} : { atSeq }), ...(allowMigration === undefined ? {} : { allowMigration }) }, false, objectGuard));
         }
         case "session/archive": {
           const archiveSessionId = requireString(args, "sessionId");
@@ -2261,6 +2338,7 @@ export class Bridge {
             ? this.turnDiffs.summary(parseTurnDiffArgs(args, false), maxBytes)
             : await this.turnDiffs.patch(parseTurnDiffArgs(args, true), maxBytes,
               AbortSignal.any([connection.signal, AbortSignal.timeout(10_000)]));
+          await local!.recheck();
           authorize();
           return makeResOk(id, value);
         }
@@ -2280,6 +2358,7 @@ export class Bridge {
           const value = frame.method === "workspace/git-diff/summary"
             ? await this.workspaceReview.gitDiffSummary(parseWorkspaceGitDiffSummaryArgs(args), maxBytes, signal, authorize)
             : await this.workspaceReview.gitDiffPatch(parseWorkspaceGitDiffPatchArgs(args), maxBytes, signal, authorize);
+          await local!.recheck();
           authorize();
           return makeResOk(id, value);
         }
@@ -2298,6 +2377,7 @@ export class Bridge {
           const value = frame.method === "workspace/tree"
             ? await this.workspaceReview.tree(parseWorkspaceTreeArgs(args), maxBytes, authorize)
             : await this.workspaceReview.readFile(parseWorkspaceFileReadArgs(args), maxBytes, authorize);
+          await local!.recheck();
           authorize();
           return makeResOk(id, value);
         }
@@ -2307,10 +2387,12 @@ export class Bridge {
           const context = this.previewContext(connection, CAP_SESSION_ATTACHMENT, objectGuard);
           const authorize = () => {
             context.authorize();
+            if (!this.sessionAttachments.available) throw new BridgeError("session/attachment-unavailable");
             if (connection.generation !== generation || connection.deviceId !== context.scope.deviceId || connection.bindingId !== context.scope.bindingId) {
               throw new BridgeError("protocol/not-authenticated");
             }
           };
+          this.responseFences.set(frame, authorize);
           return makeResOk(id, await this.sessionAttachments.read({ ...context, generation, requestId: id, authorize }, parseSessionAttachmentArgs(args)));
         }
         case "session/history": {
@@ -2318,7 +2400,11 @@ export class Bridge {
           if (throughSeq === undefined) throw new BridgeError("protocol/args-invalid", "throughSeq is required");
           const beforeSeq = optionalNumber(args, "beforeSeq");
           const maxMessages = optionalNumber(args, "maxMessages");
-          return makeResOk(id, await this.requireSessions().page({ sessionId: requireString(args, "sessionId"), throughSeq, ...(beforeSeq === undefined ? {} : { beforeSeq }), ...(maxMessages === undefined ? {} : { maxMessages }), ...(args.turnWindow === undefined ? {} : { turnWindow: args.turnWindow }) }));
+          const { records, hasMore } = await this.requireSessions().page({ sessionId: requireString(args, "sessionId"),
+            ...(throughSeq === Number.MAX_SAFE_INTEGER && beforeSeq === undefined ? {} : { throughSeq }), ...(beforeSeq === undefined ? {} : { beforeSeq }),
+            ...(maxMessages === undefined ? {} : { maxMessages }), ...(args.turnWindow === undefined ? {} : { turnWindow: args.turnWindow }) });
+          objectGuard();
+          return makeResOk(id, { records, hasMore });
         }
         case "session/send": {
           const send = parseSendArgs(args);
@@ -2336,15 +2422,15 @@ export class Bridge {
               content,
               contentHashMaterial: send.content,
               ...(send.clientTimeZone === undefined ? {} : { clientTimeZone: send.clientTimeZone }),
-            }, guard),
+            }, objectGuard),
           );
         }
         case "session/stop":
-          return makeResOk(id, await this.requireSessions().cancel({ sessionId: requireString(args, "sessionId") }));
+          return makeResOk(id, await this.requireSessions().cancel({ sessionId: requireString(args, "sessionId") }, objectGuard));
         case "session/goal/get":
           return makeResOk(id, await this.goals.get({ sessionId: requireString(args, "sessionId") }));
         case "session/goal/update":
-          return makeResOk(id, await this.goals.update(parseSessionGoalUpdateArgs(args), shared ? objectGuard : undefined));
+          return makeResOk(id, await this.goals.update(parseSessionGoalUpdateArgs(args), objectGuard));
         case "session/queue/update": {
           const action = parseQueueAction(args);
           return makeResOk(
@@ -2353,10 +2439,11 @@ export class Bridge {
               sessionId: requireString(args, "sessionId"),
               itemId: requireString(args, "itemId"),
               action,
-            }),
+            }, objectGuard),
           );
         }
         case "session/subscribe": {
+          if (args.turnWindow !== undefined) throw new BridgeError("protocol/args-invalid");
           const sessionId = requireString(args, "sessionId");
           const assistantStream = optionalBoolean(args, "assistantStream");
           const maxMessages = optionalNumber(args, "maxMessages");
@@ -2378,20 +2465,37 @@ export class Bridge {
         case "session/team/update":
         case "session/activity/send": {
           const authorize = () => {
-            guard();
+            objectGuard();
             if (connection.platformAuthorization?.mode !== "exclusive" || connection.platformContext?.principal.accountId !== principal.accountId) {
               throw new BridgeError("permission/denied", undefined, { reason: "not-exclusive" });
             }
-            const rejection = this.collaborationRejection(connection.platformContext, frame.method, true, connection.negotiatedCapabilities);
+            const rejection = this.collaborationRejection(connection.platformContext, frame.method, connection.negotiatedCapabilities);
             if (rejection) {
               this.log("warn", `${frame.method} rejected code=${rejection.code} reason=${String(rejection.details?.reason ?? "unknown")}`);
               throw rejection;
             }
           };
           authorize();
+          if (frame.method === 'session/timeline/update' || frame.method === 'session/team/update') {
+            objectGuard = (await this.captureLocalScope(requireString(args, 'sessionId'), objectGuard)).check;
+            authorize();
+          }
           this.responseFences.set(frame, authorize);
           const value = await this.collaboration.request(frame.method, args, {
             authorize, accountId: principal.accountId, signal: connection.signal,
+            captureSubagent: async children => {
+              authorize();
+              const root = requireString(args, 'sessionId');
+              const targets = [root, ...children].map(id => this.sessionLifetime(id));
+              const current = await captureSubagentEnvironment(this.ctx, root, children);
+              const check = () => {
+                authorize();
+                if (!current() || !targets.every(valid => valid())) throw new BridgeError('permission/denied');
+              };
+              check();
+              this.responseFences.set(frame, check);
+              return check;
+            },
             archived: sessionId => this.workspaces?.archivedSessionIds().includes(sessionId) === true,
           });
           authorize();
@@ -2400,13 +2504,22 @@ export class Bridge {
         case "session/activity/history": {
           const childSessionId = requireString(args, "childSessionId");
           if (shared) captureSession(childSessionId);
-          const authorize = shared ? () => objectGuard() : undefined;
+          const authorize = () => {
+            objectGuard();
+            if (!connection.negotiatedCapabilities.includes("session/activity/history") || !this.activity.canReadSubagentHistory) {
+              throw new BridgeError("protocol/unsupported-capability");
+            }
+          };
+          authorize();
           const canRead = shared ? (relatedId: string) => {
             try { captureSession(relatedId)(); return true; } catch { return false; }
           } : undefined;
-          return makeResOk(id, await this.activity.history({ sessionId: requireString(args, "sessionId"), childSessionId,
+          const history = await this.activity.history({ sessionId: requireString(args, "sessionId"), childSessionId,
             throughSeq: optionalNumber(args, "throughSeq"), beforeSeq: optionalNumber(args, "beforeSeq"), maxMessages: optionalNumber(args, "maxMessages"),
-          }, authorize, canRead));
+          }, authorize, canRead);
+          authorize();
+          this.responseFences.set(frame, authorize);
+          return makeResOk(id, history);
         }
         case "session/job/output":
           return makeResOk(id, await this.activity.output({ sessionId: requireString(args, "sessionId"), jobId: requireString(args, "jobId"), from: optionalNumber(args, "from"), maxBytes: optionalNumber(args, "maxBytes") }, objectGuard));
@@ -2417,6 +2530,7 @@ export class Bridge {
         default: {
           const extensionResponse = await dispatchExtensionRpc({
             shared,
+            captureLocalScope: (sessionId, authorize) => this.captureLocalScope(sessionId, authorize),
             listScope,
             objectGuard,
             handleNasRequest: (conn, reqFrame) => this.handleNasRequest(conn, reqFrame),
@@ -2437,6 +2551,7 @@ export class Bridge {
             devPreview: () => this.devPreview,
             setResponseFence: (reqFrame, fence) => this.responseFences.set(reqFrame, fence),
           }, connection, frame);
+          if (extensionResponse?.ok) await local?.recheck();
           if (extensionResponse !== undefined) return extensionResponse;
           throw new BridgeError("protocol/unknown-method", "unknown method " + frame.method);
         }
@@ -2605,6 +2720,109 @@ export class Bridge {
     }
   }
 
+  private registerWorkspaceLifecycle(): void {
+    type Batch = { sessionIds: readonly string[] };
+    const release = (id: string) => {
+      // Only host stop events allocate entries. Rotate the whole table conservatively at capacity.
+      if (this.sessionLifetimes.size >= 4096) this.sessionLifetimes = new Map();
+      this.sessionLifetimes.set(id, {});
+      this.pluginInteractions.revokeSession(id);
+      this.devPreview?.revokeSession(id);
+      this.attachments?.retireSession(undefined, id);
+      for (const connection of this.transport?.readyConnections() ?? []) {
+        this.files?.retireSession(connection.id, id);
+        this.filePreviews?.retireSession(connection.id, id);
+        this.sessionAttachments.retireSession(connection.id, id);
+      }
+    };
+    this.ctx.on("workspace/session-stop", ({ sessionIds }: Batch) => {
+      for (const id of sessionIds) {
+        release(id);
+        this.sessions?.stopSessionWork(id);
+      }
+    });
+    this.ctx.on("workspace/session-deleted", async ({ sessionIds }: Batch) => {
+      // A failed or partial deletion leaves the other members readable. Never infer this set from stop.
+      for (const id of sessionIds) {
+        release(id);
+        this.sessions?.retireDeletedSession(id);
+        this.dispatchWatch?.removeSession(id);
+        this.pending?.onSessionDeleted(id);
+        this.notifications?.retireDeletedSession(id);
+        this.push?.recheck(id);
+      }
+      this.platformPlane?.sessions.retireDeletedSessions(sessionIds);
+      if (this.store?.current.manualOrders) {
+        const gone = new Set(sessionIds);
+        await this.store.mutate(state => {
+          const orders = state.manualOrders;
+          if (orders) for (const [key, ids] of Object.entries(orders)) orders[key] = ids.filter(id => !gone.has(id));
+        });
+      }
+    });
+  }
+
+  private sessionLifetime(sessionId: string) {
+    const table = this.sessionLifetimes;
+    const token = table.get(sessionId);
+    return () => !this.stopped && table === this.sessionLifetimes && token === table.get(sessionId);
+  }
+
+  /** Pin exactly the host, effective roots and physical directory checked for this operation. */
+  private async captureLocalScope(sessionId: string, authorize: () => void) {
+    authorize();
+    const workspaces = this.requireWorkspaces();
+    const live = this.sessionLifetime(sessionId);
+    const environment = await workspaces.captureSessionEnvironment(sessionId);
+    const check = () => {
+      authorize();
+      if (!live() || !workspaces.environmentCurrent(sessionId, environment)) {
+        throw new BridgeError("permission/denied");
+      }
+    };
+    check();
+    return { environment, check, recheck: async () => {
+      check();
+      const current = await workspaces.captureSessionEnvironment(sessionId);
+      check();
+      if (current.identity !== environment.identity) throw new BridgeError("permission/denied");
+    } };
+  }
+
+  private async forkLocalSession(args: Parameters<SessionService['fork']>[0], preserve: boolean, authorize: () => void) {
+    const source = await this.captureLocalScope(args.sessionId, authorize);
+    const result = await this.requireSessions().fork(args, preserve);
+    try {
+      await source.recheck();
+      const target = await this.captureLocalScope(result.sessionId, source.check);
+      if (target.environment.identity !== source.environment.identity) throw new BridgeError('permission/denied');
+      return result;
+    } catch {
+      if (preserve) throw scopedCreationError({ code: 'session/workspace-attach-failed', details: result }, new BridgeError('operation/unknown'));
+      throw new BridgeError('operation/unknown');
+    }
+  }
+
+  private async createLocalSession(args: { workspaceId?: string; cwd?: string; agentPreset?: string }, preserve: boolean, authorize: () => void) {
+    authorize();
+    const directory = args.cwd === undefined ? undefined : directoryIdentity(args.cwd);
+    if (args.cwd !== undefined && (!directory || args.workspaceId !== undefined)) throw new BridgeError('protocol/args-invalid');
+    const workspaces = this.requireWorkspaces();
+    const expected = args.workspaceId === undefined ? undefined : workspaces.localWorkspaceEnvironment(args.workspaceId);
+    if (args.workspaceId !== undefined && !expected) throw new BridgeError("workspace/not-found");
+    const result = await this.requireSessions().create(args, preserve, authorize);
+    try {
+      const { environment } = await this.captureLocalScope(result.sessionId, authorize);
+      if (environment.workspaceId !== args.workspaceId || (expected && expected.identity !== environment.identity)
+         || (args.cwd !== undefined && (args.cwd !== environment.path || directoryIdentity(args.cwd) !== directory))) throw new BridgeError("permission/denied");
+      return result;
+    } catch {
+      // The host may already have created a session. Keep its ID for the ledger, never replay the write.
+      if (preserve) throw scopedCreationError({ code: "session/workspace-attach-failed", details: result }, new BridgeError("operation/unknown"));
+      throw new BridgeError("operation/unknown");
+    }
+  }
+
   private canListSessionReferences(context: AccountContextV2 | undefined): boolean {
     if (context?.mode !== "exclusive" || !context.actions.includes("session.read")) return false;
     const policy = this.platformPlane?.authority.effectivePolicy();
@@ -2615,7 +2833,6 @@ export class Bridge {
   private collaborationRejection(
     context: AccountContextV2 | undefined,
     method: string,
-    negotiated = false,
     negotiatedCaps?: readonly string[],
   ): BridgeError | null {
     if (context?.mode !== "exclusive") return new BridgeError("permission/denied", undefined, { reason: "not-exclusive" });
@@ -2628,15 +2845,14 @@ export class Bridge {
     if (negotiatedCaps !== undefined && !negotiatedCaps.includes(method)) {
       return new BridgeError("protocol/unsupported-capability", undefined, { reason: "not-negotiated" });
     }
-    // After live Timeline unload, an already-negotiated read clears the phone's old progress.
-    if (!((negotiated && method === "session/timeline/get") || this.collaboration.supports(method))) {
+    if (!this.collaboration.supports(method)) {
       return new BridgeError("protocol/unsupported-capability", undefined, { reason: "service-unavailable" });
     }
     return null;
   }
 
-  private canCollaborate(context: AccountContextV2 | undefined, method: string, negotiated = false): boolean {
-    return this.collaborationRejection(context, method, negotiated) === null;
+  private canCollaborate(context: AccountContextV2 | undefined, method: string): boolean {
+    return this.collaborationRejection(context, method) === null;
   }
 
   private platformCapabilities(shared: boolean, context?: AccountContextV2, negotiatedCaps?: readonly string[]): string[] {
@@ -2652,11 +2868,12 @@ export class Bridge {
     const nasCaps = this.nas.configured && this.config.platformControlEnabled !== false ? [CAP_NAS] : [];
     return [...new Set([CAP_PLATFORM_SESSION_ACCESS, ...(this.push?.available ? [PUSH_CAPABILITY] : []), ...nasCaps, ...allowed])]
       .filter((cap) => cap !== CAP_SESSION_RESUME || negotiatedCaps === undefined || negotiatedCaps.includes(cap))
-      .filter((cap) => cap !== "session/search" || !shared || this.sessions?.scopedSearchAvailable);
+      .filter((cap) => cap !== "session/search" || ((negotiatedCaps === undefined || negotiatedCaps.includes(cap))
+        && (shared ? this.sessions?.scopedSearchAvailable : this.sessions?.searchAvailable)));
   }
 
   private async handleSharedBusiness(connection: MobileConnection, frame: ReqFrame,
-    captureSession: (sessionId: string) => (() => void) | undefined): Promise<ResFrame | undefined> {
+    captureSession: (sessionId: string) => () => void): Promise<ResFrame | undefined> {
     const { id, args, method } = frame;
     const service = this.platformPlane!.sessions;
     const actor = this.platformActor(connection);
@@ -2753,8 +2970,9 @@ export class Bridge {
         const result = await service.create(actor, { operationId: operationId(), kind: "create", input }, async (request) => {
           const workspace = await this.resolveCreateWorkspace(request.workspaceId ?? undefined, request.cwd ?? undefined, request.allowUngrouped);
           if (!actor.validate()) throw new BridgeError("permission/denied");
-          return this.requireSessions().create({ ...(workspace === undefined ? {} : { workspaceId: workspace }),
-            ...(request.cwd === null ? {} : { cwd: request.cwd }), ...(request.agentPreset === null ? {} : { agentPreset: request.agentPreset }) }, true);
+          return this.createLocalSession({ ...(workspace === undefined ? {} : { workspaceId: workspace }),
+            ...(request.cwd === null ? {} : { cwd: request.cwd }), ...(request.agentPreset === null ? {} : { agentPreset: request.agentPreset }) }, true,
+            () => { if (!actor.validate()) throw new BridgeError("permission/denied"); });
         }, undefined, hostCreationErrorSessionId);
         return makeResOk(id, { sessionId: committed(result).sessionId });
       }
@@ -2763,9 +2981,8 @@ export class Bridge {
         const authorize = captureSession(sessionId);
         const input = { sessionId, atSeq: optionalNumber(args, "atSeq") ?? null, allowMigration: optionalBoolean(args, "allowMigration") ?? null };
         const result = await service.create(actor, { operationId: operationId(), kind: "fork", sourceSessionId: sessionId, input }, (request) => {
-          authorize?.();
-          return this.requireSessions().fork({ sessionId: request.sessionId, ...(request.atSeq === null ? {} : { atSeq: request.atSeq }),
-            ...(request.allowMigration === null ? {} : { allowMigration: request.allowMigration }) }, true);
+          return this.forkLocalSession({ sessionId: request.sessionId, ...(request.atSeq === null ? {} : { atSeq: request.atSeq }),
+            ...(request.allowMigration === null ? {} : { allowMigration: request.allowMigration }) }, true, authorize);
         }, undefined, hostCreationErrorSessionId);
         return makeResOk(id, { sessionId: committed(result).sessionId });
       }
@@ -2778,7 +2995,7 @@ export class Bridge {
         const result = await service.run(actor, { operationId: original, action: "session.send", sessionId: send.sessionId, input: send }, async (request) => {
           authorize?.();
           if (request.content.some((part) => part.type !== "text") && !connection.negotiatedCapabilities.includes(CAP_ATTACHMENT)) throw new BridgeError("attachment/unavailable");
-          const scope = { ...this.connectionScope(connection), accountId: actor.principal.accountId, ...(authorize && { authorize }) };
+          const scope = { ...this.connectionScope(connection), accountId: actor.principal.accountId, authorize };
           const receipt = await this.requireSessions().prompt({ ...request, requestId: hostRequestId,
             content: this.resolveSendContent(request, scope), contentHashMaterial: request.content }, authorize);
           return { ...receipt, requestId: hostRequestId };
@@ -2803,7 +3020,7 @@ export class Bridge {
         const storedSession = pending.sessionIdFor(pendingId);
         const sessionId = optionalString(args, "sessionId") ?? storedSession;
         if (!sessionId || (storedSession !== undefined && sessionId !== storedSession)) throw new BridgeError("session/not-found");
-        const authorize = captureSession(sessionId);
+        let authorize = captureSession(sessionId);
         const kind = method === "approval/respond" ? "approval" : "question";
         const value = kind === "approval" ? requireString(args, "value") : null;
         if (kind === "approval" && value !== "allowed-once" && value !== "rejected") throw new BridgeError("protocol/args-invalid");
@@ -2815,7 +3032,11 @@ export class Bridge {
           (request) => pending.respond(actor.principal.deviceId, actor.principal.bindingId, request.pendingId, kind, request.payload, (actual) => {
             if (actual !== sessionId) throw new BridgeError("session/not-found");
             authorize?.();
-          }, original), {
+          }, original, value === 'rejected' ? undefined : async actual => {
+            if (actual !== sessionId) throw new BridgeError('session/not-found');
+            authorize = (await this.captureLocalScope(sessionId, authorize)).check;
+            this.responseFences.set(frame, authorize);
+          }), {
             result: (answer) => answer.settleState === "settled" ? "committed" : "unknown",
             error: (error) => error instanceof BridgeError && error.code === "interaction/conflict" ? "operation/conflict" : null,
           });
@@ -2864,7 +3085,9 @@ export class Bridge {
       if (SCHEDULE_CAPABILITIES.includes(cap as typeof SCHEDULE_CAPABILITIES[number]) && !this.scheduleCapabilityAvailable(cap)) continue;
       if (cap === CAP_NOTIFICATION_SUBSCRIBE && !this.notifications) continue;
       if (cap === CAP_NOTIFICATION_PENDING && !this.pendingFreshness) continue;
-      if (cap === "session/activity/history" && !activity.subagents) continue;
+      if (cap === "session/activity/history" && !this.activity.canReadSubagentHistory) continue;
+      if (cap === "session/history" && typeof this.ctx.sessionController?.events !== 'function') continue;
+      if (cap === "session/search" && !this.sessions?.searchAvailable && !this.sessions?.scopedSearchAvailable) continue;
       if (cap === "session/job/output" && !activity.jobOutput) continue;
       if (cap === "session/job/kill" && !activity.jobKill) continue;
       if (cap === "workspace/list" && this.workspaces?.available !== true) continue;
@@ -2931,7 +3154,7 @@ export class Bridge {
     return this.attachments;
   }
 
-  private onConnectionClosed(connection: MobileConnection, code: number, reason: string): void {
+  private onConnectionClosed(connection: MobileConnection, code: number): void {
     this.pluginInteractions.revokeConnection(connection);
     this.pluginSessionAgents.delete(connection);
     this.deviceControl?.disconnect(connection.id);
@@ -2944,7 +3167,7 @@ export class Bridge {
     this.sessionAttachments.releaseConnection(connection.id);
     this.deviceTools?.clearConnection(connection.id);
     this.devPreview?.revokeConnection(connection.id);
-    this.log("info", "phone disconnected: " + (connection.deviceId ?? "unauthenticated") + " code=" + code + " reason=" + reason);
+    this.log("info", "phone disconnected code=" + code);
   }
 
   private initializePluginInteractions(): void {
@@ -3012,7 +3235,7 @@ export class Bridge {
   }
 
   private previewContext(connection: MobileConnection, capability: string, objectGuard?: () => void) {
-    const scope = this.connectionScope(connection);
+    const scope = { ...this.connectionScope(connection), requireWorkspace: connection.platformAuthorization?.mode === 'shared' };
     const authorize = () => {
       if (connection.state !== "ready" || !connection.negotiatedCapabilities.includes(capability)) throw new BridgeError("protocol/unsupported-capability");
       objectGuard?.();
@@ -3170,24 +3393,6 @@ export class Bridge {
       else this.ctx.logger.info("[mobile-bridge] " + message);
     } catch {
       // Logging must never break the bridge.
-    }
-  }
-
-  /**
-   * Print an operator-facing line to the process stdout.
-   *
-   * `ctx.logger.info` is invisible in a default `dsh web` run (cordis buffers it
-   * and app-boot only surfaces warn/error), so anything the user is expected to
-   * read — above all the entry point they cannot otherwise discover — must go
-   * through `console.log`, the same way `dsh web:` announces its own URL.
-   */
-  private announce(message: string): void {
-    this.recentLogs.push(new Date().toISOString() + " info " + message);
-    if (this.recentLogs.length > 500) this.recentLogs.shift();
-    try {
-      console.log("[mobile-bridge] " + message);
-    } catch {
-      // Never let a closed stdout break start-up.
     }
   }
 

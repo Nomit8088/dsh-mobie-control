@@ -437,7 +437,9 @@ class ChatReducerImpl implements ChatReducer {
     }
     this.updateTurnForkPoints();
 
-    const cursor = asNonNegativeInt(record.cursor) ?? (maxSeq >= 0 ? maxSeq : 0);
+    // RC1 uses -1 for the cut immediately before the first durable event (seq 0).
+    const cursor = record.cursor === -1 && record.hasMore === false && asArray(record.records)?.length === 0
+      ? -1 : asNonNegativeInt(record.cursor) ?? Math.max(0, maxSeq);
     const firstSeq = events.length > 0 ? (events[0]?.seq as number) : cursor + 1;
     this.minAppliedSeq = Math.min(firstSeq, cursor + 1);
 

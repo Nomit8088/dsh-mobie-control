@@ -4,6 +4,8 @@
 
 ## 模块指南
 
+使用 [Bridge 2.1.0](releases.md#bridge-原生市场发行) 接入 **DSH `0.4.0-rc.1`（RC1）** 前，请先看[迁移步骤](bridge/development.md#rc1-接入与迁移)和[实装验证范围](shared/feature-matrix.md#bridge-宿主适配-cet-076)。旧包 2.0.0 只用于 DSH `0.3.0-rc.4`。
+
 | 模块 | 使用与维护 | 变更记录 |
 | --- | --- | --- |
 | DSH 插件 | [插件](bridge/README.md) · [开发](bridge/development.md) | [CHANGELOG](../packages/dsh-mobile-bridge/CHANGELOG.md) |
@@ -34,7 +36,7 @@
 
 ## 设计规划
 
-- [CET-076 DSH 0.4.0 RC1 单版本适配与原生能力复用](开发设计/CET-076%20【Bridge】DSH%200.4.0%20RC1%20单版本适配与原生能力复用.md)记录已确认的升级目标、Mac 隔离开发方式、原生能力取舍及验收清单。实施与发布待验证。
+- [CET-076 DSH 0.4.0 RC1 单版本适配与原生能力复用](开发设计/CET-076%20【Bridge】DSH%200.4.0%20RC1%20单版本适配与原生能力复用.md)保留设计依据与验收清单。结果见[原生能力对照与正式切换记录](shared/implementation-facts.md#rc1-实装与原生能力对照)和[Bridge 2.1.0 发行记录](releases.md#bridge-原生市场发行)。
 - [CET-075 独立本地审核模型与增量部署](开发设计/CET-075%20【Bot】独立本地审核模型与增量部署.md)保留已确认方案与验收清单。当前实现见[宿主加装](../deploy/bot-runtime/README.md#独立本地审核模型)、[节点授权](gateway/operations.md#独立本地审核)、[手机设置](app/usage.md#在私聊中处理连续审批)与[验证范围](shared/feature-matrix.md#独立本地审核模型)。
 - Cetus Bot 专属会话体验升级（CET-054、056、060、055）见[私聊记录与审批](shared/protocol.md#私聊记录与审批)、[快捷操作](shared/protocol.md#私聊快捷操作)和[派发前配置](gateway/operations.md#派发前配置与旧版兼容)。
 - 多端消息通知与实时送达（CET-19 / CET-20）见[平台推送协议](shared/platform.md#独立推送)、[网关运维](gateway/operations.md#独立推送)和 [App 使用说明](app/usage.md)。

@@ -306,7 +306,7 @@ App 随 `platform/offer` 提交业务租约。随后双方核对 `platform/chall
 | code | 含义 | retryable | 说明 |
 |---|---|---|---|
 | `workspace/not-found` | `workspaceId` 在电脑上不存在（可能在桌面被删） | 否 | 手机刷新 `workspace/list` 后让用户重选（§5.9.3） |
-| `workspace/default-unavailable` | 配置的默认工作区目录不存在且不允许自动创建 | 否 | `details.path`；Host 配置问题（§5.9.2） |
+| `workspace/default-unavailable` | 配置的默认工作区无法唯一、安全地解析或创建 | 否 | 检查目录、登记冲突与默认环境（§5.9.2） |
 | `workspace/attach-failed` | 会话已创建但归组失败 | 否 | `details.{sessionId,workspaceId}`；会话仍存在，落「未分组」（§5.9.3） |
 | `workspace/unavailable` | 该电脑没有 workspace controller | 否 | 非 web profile；正常应靠 caps 协商避免 |
 
@@ -357,7 +357,8 @@ App 随 `platform/offer` 提交业务租约。随后双方核对 `platform/chall
 | `attachment/chunk` | ✅ 自动 | `uploadId` + `index` | 从 `begin/前一片` 返回的 `nextIndex` 继续；同 index + 同内容的重发幂等；跳号/内容变化 ⇒ `attachment/invalid-chunk` |
 | `attachment/commit` | ✅ 自动 | `uploadId` | 重复 commit 返回同一 `attachmentId`；TTL 内有效 |
 | `attachment/abort` | ✅ 自动 | `uploadId` | 幂等；未知 id 返回成功（无副作用） |
-| `session/list`、`session/search`、`session/history`、`session/projections`、`pending/list`、`host/info`、`workspace/list` | ✅ 自动 | 无 | 只读，安全（`workspace/list` 每次现读内存投影） |
+| `session/list`、`session/history`、`session/projections`、`pending/list`、`host/info`、`workspace/list` | ✅ 自动 | 无 | 只读，安全（`workspace/list` 每次现读内存投影） |
+| `session/search` | 可重新查询 | 原连接、查询和归档条件 | 分页失效后从第一页重新搜索，旧游标不能跨连接或授权范围复用。见[会话搜索](#会话搜索与续查) |
 | `schedule/catalog`、`schedule/get`、`schedule/history` | 可重新读取 | session/id；历史 before 游标 | 只读、重核连接后解码；不保证跨翻页完整快照（§5.16） |
 | `schedule/update`、`schedule/delete`、`schedule/pause`、`schedule/resume`、`schedule/run` | ❌ 不自动 | 完整记录/状态 CAS；run 另含 requestId | unknown 先对账，不以新 ID 重投；同 run ID 去重不表示客户端应自动重放（§5.16） |
 | `plugin/interactions/invoke` | ❌ 不自动 | 连接/会话租约 + actionId + requestId + values | 单次消费，unknown 无效果；相同请求复用窗口与取消边界见 §5.17 |
@@ -368,8 +369,8 @@ App 随 `platform/offer` 提交业务租约。随后双方核对 `platform/chall
 | `session/archive`、`session/unarchive`、`session/pin`、`session/unpin`、`session/reorder` | ❌ 不自动 | 无 | 会话组织写动作（§5.8.2/§5.8.4）；超时后先 `session/list`（+`workspace/list`）对账再决定。`unarchive`/`unpin` 在上游虽幂等，客户端仍**不得自动重放**（用户可能已改变意图） |
 | `session/subscribe` | ✅ 自动（重连后） | `sessionId` | 每次订阅都是新快照；旧 `subId` 失效 |
 | `session/unsubscribe` | ✅ 自动 | `subId` | 幂等 |
-| `approval/respond` | ✅ 条件重试 | `pendingId` + `value` | 同值重复 ⇒ `ok:true, value:{submitted:true, settleState, duplicate:true, outcome?}`；不同值 ⇒ `interaction/conflict`（见 §7.3/§7.5 的结算确认规则） |
-| `question/respond` | ✅ 条件重试 | `pendingId` + `answers` | 同上；`continued` 的 `answer()` 成功只表示**已入队**，见 §7.4 |
+| `approval/respond` | 按原操作核实 | `pendingId` + `value` | 同值合并在途调用，异值冲突。结果未知时不重放（§7.3、§7.5） |
+| `question/respond` | 按原操作核实 | `pendingId` + `answers` | 同上。`continued` 的 `answer()` 成功只表示已入队（§7.4） |
 
 **`session/send` 的宿主请求去重（bridge 责任）**【协议定义】：
 
@@ -394,6 +395,8 @@ App 随 `platform/offer` 提交业务租约。随后双方核对 `platform/chall
 
 ## 5. 会话方法（映射到 `ctx.sessionController`）
 
+本节描述 DSH `0.4.0-rc.1` 与当前 Bridge 的映射。手机继续使用 `mobile/v3`，只调用本连接已协商且当前可用的方法。宿主版本和运行依赖见[兼容规则](compatibility.md#工作台宿主版本与升级)。共享会话的会话标识、原操作号及授权修订按[平台约定](platform.md#共享会话与原操作)另行核对。
+
 ### 5.1 方法总表（按实际能力协商的业务白名单）
 
 | 方法 | args | value | Bridge 与宿主映射 |
@@ -403,8 +406,8 @@ App 随 `platform/offer` 提交业务租约。随后双方核对 `platform/chall
 | `host/info` | `{}` | `{host, caps, limits, authEpoch}` | bridge 本地元信息；模型目录由可选 `control/catalog` 提供 |
 | `workspace/list` | `{}` | `{items:[WorkspaceView], archivedSessionIds, pinnedSessionIds?, defaultWorkspaceId?}` | `ctx.workspaceRegistry.list()` 同步投影；**非流式**，每次现读 |
 | `session/list/page` | `{archived?,workspaceId?,query?,cursor?,limit?}` | `{items,hasMore,total,nextCursor?,titlesPending?}` | 条件能力位同名；按工作区过滤、稳定快照分页，默认 50 条，上限 100 条（§5.8.5） |
-| `session/list` | `{archived?}` | `{items:[SessionSummary]}` | `sessionController.list({})`；wire arg 为 `_request`；bridge 附派生的 `workspaceId`、按 §5.8.2 过滤、按 §5.8.4 投影顺序 |
-| `session/search` | `{query, archived?}` | `{items, hasMore}` | `sessionController.search({query})`；按协商能力开放，保持上游相关度顺序，不投影顺序 |
+| `session/list` | `{archived?}` | `{items:[SessionSummary]}` | `sessionController.list({})`，按注册表归属补 `workspaceId`，按 §5.8.2 过滤、按 §5.8.4 排序 |
+| `session/search` | `{query, archived?, cursor?}` | `{items, hasMore, nextCursor?}` | 完整访问用 `sessionController.searchStream`，受限访问用 `sessionSearch.stream`。[会话搜索与续查](#会话搜索与续查) |
 | `session/create` | `{workspaceId?, cwd?, agentPreset?, allowUngrouped?}` | `{sessionId, agentPreset?, workspaceId?}` | `sessionController.create`；当前桥接不传 `sessionId`，不启用宿主的显式空白复用；`workspaceId` 与 `cwd` **互斥**（§5.9） |
 | `session/rename` | `{sessionId, title}` | `{title, seq}` | `sessionController.rename` |
 | `session/fork` | `{sessionId, atSeq?, allowMigration?}` | `{sessionId}` | `sessionController.fork` |
@@ -413,11 +416,11 @@ App 随 `platform/offer` 提交业务租约。随后双方核对 `platform/chall
 | `session/pin`【条件】 | `{sessionId}` | `{pinnedSessionIds}` | `workspaceController.pinSession`（§5.8.4）；集合顺序 = 最近置顶在前 |
 | `session/unpin`【条件】 | `{sessionId}` | `{pinnedSessionIds}` | `workspaceController.unpinSession`（§5.8.4）；上游幂等 |
 | `session/reorder`【条件】 | `{sessionId, beforeSessionId?, workspaceId?}` | `{workspaceId, sessionIds}` | bridge 自持手动顺序（§5.8.4）；accounted 会话额外 best-effort 同步 `insertSessionBefore` |
-| `session/history` | `{sessionId, throughSeq, beforeSeq?, maxMessages?, turnWindow?}` | `{records, hasMore}` ✅ | `sessionController.page`（官方 `SessionPage` = `{records, hasMore}`，`records` 与订阅快照同构） |
-| `session/attachment` | `{sessionId, attachmentId, offset?, length?}` | `{attachmentId, mediaType, bytes, width, height, offset, length, data, eof}` | 可选持久图片读取，宿主先证明会话引用；§5.10.5 |
+| `session/history` | `{sessionId, throughSeq, beforeSeq?, maxMessages?}` | `{records, hasMore}` | `sessionController.events`，手机按订阅截点向前翻页（§5.5） |
+| `session/attachment` | `{sessionId, attachmentId, offset?, length?}` | `{attachmentId, mediaType, bytes, width, height, offset, length, data, eof}` | 可选持久图片读取，Bridge 先查目标会话的图片引用（§5.10.5） |
 | `session/send` | `{sessionId, requestId, mode, content, clientTimeZone?}` | `{accepted:true, duplicate?}` | `sessionController.prompt` |
 | `session/stop` | `{sessionId}` | `{accepted:true}` | `sessionController.cancel` |
-| `session/subscribe` | `{sessionId, assistantStream?, maxMessages?, turnWindow?, resume?}` | `{subId, snapshot, resumedDigest?}` | `sessionController.follow`，可选[首屏记录复用](#572-首屏记录复用) |
+| `session/subscribe` | `{sessionId, assistantStream?, maxMessages?, resume?}` | `{subId, snapshot, resumedDigest?}` | `sessionController.follow`，可选[首屏记录复用](#572-首屏记录复用) |
 | `session/unsubscribe` | `{subId}` | `{}` | bridge 本地关闭上游 follow |
 | `session/projections` | `{sessionId}` | `{kind:'sequenced',asOfSeq,values}` / `{kind:'migration-required',values}` / `null` | `sessionController.projections` |
 | `session/queue/update` | `{sessionId,itemId,action}` | `{accepted:true}` | `sessionController.updateQueue`（§5.13） |
@@ -445,7 +448,11 @@ App 随 `platform/offer` 提交业务租约。随后双方核对 `platform/chall
 | `session/timeline/update` | `{sessionId,operationId,...TimelineAction}` | 更新后的 `SessionTimelineValue`，可带智能体通知结果 |
 | `session/team/get` | `{sessionId}` | `{sessionId,enabled}`，当前根会话的 Agent Team 模式 |
 | `session/team/update` | `{sessionId,operationId,enabled}` | `{sessionId,enabled}`，写入后读回的实际值 |
+| `session/activity` | `{sessionId}` | `SessionActivityValue`，按归属过滤子代理和后台作业 |
+| `session/activity/history` | `{sessionId,childSessionId,throughSeq?,beforeSeq?,maxMessages?}` | `SessionActivityHistoryValue`，含固定 `cursor`、`records`、`hasMore` 和 `truncated` |
 | `session/activity/send` | `{sessionId,operationId,childSessionId,text}` | `{sessionId,childSessionId,messageId}`，子代理收件箱回执 |
+| `session/job/output` | `{sessionId,jobId,from?,maxBytes?}` | `SessionJobOutputValue`，只读当前会话可见作业的输出 |
+| `session/job/kill` | `{sessionId,jobId,reason?}` | `SessionJobKillValue`，与读取输出分别协商 |
 | `session/settings/update` | `{sessionId,model?,preset?,permission?,operationId?}` | 读回更新后的 `SessionControlSettings`；共享 `mobile/v3` 需要 `operationId` |
 | `command/list` | `{sessionId}` | `{commands,truncated?}`；当前 Agent 可执行命令目录 |
 | `command/execute` | `{sessionId,requestId,name,args?,operationId?}` | `CommandExecuteValue`。共享 `mobile/v3` 需要 `operationId`，结果未知时用原 ID 核对。`compact` 使用独立执行时限 |
@@ -462,7 +469,7 @@ App 随 `platform/offer` 提交业务租约。随后双方核对 `platform/chall
 | `dev-preview/close` | `{previewId}` | `{closed}`。销毁预览会话并断开所有转发 HTTP/WS 套接字（§5.20） |
 | `skill/list` | `{sessionId}` 或 `{draft:true,workspaceId?,preset?}` | `{skills,truncated?}`；草稿路径按默认或指定预设借用作用域发现文件系统技能（独占与共享模式均开放），无 Agent 时不提供命令冲突判断 |
 
-`ModelSelection = {provider,model,reasoningEffort?}`。模型、预设或含它们的混合补丁要求空闲，仅 permission 的更新可在运行中经宿主官方 `/permission` 修改并读回。当前支持的 DSH `0.3.0-rc.4` 的 `selectModel` 另在后台保存新会话的宿主默认模型与思考强度，Bridge 依据会话投影读回当前会话的选择值。托管共享会话仅允许当前会话所有者更改设置及执行已列出的宿主命令，写入记录原 `operationId` 并接受结算核验。独享沿用固定 owner 授权。完整类型见[方法映射](../../packages/mobile-protocol/src/methods.ts)和[配置类型](../../packages/mobile-protocol/src/controls.ts)。
+`ModelSelection = {provider,model,reasoningEffort?}`。模型、预设或含它们的混合补丁要求空闲，仅 permission 的更新可在运行中经宿主官方 `/permission` 修改并读回。RC1 的 `selectModel` 另在后台尝试保存新会话的宿主默认模型与思考强度，Bridge 依据会话投影读回当前会话的选择值。当前会话切换成功不能证明默认值已保存。托管共享会话仅允许当前会话所有者更改设置及执行已列出的宿主命令，写入记录原 `operationId` 并接受结算核验。独享沿用固定 owner 授权。完整类型见[方法映射](../../packages/mobile-protocol/src/methods.ts)和[配置类型](../../packages/mobile-protocol/src/controls.ts)。
 
 手机附件能力位为 `attachment`，以上传方法 `attachment/begin`、`attachment/chunk`、`attachment/commit` 和 `attachment/abort` 提供传输。`skill/list` 的技能通过用户草稿首行 `/名称` 随 `session/send` 交给宿主识别。
 - `SessionSummary` 只下发手机需要的字段（bridge 裁剪）：`sessionId`、`title`、`running`、`blank`、
@@ -472,8 +479,7 @@ App 随 `platform/offer` 提交业务租约。随后双方核对 `platform/chall
 
 ### 5.2 参数陷阱与 bridge 责任
 
-- 官方 wire 的 arg 名不统一：`session/list` 用 `_request`、`session/follow` 用 `request`。
-  手机协议**不暴露**这些名字；bridge 负责组装官方 arg，手机侧只用业务字段。
+- Bridge 为 `events` 和 `follow` 组装宿主 `address`。手机只传业务字段。`session/history` 和 `session/subscribe` 使用正安全整数 `maxMessages`。共享类型保留的数字 `turnWindow` 无法同时指定 RC1 的 `minMessages` 与 `minTurns`，这两个接口收到它时返回 `protocol/args-invalid`。`file/list.turnWindow` 仍是独立的交付物筛选条件。
 - bridge 必须做参数白名单校验（拒绝未知/多余字段或忽略未知可选字段）并映射为 `protocol/args-invalid`；
   不允许把手机 args 原样透传给 DSH 的严格 wire 校验（会因 arg 名/多键失败）。
 - `session/create` 的 `workspaceId` 与 `cwd` 互斥：bridge 必须在本地先拦（`protocol/args-invalid`），
@@ -518,8 +524,9 @@ App 随 `platform/offer` 提交业务租约。随后双方核对 `platform/chall
 - 取消中/取消完成可能与审批 waterfall 的 `signal abort` 相互作用：相关 pending 最终会以
   `interaction/closed {reason:"cancelled"|"unavailable"|"turn-ended"}` 到达（§7.5）。
 - 重复 `session/stop` 不自动重试（§4.4）。
+- RC1 的工作区生命周期事件另行处理。`workspace/session-stop` 中止相关在途读取并释放临时句柄，仍保留会话归属和订阅。只有 `workspace/session-deleted` 明确列出的会话才退役订阅、目录缓存、相关待办和通知。部分删除或删除失败时不能按原请求名单推断结果。
 
-### 5.5 `session/history`（= DSH `page`）与分页
+### 5.5 `session/history` 与事件分页
 
 ```jsonc
 {
@@ -528,18 +535,14 @@ App 随 `platform/offer` 提交业务租约。随后双方核对 `platform/chall
 }
 ```
 
-- `throughSeq` 必须是**这次 follow 打开帧里的 `cursor`**（官方定义：对应 follow 打开帧的 inclusive log cut），
-  或已知的已提交序号，值为包含式上界，`0` 只覆盖第 0 条事件。Bridge 内部文件列表扫描省略该参数，以宿主观测到的末尾开始。
-- 向前翻页用 `beforeSeq`；`page` **不激活 Agent**（冷读）。
-- 响应形状 ✅：官方 `SessionPage` 为 `{records, hasMore}`（`dsh-api-session-controller/lib/types/types.d.ts:534–537`），
-  `records` 是 `{type:'event', event}` 条目，与 subscribe snapshot 的 `records` 同构（便于 UI 合并）。
-  bridge 只需按手机协议裁剪单条 `event.data`，不改变 `seq`/`type` 语义；`search` 的响应形状见方法总表。
+- 手机请求必须带 `throughSeq`。翻页固定使用这次 `follow` 打开帧的 `cursor`，包含该序号。`0` 覆盖第 0 条事件。仅在工作台首次读取最新历史且省略 `beforeSeq` 时，`Number.MAX_SAFE_INTEGER` 表示让 Bridge 省略发给宿主的 `throughSeq`。Bridge 内部读取最新页也可直接省略。其他入口的真实坐标或已固定截点保持原值。
+- [历史适配](../../packages/dsh-mobile-bridge/src/sessions.ts)调用 `sessionController.events` 冷读，不激活 Agent。宿主返回 `{cursor,records,hasMore}`。Bridge 校验截点、连续性及翻页进度后按帧预算裁剪。工作台仍只收到 `{records,hasMore}`，每条记录形如 `{type:'event',event}`，与订阅快照同构。
+- `beforeSeq` 是排他上界，不能大于 `cursor + 1`。向前翻页时使用当前窗口最早一条**事件**的序号，不能按消息数推算。交付物扫描、历史图片核验等内部多页读取从首个响应取得 `cursor`，后续页沿用该截点。受管任务核实须独立读取连续的原始事件前缀，不能使用手机裁剪后的窗口。
 
 ### 5.6 `session/projections`
 
 - 返回官方三种形态之一：`{kind:'sequenced', asOfSeq, values}`、`{kind:'migration-required', values}`、`null`。
-- `values` 对手机是**不透明对象**；手机不依赖投影内部结构（pending 走 `pending/list`，见 §7.6）。
-  bridge 可以裁剪掉体积大的无关投影，但必须保持 `kind/asOfSeq` 语义。
+- [App](../../apps/mobile/src/chat/reducer.ts) 按已知字段读取 `values` 中的队列、统计和目标等投影。只有 `sequenced` 或订阅快照中的 `asOfSeq` 可作为会话截点。空会话允许 `-1`，较旧的队列投影不能回滚已应用的实时变更。`migration-required` 不提供可用的事件截点。审批和提问仍按 `pending/list` 核对（§7.6）。
 
 ### 5.7 会话订阅（= DSH `follow`）
 
@@ -579,7 +582,8 @@ App 随 `platform/offer` 提交业务租约。随后双方核对 `platform/chall
 
 - bridge 必须先写 `res`（含 snapshot），再按 `cursor+1` 起推送该 `subId` 的 `event`/`assistant` 帧；
   两者之间到达的上游帧必须缓冲并在 `res` 之后按序补发。
-- `snapshot.cursor` = 快照时最后一个已提交 seq；后续 `event.seq` 从 `cursor+1` 严格连续。
+- `snapshot.cursor` 是快照时最后一个已提交事件的序号。仅在 `records: []` 且 `hasMore: false` 时允许 `cursor: -1`，对应第一个事件之前的空会话。后续 `event.seq` 从 `cursor + 1` 严格连续，空会话的首条为 `0`。事件本身不能使用负序号。首屏复用时先还原记录再校验。
+- App 保留空截点，避免把首个事件当作重复。投影截点见 §5.6，通知流另用独立的非负游标。
 - `hasMore=true` 表示还能用 `session/history(beforeSeq=...)` 向前翻（与官方 follow `hasMore` 同义）。
 - `assistantStream` 是**临时流 baseline**，不是持久事件；客户端用它重建正在流式的临时行。
 - 同一 `(connection, sessionId)` 建议只保持一个活跃订阅；bridge 不保证多个订阅的去重。
@@ -602,7 +606,7 @@ App 随 `platform/offer` 提交业务租约。随后双方核对 `platform/chall
 2. **整体丢弃最旧记录**并置 `hasMore:true`。`snapshot.cursor` **不得变动**，保留窗口仍须
    `seq` 严格连续且尾部止于 `cursor`；被丢掉的区间由手机用 `session/history` 向前补齐。
 3. 若最新一条记录单独仍超限，才对其叶子做硬裁剪。
-4. 若连一条都放不下，返回空 `records` + `hasMore:true`，而不是一份会把连接打死的大帧。
+4. 若连一条都放不下，首屏返回空 `records` 和 `hasMore:true`，保留非负截点。此时 `beforeSeq` 从 `cursor + 1` 开始，不能当成空会话。
 
 `session/history` 同样受限：翻页从 `beforeSeq` 往前，保留**紧邻该边界的最新连续后缀**，
 裁掉更旧的记录并置 `hasMore:true`。手机以下一页的 `beforeSeq = 本页最小 seq` 继续向前补齐；
@@ -656,18 +660,14 @@ App 随 `platform/offer` 提交业务租约。随后双方核对 `platform/chall
 - 数据源是 `ctx.workspaceRegistry.list()` 的**同步内存投影**，每次调用现读，**不是流**；
   工作区变化后手机重调本方法即可（不需要订阅、不需要增量）。
 - `items` 顺序 = 注册表权威顺序（`workspaceIds`），手机不得重排。
-- `path` 是 canonical 绝对路径（已 `fs.realpath`）。手机**只用于副标题展示**（可 `shortDir`），
-  不得用它反推或拼接文件路径。
+- [工作区服务](../../packages/dsh-mobile-bridge/src/workspaces.ts)按 `workspaceRegistry.resolveBySession(sessionId)` 的工作区 ID 归组。`path` 取自 `environments.mainDirectory(defaultEnvironmentId)`，仅用于展示。重名、主目录相同或改名都不能改变会话归属。不得用展示路径拼接文件名或推断执行权限。
+- 受限连接只统计当前可读会话，归档和置顶集合也按权限过滤。没有可见会话的工作区可以保留名称和零计数，但 `path` 为空且不公布其默认工作区标记。
 - `sessionCount` 是**过滤后**的计数，口径 = `session/list` 的**默认模式**（`archived` 缺省 `hide`，§5.8.2）：
   已排除归档行、subagent 与明确 `blank === true` 的条目。本方法**不带 `archived` 参数**，所以筛选模式为 `show`/`only` 时，
   手机看到的行数会多于 `sessionCount`；**分组标题的计数必须由手机按当前筛选结果自行统计**，
   不要拿 `sessionCount` 去对齐 `show`/`only` 的行数。未分组的数量**不在本响应内**
   （同样由手机统计 `workspaceId === undefined`）。
-- `runningCount` 是该 workspace 内**此刻有 Agent 在运行**的会话数，口径与 `sessionCount` 完全一致
-  （同一次扫描、同一过滤，`running === true` 的行）。它存在的唯一理由是：手机只加载**当前工作区**的
-  会话页（§5.8.5），`SessionSummary.running` 因此永远无法回答「另一个工作区里有没有在跑」——
-  首页工作区横条与选择弹窗的「N 运行中」只能来自这里。空闲工作区返回 `0`（宿主看得到，就是事实），
-  老 bridge **缺省该字段**，手机此时必须**不显示运行数**，不得当成 0。
+- `runningCount` 采用与 `sessionCount` 相同的可见范围，只统计 `running === true` 的行。空闲工作区返回 `0`。字段缺失表示数量未知。
   注意：本字段只覆盖**运行中**。审批/提问的按工作区计数由手机用 `pending/list` + 推送帧自算
   （每张卡都带 `workspaceId`，§7.6），不需要新增方法。
 - `archivedSessionIds` 是**权威归档集合**（不再是「只读隐藏名单」）：三个筛选模式与
@@ -697,14 +697,12 @@ App 随 `platform/offer` 提交业务租约。随后双方核对 `platform/chall
   `SessionSummary.pinned` 由置顶集合计算，与筛选模式无关（§5.8.4）。
 - `blank === true` 的条目不进入列表、搜索或分页结果；`false` 或缺失状态仍保留，不能按“没有标题”判为空白。该过滤先于分页快照、游标及 `total` 计算，工作区计数使用同一口径。
 - 创建结果返回的 `sessionId` 仍可直接订阅，不依赖先在列表中找到；首个 `turn/start` 到达后会话恢复可见并失效列表缓存。App 的新建入口先打开本地草稿，首次发送才创建宿主会话，因此草稿不依赖列表保留空白行。
-- 过滤发生在 bridge，**不改 DSH 返回的 `seq`/事件结构**；`SessionSummary` 只是少一行，字段不裁剪。
+- Bridge 仅返回获授权的会话摘要。父会话不可读时省略 `parentSessionId`。筛选不改变事件序号。
 - 若某 workspace 过滤后 `sessionCount === 0`，`workspace/list` 仍返回该 workspace（与桌面一致：
   空工作区仍显示为分组），由手机决定是否折叠。
 - 宿主没有 registry（无 `workspace/list`）时 bridge 读不到归档集合，**不把任何会话当作归档行**：
   `session/list` 返回全部非 subagent、且不为明确空白的行；此时手机也看不到归档筛选入口。
-- **手机侧必须把筛选模式放进每一次 `session/list` 请求**，且**不得因为「已有刷新在途」而丢弃一次带新模式
-  的刷新**：否则列表会继续描述上一个模式（`archived` 是请求参数，不是本地开关）。这是 2026-10-22 修复的
-  真实缺陷，回归用例见 `apps/mobile/test/store.organization.test.mjs`。
+- 手机以当前归档条件读取列表和搜索，默认 `hide` 可省略。切换模式后重新读取，不使用旧模式下的在途列表结果。见[归档和搜索回归](../../apps/mobile/test/platform-business.organize.test.mjs)。
 - **手机在渲染层重新应用归档可见性**：有最新 `workspace/list.archivedSessionIds` 时以该权威集合为准，
   同步修正旧行的 `archived` 标记；集合缺失时才回退到行标记。空集合也具有权威性，能表达取消归档。
   这同时覆盖刷新失败保留旧行，以及重连后工作区集合已更新但会话行仍旧的情况。
@@ -727,12 +725,20 @@ App 随 `platform/offer` 提交业务租约。随后双方核对 `platform/chall
 - 取消归档是上游幂等操作（对未归档、甚至已删除的 id 也解析成功），不是错误。
 - 归档与置顶互斥：归档会在同一次上游写入中丢弃该会话的置顶（§5.8.4）。
 
+##### 会话搜索与续查
+
+`session/search` 沿用单次请求与响应。首查传 `query` 和可选的 `archived`，响应为 `{items,hasMore,nextCursor?}`。有后续页时，客户端保持查询和归档条件不变，将 `nextCursor` 原样作为下一次的 `cursor`。App 的输入上限为 200 个 UTF-16 代码单元，Bridge 校验去除首尾空白后的查询非空、不含 NUL 且长度不超过 500。
+
+1. [搜索适配](../../packages/dsh-mobile-bridge/src/session-search.ts)以当前可见列表建立会话 ID 到摘要的映射。独占或完整访问调用 `sessionController.searchStream`，`hide`、`show`、`only` 分别映射到 `exclude`、`include`、`only`。
+2. 受限连接先求会话权限、归档条件与可见列表的交集，再将排序后的 `includeSessionIds` 交给 `sessionSearch.stream`。交集为空直接返回 `{items:[],hasMore:false}`。服务缺失或关闭时不协商受限搜索，禁止改查全库。
+3. Bridge 按顺序合并 `matches` 并去重，要求唯一且完整的 `done` 终帧。只返回可见摘要，保留相关度顺序，原始命中正文、思考片段和工具参数均不下发。明确不可用返回 `capability/unavailable`，缺终帧、不完整、重复终帧或声明有下一页却无进展返回 `internal/upstream-error`，超时返回 `internal/upstream-timeout`。这些情况均不能发布部分结果或伪造空页。
+4. 服务端令牌绑定接收主体、连接、授权修订、查询、归档条件与可见 ID 集，保存已见 ID 和帧预算内未发完的命中。每个接收范围最多保留 32 个搜索令牌，每个令牌有效期 60 秒。宿主 `seen`、`continuation` 只负责推进检索。Bridge 续查和回传前复核权限，游标过期或范围不匹配时返回 `protocol/args-invalid` 和 `details.restart: true`，需重新首查。App 丢弃含本连接已撤权会话的迟到页。
+
 #### 5.8.3 手机侧分类与筛选（展示约定，非线格式约束）
 
 - 分组顺序 = `workspace/list.items` 顺序，「未分组」固定排最后。
-- 新版手机以单个当前工作区驱动列表和新建会话；支持 §5.8.5 能力时将工作区 ID 放入分页请求，
-  搜索和归档模式也属于请求作用域。旧宿主仍返回全量摘要，由手机本地筛选。
-- 新建会话的工作区：从具体工作区进入时沿用该工作区；从「全部工作区」进入时当前 App 先要求显式选择工作区（选择前不能创建），不再静默落「未分组」。Bridge 侧的解析仍按 §5.9.2（手机显式传 `workspaceId` 时优先；否则用配置的默认工作区；都无法解析且手机未显式 `allowUngrouped` 时才落未分组）。
+- 当前工作台读取 `session/list` 后按所选工作区筛选。顶栏用 `session/search` 搜索当前电脑可见会话，保留归档条件。§5.8.5 的列表分页另有独立作用域。
+- 从具体工作区新建会话时沿用该工作区。从「全部工作区」进入且有可选项时，先选定工作区再创建。Bridge 按 §5.9.2 解析请求。
 - 归档筛选（§5.8.2）与工作区选择独立；默认 `hide`，每次列表读取都携带当前模式。
 - 重连 ready 后必须重新协调当前作用域的会话与工作区。不得因为 store 已有行而跳过同步，
   也不得把客户端内部恢复的全局默认列表覆盖到另一个工作区或归档模式。
@@ -808,7 +814,7 @@ effective(key) = [ ...不在 saved(key) 中的成员（保持上游相对顺序�
 
 #### 5.8.5 按工作区分页（2026-10-26）
 
-能力位 `session/list/page` 是可选扩展；旧手机继续使用 `session/list`，新手机在旧宿主上回退到全量读取。
+能力位 `session/list/page` 是可选扩展。Bot 调度仍按列表摘要筛选，和[会话搜索](#会话搜索与续查)分别管理游标。
 
 ```jsonc
 { "t": "req", "id": "c_page", "method": "session/list/page",
@@ -820,10 +826,10 @@ effective(key) = [ ...不在 saved(key) 中的成员（保持上游相对顺序�
 - `workspaceId` 缺省表示全局；`__ungrouped__` 表示未归属会话。`archived` 缺省 `hide`。
 - `query` 是对已索引标题、会话 ID、工作目录的字面量、不区分大小写检索，不限定在手机已加载的第一页。
   尚未恢复的历史标题不会成为可搜索标题；摘要恢复后重新搜索可命中。
-- `limit` 默认为 50，只接受 1–100 的整数。响应还受帧字节预算约束，实际条数可以少于 limit。
+- `limit` 使用正整数，默认为 50，最多取 100。响应还受帧字节预算约束，实际条数可以少于 limit。
 - `total` 是本次查询作用域的全部匹配数量；`hasMore` 为 true 时 `nextCursor` 必须存在。
   手机显式加载更多，按 sessionId 去重追加；工作区选择器不得用当前页条数推导其他工作区为零。
-- `cursor` 是 bridge 持有的稳定快照续页令牌，绑定工作区、归档模式和 query，最多保留 60 秒、8 个快照。
+- `cursor` 是 Bridge 持有的稳定快照续页令牌，绑定接收主体、授权修订、工作区、归档模式和 query。每个接收范围最多保留 32 个快照，有效期 60 秒。
   组织状态改变、令牌过期或作用域不匹配时拒绝续页，手机重新加载第一页；不得复用旧页泄露已归档行。
 - bridge 将同一时段的上游列表读取合并，并短暂缓存原始摘要；`workspace/list` 的数量统计共享该结果。
   本机会话变更后使缓存失效；归档、置顶和归属仍每次读取最新注册表，失效前的在途结果不得复活。
@@ -833,11 +839,7 @@ effective(key) = [ ...不在 saved(key) 中的成员（保持上游相对顺序�
 
 ### 5.9 `session/create` 与默认工作区
 
-> **实现补充（bridge 行为，协议未强制）**：bridge 启动时会**主动解析一次**配置的默认工作区
-> （调 `workspaceController.create({path})`，天然幂等）。原因：`workspace/list` 是纯读，
-> 若从不在启动时物化，新装主机上首个 `workspace/list` 会报不出 `defaultWorkspaceId`，
-> 手机的首次「新建」就得先触发一次隐式创建。解析失败只记 warn（不阻塞 bridge 启动），
-> 真正 `session/create` 时仍按 §5.9.2 显式失败。
+Bridge 启动时尝试解析配置的默认工作区。`workspace/list` 只读，按当次注册表返回可确认的 `defaultWorkspaceId`。启动解析失败会记录告警，实际创建时重新核对。
 
 #### 5.9.1 请求与响应
 
@@ -854,29 +856,22 @@ effective(key) = [ ...不在 saved(key) 中的成员（保持上游相对顺序�
 规则【协议定义】：
 
 - `workspaceId` 与 `cwd` **互斥**；同时出现 ⇒ `protocol/args-invalid`，bridge 本地拦截。
-- `value.workspaceId` 是**实际生效**的归属：不带 `workspaceId` 创建时该字段缺省（= 未分组）。
-  手机用它来立刻把新会话放进正确分组，不必等下一次 `session/list`。
-- 不传任何归属参数 ⇒ 沿用现状（使用宿主默认工作目录），会话落「未分组」。
-  **这是显式降级路径，不是默认路径**（默认路径见 §5.9.2）。
+- 工作台仅传 `cwd` 时保持未分组，不能用同路径工作区补上归属。未传这两个字段时按 §5.9.2 解析。响应中的 `workspaceId` 可省略，共享创建仅回传 `sessionId`，刷新列表后按注册表核对归属。
+- 新建到具体工作区前须确认目标默认环境只有一个可信的本机目录。创建后再次核对归属与实际环境。宿主可能已建会话但结果无法确认时按 `operation/unknown` 处理，不能改选同路径工作区重新创建。
 - 独享 `session/create` 由宿主生成会话 ID，结果未知时保留草稿并核对。共享创建携带原 `operationId`，按原操作查回结果。两种模式均不自动重试（§4.4）。
 
 #### 5.9.2 默认工作区的解析顺序（bridge 责任）
 
 ```text
-1. 手机本次显式传 workspaceId            → 用它
-2. 手机显式要求不归组（allowUngrouped）   → 不传归属参数
-3. bridge 配置的 defaultWorkspacePath 能解析出 workspace → 用它
-4. 以上都不满足                          → 不传归属参数（落未分组）
+1. 显式指定 workspaceId     → 采用该工作区
+2. 显式指定 cwd             → 使用该目录，保持未分组
+3. allowUngrouped 为 true   → 跳过默认工作区，保持未分组
+4. 服务可用且配置了默认工作区 → 按 defaultWorkspacePath 解析并复核
+5. 其余情况                 → 保持未分组，仍需通过会话环境核验
 ```
 
-- 第 3 步的实现：bridge 启动（或首次需要时惰性）用配置的 `defaultWorkspacePath` 调
-  `workspaceController.create({path})`。该调用**天生幂等**（同 canonical path 复用既有 workspace），
-  因此每次解析都调也不会产生重复工作区。
-- `ensureDefaultWorkspace` 配置为 `true` 时允许 bridge `mkdir -p` 后再注册；
-  为 `false`（默认）时若目录不存在，bridge 记录 warn 并**让本次 create 失败**，
-  返回 `workspace/default-unavailable`（`details.path`）。**不得静默降级到未分组**——
-  静默会把「配置写错」伪装成「功能正常」。
-- 手机想显式降级时传 `{ "allowUngrouped": true }`，bridge 跳过第 3 步。
+- 第 4 步按默认环境的主目录匹配注册表。唯一匹配时复核本机单目录与物理身份，无匹配时才尝试 `workspaceController.create({path})` 并核对登记结果。多项匹配、路径替换、目标环境不符或目录不可用时返回 `workspace/default-unavailable`，不自动改选或降级。仅当 `ensureDefaultWorkspace` 为 `true` 时允许补建缺失目录。
+- 仅工作区登记的增删改使用 `workspace/create`、`workspace/rename`、`workspace/remove`。同路径登记有歧义时拒绝创建，改名与移除按 ID 核验回执。移除登记不删除目录或会话历史。
 - 错误码定义见 §4.3「workspace/」分组（此处不重复列表，避免两处漂移）。
 
 ### 5.10 附件上传与 prompt 引用（S14/S15）
@@ -969,13 +964,13 @@ commit(uploadId) → UploadedAttachment { attachmentId, kind, name, mediaType?, 
 
 #### 5.10.5 历史消息图片读取（可选 `session/attachment`）
 
-该方法与上传 `attachment` 能力独立；只有宿主实际提供 `ctx.sessionController.attachment` 时 bridge 才公布 `session/attachment`，客户端也须协商该位。缺能力时保留消息图片占位与文字内容，不调用上传接口或推测磁盘路径。
+该方法与上传 `attachment` 能力独立。宿主同时提供 `sessionController.events` 和 `attachment` 时，Bridge 才公布 `session/attachment`，客户端也须协商该位。缺能力时保留消息图片占位与文字内容，不调用上传接口或推测磁盘路径。
 
 - 请求：`session/attachment {sessionId, attachmentId, offset?, length?}`。`attachmentId` 必须为历史消息中的 `sha256:<64位小写hex>` 持久图片引用；拒绝上传 `att_` 句柄、路径及额外字段。`offset` 默认 0，`length` 默认且上限 48 KiB。
 - 响应：`{attachmentId, mediaType, bytes, width, height, offset, length, data, eof}`。`data` 为当前窗口的标准带 padding base64，`length` 为解码字节数，`bytes` 为整图字节数。响应可因出站 `maxFrameBytes` 缩短窗口；客户端按 `offset + length` 前进，严格校验边界与 `eof === (offset + length === bytes)`，拒绝无进展和元数据变化。
 - 原图上限 8 MiB，像素上限 `16 * 1024 * 1024`，单边不超过 16384；只接受 PNG/JPEG/WebP/GIF。共享常量与校验集中在 [session-attachment](../../packages/mobile-protocol/src/session-attachment.ts)。图片超限明确失败，不截断整图或伪装完成。
-- DSH 的实际 `attachment({sessionId,attachmentId})` 返回完整 `{attachment:ImageAttachmentRef,data}`，先核对该会话日志引用，再读取持久对象。当前 `dsh-attachment-local` 的 ID 是规范化存储图像字节的 SHA-256，bridge 核对字节数、canonical base64、尺寸和摘要后释放窗口；客户端完成重组后同样可核对摘要。接口不触发 prompt、Agent 恢复或任意路径读取。
-- 宿主目前返回完整 base64，窗口化降低的是手机 wire 帧，不是宿主接口内部的单次读取内存。bridge 全局同时最多 2 个在途操作；短时缓存按连接、设备、绑定、连接代次、会话和图片 ID 隔离，最多 4 条/16 MiB/60 秒。缓存入口由宿主证明会话引用；窗口命中不重复读取整份日志，但仍逐次复核绑定、证书、epoch、租约、连接状态与 generation。断连、停止清缓存，迟到宿主结果不得发布或重新缓存；不把连接内缓存当作跨会话授权。
+- RC1 原生 `attachment` 只按引用读取图片，不检查会话是否存在或是否引用该图。[Bridge](../../packages/dsh-mobile-bridge/src/session-attachment.ts)先固定 `events` 截点，在获授权会话的 `user/message` 图片内容中找到匹配引用，再调用 `attachment({sessionId,attachment})`。仅知道摘要不足以取图。Bridge 核对返回的图片标识、尺寸、长度、规范 base64 和字节摘要后才缓存整图并发送分片。
+- 宿主返回完整 base64，分片只降低手机传输帧的大小。Bridge 全局同时最多 2 个在途操作。短时缓存按连接、设备、绑定、连接代次、会话和图片 ID 隔离，最多 4 条、16 MiB、60 秒。命中缓存时仍逐次复核绑定、证书、授权代次、租约与连接状态。断连或停止时清缓存，迟到的宿主结果不得发布或重新缓存。
 - 错误：`session/attachment-invalid`（会话未引用、格式/完整性不符），`session/not-found`，`session/attachment-unavailable`（无宿主方法/已释放），`session/attachment-too-large`（大小/像素超限），`session/attachment-busy`（并发限额），`session/attachment-read-failed`（宿主读取失败）。只读窗口可显式重试，未确认结果不能显示为图片加载完成。
 
 ---
@@ -1009,8 +1004,7 @@ DSH 的 `present` 工具会把「最终交付文件」以 `deliverables/presente
   `description?`、`bytes?`、`kind`、`previewable`、`inWorkspace`、`absent?`。
 - `file/stat {sessionId, target:{seq,index}, expectedVersion?}` → `{path, name, bytes?, version?,
   modified?, previewable, kind, inWorkspace?, eof?}` —— `version` 不透明（`FsInfo.version`），
-  消费者只做相等性判断。`inWorkspace` **非 `true`** 时（`false` 或字段缺失）手机必须先经用户
-  确认才可下载（见 5.11.4）。注意 `file/list` 的 item 里该字段是必填布尔，`file/stat` 里是可选的。
+  消费者只做相等性判断。`inWorkspace` 在 `file/list` 的条目里是必填布尔，在 `file/stat` 中可选。共享与独享的读取规则见 §5.11.4。
 - `file/read {sessionId, target:{seq,index}, offset?, length?, purpose?, expectedVersion?}` →
   `{path, offset, data(base64), length, version?, bytes?, eof, kind}`
   —— 规则：`length` 超限**拒绝不缩短**（`file/too-large`）；`purpose:"preview"` 遇 `kind:"binary"`
@@ -1018,41 +1012,29 @@ DSH 的 `present` 工具会把「最终交付文件」以 `deliverables/presente
   `kind` 由主机对首 4 KiB 的 NUL 采样判定，**不用扩展名**。
 - `file/read/abort {sessionId, target}` → `{}` —— 幂等 no-op：仅对同连接仍在途的窗口发起协作取消。
 
-#### 5.11.3 授权模型（声明即能力 + 坐标寻址）
+#### 5.11.3 交付物授权与坐标寻址
 
-一个文件对某会话可读，**当且仅当**该会话持久事件日志存在一条 `deliverables/presented` 声明指向它。
-手机**永远只发坐标** `{sessionId, seq, index}`，路径 100% 由主机从自己的事件日志解析——路径注入在此
-形式上不存在。这与官方 Web 客户端的坐标寻址一致。**不复用 `attachment/*`**（那是方向相反的上传
-状态机，含 20 MiB/条与 64 MiB 全局暂存预算、30 分钟 TTL）。逐请求授权闸门（§8.3）在方法分发之前
-执行，`file/*` 自动继承吊销/epoch/lease 检查。
+手机只发 `sessionId` 和 `target:{seq,index}`。Bridge 从该会话原始 `deliverables/presented` 取声明路径，检查当前连接、授权、租约及[本机目录边界](#工作区归属与执行环境)。列表扫描固定首次读取的截点，按 `turnWindow` 筛掉更早回合。直接读取仍按声明坐标核验，不要求目标出现在裁剪后的目录中。`attachment/*` 上传句柄不能替代交付物坐标。
 
 #### 5.11.4 威胁模型与安全规则
 
-`present` 接受主机上任意可读文件（含工作区外，如 `/tmp`、Downloads）——「模型可单方面扩大可取文件
-集合」是既有 DSH 语义；但本通道把字节**跨设备传出**（比 Web 的本机打开高一级暴露），故：
+`present` 可以声明电脑上工作区外的文件。传输文件内容还要核对连接的授权方式与当前会话的[执行环境](#工作区归属与执行环境)。
 
-1. `file/stat` 返回 `inWorkspace`，bridge 只上报、不拦截。共享电脑上手机**只有在 `inWorkspace === true`
-   时才可读取**，`false` **或字段缺失**一律拒绝（`file/workspace-unverified`），"未知"绝不能被当成
-   "在工作区内"（fail-closed）。独享电脑只有一位所有者，App 不检查 `inWorkspace`，工作区外文件的
-   文本预览、文件预览和下载都不弹确认；`present` 声明的路径仍由宿主解析，审计照常记录 out-of-workspace 标志。
-2. 审计只记坐标、offset、字节数、结果与 out-of-workspace 标志；**永不记录内容**。
-3. 超限一律拒绝而非截断；文本渲染上限由手机自理（防 OOM）。
-
-`inWorkspace` 是**可选**字段：主机在解析不出会话工作区（会话已归档、主机未组合工作区控制器等）
-或包含判定抛错时**省略**它，而不是猜一个 `true`。
+1. 共享电脑上，[App](../../apps/mobile/src/store/platform-business/files.ts) 先读 `file/stat`。只有 `inWorkspace === true` 才可继续。值为 `false` 或缺失时，App 以本地错误 `file/workspace-unverified` 终止操作。
+2. [Bridge](../../packages/dsh-mobile-bridge/src/files.ts) 独立核实共享会话的本机单一根目录和文件包含关系。`file/read`、`file/preview` 转换和读取、`file/resource` 关联资源访问都要求原文件的 `inWorkspace === true`。即使客户端跳过 `file/stat` 直接请求，工作区外或无法确认归属的文件也必须返回 `permission/denied`。关联资源还须满足 §5.11.6 的目录和类型限制。
+3. 独享电脑的所有者可预览和下载工作区外的已声明文件，无需额外确认。仍须核对会话环境、声明坐标和访问权限。
+4. 审计只记坐标、偏移、字节数、结果与工作区外标志，不记录内容。超过限额时拒绝读取，文本渲染上限由手机控制。
 
 `file/read` 每个窗口在派发前、异步读取期间及发布前复核原连接授权（§8.3）。退出连接或撤销共享会话访问会退役相关读取。客户端按连接或会话的授权错误处理，协议没有专用的 `file/revoked`。
 
 #### 5.11.5 错误码
 
-`file/not-found`（坐标无对应声明或文件已消失；坐标形式下越权与不存在**故意不可区分**）、
+`file/not-found`（坐标无对应声明或文件已消失）、
 `file/too-large`、`file/not-regular-file`、`file/binary-unsupported`、
 `file/conflict`（retryable）、`file/unavailable`。均不加入 `FATAL_CODES`：
 文件读失败是方法级错误，不关闭连接。
 
-上述旧 `file` 四方法**只有坐标寻址**，故这些方法不存在"路径在声明之外"这一失败形态；
-在途读的吊销反馈也未实现（§5.11.4 末），因此协议里既没有 `file/outside-workspace`，也没有
-`file/revoked`——写进契约却没有发射点的码会让客户端为不可能发生的情况写分支。
+共享会话的工作区检查失败时，Bridge 使用既有 `permission/denied`。`file/workspace-unverified` 是 App 在发起内容请求前给出的本地错误。撤权按 §8 处理。
 
 ---
 
@@ -1073,7 +1055,7 @@ DSH 的 `present` 工具会把「最终交付文件」以 `deliverables/presente
 
 `file/resource` 仅接受 HTML/HTM/MD/Markdown 根文件。`relativePath` 逐段 URL 编码一次，不含查询参数或片段；解码后必须为同目录及子目录相对路径，拒绝 `..`、绝对路径、协议、反斜线、NUL/控制字符、冒号、残留百分号、问号和井号，并通过宿主 `resolve` 后的 `contains` 检查符号链接。根 HTML 可读 `.js`/`.css` 和支持图片；Markdown 仅图片（PNG/JPEG/GIF/WebP/BMP/ICO/SVG）。资源每个最多 4 MiB，App 清单最多 64 个、源文件和依赖合计最多 32 MiB。HTML 只收集直接引用的经典脚本和样式，不递归解析模块导入、CSS URL/import 或动态请求；脚本无运行时主机文件读取接口。
 
-`file/preview` 仅在可选宿主 `officeToPdf.convert` 和转换 generation 可用时公布，当前格式为 PDF，输入支持 DOC/DOCX/PPT/PPTX（宿主也支持 XLS/XLSX；App 表格不走转换）。源文件先做真实读授权，转换前后核对源路径/版本/大小及引擎代次。PDF 结果最多 64 MiB；bridge 连接/绑定/设备/坐标隔离的缓存全局最多 64 MiB、8 项、TTL 5 分钟，最多 2 个转换，32 个在途扩展操作。App PDF 渲染上限为 32 MiB。`version` 为派生 PDF 身份，`sourceVersion` 为原文件身份，二者不可混用；断连、取消、过期后旧 PDF token 不重建，需重调 `stat`。
+`file/preview` 仅在宿主 `officeKit.convert` 和转换代次可用时公布，当前格式为 PDF，输入支持 DOC/DOCX/PPT/PPTX。宿主也支持 XLS/XLSX，App 表格不走转换。源文件先做真实读授权，转换前后核对源路径、版本、大小及引擎代次。PDF 结果最多 64 MiB。Bridge 按连接、绑定、设备和坐标隔离缓存，全局最多 64 MiB、8 项，TTL 为 5 分钟，最多 2 个转换、32 个在途扩展操作。App PDF 渲染上限为 32 MiB。`version` 为派生 PDF 身份，`sourceVersion` 为原文件身份，二者不可混用。断连、取消、过期后旧 PDF token 不重建，需重调 `stat`。
 
 两组方法在源文件读准入、各窗口及派生内容发布前复查绑定、设备、证书、epoch、租约和源版本；连接关闭/服务释放取消任务和清缓存。取消后即使宿主转换忽略信号也不回填。`file/resource/abort` 取消同连接同根的所有资源请求，`file/preview/abort` 取消转换并清该根 PDF 缓存。
 
@@ -1170,6 +1152,8 @@ App 在完整原始列表上应用 splice，再仅将 `role=user` 且 `source.ki
 
 当前队列写方法为 `session/queue/update {sessionId, itemId, action}`，能力位 `session/queue` 依赖宿主 `updateQueue`。共享调用还需原 `operationId`。`itemId` 是宿主队列 UserMessage 的真实 MessageId，手机本地乐观行不得当作已确认 itemId。App 发出请求前复核目标仍在当前可操作队列中，编辑只接受纯文本项。
 
+`prompt`、`cancel` 和 `updateQueue` 只有收到宿主明确的 `accepted: true` 才回报受理。已派发但缺少有效回执时保留 `operation/unknown`，断连后查原操作和队列状态，不重新执行。受理不能证明对应回合已经开始或结束。
+
 - `action: {kind:"remove"}` 移除仍在等待的项目。
 - `action: {kind:"steer"}` 只适用于仍运行回合的 next-turn 项；宿主确认是否可打断。
 - `action: {kind:"edit", content:[{type:"text",text}]}` 在协议中定义且只接受文本；当前托管 App 为可确认的纯文本项目提供编辑，并支持移出和插入当前回合。
@@ -1199,6 +1183,8 @@ App 在完整原始列表上应用 splice，再仅将 `role=user` 且 `source.ki
 方法总表中的 `session/timeline/*`、`session/team/*` 和 `session/activity/send` 分别协商同名 capability，限当前独占实例所有者的工作台连接。`sessionId` 指向可见、未归档的主会话。写入使用 UUID v4 `operationId`。字段和校验见[协议定义](../../packages/mobile-protocol/src/timeline.ts)，与 `session/goal/*` 分开。
 
 已协商 `session/timeline/get` 但当前会话未启用时间线时，返回 `enabled: false`、空树列表、空讨论和空报告，拒绝时间线写入。Bridge 在进程内按账号与操作 ID 合并在途写入并短期保留回执。同一操作 ID 更换方法或参数会返回 `session/request-id-conflict`。重复读取 Team 和时间线结果时重新获取当前状态。
+
+[会话活动](../../packages/dsh-mobile-bridge/src/activity.ts)按当前会话核对归属。子代理历史每页重读名册，沿父链检查权限，按 `subagent` 地址调用 `events`，只返回子代理描述事件之后的记录。缺少名册、投影或事件读取能力时不开放子代理历史。直发另需可接续的目标和可验证的父链环境。后台作业只列出 `owner` 属于该会话且未标记 `attached: true` 的项目，读取输出和停止时再次核对归属。能读取输出不代表能停止作业。
 
 - 时间线快照用 `activeTreeId` 标识当前树。`done` 记录已完成步数与总步数，`timeShare` 用于同级加权。`periodsMs` 可省略。报告的 `start`、`end` 是毫秒时间戳，`level` 为层级，`children` 只引用实际子报告 ID。`source: no-activity` 与未收到报告分开表达。`truncated` 表示部分记录未返回，不能据此判定历史记录不存在。
 - `annotate` 接受任务树、任务或报告 `target` 及 `text`。`control` 只接受任务树或任务，另传 `intent`（`pause` 或 `resume`）。两者正文上限 4000 个 UTF-16 代码单元。`priority` 传 `tree`、`task` 和 `priority`（P0 至 P3 或 `null` 清除显式设置）。
@@ -1232,6 +1218,10 @@ bridge 只处理宿主实时提交的主会话 `turn/end`，排除子代理、�
 
 ### 5.16 已有定时计划管理
 
+**RC1 工作台不协商任何 `schedule/*` 能力。** 宿主按整台电脑列出计划，仅凭任务 ID 无法证明投递所属会话及下述完整记录和状态的比较条件。Bridge 不转发全局目录或模拟写入。App 隐藏工作台「定时计划」，独立 Bot 的个人定时任务不受影响。
+
+以下保留既有线协议及旧实现语义，供历史回执核对。
+
 类型/严格请求解析与白名单响应解码见 [schedules.ts](../../packages/mobile-protocol/src/schedules.ts)，适配见 [ScheduleService](../../packages/dsh-mobile-bridge/src/schedules.ts)。这些是可选 RPC，不新建计划、会话或第二个 scheduler。`schedule/read` 同时门控 catalog/get，其余方法分别使用同名 capability；实际协商缺失时不派发。
 
 | 方法 | args | value |
@@ -1258,7 +1248,7 @@ Host 扩展先把 requestId 及完整 expected/status 持久写入原 task 的 r
 
 移动通道预算：title 最多 120 字符、prompt 最多 64 KiB UTF-8、目录最多 1000 项、目录/历史值最多 512 KiB JSON UTF-8，另受实际帧上限约束。超限返回 `schedule/limit-exceeded`，不截断规则或 CAS。错误另有 `schedule/invalid-params`、`unavailable`、`unsupported`、`not-found`、`conflict`、`ended`、`cursor-not-found`、`forbidden`、`operation-failed`、`result-unknown`；拒绝与副作用未知分开，宿主原始异常文本不透传。
 
-原始 DSH `0.2.1-rc.2` 仅按实际方法提供 catalog/history/启用计划编辑，完整记录 CAS 由宿主执行，bridge 不传它不识别的 expectedStatus。pause/resume/run 及带记录和状态 CAS 的 delete 仅在[仓库 Host 扩展 v1](../../tools/host-extensions/schedule-v1/README.md)的 capabilities 与方法均存在时公布；旧 delete 不用于模拟 CAS。扩展仅支持锁定版本/哈希，目前只应用受控副本，运行中宿主未安装，不宣称整个 engines 范围兼容。
+历史基线 DSH `0.2.1-rc.2` 曾按实际方法提供目录、历史与启用计划编辑。暂停、恢复、立即运行和带记录与状态比较的删除依赖[当时的 Host 扩展](../../tools/host-extensions/schedule-v1/README.md)。该扩展受旧版本及源码哈希约束，不适用于 RC1。
 
 ### 5.17 可信插件交互
 
@@ -1290,9 +1280,15 @@ effects 闭合为 `{type:"insert"|"copy"|"toast",text}` 或 `{type:"refresh"}`�
 
 `path` 是相对目录分段数组，空数组表示共享目录根。拒绝绝对路径、`..` 和链接，文件只能从本地配置的共享目录根下读取。首个窗口从偏移量 0 开始，后续窗口携相同文件版本，版本变化需要重新打开。目录最多 200 项，单文件最多 20 MiB，每个原始窗口最多 64 KiB。大小、安全检查和线格式见[共享类型](../../packages/mobile-protocol/src/platform-nas.ts)。
 
+### 工作区归属与执行环境
+
+[环境核验](../../packages/dsh-mobile-bridge/src/workspace-environment.ts)将注册表归属与当前会话实际使用的目录分开检查。新会话从目标工作区的默认环境起步。已有会话还须核对同一事件截点上的工作目录、执行主机和环境状态，并与注册表、本机物理目录、沙箱允许的根目录和可用执行主机一致。共享路径、目录名称、目录缓存和手机传来的路径都不能独立授权。
+
+发送、修改队列或会话设置、执行命令、允许审批、回答提问、协作写入、工作区审查与交付物读取等操作要求可验证的本机单目录环境。多目录、远程主机、额外可写根、环境证据缺失或读取期间目录被替换时，拒绝相关操作或停止交付结果。创建或写入已派发时按原操作查证。单独拒绝审批仍需原事项及当前答复权。
+
 ### 5.19 工作区累计 Git Diff 与只读文件树
 
-可选能力位 `workspace/git-diff` 与 `workspace/tree` 仅在独占模式连接（不加入共享模式方法白名单）上由 Bridge 按需公布，所有请求均以当前会话 `sessionId` 的工作区根目录 `cwd` 为边界并复核连接与会话授权。
+可选能力位 `workspace/git-diff` 与 `workspace/tree` 仅在独占连接按需公布，所有请求均以当前 `sessionId` 核验出的[本机单目录](#工作区归属与执行环境)为边界，并复核连接与会话授权。
 
 | 方法 | 请求 | 结果 |
 | --- | --- | --- |
@@ -1462,8 +1458,7 @@ Bridge 转发持久事件并按预算裁剪，客户端 reducer 负责生成聊�
 2. **先拉 pending**：`pending/list`（§7.6），确保审批/提问卡片先就位。
 3. 对当前打开的会话 `session/subscribe` → 用新 snapshot 的 `records/cursor/projections/assistantStream`
    全量替换本地该会话的临时视图。
-4. 用本地已缓存的最后一条消息定位：若 snapshot `records` 未覆盖更早消息且用户在上滑，
-   调 `session/history {throughSeq: snapshot.cursor, beforeSeq: 最早本地消息 seq}` 逐页补齐。
+4. 有更早历史时，固定使用 `throughSeq: snapshot.cursor`，从当前窗口最早事件序号向前补至阅读位置。窗口被完全裁剪且 `hasMore: true` 时从 `beforeSeq: snapshot.cursor + 1` 开始。空会话不请求更早历史，不把离线文字当成待复用的首屏记录。
 5. 如另有「设备页/会话列表」需要刷新，调 `session/list`。
 6. 处理顺序：pending → 当前会话 snapshot → 列表；避免 UI 先闪旧数据再跳变。
 
@@ -1489,7 +1484,7 @@ Bridge 转发持久事件并按预算裁剪，客户端 reducer 负责生成聊�
   `host-restarted` 失效。**不承诺跨 bridge/DSH 重启的 pendingId 稳定。**
 - 审批没有 durable pending：DSH 重启后不能从会话日志恢复「待审批卡片」；提问可从 `userQuestions`
   投影恢复 active 项（`continued`），但恢复出的是新的 pendingId。
-- 手机把 `pendingId` 当不透明字符串；旧 id 答复 → `interaction/unknown-pending`（视为已关闭）。
+- 手机把 `pendingId` 当不透明字符串。过期或不可见的目标可能返回 `interaction/unknown-pending`、`resource/not-found` 或 `session/not-found`，按当前权限重读，不改投其他卡片。
 - bridge 的 pending/list 与答复路径必须使用同一注册表，不能一条路径按 callId 合并、另一条按 eventId 查找。
 
 ### 7.2 帧
@@ -1610,10 +1605,10 @@ Bridge 转发持久事件并按预算裁剪，客户端 reducer 负责生成聊�
     `interaction/closed` 为准；
   - `queued`：`continued` 提问的回复已进入 agent inbox（`answer()` 返回 true），尚未成为最终回答；
   - `settled`：bridge 已能确认最终 outcome（只有此时才带 `outcome`）。
+- App 随答复带上 `sessionId`、`pendingId` 和原 `operationId`。共享模式必须核对原操作，只有能关联到该操作的持久证据才可确认结算。允许审批或回答提问前还须核实[执行环境](#工作区归属与执行环境)。
 - 重复到达（同 `pendingId`、同值）：
   - 若已确认结算 ⇒ `ok:true, value:{submitted:true, settleState:"settled", duplicate:true, outcome:{...}}`；
-  - 若仍在途/未确认 ⇒ `ok:true, value:{submitted:true, settleState:"submitted", duplicate:true}`，
-    不重复转发；
+  - 相同的在途答复等待同一次调用。已确认受理时只复用原 `submitted` 或 `queued` 回执。调用后失联、回执无法校验或结算不能关联原操作时返回 `operation/unknown`，不能重新转发。
   - 同 `pendingId`、不同值 ⇒ `interaction/conflict`（`details.existingOutcome` 仅在已知时带回）。
 - **`$events/result` 返回 ok、或 `userQuestions.answer()` 返回 true，都不能被写成最终结算记录**：
   - Gateway 对迟到/重复 `$events/result` 可能静默忽略但仍回 `{ok:true}`；
@@ -1658,7 +1653,7 @@ Bridge 转发持久事件并按预算裁剪，客户端 reducer 负责生成聊�
   1. 记录 `submitted`（包含提交设备、值、时间、官方调用结果）；
   2. 等待 durable 证据或已知失败（§7.5.1）；
   3. 有证据才广播 `interaction/closed {reason:"settled", outcome, outcomeSource:"durable"}`；
-     无证据但收到官方 `cancel` → `closed-unconfirmed`；官方调用报错 → `failed`。
+     无证据但收到官方 `cancel` 时为 `closed-unconfirmed`。只有明确拒绝才按失败处理，调用结果不明时按原操作核实。
 - **桌面/浏览器先答**：bridge 的 owner 客户端只会收到官方 `cancel` 帧（无原因/结果）。
   bridge **不能**据此判定「桌面已答」或结果；只能：
   - 若此前是手机提交的，先等 durable 证据（可能稍后到）；
@@ -1666,8 +1661,7 @@ Bridge 转发持久事件并按预算裁剪，客户端 reducer 负责生成聊�
   - 若能从 durable 事件/投影确认结果 ⇒ `reason:"settled"` 并带 outcome。
 - **外部作答的结算增强（2026-10-20 已实现）**：收到 `cancel` 后的宽限期内，bridge 会
   1. 对提问：读 `userQuestions` 投影（原逻辑）；
-  2. 对审批：**回读该会话的 `session/history` 尾部**，按 audit id 找
-     `approval/decided {id, outcome}`（§7.5.1）。
+  2. 对审批，冷读同会话 `events` 尾部，排除裁剪记录，核对唯一的 `approval/asked` 与 `approval/decided {id, outcome}` 事件对（§7.5.1）。
   查到即广播 `settled` + `outcome` + `outcomeSource:"durable"` + `external:true`。
   > 为什么需要回读：桌面作答时 bridge 若没在订阅该会话，`approval/decided` 事件从未经过
   > bridge，只能事后从日志补。`session/history` 是冷读、不激活 Agent，可安全用于关闭路径。
@@ -1682,8 +1676,9 @@ Bridge 转发持久事件并按预算裁剪，客户端 reducer 负责生成聊�
 
 | reason | 产生条件 | 手机 UI |
 |---|---|---|
-| `settled` | bridge 已拿到 durable 证据（会话事件/投影）或自身可验证结算；必须带 `outcome` 与 `outcomeSource` | 显示结果（allowed-once / rejected / answers / cancelled），标记已处理 || `closed-unconfirmed` | 收到官方 `cancel` 帧或连接关闭，但没有可验证 outcome（无法区分正常结算/撤销/异常） | 「已关闭，结果未知/可能已在其他端处理」；不显示成功或拒绝 |
-| `failed` | bridge 转发/官方调用失败，且没有 durable outcome（如 `$events/result` 报错、`answer()` 返回 false） | 「提交失败，可刷新后重试」；不显示成功 |
+| `settled` | Bridge 已取得可核实的持久结算证据，带 `outcome` 与 `outcomeSource` | 显示实际结果并标记已处理 |
+| `closed-unconfirmed` | 收到 `cancel` 或等待证据超时，仍无可核验结果 | 已关闭，结果未知，不显示成功或拒绝 |
+| `failed` | 宿主明确拒绝本次提交，未取得持久结算结果 | 显示提交失败，刷新后核对 |
 | `cancelled` | bridge 明确知道请求被撤销（如 turn cancel 事件且无 outcome 证据） | 「已取消」 |
 | `turn-ended` | 所属回合结束、pending 不再可答（bridge 依据事件/投影判定） | 「回合已结束」 |
 | `host-restarted` | DSH 进程重启导致 pending 丢失（官方 pending 是 Gateway 进程内 Map） | 「电脑端已重启，请刷新」 |
@@ -1694,8 +1689,7 @@ Bridge 转发持久事件并按预算裁剪，客户端 reducer 负责生成聊�
 #### 7.5.1 结算确认规则（避免「假成功」）【协议定义】
 
 - **审批**：durable 证据是同一会话的 `approval/asked` + `approval/decided {id, outcome}` 事件对。
-  bridge 需要保留最近 pending 的 `(sessionId, agentId, toolName, callId, requestSeq/时间窗口)` 作为匹配线索；
-  无法可靠匹配时 **不得**报 `settled`，只能 `closed-unconfirmed`。
+  托管连接须核对工具调用 ID、审计 ID 与唯一待办。不能凭相同工具名、时间接近或相同答复推断结算。
 - **open 提问**：durable 证据是工具结果中的答案批次、或 `userQuestions` 投影的 settled 项；
   bridge 能读到投影/事件则确认，否则 `closed-unconfirmed`。
   `tool/result` 的 answers/投影 settled 触发 `settled{outcome.value:{answers}}`；
@@ -1756,9 +1750,7 @@ Bridge 转发持久事件并按预算裁剪，客户端 reducer 负责生成聊�
 
 - bridge 注册表按 §7.1 的「发生身份」（pendingId ↔ eventId/注册状态）索引；已关闭 pending 的
   状态/outcome/duplicate 记录保留 ≥ 1h（可配置，`pendingRetentionMs`）。
-- bridge 重启：live pending 只能靠官方 `$events` 重投（Gateway 进程未重启时）或投影重建；
-  重投可被重新识别但会分配新 `pendingId`，旧 id 作废；手机按 `pending/list` 对账
-  （旧 id 答复 → `interaction/unknown-pending`）。DSH 进程重启则 pending 丢失，发 `host-restarted`。
+- Bridge 重启后手机按 `pending/list` 对账。宿主重投的事项会分配新 `pendingId`，旧标识不可继续使用。DSH 进程重启会丢失内存中的待办。
 - 手机本地：收到 `interaction/closed` 后保留卡片 24h 仅作查看，标记不可操作；
   `pending/list` 中不存在的旧 `pendingId` 立即从「待处理」列表移除。
 - 任何「保留期到期」都只意味着**答复不可再执行**，绝不意味着 pending 可以重新打开。
@@ -2033,7 +2025,7 @@ Bridge 按连接类型硬编码方法白名单（`BOT_DSH_METHODS`），白名�
 | 类别 | 方法 | 限制 |
 | --- | --- | --- |
 | 只读观测 | `workspace/list`、`session/list`、`session/list/page`、`session/search`、`session/history`、`session/activity`、`session/settings/get`、`pending/snapshot` | `session/history` 可省略 `throughSeq` 以读取最新消息。`pending/snapshot` 只返回 `{items:[{sessionId, kind}]}`，不含审批或提问内容。 |
-| 调度控制 | `session/create`、`session/send`、`session/stop` | `create` 必须指定且只能指定一个已登记的 `workspaceId` 或 `cwd`，可选 `title`。会话已创建但标题未确认时返回 `operation/unknown`，并在详情中附带 `sessionId`。`send` 只接受 `mode:"queue"` 的纯文本，不支持附件或文件引用。`stop` 只接受 `{sessionId}`，停止当前回合。 |
+| 调度控制 | `session/create`、`session/send`、`session/stop` | `create` 必须指定且只能指定一个已登记的 `workspaceId` 或 `cwd`，可选 `title`。此通道只允许将 `cwd` 唯一解析成已登记的本机单目录工作区。会话已创建但标题未确认时返回 `operation/unknown`，并在详情中附带 `sessionId`。`send` 只接受 `mode:"queue"` 的纯文本，不支持附件或文件引用。`stop` 只接受 `{sessionId}`，停止当前回合。 |
 
 永久禁止的方法包括 `dev-preview/*`、`device/*`、`session/access/*`、`session/settings/update`、`approval/respond`、`question/respond`、`workspace/create|rename|remove`、`file/*`、`workspace/file/read`、`workspace/tree`、`workspace/git-diff/*`、`session/turn-diff/*` 和 `session/job/kill`。宿主机权限审批只能由用户在工作台确认。每次写入前、异步结果返回后，Bridge 都重新检查授权。[Bot 准入](../../packages/dsh-mobile-bridge/src/bot-dsh-transport.ts) · [白名单测试](../../packages/dsh-mobile-bridge/test/bot-dsh.test.mjs)
 

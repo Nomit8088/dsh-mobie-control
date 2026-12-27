@@ -142,6 +142,24 @@ test('V19–V22 distinguish withdrawing the current publication from a historica
   assert.match(missing.html, /未找到该发布操作/);
 });
 
+test('non-RC1 Bridge records remain accessible for audit, draft disposal and withdrawal only', async () => {
+  const { web, release, feed, op } = catalogFixture();
+  op.phase = 'reconciled';
+  op.product = feed.product = release.product = 'bridge';
+  release.compatibility.dsh = '0.3.0-rc.4';
+  const read = async () => (await request(web, '/console/releases/items/' + releaseId)).html;
+  const draft = await read();
+  assert.match(draft, /仅供查证/);
+  assert.match(draft, /废弃整个草稿/);
+  assert.doesNotMatch(draft, /发布版本|登记签名制品|再次校验制品/);
+  release.status = 'published';
+  feed.releaseId = releaseId;
+  const current = await read();
+  assert.match(current, /当前发布 · 宿主不兼容，仅供查证/);
+  assert.match(current, /撤回当前版本/);
+  assert.match(current, /0\.3\.0-rc\.4/);
+});
+
 test('V01 V04 V14 V25 draft errors, archived sources and an unmounted catalog keep read-only recovery links', async () => {
   const { web, catalog, release, op } = catalogFixture();
   const path = '/console/releases/items/' + releaseId;
@@ -290,7 +308,7 @@ test('Y01–Y08 both roles see only their own 51 phones and first-page computers
   release.status = 'published';
   const accountId = principal.account.accountId;
   const other = 'acc_' + Buffer.alloc(16, 21).toString('base64url');
-  const hosts = [1, 2, 3].map(i => ({ host: { hostId: 'h_' + String(i).repeat(32), hostEpoch: 1, bridgeVersion: '2.0.0', dshVersion: '0.3.0' } }));
+  const hosts = [1, 2, 3].map(i => ({ host: { hostId: 'h_' + String(i).repeat(32), hostEpoch: 1, bridgeVersion: '2.0.0', dshVersion: '0.4.0-rc.1' } }));
   const control = { consoleHosts: () => hosts, consoleHostAccess: (_, host) => ({ members: [{ desired: host === hosts[2] ? 'disabled' : 'enabled' }] }),
     hostContact: () => ({ contact: 'unobserved' }) };
   const inventory = new PlatformVersionInventory({ ...store, db }, control);

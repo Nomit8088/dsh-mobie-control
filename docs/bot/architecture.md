@@ -83,7 +83,17 @@
 
 本文记录独立 Bot 运行时、工作台与 Bot 的权限模型，以及各阶段实现与验收。M0–M4 落地 `/bot/v1` 线协议、`ledger.sqlite`、只读隔离浏览器、Gateway 双轨控制面及零正文推送，并在 Android 提供双形态首页和免 Tailnet 的 Bot 会话。M4.5 增加个人 Bot 自建，账号级治理随后在 Gateway v16 引入。Gateway schema 19 引入多人协作群（见 [§16](#16-phase-4b-多人协作群)）。Phase 2 在 Phase 1 基线 `200f7ab` 上接入应用连接器和无人值守只读能力。Phase 3 在 `2c982d9` 上接入 Bot 调度 DSH 主机（见 [§14](#14-phase-3bot-调度-dsh-开发主机)）。真实环境验收见[功能现状](../shared/feature-matrix.md#phase-3-验收状态)。[系统架构](../shared/architecture.md) · [Bot–Bridge–DSH 接入规范](../shared/bot-bridge-extension.md) · [公网平台协议](../shared/platform.md) · [安全与权限](../shared/security.md)
 
+## 受管任务与原命令核对
+
 [受管任务](../shared/protocol.md#受管任务协议)使用独立的私聊状态和短租约。节点任务记录保存来源标识与摘要，按原账号、Bot、话题从 Mastra 回读本人消息。模型未挂载受管执行工具。受管命令仅支持 Node.js 主线程，查询中断后由本人主动核对原命令。直接追加和明确重新确认的区别见[权限与恢复边界](../shared/security.md)。
+
+DSH `0.4.0-rc.1` 下，生产 Bridge 可按配置发现任务目标。受管写入仍限具备[主机资源互斥](../bridge/development.md#主机资源互斥)的隔离测试，开启 `platformTaskWritesEnabled` 也只启用发现。普通派发、个人队列和受管任务各自核验授权。
+
+[任务宿主](../../packages/dsh-mobile-bridge/src/task-cordis-host.ts)在绑定时记录电脑、工作区、环境和本机目录的物理身份摘要。向已有会话派发时还要核对会话的唯一归属、执行主机和实际可写目录。远端执行、多根目录或身份不明时不派发。冷会话的 `queue=null` 表示队列未知。核对原命令时，宿主只采信能与原始日志对应的事件，内存里临时补齐的中断记录不能证明命令结束。
+
+**升级或更换目录后**，若旧环境摘要与当前身份不符，同一环境修订下该目标不能用于新派发。先在原电脑核实仓库、工作区 ID 和[本机映射](../bridge/development.md#环境检测)，再在 Gateway 的[本人研发环境](../gateway/operations.md#本人研发环境)保存对应项目实例，等 Bridge 按更高的 `environmentRevision` 重新探测。仅刷新目录或重启节点不会提高环境修订。
+
+新修订只供重新核实目标。旧绑定或原执行记录缺少身份摘要时，Bridge 保留账本，不按同名工作区、相同路径或当前环境补认旧任务。原命令无法核实时保留未知，已占用的资源继续受保护。不要重发命令或清空账本来解除占用。相关边界见[任务回归用例](../../packages/dsh-mobile-bridge/test/cet076-task.test.mjs)。
 
 [任务入口](../../packages/bot-runtime/src/transport.ts)复核本人受管技能空间与私聊身份，拒绝已绑定业务空间的话题。执行和队列限主话题。首派分开确认与发送，续发只投递未受理的后缀。节点不自动排队、重试任务命令或并发写。节点失联时保留原命令保护，恢复流程见[停写恢复点](../../deploy/bot-runtime/README.md#节点停写恢复点)。
 

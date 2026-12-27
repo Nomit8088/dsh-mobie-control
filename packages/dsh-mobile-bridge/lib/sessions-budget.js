@@ -136,17 +136,25 @@ export function fitPageToBudget(records, budget) {
     const room = Math.max(1, budget - sizeOf([]));
     return [clipRecordTo(kept[0], room, byteLength(kept[0]))];
 }
-export function withTimeout(promise, ms, label) {
-    return new Promise((resolve, reject) => {
-        const timer = setTimeout(() => reject(new BridgeError("internal/upstream-timeout", label)), ms);
-        promise.then((value) => {
-            clearTimeout(timer);
-            resolve(value);
-        }, (error) => {
-            clearTimeout(timer);
-            reject(error);
-        });
+/** Bound the caller even when a host read ignores cooperative cancellation. */
+export async function withTimeout(promise, ms, label, abort = new AbortController()) {
+    const { signal } = abort;
+    const timer = setTimeout(() => abort.abort(new BridgeError("internal/upstream-timeout", label)), ms);
+    let cancel;
+    const cancelled = new Promise((_, reject) => {
+        cancel = () => reject(signal.reason);
+        if (signal.aborted)
+            cancel();
+        else
+            signal.addEventListener("abort", cancel, { once: true });
     });
+    try {
+        return await Promise.race([promise, cancelled]);
+    }
+    finally {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", cancel);
+    }
 }
 export function measureOutboundFrameBytes(frame) {
     return utf8(encodeFrame(frame)).length;

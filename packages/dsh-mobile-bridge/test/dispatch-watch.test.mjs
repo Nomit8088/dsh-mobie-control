@@ -159,6 +159,26 @@ test("CET-066 Bridge: DispatchWatchRegistry enforces ownership, emits zero-conte
   assert.doesNotThrow(() => failRegistry.onPendingChange("sess_1", "needs_user"));
 });
 
+test("RC1 dispatch hints stop on environment drift or confirmed session deletion", () => {
+  const sent = [];
+  const registry = new DispatchWatchRegistry((_, hint) => { sent.push(hint.sessionId); return true; });
+  const scope = makeScope({ connectionId: "c1", accountId: `acc_${"A".repeat(22)}`, nodeId: `bn_${"2".repeat(32)}`,
+    botId: "bot_1", hostId: `h_${"1".repeat(32)}` });
+  let unsafe;
+  for (const id of ["deleted", "changed", "valid"]) {
+    registry.register(scope, { schemaVersion: 1, dispatchId: `dsp_${id}`, attemptId: `att_${id}`,
+      sendRequestId: `bot_${"a".repeat(32)}`, sessionId: id }, () => unsafe !== id, scope.authorize);
+  }
+  unsafe = "changed";
+  registry.removeSession("deleted");
+  registry.onPendingChange("deleted", "needs_user");
+  registry.onPendingChange("changed", "needs_user");
+  unsafe = undefined;
+  registry.onPendingChange("changed", "pending_resolved");
+  registry.onPendingChange("valid", "needs_user");
+  assert.deepEqual(sent, ["valid"]);
+});
+
 test("CET-066 Bridge: PendingRegistry emits needs_user and pending_resolved accurately across multiple pendings", () => {
   const transitions = [];
   const registry = new PendingManager({
@@ -194,14 +214,14 @@ test("CET-066 Bridge: PendingRegistry emits needs_user and pending_resolved accu
 
   // Closing the first pending while a second remains keeps `needs_user`.
   registry.onSessionEvent("sess_1", {
-    type: "approval/asked", data: { id: "ask_1", toolName: "bash", callId: "call_1" },
+    seq: 1, time: 1, type: "approval/asked", data: { id: "ask_1", toolName: "bash", callId: "call_1" },
   });
   registry.onSessionEvent("sess_1", {
-    type: "approval/decided", data: { id: "ask_1", outcome: "approved" },
+    seq: 2, time: 1, type: "approval/decided", data: { id: "ask_1", outcome: "allowed-once" },
   });
   // Closing the second resolves the session pending state.
   registry.onSessionEvent("sess_1", {
-    type: "tool/result", data: { message: { toolCallId: "call_2", content: [{ type: "text", text: JSON.stringify({ answers: [{ id: "q1", selected: ["yes"] }] }) }] } },
+    seq: 3, time: 1, type: "tool/result", data: { message: { toolCallId: "call_2", content: [{ type: "text", text: JSON.stringify({ answers: [{ id: "q1", selected: ["yes"] }] }) }] } },
   });
   assert.equal(transitions.at(-1)?.state, "pending_resolved");
   assert.equal(transitions.some(t => t.sessionId === "sess_1" && t.state === "needs_user"), true);
@@ -236,9 +256,8 @@ test("CET-066 Bridge: PendingRegistry emits needs_user and pending_resolved accu
 
 test("CET-066 Bridge: DispatchConfigService.inspect gates pendingInteraction on scope.dispatchWatchClient", async t => {
   const dir = mkdtempSync(join(tmpdir(), "cetus-watch-inspect-gate-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
   const service = new DispatchConfigService(dir, () => 2_000_000);
-  t.after(() => service.close());
+  t.after(() => { service.close(); rmSync(dir, { recursive: true, force: true }); });
 
   const hostId = `h_${"5".repeat(32)}`;
   const nodeId = `bn_${"6".repeat(32)}`;
@@ -288,9 +307,9 @@ test("CET-066 Bridge: DispatchConfigService.inspect gates pendingInteraction on 
       get: name => name === "llm" ? {
         isModelInCatalog: (p, m) => p === "deepseek" && m === "deepseek-reasoner",
         resolveCallConfig: async cfg => ({ provider: cfg.provider, model: cfg.model, reasoningEffort: cfg.reasoningEffort ?? "high" }),
-      } : name === "agentDefaultModel" ? { currentSelection: () => ({ ...catalogObj.default }) } : undefined,
+      } : name === "modelController" ? { catalog: async () => catalogObj } : undefined,
     },
-    controller: { modelCatalog: () => catalogObj },
+    controller: {},
     sessions: {
       create: async () => ({ sessionId }),
       resolveAgent: async () => agent,
@@ -298,7 +317,8 @@ test("CET-066 Bridge: DispatchConfigService.inspect gates pendingInteraction on 
         events.push({ seq: events.length, type: "user/message", time: 2_000_010, data: { content: "hello" } });
       },
     },
-    workspaces: { pathFor: () => "/ws", workspaceIdFor: () => "ws_1", archivedSessionIds: () => [] },
+    workspaces: { localWorkspaceEnvironment: () => ({ identity: "e" }), localSessionEnvironment: () => ({ identity: "e", workspaceId: "ws_1" }),
+      workspaceIdFor: () => "ws_1", archivedSessionIds: () => [] },
     agent: id => id === sessionId ? agent : undefined,
     pending: () => isPending,
     authorize: () => undefined,
@@ -330,9 +350,8 @@ test("CET-066 Bridge: DispatchConfigService.inspect gates pendingInteraction on 
 
 test("CET-066 Bridge: DispatchConfigService.inspect reports pendingInteraction accurately", async t => {
   const dir = mkdtempSync(join(tmpdir(), "cetus-watch-inspect-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
   const service = new DispatchConfigService(dir, () => 2_000_000);
-  t.after(() => service.close());
+  t.after(() => { service.close(); rmSync(dir, { recursive: true, force: true }); });
 
   const hostId = `h_${"3".repeat(32)}`;
   const nodeId = `bn_${"4".repeat(32)}`;
@@ -345,7 +364,7 @@ test("CET-066 Bridge: DispatchConfigService.inspect reports pendingInteraction a
   const sessionId = "sess_pending_test";
   // Seed an accepted send intent directly via internal DB check is unnecessary if we test open->send;
   // verifyWatchTarget fails closed when no intent exists.
-  assert.equal(service.verifyWatchTarget(owner, "dsp_missing", "att_missing", sendRequestId, sessionId), false);
+  assert.equal(service.verifyWatchTarget(owner, "dsp_missing", "att_missing", sendRequestId, sessionId, { agent: () => undefined }), false);
   const events = [
     { seq: 0, type: "user/message", time: 100, data: { content: "hello", source: { kind: "rpc", rpcId: "x" } } },
   ];

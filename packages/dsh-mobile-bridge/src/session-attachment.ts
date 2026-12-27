@@ -1,12 +1,13 @@
 import { createHash } from "node:crypto";
 import { BridgeError, DEFAULT_LIMITS, SESSION_ATTACHMENT_LIMITS as LIMITS, makeResOk, parseSessionAttachmentArgs,
   type SessionAttachmentArgs, type SessionAttachmentValue, type ImageMediaType, type SessionRecord } from "@dsh-mobile/protocol";
+import { validEventPage } from "./sessions.ts";
 
 type ImageRef = Pick<SessionAttachmentValue, "attachmentId" | "mediaType" | "bytes" | "width" | "height">;
 
 export interface SessionAttachmentControllerLike {
-  page(request: Record<string, unknown>, signal: AbortSignal): Promise<{ records: readonly SessionRecord[]; hasMore: boolean }>;
-  attachment?(args: { sessionId: string; attachmentId: string; attachment: ImageRef }): Promise<{ attachment: unknown; data: unknown }>;
+  events(request: Record<string, unknown>, signal: AbortSignal): Promise<{ cursor: number; records: readonly SessionRecord[]; hasMore: boolean }>;
+  attachment?(args: { sessionId: string; attachment: ImageRef }): Promise<{ attachment: unknown; data: unknown }>;
 }
 export interface ImageReadContext {
   connectionId: string;
@@ -25,7 +26,7 @@ interface ImageEntry {
   height: number;
   expiresAt: number;
 }
-interface Pending { connectionId: string; sessionId: string; cancelled: boolean }
+interface Pending { connectionId: string; sessionId: string; abort: AbortController }
 const codeOf = (error: unknown) => typeof error === "object" && error !== null && "code" in error ? String(error.code) : "";
 
 function imageRef(value: unknown, id: string): ImageRef {
@@ -50,15 +51,20 @@ export class SessionAttachmentService {
   constructor(controller: SessionAttachmentControllerLike, maxFrameBytes: number = DEFAULT_LIMITS.maxFrameBytes, now: () => number = Date.now) {
     this.controller = controller; this.maxFrameBytes = maxFrameBytes; this.now = now;
   }
-  get available(): boolean { return !this.disposed && typeof this.controller?.attachment === "function" && typeof this.controller.page === "function"; }
-  // rc.4 reads a supplied reference without checking membership. Only trust image blocks in this session's user messages.
-  private async reference({ sessionId, attachmentId }: SessionAttachmentArgs, current: () => void): Promise<ImageRef> {
-    const signal = AbortSignal.timeout(15_000);
+  get available(): boolean { return !this.disposed && typeof this.controller?.attachment === "function" && typeof this.controller.events === "function"; }
+  // RC1 attachment() reads a supplied reference without checking Session membership.
+  private async reference({ sessionId, attachmentId }: SessionAttachmentArgs, current: () => void, cancellation: AbortSignal): Promise<ImageRef> {
+    const signal = AbortSignal.any([cancellation, AbortSignal.timeout(15_000)]);
+    let throughSeq: number | undefined;
     let beforeSeq: number | undefined;
     for (;;) {
       signal.throwIfAborted();
-      const page = await this.controller.page({ address: { kind: "session", sessionId }, beforeSeq, maxMessages: 200 }, signal);
+      const page = await this.controller.events({ address: { kind: "session", sessionId }, maxMessages: 200,
+        ...(throughSeq === undefined ? {} : { throughSeq, beforeSeq }) }, signal);
       current();
+      signal.throwIfAborted();
+      if (!validEventPage(page, throughSeq, beforeSeq)) throw new BridgeError("session/attachment-read-failed");
+      throughSeq = page.cursor;
       for (const { event } of page.records) {
         if (event.type !== "user/message") continue;
         const content = (event.data as { content?: unknown } | null)?.content;
@@ -68,9 +74,7 @@ export class SessionAttachmentService {
         }
       }
       if (!page.hasMore) throw new BridgeError("session/attachment-invalid");
-      const oldest = page.records[0]?.event.seq;
-      if (!Number.isSafeInteger(oldest) || oldest < 1 || (beforeSeq !== undefined && oldest >= beforeSeq)) throw new BridgeError("session/attachment-read-failed");
-      beforeSeq = oldest;
+      beforeSeq = page.records[0]!.event.seq;
     }
   }
   private key(ctx: ImageReadContext, args: SessionAttachmentArgs): string {
@@ -96,11 +100,11 @@ export class SessionAttachmentService {
     ctx.authorize();
     if (!this.available) throw new BridgeError("session/attachment-unavailable");
     if (this.pending.size >= LIMITS.maxInFlight) throw new BridgeError("session/attachment-busy");
-    const operation: Pending = { connectionId: ctx.connectionId, sessionId: args.sessionId, cancelled: false };
+    const operation: Pending = { connectionId: ctx.connectionId, sessionId: args.sessionId, abort: new AbortController() };
     this.pending.add(operation);
     const current = () => {
       ctx.authorize();
-      if (this.disposed || operation.cancelled) throw new BridgeError("session/attachment-unavailable");
+      if (!this.available || operation.abort.signal.aborted) throw new BridgeError("session/attachment-unavailable");
     };
     try {
       this.prune();
@@ -109,9 +113,9 @@ export class SessionAttachmentService {
       if (image === undefined) {
         let loaded: { attachment: unknown; data: unknown };
         try {
-          const attachment = await this.reference(args, current);
+          const attachment = await this.reference(args, current, operation.abort.signal);
           current();
-          loaded = await this.controller.attachment!({ sessionId: args.sessionId, attachmentId: args.attachmentId, attachment });
+          loaded = await this.controller.attachment!({ sessionId: args.sessionId, attachment });
         }
         catch (error) {
           current();
@@ -152,15 +156,15 @@ export class SessionAttachmentService {
   }
   releaseConnection(connectionId: string): void {
     for (const [key, value] of this.cache) if (value.connectionId === connectionId) this.cache.delete(key);
-    for (const item of this.pending) if (item.connectionId === connectionId) item.cancelled = true;
+    for (const item of this.pending) if (item.connectionId === connectionId) item.abort.abort();
   }
   retireSession(connectionId: string, sessionId: string): void {
     for (const [key, value] of this.cache) if (value.connectionId === connectionId && value.sessionId === sessionId) this.cache.delete(key);
-    for (const item of this.pending) if (item.connectionId === connectionId && item.sessionId === sessionId) item.cancelled = true;
+    for (const item of this.pending) if (item.connectionId === connectionId && item.sessionId === sessionId) item.abort.abort();
   }
   dispose(): void {
     this.disposed = true;
     this.cache.clear();
-    for (const item of this.pending) item.cancelled = true;
+    for (const item of this.pending) item.abort.abort();
   }
 }

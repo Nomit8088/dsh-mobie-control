@@ -28,8 +28,10 @@ Cetus 是一个面向 DSH 工作台和个人 Bot 的 Android 客户端。你可�
 
 ### DSH 工作台
 
+Bridge `2.1.0` 仅适配 DSH `0.4.0-rc.1`（RC1）。旧版 Bridge `2.0.0` 仅适用于 DSH `0.3.0-rc.4`，不能装到 RC1。升级前请查阅[接入与迁移指南](docs/bridge/development.md#rc1-接入与迁移)。
+
 - **会话与工作区**支持跨电脑切换、按工作区筛选和搜索、流式对话、历史分页与本机加密文字缓存。宿主提供相应能力时，可从手机切换模型和权限预设、调用命令与技能、引用文件，以及查看工作区文件树和 Git Diff。
-- **待处理事项**可以从工作台进入具体会话，核对并回答 DSH 的审批与提问。符合宿主能力和会话权限时，可查看计划、子代理及后台任务。独占实例所有者还可按能力查看[时间线与分层报告](docs/app/usage.md#任务进度和会话活动)、切换 Agent Team 或直接联系可接续子代理。断线后通过原会话或原操作核对结果。
+- **待处理事项**可以从工作台进入具体会话，核对并回答 DSH 的审批与提问。符合宿主能力和会话权限时，可查看计划、子代理及后台任务。独占实例所有者可按能力切换 Agent Team 或直接联系可接续子代理。本次验证的 RC1 实例未提供[时间线与分层报告](docs/app/usage.md#任务进度和会话活动)。手机工作台暂不开放 DSH 原生定时计划管理。断线后通过原会话或原操作核对结果。
 - **附件与交付物**支持把手机图片或文件发送到会话，预览 DSH `present` 的 Markdown、代码、图片、表格或 PDF，再按需保存。已配置只读挂载且另行获授权的 NAS 目录可从工作台浏览。Office 转 PDF 和资源引用等扩展由宿主能力决定。
 
 [工作台使用指南](docs/app/usage.md#实例会话与文件托管首页) · [NAS 共享目录](docs/gateway/operations.md#nas-共享目录)
@@ -124,7 +126,7 @@ Gateway 管理台的「拓扑关系」可查看手机登记、账号和 DSH 实�
 
 ## 开发与验证
 
-推荐 Node.js 24、pnpm 11.7.0。构建 Android Release APK 另需 JDK 17、Android SDK 和发布签名配置。以下命令从仓库根目录运行。[项目工作约定](AGENTS.md) · [macOS 工具链](docs/shared/local-toolchain.md)
+推荐 Node.js 24、pnpm 11.7.0。[Bridge](packages/dsh-mobile-bridge/package.json) 要求 Node.js `^24.22.3 || >=26.13.1`。构建 Android Release APK 另需 JDK 17、Android SDK 和发布签名配置。以下命令从仓库根目录运行。[项目工作约定](AGENTS.md) · [macOS 工具链](docs/shared/local-toolchain.md)
 
 ```sh
 pnpm install --frozen-lockfile
@@ -149,7 +151,7 @@ pnpm install --frozen-lockfile
 
 | 产品 | 当前源码版本 | Tag 规则 |
 | --- | --- | --- |
-| DSH Bridge | 2.0.0 | `bridge/vX.Y.Z` |
+| DSH Bridge | [2.1.0](docs/releases.md#bridge-原生市场发行) | `bridge/vX.Y.Z` |
 | Android App | 0.7.17 / Android versionCode 43 | `app/vX.Y.Z` |
 | Gateway | 0.2.0 | `gateway/vX.Y.Z` |
 
@@ -164,6 +166,7 @@ pnpm release:check
 
 | 范围 | 已有验证与后续验收 |
 | --- | --- |
+| [Bridge 宿主适配 CET-076](docs/shared/feature-matrix.md#bridge-宿主适配-cet-076) | [2.1.0 已发布](https://github.com/Nomit8088/dsh-mobie-control/releases/tag/bridge/v2.1.0)。一台 Mac 正式切换后历史和身份保持，Gateway 观测健康。检索撤权和 Office 转换另在隔离实例验证，Android 真机和实际 Bot 派发待验收。 |
 | Bot 单节点升级 | 已实现[管理台审批与单节点升级](docs/gateway/operations.md#bot-单节点升级)。启用前要先将本地构建迁移到固定镜像并配置[宿主机代理](deploy/bot-runtime/README.md#宿主机升级代理)。真实测试节点升级和受控失败回滚[待验收](docs/shared/feature-matrix.md#升级中心-p2)。 |
 | 多端智能调度 P4～P8 | 任务中心、队列、知识库、空间和初始化已合入本地 `master`，通过隔离回归，未部署。下一步是手机与 Mac、Windows 双机验收。初始化仅可选只读预览。[实施与验收](docs/开发设计/Cetus多端智能调度与资源管理/10-实施计划与验收方案.md#当前进度) |
 | Personal Agent 基础能力（Phase 1） | 记忆、多话题、人格与 Skills 已通过本地自动化、类型检查和 Android JS 导出。该阶段的签名 APK、真机界面及生产联调待验收。 |

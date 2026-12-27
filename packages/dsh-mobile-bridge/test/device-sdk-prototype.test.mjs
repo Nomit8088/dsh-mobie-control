@@ -6,10 +6,11 @@ import { existsSync } from 'node:fs';
 import { DeviceControlChannel } from '../src/device-control.ts';
 import { CAP_DEVICE_CONTROL_V2 } from '@dsh-mobile/protocol';
 
-const sdkRoot = process.env.DSH_SDK_ROOT ?? 'C:/Users/nomit/AppData/Roaming/npm/node_modules/@deepseek-ai/dsh';
-const available = existsSync(sdkRoot + '/package.json');
+const sdkRoot = process.env.DSH_SDK_ROOT;
+const available = sdkRoot && existsSync(sdkRoot + '/package.json');
 test('installed DSH runtime carries true exec.agent, scopes tools, preserves sourced continuation and enforces Host policy', { skip: !available && 'Set DSH_SDK_ROOT to run against an installed DSH' }, async t => {
  const require = createRequire(pathToFileURL(sdkRoot + '/package.json'));
+ assert.equal(require('./package.json').version, '0.4.0-rc.1');
  const load = async name => import(pathToFileURL(require.resolve(name)).href);
  const { Context } = await load('@deepseek-ai/cordis');
  const { ToolsService } = await load('@deepseek-ai/dsh-tools');

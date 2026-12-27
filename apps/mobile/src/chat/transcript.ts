@@ -173,6 +173,11 @@ export function orderPendingCards(items: readonly PendingItem[], focus: Pick<Pen
   return [...items.slice(0, index), ...items.slice(index + 1), items[index]!];
 }
 
+/** A history-only page omits the cut. An empty clipped window can still have earlier events. */
+export function historyCursor(page: SessionPage): number {
+  return page.records.reduce((latest, { event }) => Math.max(latest, event.seq), page.hasMore ? 0 : -1);
+}
+
 /** Undefined means the loaded window carries no durable turn boundary. */
 export function latestTurnRunning(history: SessionPage | null): boolean | undefined {
   const boundary = history?.records.findLast(({ event }) => event.type === "turn/start" || event.type === "turn/end");

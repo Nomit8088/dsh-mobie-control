@@ -83,6 +83,7 @@ test("host transition and stale-agent errors preserve distinct non-retryable wir
 function rpcFixture(override) {
   const { ctx, calls, host } = fixture(override);
   const bridge = new Bridge(ctx, { dataDir: ".tmp/unused-session-goal" });
+  bridge.workspaces = { available: true, captureSessionEnvironment: async () => ({ identity: 'env' }), environmentCurrent: () => true };
   bridge.store = { current: { version: 3 } };
   let admitted = { admit: true };
   bridge.platformPlane = { admission: { recheckConnection: () => admitted } };

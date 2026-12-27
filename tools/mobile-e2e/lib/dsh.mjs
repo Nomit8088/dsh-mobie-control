@@ -11,12 +11,14 @@
  * port-release polling. Nothing here modifies the P1 probe.
  */
 import { spawn, execFile } from 'node:child_process';
-import { createWriteStream, existsSync, realpathSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import { createWriteStream, existsSync, realpathSync, readFileSync, statSync, writeFileSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { connect as netConnect } from 'node:net';
 import { promisify } from 'node:util';
 import { evidence, progress, redactText, sleep } from './evidence.mjs';
 import { resolveTailnetHost } from './tailnet.mjs';
+import { checkBridgeRuntime } from '../../bridge-probe/runtime.mjs';
+import { supportedDsh } from '../../../packages/dsh-mobile-bridge/src/host-version.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -84,20 +86,20 @@ export async function ensurePortsFree(ports, label) {
 // dsh binary / env
 // ---------------------------------------------------------------------------
 export function resolveDshBin() {
+  if (process.env.DSH_BIN) return realpathSync(process.env.DSH_BIN);
   const candidates = [];
-  if (process.env.DSH_BIN) candidates.push(process.env.DSH_BIN);
   if (process.env.APPDATA) candidates.push(path.join(process.env.APPDATA, 'npm', 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js'));
   candidates.push('C:/Users/nomit/AppData/Roaming/npm/node_modules/@deepseek-ai/dsh/lib/bin.js');
   for (const candidate of candidates) if (candidate && existsSync(candidate)) return candidate;
   throw new Error('cannot locate dsh lib/bin.js (set DSH_BIN)');
 }
 
-export function dshVersion() {
+export function dshVersion(bin) {
   try {
-    const bin = resolveDshBin();
-    const packageJson = path.resolve(path.dirname(realpathSync(bin)), '..', 'package.json');
-    const host = JSON.parse(readFileSync(packageJson, 'utf8'));
-    return host.name === '@deepseek-ai/dsh' && typeof host.version === 'string' ? host.version : 'unknown';
+    const entry = realpathSync(bin ?? resolveDshBin());
+    const root = path.dirname(path.dirname(entry));
+    if (entry !== path.join(root, 'lib', 'bin.js') || !statSync(entry).isFile()) return 'unknown';
+    return checkBridgeRuntime(root);
   } catch {
     return 'unknown';
   }
@@ -160,7 +162,9 @@ export function writePatchFile({ root, patchPath, bridgePort, adminPort, dataDir
   const bridge = path.join(root, 'packages', 'dsh-mobile-bridge');
   const version = dshVersion();
   const manifest = JSON.parse(readFileSync(path.join(bridge, 'package.json'), 'utf8'));
-  if (version === 'unknown' || version !== manifest.engines.dsh) throw new Error('Expected DSH ' + manifest.engines.dsh);
+  if (version !== supportedDsh || manifest.name !== '@dsh-mobile/bridge' || manifest.engines?.dsh !== supportedDsh) {
+    throw new Error('Expected DSH ' + supportedDsh);
+  }
   const entry = realpathSync(path.join(bridge, 'lib', 'index.js'));
   const bindHost = resolveTailnetHost(tailnetHost);
   const configLines = [
@@ -174,7 +178,6 @@ export function writePatchFile({ root, patchPath, bridgePort, adminPort, dataDir
     '        adminPort: ' + adminPort,
     '        hostName: "' + String(hostName).replace(/"/g, "'") + '"',
     '        dataDir: "' + dataDir.replace(/\\/g, '/') + '"',
-    '        dshVersion: "' + version + '"',
     '        maxMessages: 50',
   ];
   const lines = configLines.slice();
@@ -234,8 +237,9 @@ export class DshProcess {
   }
 
   static async launch({ root, outDir, label, port, bridgePort, adminPort, patchPath, timeoutMs = 120000, env = {} }) {
-    mkdirSync(outDir, { recursive: true });
     const dshBin = resolveDshBin();
+    if (dshVersion(dshBin) !== supportedDsh) throw new Error('Expected DSH ' + supportedDsh);
+    mkdirSync(outDir, { recursive: true });
     const outFile = path.join(outDir, 'dsh-' + label + '-stdout.log');
     const errFile = path.join(outDir, 'dsh-' + label + '-stderr.log');
     const child = spawn(

@@ -7,7 +7,7 @@ import { OwnerEventClient } from "../src/owner-client.ts";
 
 import { ownerEntry } from "../src/bridge.ts";
 
-test("rc.3 owner uses the scoped web entry only, rejects ambiguous or foreign providers", () => {
+test("RC1 owner uses the scoped web entry only, rejects ambiguous or foreign providers", () => {
   const server = {}, origin = "http://127.0.0.1:1234";
   const entry = { label: "dsh web", open: true, url: origin + "/?token=fixture" };
   const resolve = (...values) => ownerEntry({emit(subject, event, base, entries) {
@@ -20,7 +20,7 @@ test("rc.3 owner uses the scoped web entry only, rejects ambiguous or foreign pr
   assert.throws(() => resolve());
 });
 
-async function host(t, { holdConnect = false } = {}) {
+async function host(t, { holdConnect = false, reply } = {}) {
   const received = [];
   let connectResponse;
   let connectSeen;
@@ -38,8 +38,9 @@ async function host(t, { holdConnect = false } = {}) {
     for await (const chunk of req) body += chunk;
     const request = JSON.parse(body);
     received.push(request);
-    res.writeHead(200, { "content-type": "application/json" });
-    res.end(JSON.stringify({ type: "client-response", rpcId: request.rpcId, result: { ok: true } }));
+    const response = await reply?.(request);
+    res.writeHead(response?.status ?? 200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ type: "server-response", rpcId: request.rpcId, result: { ok: true }, ...response?.body }));
   });
   const wss = new WebSocketServer({ server });
   let upgrades = 0;
@@ -47,7 +48,7 @@ async function host(t, { holdConnect = false } = {}) {
     upgrades += 1;
     socket.on("message", (data) => {
       const frame = JSON.parse(String(data));
-      socket.send(JSON.stringify({ type: "item", streamId: frame.streamId, value: { type: "ready", clientId: "client-" + upgrades } }));
+      socket.send(JSON.stringify({ type: "item", streamId: frame.streamId, value: { type: "ready", clientId: "client-" + upgrades, host: { home: "/fixture" } } }));
     });
   });
   server.listen(0, "127.0.0.1");
@@ -55,8 +56,11 @@ async function host(t, { holdConnect = false } = {}) {
   const origin = "http://127.0.0.1:" + server.address().port;
   let ready;
   const readyPromise = new Promise((resolve) => { ready = resolve; });
+  const disconnected = Promise.withResolvers();
+  const reconnected = Promise.withResolvers();
   const client = new OwnerEventClient({ getOrigin: () => origin, authenticatedUrl: () => origin + "?token=fixture", log() {} }, {
-    onReady: ready, onWaterfall() {}, onCancel() {},
+    onReady(info) { if (info.generation === 1) ready(info); else reconnected.resolve(info); },
+    onWaterfall() {}, onCancel() {}, onDisconnect: disconnected.resolve,
   });
   t.after(async () => {
     await client.stop();
@@ -65,11 +69,43 @@ async function host(t, { holdConnect = false } = {}) {
     server.closeAllConnections();
     await new Promise((resolve) => server.close(resolve));
   });
-  return { client, connecting, ready: readyPromise, received, upgrades: () => upgrades, finishConnect: () => {
+  return { client, connecting, ready: readyPromise, received, upgrades: () => upgrades,
+    disconnected: disconnected.promise, reconnected: reconnected.promise,
+    end: () => [...wss.clients][0].send(JSON.stringify({ type: "end", streamId: "events" })), finishConnect: () => {
     connectResponse.writeHead(302, { "set-cookie": "dsh=owner; HttpOnly" });
     connectResponse.end();
   } };
 }
+
+test("owner only acknowledges a matching RC1 response on a successful HTTP request", async (t) => {
+  const invalid = [{ status: 503 }, { body: { type: "client-response" } }, { body: { rpcId: "other" } }, { body: { result: {} } }];
+  const h = await host(t, { reply: () => invalid.shift() });
+  await h.client.start();
+  await h.ready;
+  while (invalid.length) await assert.rejects(h.client.respond("evt", { kind: "next" }), { code: "internal/upstream-error" });
+  assert.equal(h.received.length, 4);
+});
+
+test("a logical stream end immediately retires the owner generation, including outstanding replies", { timeout: 3000 }, async (t) => {
+  const arrived = Promise.withResolvers(), release = Promise.withResolvers();
+  const h = await host(t, { reply: () => { arrived.resolve(); return release.promise; } });
+  await h.client.start();
+  await h.ready;
+  const result = assert.rejects(h.client.respond("evt", { kind: "next" }), { code: "interaction/unavailable" });
+  await arrived.promise;
+  h.end();
+  try {
+    await h.disconnected;
+    assert.equal(h.client.ready, false);
+    await assert.rejects(h.client.respond("stale", { kind: "next" }), { code: "interaction/unavailable" });
+  } finally { release.resolve(); }
+  await result;
+  assert.equal((await h.reconnected).clientId, "client-2");
+  assert.equal(h.client.ready, true);
+  assert.equal(h.received.length, 1);
+  await h.client.respond("new", { kind: "next" });
+  assert.deepEqual(h.received.map(({ payload }) => [payload.args.clientId, payload.args.eventId]), [["client-1", "evt"], ["client-2", "new"]]);
+});
 
 test("owner submits the first answer on its active client stream and rejects after stop", async (t) => {
   const harness = await host(t);

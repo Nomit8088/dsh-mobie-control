@@ -1,6 +1,7 @@
 import { type PlatformVerify } from './platform-sign.ts';
 import { type Ed25519Identity } from './sign.ts';
 export declare const RELEASE_MANIFEST_VERSION: "dshmobile/release-manifest/v1";
+export declare const BRIDGE_RELEASE_DSH = "0.4.0-rc.1";
 export interface ReleaseManifestBody {
     v: typeof RELEASE_MANIFEST_VERSION;
     product: 'bridge' | 'bot-runtime';

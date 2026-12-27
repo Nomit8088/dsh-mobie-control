@@ -47,6 +47,7 @@ test("normalizes authoritative projections and leaves migration hints out of sta
   assert.equal(unwrapSessionProjections(migration), projectionValues);
   assert.equal(normalizeSessionMetrics(migration), null);
   assert.equal(sessionProjectionAsOfSeq({ asOfSeq: 125, values: projectionValues }), 125);
+  assert.equal(sessionProjectionAsOfSeq({ asOfSeq: -1, values: {} }), -1);
   assert.equal(sessionProjectionAsOfSeq({ kind: "sequenced", asOfSeq: 125, values: projectionValues }), 125);
   assert.equal(sessionProjectionAsOfSeq({ kind: "migration-required", asOfSeq: 125, values: projectionValues }), undefined);
 });
@@ -57,7 +58,7 @@ test("unknown or malformed projection envelopes do not invent metrics", () => {
     assert.equal(normalizeSessionMetrics(value), null);
   }
   assert.equal(sessionProjectionAsOfSeq({ asOfSeq: NaN, values: {} }), undefined);
-  assert.equal(sessionProjectionAsOfSeq({ asOfSeq: -1, values: {} }), undefined);
+  assert.equal(sessionProjectionAsOfSeq({ asOfSeq: -2, values: {} }), undefined);
 });
 
 test("partial projections leave unknown figures undefined instead of treating them as zero", () => {

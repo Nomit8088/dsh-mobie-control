@@ -10,6 +10,8 @@ import { Bridge } from '../src/bridge.ts';
 import { DispatchObservation } from '../src/dispatch-observation.ts';
 import { sha256Hex } from '../src/platform-http.ts';
 import { SessionService } from '../src/sessions.ts';
+import { WorkspaceService } from '../src/workspaces.ts';
+import { taskContext, taskRegistry, taskSession, taskWorkspace } from './fixtures/task-environment.mjs';
 import { fixture, listener, send, rpc } from './bot-dsh-fixture.mjs';
 
 const args = {sessionId:'s1',requestId:'bot_'+'3'.repeat(32)};
@@ -55,7 +57,7 @@ test('P4 TLS exact dispatch survives restart, disconnect and later turns without
   const dir = mkdtempDisposableSync(join(tmpdir(),'p4-observe-'));
   const events = [];
   const add = (type,data) => events.push({type,data,seq:events.length,time:f.now + events.length});
-  const session = {id:'s1',get seq(){return events.length;},snapshotEvents:()=>events.slice()};
+  const session = {...taskSession('s1'),id:'s1',get seq(){return events.length;},snapshotEvents:()=>events.slice()};
   const agent = {id:'s1',status:'idle',session,inbox:{nextTurn:[],nextStep:[]}};
   let prompts = 0, reads = 0, flush = async()=>true;
   const controller = {resolveAgent:async()=>{reads++;return {agent};},prompt:async req=>{
@@ -66,8 +68,13 @@ test('P4 TLS exact dispatch survives restart, disconnect and later turns without
     add('agent/inbox/spliced',{target:'next-turn',start:0,inserted:[msg]});
     throw new Error('lost response');
   }};
-  const services = {agents:{get:()=>agent},sessions:{flush:s=>flush(s)}};
-  const bridge = new Bridge({sessionController:controller,get:name=>services[name]},{dataDir:dir.path});
+  const sessions = {get:id=>id==='s1'?session:undefined,flush:s=>flush(s)};
+  const services = {agents:{get:()=>agent},sessions,sessionQuery:{async observeSession(){
+    return {source:'live',header:session.header,cursor:session.seq-1,data:session.readonlyView(),[Symbol.dispose]() {}};
+  }}};
+  const host = {sessionController:controller,get:name=>services[name]??taskContext(sessions).get(name)};
+  const bridge = new Bridge(host,{dataDir:dir.path});
+  bridge.workspaces = new WorkspaceService(taskRegistry([taskWorkspace('ws',['s1'])]),{}, {host});
   bridge.sessions = new SessionService(controller,{});
   t.after(()=>{bridge.sessions.dispose();bridge.observations?.close();dir.remove();});
   const {open} = await listener(t,f,{allowObserve:true,onRequest:(scope,frame)=>bridge.handleBotDshRequest(scope,frame)});

@@ -19,7 +19,7 @@
  *    service keeps its own per-connection window cap.
  */
 import { realpath } from "node:fs/promises";
-import { isAbsolute } from "node:path";
+import { isAbsolute, resolve } from "node:path";
 import {
   BridgeError,
   DEFAULT_LIMITS,
@@ -57,6 +57,7 @@ export interface FsPathInfoLike {
 }
 
 export interface FileSystemLike {
+  lstat?(path: string, opts?: { cwd?: string }, signal?: AbortSignal): Promise<FsPathInfoLike | undefined>;
   resolve(path: string, opts?: { cwd?: string; signal?: AbortSignal }): Promise<FsTargetLike>;
   processPath(target: FsTargetLike): string;
   contains(parent: FsTargetLike, child: FsTargetLike): boolean;
@@ -68,6 +69,8 @@ export interface FileSystemLike {
 export interface FileScope {
   deviceId: string;
   bindingId: string;
+  /** Shared recipients can inspect metadata but never fetch bytes from outside this Session's root. */
+  requireWorkspace?: boolean;
   authorize?: (sessionId: string) => void;
 }
 
@@ -82,6 +85,7 @@ export interface FileLimits {
 export interface FileServiceOptions {
   fs: FileSystemLike;
   sessions: SessionService;
+  workspaceRoot?: (sessionId: string) => Promise<string | undefined>;
   limits?: Partial<FileLimits>;
   /** Diagnostics only: coordinates and byte counts, never payload bytes or full paths. */
   log?: (level: "info" | "warn" | "error", message: string) => void;
@@ -183,6 +187,7 @@ export class FileService {
 
   private readonly fs: FileSystemLike;
   private readonly sessions: SessionService;
+  private readonly workspaceRootOf: NonNullable<FileServiceOptions["workspaceRoot"]>;
   private readonly limits: FileLimits;
   private readonly log: FileServiceOptions["log"];
   private readonly realpathFn: (path: string) => Promise<string>;
@@ -193,6 +198,7 @@ export class FileService {
   constructor(options: FileServiceOptions) {
     this.fs = options.fs;
     this.sessions = options.sessions;
+    this.workspaceRootOf = options.workspaceRoot ?? (async () => undefined);
     this.limits = {
       chunkBytes: options.limits?.chunkBytes ?? DEFAULT_LIMITS.fileReadChunkBytes,
       maxBytes: options.limits?.maxBytes ?? DEFAULT_LIMITS.fileMaxBytes,
@@ -312,8 +318,10 @@ export class FileService {
     const byPath = new Map<string, ResolvedDeclaration & { description?: string }>();
     let truncated = false;
     let beforeSeq: number | undefined;
+    let throughSeq: number | undefined;
     scan: for (let page = 0; page < MAX_LIST_PAGES; page += 1) {
-      const value = await this.sessions.page({ sessionId, beforeSeq, maxMessages: LIST_PAGE_MESSAGES });
+      const value = await this.sessions.page({ sessionId, throughSeq, beforeSeq, maxMessages: LIST_PAGE_MESSAGES });
+      throughSeq ??= value.cursor;
       check();
       truncated = value.hasMore;
       const oldest = value.records[0]?.event.seq;
@@ -355,10 +363,15 @@ export class FileService {
     }
   }
 
-  private resolvePath(path: string, cwd?: string, signal?: AbortSignal): Promise<FsTargetLike> {
+  private async resolvePath(path: string, cwd?: string, signal?: AbortSignal): Promise<FsTargetLike> {
     // Without the owning session's cwd, fs-local would resolve legacy relative paths against the host cwd.
     if (!cwd?.trim() && !isAbsolute(path)) throw new BridgeError("file/not-found");
-    return this.fs.resolve(path, { cwd, signal });
+    const entry = await this.fs.lstat?.(path, { cwd }, signal);
+    if (entry && entry.type !== 'file') throw new BridgeError('file/not-regular-file');
+    const target = await this.fs.resolve(path, { cwd, signal });
+    // RC1 present stores the resolved process path. A replacement link cannot name another deliverable.
+    if (this.fs.lstat && this.fs.processPath(target) !== resolve(cwd ?? '', path)) throw new BridgeError('file/conflict');
+    return target;
   }
 
   private async resolveWithRoot(
@@ -392,8 +405,13 @@ export class FileService {
     check();
     if (info === undefined) throw new BridgeError("file/not-found", undefined, { seq: args.target.seq, index: args.target.index });
     if (info.type !== "file") throw new BridgeError("file/not-regular-file", undefined, { kind: info.type });
+    if (!versionString(info.version) || !Number.isSafeInteger(info.size) || info.size! < 0) throw new BridgeError('file/unavailable');
     const kind = await this.detectKind(resolved.target, info);
     check();
+    await resolved.recheck();
+    const after = await this.fs.stat(resolved.target);
+    check();
+    if (after?.type !== 'file' || after.version !== info.version || after.size !== info.size) throw new BridgeError('file/conflict');
     const version = versionString(info.version);
     const bytes = info.size;
     return {
@@ -450,11 +468,13 @@ export class FileService {
         check();
         const resolved = await this.resolveDeclared(args.sessionId, declaration.path, check, controller.signal);
         check();
+        if (scope.requireWorkspace && resolved.inWorkspace !== true) throw new BridgeError('permission/denied');
         const info = await this.fs.stat(resolved.target, controller.signal);
         check();
         if (info === undefined) throw new BridgeError("file/not-found", undefined, { seq: args.target.seq, index: args.target.index });
         if (info.type !== "file") throw new BridgeError("file/not-regular-file", undefined, { kind: info.type });
-        if (info.size !== undefined && info.size > this.limits.maxBytes) {
+        if (!versionString(info.version) || !Number.isSafeInteger(info.size) || info.size! < 0) throw new BridgeError('file/unavailable');
+        if (info.size! > this.limits.maxBytes) {
           throw new BridgeError("file/too-large", "file exceeds fileMaxBytes", { limit: this.limits.maxBytes });
         }
         const version = versionString(info.version);
@@ -468,6 +488,13 @@ export class FileService {
         }
         const window = await this.fs.readByteRange(resolved.target, { offset, length }, controller.signal);
         check();
+        await resolved.recheck();
+        const after = await this.fs.stat(resolved.target, controller.signal);
+        check();
+        if (after?.type !== "file" || versionString(after.version) !== version || after.size !== info.size
+            || window.length !== Math.min(length, Math.max(0, info.size! - offset))) {
+          throw new BridgeError("file/conflict");
+        }
         const data = Buffer.from(window.buffer, window.byteOffset, window.byteLength).toString("base64");
         this.log?.(
           "info",
@@ -535,6 +562,7 @@ export class FileService {
     check();
     const resolved = await this.resolveDeclared(args.sessionId, declaration.path, check, signal);
     check();
+    if (scope.requireWorkspace && resolved.inWorkspace !== true) throw new BridgeError('permission/denied');
     const info = await this.fs.stat(resolved.target, signal);
     check();
     if (!info) throw new BridgeError("file/not-found");
@@ -574,7 +602,7 @@ export class FileService {
     };
   }
 
-  private async resolveDeclared(sessionId: string, declaredPath: string, check: () => void, signal?: AbortSignal): Promise<{ target: FsTargetLike; displayPath: string; inWorkspace?: boolean }> {
+  private async resolveDeclared(sessionId: string, declaredPath: string, check: () => void, signal?: AbortSignal) {
     const workspaceRoot = await this.workspaceRootOf(sessionId);
     check();
     const target = await this.resolvePath(declaredPath, workspaceRoot, signal);
@@ -590,16 +618,15 @@ export class FileService {
       }
     }
     check();
-    return { target, displayPath, inWorkspace };
-  }
-
-  private async workspaceRootOf(sessionId: string): Promise<string | undefined> {
-    try {
-      const { items } = await this.sessions.list({ archived: "show" });
-      return items.find((item) => item.sessionId === sessionId)?.cwd;
-    } catch {
-      return undefined;
-    }
+    const recheck = async () => {
+      // Stat on a pinned FsTarget alone misses a link substituted at the original declaration.
+      if (this.fs.lstat) {
+        const current = await this.resolvePath(declaredPath, workspaceRoot, signal);
+        check();
+        if (this.fs.processPath(current) !== displayPath) throw new BridgeError('file/conflict');
+      }
+    };
+    return { target, displayPath, inWorkspace, recheck };
   }
 
   private async detectKind(target: FsTargetLike, info: FsInfoLike, signal?: AbortSignal): Promise<DeliverableKind> {

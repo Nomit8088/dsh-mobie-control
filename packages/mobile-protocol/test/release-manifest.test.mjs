@@ -9,7 +9,7 @@ import {
 const identity = await generateEd25519Identity();
 const repo = 'ghcr.io/example/bot';
 const sha256 = 'a'.repeat(64);
-const dsh = '0.3.0-rc.4';
+const dsh = '0.4.0-rc.1';
 const trust = {
   publicKey: b64urlEncode(identity.publicKey), now: 1000, botRepositories: [repo], dsh,
   verify(raw, data, signature) {
@@ -41,6 +41,17 @@ test('release v1 canonical signing domain, round trip, independent key and half-
       { ...wire.sig, sig: wire.sig.sig + '=' }, { ...wire.sig, extra: true }]) {
       assert.equal(verifyReleaseManifest({ ...wire, sig }, trust), null);
     }
+  }
+});
+
+test('Bridge rejects non-RC1 manifests even with a matching caller policy and a genuine signature', async () => {
+  for (const unsupported of ['0.3.0-rc.4', '0.4.0-rc.2', '0.4.0', '^0.4.0-rc.1', '0.4.0-rc.1+build']) {
+    const body = { ...bridge, compatibility: { ...bridge.compatibility, dsh: unsupported } };
+    const sig = b64urlEncode(await signBytes(identity.privateKey, releaseManifestContext(body)));
+    const signed = { ...body, sig: { alg: 'Ed25519', sig } };
+    assert.equal(verifyReleaseManifest(signed, { ...trust, dsh: unsupported }), null, unsupported);
+    assert.equal(parseReleaseManifest(signed), null, unsupported);
+    await assert.rejects(signReleaseManifest(identity, body), /Invalid release manifest/);
   }
 });
 

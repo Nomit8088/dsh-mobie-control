@@ -29,7 +29,8 @@ const inventory = [
   ['child', 'A', ['B']], ['unassigned', null, []],
 ];
 const rows = inventory.map(([sessionId]) => ({ sessionId, title: `Fixture ${sessionId}`, cwd: '/workspace', blank: false }));
-const page = () => ({ records: [{ type: 'event', event: { type: 'assistant/message', seq: 1, time: now, data: { text: 'fixture content' } } }], hasMore: false });
+const page = () => ({ cursor: 1, records: [{ type: 'event', event: { type: 'subagent/descriptor', seq: 0, time: now, data: {} } },
+  { type: 'event', event: { type: 'assistant/message', seq: 1, time: now, data: { text: 'fixture content' } } }], hasMore: false });
 const errorCode = (response, code) => {
   assert.equal(response.ok, false);
   assert.equal(response.error.code, code);
@@ -104,18 +105,17 @@ function fixture(t, options = {}) {
   const controller = {
     prompt: async (request) => { prompts.push(request); return { accepted: true }; },
     list: async () => ({ items: hostRows }),
-    search: async () => ({ items: hostRows, hasMore: true }),
     create: async () => createOnHost('session.create', 'created', null),
     fork: async ({ sessionId }) => createOnHost('session.fork', 'forked', sessionId),
     resolveAgent: async (sessionId) => ({ agent: { status: 'idle', session: { id: sessionId } } }),
-    modelCatalog: async () => ({ groups: [{ id: 'p', models: [{ id: 'm', reasoning: { efforts: [{ id: 'high' }] } }] }] }),
     selectModel: async ({ sessionId, ...selection }) => {
       settingsCalls.push({ sessionId, ...selection });
       if (!options.staleSettings) choices.set(sessionId, selection);
       return { selected: selection };
     },
-    projections: async ({ sessionId }) => ({ kind: 'sequenced', asOfSeq: 1, values: { sessionListMetadata: { blank: false }, modelSelection: { next: choices.get(sessionId) ?? route } } }),
-    page: async (request) => {
+    projections: async ({ sessionId }) => ({ kind: 'sequenced', asOfSeq: 1, values: { sessionListMetadata: { blank: false }, modelSelection: { next: choices.get(sessionId) ?? route },
+      ...(sessionId === 'child' && { subagent: { mode: 'continuable', seq: 0 } }) } }),
+    events: async (request) => {
       reads.push(request);
       if (request.address?.kind === 'subagent') await options.onChildRead?.();
       return page();
@@ -123,23 +123,32 @@ function fixture(t, options = {}) {
   };
   const subagents = { listDescendants: async () => [{ kind: 'child', id: 'child', parentId: 'parent', depth: 1, mode: 'continuable' }] };
   const skills = { list: async () => [{ name: 'review', description: 'Review changes', invocation: { userInvocable: true } }] };
-  const services = { subagents, commands, skills };
+  const services = { subagents, commands, skills, modelController: {
+    catalog: async () => ({ groups: [{ id: 'p', models: [{ id: 'm', reasoning: { efforts: [{ id: 'high' }] } }] }] }),
+  } };
   const ctx = { sessionController: controller, get: (name) => services[name] };
   const bridge = new Bridge(ctx, { dataDir: dir });
   bridge.store = { current: { devices: {}, bindings: {} } };
   bridge.controls = new ControlSettingsService(ctx, controller);
   bridge.commandCatalog = new CommandCatalogService(ctx, controller);
-  bridge.sessions = new SessionService(controller, { scopedSearch: {
-    searchSessions: async ({ sessionFilters: [{ values }] }) => ({ items: values.map(id => ({ header: { id } })) }),
-  } });
+  bridge.workspaces = { available: true, captureSessionEnvironment: async () => ({ identity: 'env', path: '/workspace' }),
+    environmentCurrent: () => true, archivedSessionIds: () => [] };
+  bridge.sessions = new SessionService(controller, { scopedSearch: () => ({
+    capabilities: () => ({ enabled: true }),
+    async *stream({ includeSessionIds }) {
+      yield { type: 'matches', items: includeSessionIds.map(sessionId => ({ sessionId })) };
+      yield { type: 'done', complete: true, hasMore: false };
+    },
+  }) });
   const fileReads = [];
   bridge.files = new FileService({
+    workspaceRoot: async () => '/workspace',
     sessions: {
       list: controller.list,
       page: async ({ sessionId }) => ({ records: [{ event: { type: 'deliverables/presented', seq: 1, time: now,
         data: { callId: 'present', turn: 1, files: [{ path: `/workspace/${sessionId}.txt` }] } } }], hasMore: false }),
     },
-    fs: { resolve: async (path) => path, processPath: (path) => path, contains: () => true,
+    fs: { resolve: async (path) => path, processPath: (path) => path, contains: () => !options.outside,
       stat: async () => ({ type: 'file', version: 'fixture-1', size: 5 }),
       readByteRange: async (path, window) => {
         fileReads.push({ path, offset: window.offset });
@@ -229,8 +238,23 @@ function fixture(t, options = {}) {
     member.membershipEpoch += 1;
     draft.policy.policyRevision = ++draft.policyRevision;
   });
-  return { rpc, pending, effects, reads, fileReads, prompts, commandCalls, settingsCalls, connections, setSharedWith, disableMember, authority };
+  return { rpc, pending, effects, reads, fileReads, prompts, commandCalls, settingsCalls, connections, setSharedWith, disableMember, authority, sessions };
 }
+
+test('confirmed deletion retires only matching active grants and retains operation evidence', async t => {
+  const { sessions, authority, rpc } = fixture(t);
+  const state = () => authority.current.sessions;
+  const operation = operationId(94);
+  assert.equal((await rpc('A', 'session/send', { sessionId: 'parent', requestId: 'shared-client-id', operationId: operation,
+    mode: 'queue', content: [{ type: 'text', text: 'one' }] })).ok, true);
+  const before = structuredClone(state().operations);
+  assert.ok(before.some(row => row.operationId === operation));
+  sessions.retireDeletedSessions(['parent']);
+  assert.deepEqual(state().operations, before);
+  assert.equal(state().catalog.some(row => row.acl.sessionId === 'parent'), false);
+  assert.ok(state().catalog.some(row => row.acl.sessionId === 'child'));
+  errorCode(await rpc('B', 'session/history', { sessionId: 'parent', throughSeq: 1 }), 'session/not-found');
+});
 
 const listIds = (response) => {
   assert.equal(response.ok, true, JSON.stringify(response.error));
@@ -238,6 +262,12 @@ const listIds = (response) => {
 };
 
 // M represents an admitted administrator who has no session ACL grants.
+test('shared RPC denies raw deliverable bytes outside the verified directory even without an App precheck', async t => {
+  const { rpc, fileReads } = fixture(t, { outside:true });
+  errorCode(await rpc('B', 'file/read', { sessionId:'parent', target:{ seq:1, index:0 } }), 'permission/denied');
+  assert.deepEqual(fileReads, []);
+});
+
 test('shared Bridge dispatch scopes collections and direct reads for A, B, C and M', async (t) => {
   const { rpc, reads } = fixture(t);
   const expected = { A: ['a-private', 'child', 'parent'], B: ['b-private', 'child', 'parent'], C: ['c-private'], M: [] };
@@ -420,8 +450,8 @@ test('the same four principals keep independent session access through create, s
   const shared = ok(await share(['B', 'C'], 1, 11));
   assert.equal(shared.accessRevision, 2);
   assert.deepEqual(shared.sharedWith, [account('B'), account('C')].sort());
-  assert.equal(ok(await history('B', source)).records.length, 1);
-  assert.equal(ok(await history('C', source)).records.length, 1);
+  assert.deepEqual(ok(await history('B', source)).records, page().records);
+  assert.deepEqual(ok(await history('C', source)).records, page().records);
   errorCode(await history('M', source), 'session/not-found');
 
   const callId = 'shared-approval-call';
@@ -443,7 +473,7 @@ test('the same four principals keep independent session access through create, s
 
   const { sessionId: fork } = ok(await rpc('B', 'session/fork', { sessionId: source, atSeq: 1, operationId: operationId(13) }));
   assert.equal(ok(await rpc('B', 'session/access/get', { sessionId: fork })).ownerAccountId, account('B'));
-  assert.equal(ok(await history('B', fork)).records.length, 1);
+  assert.deepEqual(ok(await history('B', fork)).records, page().records);
   assert.deepEqual(await scenarioList('B'), [source, fork].sort());
   for (const name of ['A', 'C', 'M']) errorCode(await history(name, fork), 'session/not-found');
 
@@ -463,7 +493,7 @@ test('the same four principals keep independent session access through create, s
   errorCode(await history('B', source), 'session/not-found');
   errorCode(await rpc('B', 'session/operation/get', { operationId: answer.operationId }), 'session/not-found');
   assert.deepEqual(await scenarioList('B'), [fork]);
-  assert.equal(ok(await history('B', fork)).records.length, 1);
+  assert.deepEqual(ok(await history('B', fork)).records, page().records);
   assert.equal(Buffer.from(ok(await file('B', fork, 1)).data, 'base64').toString(), 'el');
   assert.deepEqual(await scenarioList('A'), [source]);
   errorCode(await history('A', fork), 'session/not-found');
@@ -473,7 +503,7 @@ test('the same four principals keep independent session access through create, s
 
   disableMember('A');
   errorCode(await history('A', source), 'auth/binding-revoked');
-  assert.equal(ok(await history('C', source)).records.length, 1);
+  assert.deepEqual(ok(await history('C', source)).records, page().records);
   assert.deepEqual(await scenarioList('C'), [source]);
   assert.deepEqual(await scenarioList('B'), [fork]);
   assert.deepEqual(await scenarioList('M'), []);

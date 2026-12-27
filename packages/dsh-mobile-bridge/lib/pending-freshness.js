@@ -4,7 +4,7 @@ function row(value) {
     return value !== null && typeof value === "object" && !Array.isArray(value) ? value : undefined;
 }
 function scope(event, agentId) { return JSON.stringify([event, agentId]); }
-function fingerprint(event, agentId, request) {
+export function fingerprint(event, agentId, request) {
     const { agent: _agent, signal: _signal, ...fields } = request;
     return createHash("sha256").update(JSON.stringify([event, agentId, fields])).digest("hex");
 }
@@ -19,7 +19,7 @@ export class PendingFreshness {
     constructor(source, observe) {
         this.source = source;
         for (const event of EVENTS) {
-            observe(event, (request, next) => this.observe(event, request, next), true);
+            observe(event, (request, next) => this.observe(event, request, next), { prepend: true });
         }
     }
     /** Snapshot before opening the stream, so closed-before-ready backlog is also suppressed. */

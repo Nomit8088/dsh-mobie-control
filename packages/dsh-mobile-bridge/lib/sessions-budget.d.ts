@@ -25,5 +25,6 @@ export declare function byteLength(value: unknown): number;
 export declare function promptHashMaterial(content: readonly DsPromptContentPart[]): unknown;
 export declare function fitSnapshotToBudget(subId: string, snapshot: SessionSnapshot, budget: number, log?: (level: string, message: string) => void): SessionSnapshot;
 export declare function fitPageToBudget(records: SessionRecord[], budget: number): SessionRecord[];
-export declare function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T>;
+/** Bound the caller even when a host read ignores cooperative cancellation. */
+export declare function withTimeout<T>(promise: Promise<T>, ms: number, label: string, abort?: AbortController): Promise<T>;
 export declare function measureOutboundFrameBytes(frame: OutboundFrame): number;

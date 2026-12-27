@@ -1,4 +1,4 @@
-import { APK_UPDATE_FIELD_ORDER, isReleaseReferenceAllowed, parseReleaseManifest, type SignedApkUpdateManifest, type SignedReleaseManifest } from '@dsh-mobile/protocol';
+import { APK_UPDATE_FIELD_ORDER, BRIDGE_RELEASE_DSH, isReleaseReferenceAllowed, parseReleaseManifest, type SignedApkUpdateManifest, type SignedReleaseManifest } from '@dsh-mobile/protocol';
 import { isArtifactName, MAX_ARTIFACT_BYTES } from './updates.ts';
 
 export const RELEASE_PRODUCTS = ['app', 'bridge', 'bot-runtime', 'gateway'] as const;
@@ -151,7 +151,7 @@ export function parseDraft(input: unknown, botRepositories?: readonly string[]):
       && compatibility.dsh === undefined : compatibility.minDatabaseVersion === undefined)
     && text(compatibility.protocol, 128)
     && (compatibility.dsh === undefined || text(compatibility.dsh, 256))
-    && (product !== 'bridge' || text(compatibility.dsh, 256))
+    && (product !== 'bridge' || compatibility.dsh === BRIDGE_RELEASE_DSH)
     && (compatibility.capabilities === undefined || (Array.isArray(compatibility.capabilities) && compatibility.capabilities.length <= 32
       && compatibility.capabilities.every(capability => text(capability, 100)))), 'release/compatibility-required');
   requireRelease(product === 'app' ? integer(versionCode, 1) && versionCode <= 2_100_000_000 : versionCode === undefined,

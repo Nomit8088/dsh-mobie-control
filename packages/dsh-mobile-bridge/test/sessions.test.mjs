@@ -61,13 +61,12 @@ function serviceWithFrames(frames) {
       })();
     },
     list: async () => ({ items: [] }),
-    search: async () => ({ items: [], hasMore: false }),
     create: async () => ({ sessionId: "s1" }),
     rename: async () => ({ title: "t", seq: 1 }),
     fork: async () => ({ sessionId: "s2" }),
     prompt: async () => ({ accepted: true }),
     cancel: () => ({ accepted: true }),
-    page: async () => ({ records: [], hasMore: false }),
+    events: async () => ({ cursor: -1, records: [], hasMore: false }),
     projections: async () => null,
     resolveAgent: async () => ({ agent: {} }),
   };
@@ -147,4 +146,33 @@ test("contiguous upstream events are forwarded without sub_end", async () => {
   assert.equal(target.frames.filter((frame) => frame.t === "event").length, 1);
   assert.equal(target.frames.filter((frame) => frame.t === "assistant").length, 1);
   assert.equal(target.frames.filter((frame) => frame.t === "sub_end").length, 0);
+});
+
+test("confirmed deletion retires only affected follows and preserves accepted request evidence across revocation", async (t) => {
+  const signals = [], invalidated = [];
+  let authorized = true, sent = 0;
+  const service = new SessionService({
+    async *follow(_, signal) {
+      signals.push(signal);
+      yield { type: "snapshot", cursor: -1, records: [], hasMore: false, projections: {} };
+      await new Promise(() => {});
+    },
+    async prompt() { sent++; authorized = false; return { accepted: true }; },
+  }, { summaryEnricher: { invalidate: (id) => invalidated.push(id) } });
+  t.after(() => service.dispose());
+  const input = { sessionId: "s1", requestId: "r", mode: "queue", content: [{ type: "text", text: "once" }] };
+  const check = () => { if (!authorized) throw Error("revoked"); };
+  await assert.rejects(service.prompt(input, check), /revoked/);
+  await service.subscribe(sink(), { sessionId: "s1" });
+  await service.subscribe({ ...sink(), id: "another" }, { sessionId: "s1" });
+  await service.watchInternal("s1");
+  const keep = await service.subscribe(sink(), { sessionId: "s2" });
+  service.retireDeletedSession("s1");
+  assert.deepEqual(signals.map((signal) => signal.aborted), [true, true, true, false]);
+  assert.deepEqual(service.activeSubscriptionIds(), [keep.subId]);
+  assert.deepEqual(invalidated, ["s1", "s1"]);
+  authorized = true;
+  assert.deepEqual(await service.prompt(input, check), { accepted: true, duplicate: true });
+  await assert.rejects(service.prompt({ ...input, content: [] }, check), { code: "session/request-id-conflict" });
+  assert.equal(sent, 1);
 });

@@ -1,21 +1,30 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { realpathSync } from "node:fs";
 import { WorkspaceService } from "../src/workspaces.ts";
 import { SessionService, mapCreateError } from "../src/sessions.ts";
 import { BridgeError } from "../../mobile-protocol/src/errors.ts";
 
 function registry(workspaces, archived = []) {
+  const envs = new Map(workspaces.map(({ defaultEnvironmentId: id, environment }) => [id, environment]));
   return {
     list: () => workspaces,
     get: (id) => workspaces.find((workspace) => workspace.id === id),
+    resolveBySession: id => workspaces.find(item => item.sessionIds.includes(id)),
+    environments: { get: id => envs.get(id), mainDirectory: id => envs.get(id).resources[0].path },
     archivedSessionIds: archived,
+    add(item) {
+      workspaces.push(item);
+      envs.set(item.defaultEnvironmentId, item.environment);
+    },
   };
 }
 
 function workspace(id, path, sessionIds = []) {
   return {
     id,
-    path,
+    defaultEnvironmentId: `e-${id}`,
+    environment: { id: `e-${id}`, resources: [{ kind: "dir", path }] },
     title: path.split(/[\\/]/).filter(Boolean).pop() ?? path,
     createdAt: "2026-10-18T00:00:00.000Z",
     updatedAt: "2026-10-19T00:00:00.000Z",
@@ -24,14 +33,14 @@ function workspace(id, path, sessionIds = []) {
 }
 
 /** Controller whose create() succeeds and echoes the canonical path. */
-function controller(resolvePath = (path) => path) {
+function controller(store) {
   const calls = [];
   return {
     calls,
     async create(request) {
       calls.push(request);
-      const canonical = resolvePath(request.path);
-      return { workspace: { workspaceId: "ws-created", path: canonical, title: "created" } };
+      store?.add(workspace("ws-created", request.path));
+      return { workspace: { workspaceId: "ws-created", path: request.path, title: "created" } };
     },
   };
 }
@@ -69,7 +78,7 @@ test("runningCount rides on the same scan so unopened workspaces can report acti
   // The phone loads only the current workspace's page, so this count is the only
   // way a workspace the user is NOT looking at can show that an agent is working.
   const service = new WorkspaceService(
-    registry([workspace("w1", "D:/a"), workspace("w2", "D:/b"), workspace("w3", "D:/c")]),
+    registry([workspace("w1", "D:/a", ["s1", "s2", "s3"]), workspace("w2", "D:/b", ["s4"]), workspace("w3", "D:/c")]),
     controller(),
   );
   const value = service.list([
@@ -91,17 +100,17 @@ test("runningCount rides on the same scan so unopened workspaces can report acti
 test("runningCount counts only sessions the phone may actually see", () => {
   // `list()` is fed the already-filtered visible rows (§5.8.2), so an archived
   // running session is absent from the input and cannot be counted.
-  const service = new WorkspaceService(registry([workspace("w1", "D:/a")], ["s-archived"]), controller());
+  const service = new WorkspaceService(registry([workspace("w1", "D:/a", ["s-live", "s-archived"])], ["s-archived"]), controller());
   const value = service.list([{ sessionId: "s-live", workspaceId: "w1", running: true }]);
   assert.equal(value.items[0].runningCount, 1);
   assert.equal(value.items[0].sessionCount, 1);
 });
 
+const defaultWorkspacePath = realpathSync.native(process.cwd());
+
 test("a configured default workspace is reported without any create call", () => {
   const ctrl = controller();
-  const service = new WorkspaceService(registry([workspace("w1", "D:/projects/mobile")]), ctrl, {
-    defaultWorkspacePath: "D:/projects/mobile",
-  });
+  const service = new WorkspaceService(registry([workspace("w1", defaultWorkspacePath)]), ctrl, { defaultWorkspacePath });
   const value = service.list([]);
   assert.equal(value.defaultWorkspaceId, "w1");
   assert.equal(ctrl.calls.length, 0, "reporting a default must not create anything");
@@ -109,23 +118,23 @@ test("a configured default workspace is reported without any create call", () =>
 
 test("resolveDefault reuses an existing workspace for the configured path", async () => {
   const ctrl = controller();
-  const service = new WorkspaceService(registry([workspace("w1", "D:/projects/mobile")]), ctrl, {
-    defaultWorkspacePath: "D:/projects/mobile",
-  });
+  const service = new WorkspaceService(registry([workspace("w1", defaultWorkspacePath)]), ctrl, { defaultWorkspacePath });
   assert.equal(await service.resolveDefault(), "w1");
   assert.equal(ctrl.calls.length, 0);
 });
 
 test("resolveDefault creates the workspace when the path is not yet registered", async () => {
-  const ctrl = controller();
-  const service = new WorkspaceService(registry([]), ctrl, { defaultWorkspacePath: "D:/projects/mobile" });
+  const store = registry([]);
+  const ctrl = controller(store);
+  const service = new WorkspaceService(store, ctrl, { defaultWorkspacePath });
   assert.equal(await service.resolveDefault(), "ws-created");
-  assert.deepEqual(ctrl.calls, [{ path: "D:/projects/mobile" }]);
+  assert.deepEqual(ctrl.calls, [{ path: defaultWorkspacePath }]);
 });
 
 test("resolveDefault memoizes concurrent resolution into one create call", async () => {
-  const ctrl = controller();
-  const service = new WorkspaceService(registry([]), ctrl, { defaultWorkspacePath: "D:/projects/mobile" });
+  const store = registry([]);
+  const ctrl = controller(store);
+  const service = new WorkspaceService(store, ctrl, { defaultWorkspacePath });
   const results = await Promise.all([service.resolveDefault(), service.resolveDefault(), service.resolveDefault()]);
   assert.deepEqual(results, ["ws-created", "ws-created", "ws-created"]);
   assert.equal(ctrl.calls.length, 1, "concurrent resolves must share one create");
@@ -137,10 +146,10 @@ test("a failing create surfaces as workspace/default-unavailable, never as silen
       throw new BridgeError("workspace/invalid-path", "no such directory");
     },
   };
-  const service = new WorkspaceService(registry([]), failing, { defaultWorkspacePath: "D:/missing" });
+  const service = new WorkspaceService(registry([]), failing, { defaultWorkspacePath });
   await assert.rejects(
     () => service.resolveDefault(),
-    (error) => error.code === "workspace/default-unavailable" && error.details.path === "D:/missing",
+    (error) => error.code === "workspace/default-unavailable" && error.details.path === defaultWorkspacePath && !error.message.includes("no such directory"),
   );
 });
 
@@ -178,8 +187,9 @@ test("archived sessions are hidden from list and search alike", async () => {
     async list() {
       return { items: [{ sessionId: "s1", cwd: "D:/a" }, { sessionId: "s2", cwd: "D:/a" }] };
     },
-    async search() {
-      return { items: [{ sessionId: "s2", cwd: "D:/a" }], hasMore: false };
+    async *searchStream() {
+      yield { type: "matches", items: [{ sessionId: "s2", cwd: "D:/a" }] };
+      yield { type: "done", available: true, complete: true, hasMore: false };
     },
   };
   const service = new SessionService(ctrl, { archivedSessionIds: () => ["s2"] });
@@ -231,6 +241,18 @@ test("create without a workspace omits the field instead of inventing one", asyn
   const ctrl = { async create() { return { sessionId: "s1" }; } };
   const service = new SessionService(ctrl, {});
   assert.deepEqual(await service.create({}), { sessionId: "s1" });
+});
+
+test("an explicit cwd stays ungrouped even when it matches the default main directory", async () => {
+  const store = registry([workspace("w1", defaultWorkspacePath)]);
+  const workspaces = new WorkspaceService(store, controller(store), { defaultWorkspacePath });
+  const ctrl = { async create(request) {
+    assert.deepEqual(request, { cwd: defaultWorkspacePath });
+    return { sessionId: "unowned" };
+  } };
+  const sessions = new SessionService(ctrl, { workspaceOwnership: () => workspaces.ownershipIndex() });
+  assert.deepEqual(await sessions.create({ cwd: defaultWorkspacePath }), { sessionId: "unowned" });
+  assert.equal(workspaces.workspaceIdFor("unowned"), undefined);
 });
 
 test("create maps workspace failures to distinct phone-facing codes", () => {

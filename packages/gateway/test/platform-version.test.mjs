@@ -17,7 +17,7 @@ const hostId = `h_${'1'.repeat(32)}`;
 const deviceId = `d_${'2'.repeat(32)}`;
 const hostInput = {
   hostId, publicKey: Buffer.alloc(32, 1).toString('base64url'), displayName: 'Host fixture', description: '',
-  osVersion: 'fixture', bridgeVersion: '1.2.3', dshVersion: '0.2.3-rc.1',
+  osVersion: 'fixture', bridgeVersion: '1.2.3', dshVersion: '0.4.0-rc.1',
 };
 
 function setup(t) {
@@ -85,7 +85,7 @@ test('host registrations deduplicate versions while polls advance presence only'
   reportHost(store, control, inventory);
   assert.deepEqual(inventory.list({ hostId }).items.map(({ product, version, lastReportedAt, lastSeenAt, status, hostContact }) =>
     [product, version, lastReportedAt, lastSeenAt, status, hostContact]),
-  [['bridge', '1.2.3', NOW, NOW, 'reported', 'online'], ['dsh', '0.2.3-rc.1', NOW, NOW, 'reported', 'online']]);
+  [['bridge', '1.2.3', NOW, NOW, 'reported', 'online'], ['dsh', '0.4.0-rc.1', NOW, NOW, 'reported', 'online']]);
   const seen = fixture.advance(59_000);
   store.transaction(now => inventory.recordHostContact(hostId, now));
   control.noteHostContact(hostId, seen);

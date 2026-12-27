@@ -52,14 +52,18 @@ export class FilePreviewService {
     now;
     files;
     fs;
-    converter;
+    resolveKit;
     constructor(files, fs, converter, now = Date.now) {
         this.files = files;
         this.fs = fs;
-        this.converter = converter;
+        this.resolveKit = typeof converter === 'function' ? converter : () => converter;
         this.now = now;
     }
-    get pdfAvailable() { return !!this.converter && typeof this.converter.convert === "function" && typeof this.converter.generation === "string"; }
+    get generation() {
+        const kit = this.resolveKit();
+        return typeof kit?.convert === 'function' && typeof kit.generation === 'string' && kit.generation ? kit.generation : undefined;
+    }
+    get pdfAvailable() { return this.generation !== undefined; }
     start(ctx, args, type) {
         ctx.authorize();
         if (this.disposed)
@@ -97,7 +101,9 @@ export class FilePreviewService {
     async pdf(ctx, args) {
         if (args.format !== "pdf")
             throw new BridgeError("protocol/args-invalid");
-        if (!this.pdfAvailable)
+        const kit = this.resolveKit();
+        const generation = this.generation;
+        if (!kit || !generation || kit.generation !== generation)
             throw new BridgeError("file/unavailable");
         const operation = this.start(ctx, args, "pdf");
         const signal = operation.controller.signal;
@@ -110,7 +116,9 @@ export class FilePreviewService {
                 throw new BridgeError("file/too-large");
             this.prune();
             const existing = this.cache.get(key);
-            if (existing && (existing.meta.sourceVersion !== source.version || existing.sourcePath !== source.path || existing.generation !== this.converter.generation))
+            if (generation !== this.generation)
+                throw new BridgeError('file/conflict');
+            if (existing && (existing.meta.sourceVersion !== source.version || existing.sourcePath !== source.path || existing.generation !== generation))
                 this.cache.delete(key);
             const hit = this.cache.get(key);
             if (hit) {
@@ -126,9 +134,8 @@ export class FilePreviewService {
                 throw new BridgeError("file/conflict");
             if (this.conversions.has(key) || this.conversions.size >= FILE_PREVIEW_LIMITS.maxPending)
                 throw new BridgeError("file/preview-busy");
-            const generation = this.converter.generation;
             const work = (async () => {
-                const result = await this.converter.convert({
+                const result = await kit.convert({
                     extension: ext(source.path), priority: "foreground",
                     source: { key: JSON.stringify([ctx.connectionId, ctx.scope, args.sessionId, source.path]), version: source.version, bytes: source.bytes,
                         read: async (readSignal, maxBytes) => {
@@ -155,7 +162,7 @@ export class FilePreviewService {
                 cancelled(signal);
                 ctx.authorize();
                 const current = await this.source(ctx, { ...args, expectedSourceVersion: source.version }, signal);
-                if (current.path !== source.path || generation !== this.converter.generation || result.generation !== generation)
+                if (current.path !== source.path || generation !== this.generation || result.generation !== generation)
                     throw new BridgeError("file/conflict");
                 if (result.pdf instanceof Uint8Array && result.pdf.length > FILE_PREVIEW_LIMITS.maxBytes)
                     throw new BridgeError("file/too-large");
@@ -227,6 +234,8 @@ export class FilePreviewService {
         const root = await this.fs.resolve(directory, { signal });
         const target = await this.fs.resolve(relative, { cwd: directory, signal });
         if (!this.fs.contains(root, target))
+            throw new BridgeError("file/resource-forbidden");
+        if (this.fs.processPath(target) !== pathApi.resolve(directory, relative))
             throw new BridgeError("file/resource-forbidden");
         const info = await this.fs.stat(target, signal);
         if (!info)

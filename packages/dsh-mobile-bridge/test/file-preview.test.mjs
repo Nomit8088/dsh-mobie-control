@@ -22,7 +22,7 @@ function fixture(name = "report.docx", converter, clock = Date.now) {
     stat: async target => { const entry = disk.get(target.path); return entry && { size: entry.bytes.length, version: entry.version, type: entry.type ?? "file" }; },
     readByteRange: async (target, range, signal) => { if (readHook) await readHook(target, range, signal); signal?.throwIfAborted(); return disk.get(target.path).bytes.subarray(range.offset, range.offset + range.length); },
   };
-  const files = new FileService({ fs, sessions: {
+  const files = new FileService({ fs, workspaceRoot: async () => 'D:\\ws', sessions: {
     page: async () => ({ records: [{ event: { seq: 9, type: "deliverables/presented", data: { turn: 1, callId: "c1", files: [{ path: source }] } } }] }),
     list: async () => ({ items: [{ sessionId: "s1", cwd: "D:\\ws" }] }),
   } });
@@ -160,6 +160,7 @@ test("new capability constants are independent optional extensions", () => {
 function rpcFixture(name = "report.docx") {
   const h = fixture(name);
   const bridge = new Bridge({ sessionController: {}, get: () => undefined }, { dataDir: ".tmp/unused-preview" });
+  bridge.workspaces = { available: true, captureSessionEnvironment: async () => ({ identity: 'env' }), environmentCurrent: () => true };
   bridge.files = h.files; bridge.filePreviews = h.service;
   bridge.store = { current: { version: 3 } };
   let admitted = { admit: true };
@@ -173,6 +174,21 @@ function rpcFixture(name = "report.docx") {
   return { h, bridge, connection, deny: (code = "auth/binding-revoked") => { admitted = { admit: false, code }; }, rpc: (method, value) => bridge.handleRequest(connection, { t: "req", id: "r1", method, args: value }) };
 }
 
+test('RC1 converter must remain mounted with the same generation until delivery', async () => {
+  const h = fixture();
+  let kit = h.converter;
+  const service = new FilePreviewService(h.files, h.fs, () => kit);
+  assert.equal(service.pdfAvailable, true);
+  const first = await service.previewStat(h.context, pdfArgs);
+  kit = undefined;
+  assert.equal(service.pdfAvailable, false);
+  await assert.rejects(service.previewRead(h.context, { ...pdfArgs, expectedVersion: first.version }), rejected('file/unavailable'));
+  kit = { ...h.converter, generation: 'g2' };
+  await assert.rejects(service.previewRead(h.context, { ...pdfArgs, expectedVersion: first.version }), rejected('file/conflict'));
+  kit = { generation: 'g2', async convert() { kit = undefined; return { pdf: encode('%PDF-1.7'), generation: 'g2' }; } };
+  await assert.rejects(service.previewStat(h.context, pdfArgs), rejected('file/conflict'));
+});
+
 test("dispatch gates new capabilities, validates inputs and retains old file semantics", async () => {
   const { bridge, connection, rpc } = rpcFixture();
   assert.equal(bridge.capabilities().includes(CAP_FILE_PREVIEW), true);
@@ -180,6 +196,8 @@ test("dispatch gates new capabilities, validates inputs and retains old file sem
   connection.negotiatedCapabilities = [];
   assert.equal((await rpc("file/preview/stat", pdfArgs)).error.code, "protocol/unsupported-capability");
   assert.equal((await rpc("file/resource/stat", { ...args, relativePath: "photo.png" })).error.code, "protocol/unsupported-capability");
+  assert.equal((await rpc("file/stat", args)).error.code, 'protocol/unsupported-capability');
+  connection.negotiatedCapabilities = ['file'];
   assert.equal((await rpc("file/stat", args)).ok, true);
   connection.negotiatedCapabilities = [CAP_FILE_PREVIEW, CAP_FILE_RESOURCE];
   assert.equal((await rpc("file/preview/stat", { ...pdfArgs, format: "html" })).error.code, "protocol/args-invalid");

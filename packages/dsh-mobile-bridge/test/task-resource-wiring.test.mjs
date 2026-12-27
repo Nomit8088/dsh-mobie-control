@@ -22,7 +22,7 @@ const ctxOf = dsh => ({
     if (name === "agents") return dsh.agentRegistry;
     if (name === "sessionPersistence") return dsh.sessionPersistence;
     if (name === "workspaceRegistry") return dsh.workspaceRegistry;
-    return undefined;
+    return dsh.host.get(name);
   },
 });
 
@@ -53,6 +53,7 @@ test("M1-C wiring: the composed adapter gates a CordisTaskHost through the Bridg
   const adapter = bridge.composeTaskResourceClaims(() => hostRef);
   const state = { nowMs: 1_700_000_000_000 };
   const host = hostRef = new CordisTaskHost({
+    host: dsh.host, sessionQuery: () => dsh.sessionQuery,
     taskEnvironments,
     resourceClaims: adapter.resourceClaims, dbPath: join(tree.root, "task-host.sqlite"), hostId: "h_w",
     sessionController: dsh.sessionController, sessions: () => dsh.sessionStore, agents: () => dsh.agentRegistry,
@@ -92,7 +93,7 @@ test("M1-C wiring: the composed adapter gates a CordisTaskHost through the Bridg
 test("M1-C wiring (static, built artifact): CordisTaskHost receives resourceClaims and stop closes the ledger", () => {
   const js = readFileSync(new URL("../lib/bridge.js", import.meta.url), "utf8");
   const construct = js.slice(js.indexOf("const taskResources = this.composeTaskResourceClaims"), js.indexOf("host.startLoops()"));
-  assert.match(construct, /new CordisTaskHost\(\{\s*\.\.\.\(taskResources \? \{ resourceClaims: taskResources\.resourceClaims \} : \{\}\)/);
+  assert.match(construct, /new CordisTaskHost\(\{\s*host: this.ctx,\s*sessionQuery: [^\n]+\s*\.\.\.\(taskResources \? \{ resourceClaims: taskResources\.resourceClaims \} : \{\}\)/);
   assert.match(construct, /hostRef = host;/);
   assert.match(js, /this\.cordisTaskHost = undefined;\s*this\.taskResourceAdapter\?\.close\(\);/);
   assert.match(js, /taskResources: _taskResources, \.\.\.planeTest/);
@@ -115,11 +116,12 @@ test("M1-H Bridge.start keeps the workbench and refuses configured writes withou
     platformId: "plat_test", platformOrigin: "https://gateway.example.invalid", platformControlEnabled: false,
     platformTaskWritesEnabled: true,
   }, { transport: { async send() { throw new Error("synthetic offline platform"); } } });
-  t.mock.method(bridge, "announce", () => {});
   t.mock.method(bridge, "startOwnerWithRetry", () => {});
   try {
     await bridge.start();
     assert.ok(bridge.boundBridgePort > 0);
+    assert.ok(bridge.adminToken);
+    assert.ok(!bridge.recentLogs.some(line => line.includes(bridge.adminToken) || line.includes('token=')));
     assert.ok(bridge.sessions);
     const status = await new Promise((resolve, reject) => {
       https.get({ host: "127.0.0.1", port: bridge.boundBridgePort, path: "/mobile/v3", rejectUnauthorized: false,

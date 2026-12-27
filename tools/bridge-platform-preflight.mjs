@@ -17,7 +17,9 @@ import { createHash } from 'node:crypto';
 import { lstat, readFile, readdir, realpath } from 'node:fs/promises';
 import { existsSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { parseArgs } from 'node:util';
+import { checkBridgeRuntime } from './bridge-probe/runtime.mjs';
+import { supportedCordis, supportedDsh } from '../packages/dsh-mobile-bridge/src/host-version.ts';
 
 // Built module; absent before the first build, so the identity check is optional.
 const physical = await import(new URL('../packages/dsh-mobile-bridge/lib/physical-domain.js', import.meta.url))
@@ -25,11 +27,7 @@ const physical = await import(new URL('../packages/dsh-mobile-bridge/lib/physica
 const bridgeVersion = await import(new URL('../packages/dsh-mobile-bridge/lib/host-version.js', import.meta.url))
   .catch(() => null);
 
-const repoRoot = resolve(fileURLToPath(new URL('..', import.meta.url)));
-const args = Object.fromEntries(process.argv.slice(2).map((a) => {
-  const m = /^--([^=]+)(?:=(.*))?$/.exec(a);
-  return m ? [m[1], m[2] ?? true] : [a, true];
-}));
+const { values: args } = parseArgs({ options: { profile: { type: 'string' }, admin: { type: 'boolean' } } });
 
 const profileDir = typeof args.profile === 'string'
   ? resolve(args.profile)
@@ -102,20 +100,10 @@ if (!runtimeRoot || !isAbsolute(runtimeRoot)) {
   fail('runtimeRoot is missing or not absolute (provider: absolute runtimeRoot required)');
 } else {
   try {
-    const dsh = JSON.parse(await readFile(join(runtimeRoot, 'package.json'), 'utf8'));
-    if (dsh.name !== '@deepseek-ai/dsh') fail(`runtimeRoot package is ${dsh.name}, expected @deepseek-ai/dsh`);
-    else {
-      const expected = bridgeVersion?.supportedDsh;
-      if (typeof expected !== 'string' || dsh.version !== expected) {
-        fail(`dsh version ${dsh.version} unsupported (Bridge requires ${expected ?? '(unknown)'})`);
-      } else ok(`dsh ${dsh.version} matches Bridge supported version`);
-    }
-    const cordis = JSON.parse(await readFile(join(runtimeRoot, 'node_modules/@deepseek-ai/cordis/package.json'), 'utf8'));
-    if (!/^4\./.test(cordis.version)) fail(`cordis ${cordis.version} unsupported (need 4.x)`);
-    else ok(`cordis ${cordis.version}`);
-    const backend = join(runtimeRoot, 'node_modules/@deepseek-ai/dsh-session-persistence-jsonl/package.json');
-    if (!existsSync(backend)) fail('dsh-session-persistence-jsonl not found under runtimeRoot');
-    else ok('session-persistence-jsonl backend present');
+    checkBridgeRuntime(runtimeRoot);
+    if (bridgeVersion?.supportedDsh !== supportedDsh || bridgeVersion.supportedCordis !== supportedCordis) {
+      fail('Bridge runtime requirements missing or stale; rebuild the Bridge before checking this installation');
+    } else ok(`dsh ${supportedDsh}, cordis ${supportedCordis}, session-persistence-jsonl ${supportedDsh}`);
   } catch (error) {
     fail(`runtimeRoot unusable: ${error.message}`);
   }

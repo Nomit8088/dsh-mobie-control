@@ -5,6 +5,7 @@ import { dirname, join, relative, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import ts from 'typescript';
 import { inspectModule, MODULES } from './module-release.mjs';
+import { BRIDGE_RELEASE_DSH } from '../../packages/mobile-protocol/src/release-manifest.ts';
 
 const internal = '@dsh-mobile/protocol';
 const read = path => JSON.parse(readFileSync(path, 'utf8'));
@@ -51,6 +52,7 @@ export function stageBridge(outDir, root = resolve(import.meta.dirname, '../..')
   const shared = join(root, 'packages/mobile-protocol');
   const meta = join(bridge, 'package.json');
   const pkg = read(meta);
+  if (pkg.engines?.dsh !== BRIDGE_RELEASE_DSH) throw new Error(`Expected engines.dsh ${BRIDGE_RELEASE_DSH}`);
   const protocol = read(join(shared, 'package.json'));
   if (pkg.dependencies[internal] !== 'workspace:*' || protocol.name !== internal || Object.keys(protocol.dependencies ?? {}).length) {
     throw new Error('Unexpected Bridge protocol dependency graph');

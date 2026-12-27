@@ -4,6 +4,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TitleSummaryService } from "../src/title-summary.ts";
+import { SessionService } from "../src/sessions.ts";
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -111,6 +112,63 @@ test("changed revision or immutable header invalidates a persisted title", async
   records.a.events = [title("replacement")];
   assert.equal((await service.enrich([row("a")])).items[0].title, "replacement");
   assert.equal(source.counts.open, 3);
+});
+
+test("a slow current revision check never republishes an unconfirmed older title", async (t) => {
+  const records = { a: { revision: "r1", events: [title("private old title")] } };
+  const gate = deferred();
+  let blocked = false;
+  const { service } = await fixture(t, records, { waitBudgetMs: 20 }, {
+    stat: () => blocked ? gate.promise : undefined,
+  });
+  await eventually(async () => (await service.enrich([row("a")])).items[0].title === "private old title");
+  records.a = { revision: "r2", events: [human("new question"), { type: "turn/start" }] };
+  blocked = true;
+  try {
+    assert.deepEqual(await service.enrich([row("a")]), { items: [row("a")], pending: true });
+  } finally {
+    blocked = false;
+    gate.resolve();
+  }
+  await eventually(async () => (await service.enrich([row("a")])).items[0].title === "new question");
+});
+
+test("invalidating a title during another row's scan keeps the stale value out of the pending batch", async (t) => {
+  const blocked = deferred(), release = deferred();
+  const { service } = await fixture(t, { a: { events: [title("stale")] }, b: { events: [title("current")] } }, {}, {
+    read: async (id) => { if (id === "b") { blocked.resolve(); await release.promise; } },
+  });
+  assert.equal((await service.enrich([row("a")])).items[0].title, "stale");
+  const waiting = service.enrich([row("a"), row("b")]);
+  await blocked.promise;
+  service.invalidate("a");
+  release.resolve();
+  const result = await waiting;
+  assert.deepEqual(result.items, [row("a"), row("b", { title: "current", blank: true })]);
+});
+
+test("only authorized untitled rows from the requested page reach storage and a revoked result cannot publish", async (t) => {
+  const opened = [];
+  const blocked = deferred(), release = deferred();
+  const { service } = await fixture(t, {
+    mine: { events: [human("private question"), { type: "turn/start" }] },
+    other: { events: [title("private title")] },
+    next: { events: [title("off page")] },
+  }, { waitBudgetMs: 1000 }, {
+    open: (id) => opened.push(id), read: async () => { blocked.resolve(); await release.promise; },
+  });
+  const sessions = new SessionService({ list: async () => ({ items: [row("other"), row("blank", { blank: true }),
+    row("child", { origin: "subagent" }), row("named", { projections: { values: { title: "upstream" } } }), row("mine"), row("next")] }) },
+  { summaryEnricher: service });
+  t.after(() => sessions.dispose());
+  const allowed = new Set(["mine", "next", "named", "child", "blank"]);
+  const scope = { key: "actor", authorizationRevision: 1, authorize() {}, canRead: (id) => allowed.has(id) };
+  const page = sessions.listPage({ limit: 2 }, scope);
+  await blocked.promise;
+  allowed.delete("mine");
+  release.resolve();
+  await assert.rejects(page, (error) => error.details?.restart === true && !error.message.includes("private"));
+  assert.deepEqual(opened, ["mine"]);
 });
 
 test("bounded current-page queue runs at most two scans and returns pending without blocking", async (t) => {

@@ -472,7 +472,7 @@ test('Bot control plane, Console Relationships UI, orthogonal DSH/Bot isolation,
     };
     const regHost = await dshHostCall('POST', '/api/v1/bridge/registrations', {
       hostId: dshHostId, publicKey: rawKey(dshHostKey.publicKey), displayName: 'DSH Host',
-      description: 'DSH', osVersion: 'Linux', dshVersion: '0.3.0', bridgeVersion: '0.2.0',
+      description: 'DSH', osVersion: 'Linux', dshVersion: '0.4.0-rc.1', bridgeVersion: '0.2.0',
       fixedOwnerDomainId: dshDomainId,
       endpoint: { socketUrl: 'wss://100.64.0.10:8443/mobile/v3', tlsSpkiSha256B64: Buffer.alloc(32, 7).toString('base64') },
     }, true);

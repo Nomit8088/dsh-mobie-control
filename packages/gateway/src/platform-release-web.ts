@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { BRIDGE_RELEASE_DSH } from '@dsh-mobile/protocol';
 import type { PlatformAuth } from './platform-auth.ts';
 import type { PlatformControl } from './platform-control.ts';
 import { PlatformHttpError, platformId, requirePlatform } from './platform-common.ts';
@@ -98,10 +99,13 @@ const inProgress = (op: ReleaseOperation) => ['prepared', 'materialized', 'activ
 const held = (snapshot: Snapshot, product: ReleaseProduct) => snapshot.operations.find(op => op.product === product && (inProgress(op) || op.phase === 'unknown'));
 const receipt = (id: string) => `<a href="${operationLink(id)}">${code(id)}</a>`;
 const releaseName = (release: PlatformRelease) => `${productName(release.product)} ${release.version}`;
+const unsupportedBridge = (release: PlatformRelease) => release.product === 'bridge' && release.compatibility.dsh !== BRIDGE_RELEASE_DSH;
 const identity = (actor: string) => `${actor === 'service:app-release-key' ? '自动发布服务 ' : ''}${code(actor)}`;
 function state(release: PlatformRelease, feed: ReleaseFeed, now: number) {
   if (release.status === 'withdrawn') return '已撤回';
-  if (release.status === 'published') return release.releaseId === feed.releaseId ? '当前发布' : '历史发布';
+  const published = release.releaseId === feed.releaseId ? '当前发布' : '历史发布';
+  if (unsupportedBridge(release)) return `${release.status === 'draft' ? '草稿' : published} · 宿主不兼容，仅供查证`;
+  if (release.status === 'published') return published;
   if (release.expiresAt !== null && release.expiresAt <= now) return '草稿 · 清单过期';
   return release.validatedAt === null ? '草稿 · 待校验' : '已校验草稿';
 }
@@ -118,11 +122,11 @@ function draftForm(csrf: string, snapshot: Snapshot) {
     <div data-for-product="app">${label('Android versionCode（仅 App）', input('versionCode', 'type="number" min="1" max="2100000000"'))}<small>发布时必须超过历史最高构建号 ${highWater(snapshot) || '（暂无发布）'}，包含已撤回版本。</small></div>
     ${label('声明支持的协议', input('protocol', 'required maxlength="128" placeholder="例如 mobile/v3"'))}
     ${label('声明的能力（使用逗号分隔，顺序与清单一致）', input('capabilities', 'maxlength="3200"'))}
-    <div data-for-product="bridge">${label('Bridge 包的 engines.dsh', input('dsh', 'maxlength="256" placeholder="0.3.0-rc.4"'))}</div>
+    <div data-for-product="bridge">${label('Bridge 包的 engines.dsh', input('dsh', `maxlength="256" placeholder="${BRIDGE_RELEASE_DSH}"`))}</div>
     <div data-for-product="bot-runtime">${label('最低数据库版本', input('minDatabaseVersion', 'type="number" min="1"'))}</div>
     <div data-for-product="bridge,bot-runtime,gateway">${label('已测试的组合与手动升级步骤（非 App 必填）', '<textarea name="instructions" maxlength="4000"></textarea>')}</div>
     <p data-for-product="bridge,bot-runtime">在详情页粘贴完整离线签名清单，逐个登记目标。平台只保存引用和清单。能力顺序须与签名原件一致。</p>
-    <p data-for-product="bridge">DSH 填写精确版本。能力栏留空兼容清单中省略能力或空数组，签名后请勿改写。</p>
+    <p data-for-product="bridge">DSH 仅支持 ${BRIDGE_RELEASE_DSH}。能力栏留空兼容清单中省略能力或空数组，签名后请勿改写。</p>
     <p data-for-product="bot-runtime">最低数据库版本须为正整数。单节点升级要求候选只有一个镜像目标。</p>
     <div data-for-product="gateway" class="artifact-builder">
       <strong>快捷登记首个 Gateway 镜像（选填）</strong><p>仅登记元数据。原始数组非空时优先采用数组，忽略快捷项。</p>
@@ -225,7 +229,9 @@ function releaseView(release: PlatformRelease, snapshot: Snapshot, csrf: string,
     app && writable && release.validatedAt === null
       ? `<form action="${link}/discard-upload" method="post" aria-label="移除暂存文件 ${html(artifact.target)}" data-confirm="仅移除 ${html(title)} 的 ${html(artifact.target)}，SHA-256 ${html(artifact.sha256)}。其他引用保留。">${hidden('csrf', csrf)}${hidden('target', artifact.target)}${hidden('expectedRevision', release.revision)}<button type="submit">移除暂存文件</button></form>` : '—',
   ]), '尚未登记制品。');
-  const prepare = writable ? `<section><h2>准备发布</h2>
+  const obsolete = unsupportedBridge(release);
+  const prepare = writable ? `<section><h2>${obsolete ? '旧版草稿' : '准备发布'}</h2>
+    ${obsolete ? `<p>当前仅支持 DSH ${BRIDGE_RELEASE_DSH}，请另建草稿。</p>` : `
     ${app ? `<p>暂存后请逐一核对摘要。校验将复查清单签名、文件名、APK 字节、构建号和签名证书。</p>
       ${release.validatedAt === null ? `<div class="cards">${uploadForm(release, 'apk', csrf)}${uploadForm(release, 'manifest', csrf)}</div>`
         : expired ? `<p role="alert">请为同一 APK 和下载文件名重新签署清单，然后在此处上传。请核对上表原文件名和摘要。</p>${uploadForm(release, 'manifest', csrf)}` : ''}
@@ -237,12 +243,12 @@ function releaseView(release: PlatformRelease, snapshot: Snapshot, csrf: string,
       : `<p>逐目标核对离线签名、有效期、引用、声明和摘要。Gateway 不下载包或镜像。${release.product === 'bridge' ? '请在目标主机核实 Git 市场来源。' : '登记多个镜像会阻止单节点预检。'}</p>
         <form action="${link}/register" method="post">${hidden('csrf', csrf)}
         ${label('完整离线签名清单（JSON）', '<textarea name="manifest" maxlength="16000" required></textarea>')}<button type="submit">登记签名制品</button></form>`}
-    <form action="${link}/validate" method="post">${hidden('csrf', csrf)}<button type="submit">${release.validatedAt === null ? '校验制品' : '再次校验制品'}</button></form>
+    <form action="${link}/validate" method="post">${hidden('csrf', csrf)}<button type="submit">${release.validatedAt === null ? '校验制品' : '再次校验制品'}</button></form>`}
     <details class="danger-fold" data-drawer><summary>废弃整个草稿</summary><form action="${link}/discard-draft" method="post" data-confirm="确认废弃 ${html(title)} 的全部制品？此操作不可撤销。">${hidden('csrf', csrf)}${hidden('expectedRevision', release.revision)}
       <p>${html(title)} · 全部目标 ${html(release.artifacts.map(a => a.target).join('、') || '无')}</p>
       <p>释放版本号及无其他引用的暂存文件。共享引用、审计和已有操作证据保留。重建后发布 ID 会改变。</p>
       <label><input type="checkbox" required>已核对全部目标</label><button type="submit" class="danger">确认废弃整个草稿</button></form></details></section>` : '';
-  const publish = draft && release.validatedAt !== null && !expired && !regression;
+  const publish = draft && !obsolete && release.validatedAt !== null && !expired && !regression;
   if (locked || (!publish && release.status !== 'published')) return header + artifacts + prepare;
   const historical = !publish && feed.releaseId !== release.releaseId;
   const impact = publish ? { app: '更新 App 分发源，请在手机上检查更新。', bridge: '更新候选，仍由本机用户确认市场来源和升级。',
@@ -307,7 +313,8 @@ function inventoryTable(inventory: PlatformVersionInventory, filters: PlatformVe
   const feeds = snapshot?.feeds ?? [];
   const live = (product: string) => {
     const feed = feeds.find(candidate => candidate.product === product);
-    return feed && !feed.frozen ? snapshot?.releases.find(release => release.releaseId === feed.releaseId && release.status === 'published') : undefined;
+    return feed && !feed.frozen ? snapshot?.releases.find(release => release.releaseId === feed.releaseId
+      && release.status === 'published' && !unsupportedBridge(release)) : undefined;
   };
   const latest = actorIsAdmin ? products.map(product => {
     const release = live(product);

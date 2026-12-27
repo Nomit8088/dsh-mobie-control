@@ -3,6 +3,7 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import { createChatReducer } from "../chat/index.ts";
 import { messageText } from "../chat/message-quote.ts";
 import { isHumanUserMessage } from "../chat/parse.ts";
+import { historyCursor } from "../chat/transcript.ts";
 import type { PlatformSessionRecord } from "../contracts/platform-session.ts";
 import type { KeyValueStore } from "../contracts/storage.ts";
 import { parsePlatformScope, platformScopeMatches, type PlatformScope } from "./platform-scope.ts";
@@ -473,8 +474,7 @@ export class PlatformRecentSessions {
       // Apply durable surface replacements as chat does, without the live assistant baseline or projections.
       const reducer = createChatReducer(sessionId);
       const records = page.records.filter(({ event }) => event.type === "user/message" || event.type === "assistant/message" || event.surfaceOp !== undefined);
-      const cursor = records.reduce((latest, row) => Math.max(latest, row.event.seq), 0);
-      reducer.applySnapshot({ records, cursor, hasMore: page.hasMore, projections: {} }, sessionId);
+      reducer.applySnapshot({ records, cursor: historyCursor(page), hasMore: page.hasMore, projections: {} }, sessionId);
       const human = new Set(records.filter(row => row.event.type === "user/message" && isHumanUserMessage(row.event.data))
         .map(row => row.event.seq));
       const clipped = new Set(records.filter(row => row.truncated === true).map(row => row.event.seq));

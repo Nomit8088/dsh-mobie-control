@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { buildChatRows, createChatReducer } from "../src/chat/reducer.ts";
-import { transcriptRows } from "../src/chat/transcript.ts";
+import { historyCursor, transcriptRows } from "../src/chat/transcript.ts";
 
 const message = (key, kind, time) => ({ kind: "item", key, item: { kind, time, text: key } });
 const at = (date, hours, minutes) => new Date(2026, 10, date, hours, minutes).getTime();
@@ -39,6 +39,13 @@ const points = (reducer) => {
   return transcriptRows(buildChatRows(state, []), state.turnForkPoints).flatMap(row =>
     row.kind === "item" && row.forkPoint ? [[row.item.seq, row.forkPoint]] : []);
 };
+
+test("a history-only window distinguishes an empty session from event zero or a clipped page", () => {
+  assert.equal(historyCursor(page([])), -1);
+  assert.equal(historyCursor(page([event(0, "turn/start")])), 0);
+  assert.equal(historyCursor(page([], true)), 0);
+  assert.equal(historyCursor(page([end(4, 1)], true)), 4);
+});
 
 test("only the closing assistant reply gets a fork point after the durable inclusive turn end", () => {
   const reducer = createChatReducer("session");

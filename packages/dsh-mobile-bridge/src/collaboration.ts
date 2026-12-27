@@ -5,7 +5,7 @@ import {
   type SessionTimelineValue, type TimelineAnnotation, type TimelineReport, type TimelineTarget, type TimelineTree,
   type DshTimelineLocateBinding, type DshTimelineLocateReply, type DshTimelineSummary,
 } from "@dsh-mobile/protocol";
-import type { ActivityService } from "./activity.ts";
+import type { ActivityService, CaptureSubagent } from "./activity.ts";
 import type { SessionControllerLike } from "./sessions.ts";
 import type { WorkspaceRegistryLike } from "./workspaces.ts";
 
@@ -64,6 +64,7 @@ interface RequestScope {
   archived(id: string): boolean;
   accountId: string;
   signal: AbortSignal;
+  captureSubagent?: CaptureSubagent;
   verifyTimelineBinding?: (binding: Record<string, unknown>) => void;
 }
 
@@ -132,53 +133,46 @@ function snapshot(sessionId: string, view: View, budget: number, notification?: 
   return result;
 }
 
-function fullSnapshot(sessionId: string, view: View): SessionTimelineValue {
-  return {
-    sessionId, enabled: true, activeTreeId: view.activeTreeId, error: view.error,
-    trees: view.trees.map(projectTree), annotations: view.annotations.map(projectNote), reports: view.reports.map(projectReport),
-  };
-}
-
 function timelineSummary(sessionId: string, view: View, taskId: string, attemptId: string, treeId: string): DshTimelineSummary {
   const tree = view.trees.find(item => item.id === treeId);
   if (!tree) throw new BridgeError("timeline/not-found");
-  const childIds = new Set(tree.tasks.flatMap(task => task.parent ? [task.parent] : []));
-  const leaves = tree.tasks.filter(task => !childIds.has(task.id) && task.status !== "retired");
+  if (!isSessionTimelineValue({ sessionId, enabled: true, activeTreeId: view.activeTreeId, error: view.error,
+    trees: [tree], annotations: [], reports: [] })) throw new BridgeError("internal/upstream-error");
+  const tasks = tree.tasks.filter(task => task.status !== "retired");
+  const children = new Map<string | null, TimelineTree["tasks"]>();
+  for (const task of tasks) {
+    const siblings = children.get(task.parent);
+    if (siblings) siblings.push(task);
+    else children.set(task.parent, [task]);
+  }
+  const leaves = tasks.filter(task => !children.has(task.id));
   const completedUnits = leaves.reduce((sum, task) => sum + Math.min(task.done[0], task.done[1]), 0);
   const totalUnits = leaves.reduce((sum, task) => sum + task.done[1], 0);
-  // Match DSH timeline's leaf weighting. DSH normalizes sibling shares by the
-  // largest share and then divides by the normalized total. The largest-share
-  // factor cancels, so this is the equivalent weighted mean for the projected
-  // leaf set. Retired leaves have already been removed above.
-  const shareTotal = leaves.reduce((sum, task) => sum + task.timeShare, 0);
-  const weighted = leaves.reduce((sum, task) => sum + task.timeShare * (task.done[1] > 0 ? Math.min(task.done[0] / task.done[1], 1) : 0), 0);
-  const weightedProgress = shareTotal > 0 ? Math.round(weighted / shareTotal * 10000) : undefined;
+  // RC1 measureAll gives a group's share to its children and caps unfinished groups below 100%.
+  function measure(siblings: TimelineTree["tasks"]): { progress: number; done: boolean } {
+    const largest = siblings.reduce((max, task) => Math.max(max, task.timeShare), 0);
+    let total = 0, weighted = 0, done = true;
+    for (const task of siblings) {
+      const group = children.get(task.id);
+      const child = group ? measure(group) : { done: task.status === "done", progress: task.status === "done" ? 1 : task.done[0] / task.done[1] };
+      const weight = task.timeShare / largest;
+      weighted += weight * child.progress;
+      total += weight;
+      done &&= child.done;
+    }
+    return { done, progress: done ? 1 : Math.min(0.9999, weighted / total) };
+  }
+  const roots = children.get(null);
+  const weightedProgress = roots ? Math.round(measure(roots).progress * 10000) : undefined;
   const results = leaves.map(task => task.note || task.details).filter(Boolean).slice(-32);
-  const status = tree.tasks.some(task => task.status === "blocked") ? "blocked"
-    : tree.tasks.some(task => task.status === "active") ? "active"
-      : tree.tasks.some(task => task.status === "paused") ? "paused"
-        : tree.tasks.length > 0 && tree.tasks.every(task => task.status === "done" || task.status === "retired") ? "done" : "pending";
-  const snapshot = {
-    sessionId,
-    activeTreeId: typeof view.activeTreeId === "string" ? view.activeTreeId : null,
-    tree: {
-      id: tree.id,
-      title: typeof tree.title === "string" ? tree.title : "",
-      description: typeof tree.description === "string" ? tree.description : "",
-      createdAt: Number.isFinite(tree.createdAt) ? tree.createdAt : 0,
-      tasks: leaves.map(task => ({
-        id: task.id,
-        parent: typeof task.parent === "string" ? task.parent : null,
-        title: typeof task.title === "string" ? task.title : "",
-        status: task.status,
-        done: Array.isArray(task.done) ? [Number(task.done[0]) || 0, Number(task.done[1]) || 0] : [0, 0],
-        timeShare: Number(task.timeShare) || 0,
-        note: typeof task.note === "string" ? task.note : "",
-        details: typeof task.details === "string" ? task.details : "",
-        updatedAt: Number.isFinite(task.updatedAt) ? task.updatedAt : 0,
-      })),
-    },
-  };
+  const status = leaves.some(task => task.status === "active") ? "active"
+    : leaves.some(task => task.status === "blocked") ? "blocked"
+      : leaves.some(task => task.status === "paused") ? "paused"
+        : leaves.length > 0 && leaves.every(task => task.status === "done") ? "done" : "pending";
+  // RC1 allows fractional weights. The canonical data encoder only accepts safe integers as numbers.
+  const projected = projectTree(tree);
+  const snapshot = { sessionId, activeTreeId: view.activeTreeId, tree: { ...projected,
+    tasks: projected.tasks.map(task => ({ ...task, timeShare: String(task.timeShare), done: task.done.map(String) })) } };
   return { schemaVersion: 1, taskId, attemptId, sessionId, treeId, title: tree.title, status,
     completedUnits, totalUnits, ...(weightedProgress === undefined ? {} : { weightedProgress }),
     activeItems: leaves.filter(task => task.status === "active").map(task => task.id),
@@ -228,74 +222,47 @@ export class CollaborationService {
       (method === "session/timeline/update" && typeof timeline.edit === "function" && typeof this.controller.prompt === "function"));
   }
 
-  async readTimelineSummary(args: { sessionId: string; taskId: string; attemptId: string; treeId: string; binding?: unknown }, scope: RequestScope): Promise<DshTimelineSummary> {
-    const { sessionId, taskId, attemptId, treeId } = args;
+  private async timelineView(sessionId: string, scope: RequestScope, input: unknown, treeId?: string): Promise<View> {
+    const binding = input as Record<string, unknown> | undefined;
     const authorize = () => {
       scope.authorize();
-      if (scope.archived(sessionId)) {
-        throw new BridgeError("session/not-found");
+      if (scope.archived(sessionId)) throw new BridgeError("session/not-found");
+      if (!this.supports("session/timeline/get")) throw new BridgeError("capability/unavailable");
+      if (binding !== undefined) {
+        const registry = this.get("workspaceRegistry") as WorkspaceRegistryLike | undefined;
+        if (!binding || binding.sessionId !== sessionId || (treeId !== undefined && binding.treeId !== treeId)
+          || typeof binding.botId !== "string" || typeof binding.spaceId !== "string" || typeof binding.threadId !== "string"
+          || typeof binding.workspaceId !== "string" || !Number.isSafeInteger(binding.bindingRevision)
+          || registry?.resolveBySession?.(sessionId)?.id !== binding.workspaceId) throw new BridgeError("permission/denied");
+        scope.verifyTimelineBinding?.(binding);
       }
     };
     authorize();
     const visible = await this.controller.list({}, AbortSignal.any([scope.signal, AbortSignal.timeout(5_000)]));
     authorize();
-    const visibleSession = visible.items.find(item => item.sessionId === sessionId && item.origin !== "subagent");
-    if (!visibleSession) throw new BridgeError("session/not-found");
-    if (args.binding) {
-      const binding = args.binding as Record<string, unknown>;
-      const registry = this.get("workspaceRegistry") as WorkspaceRegistryLike | undefined;
-      if (!registry || typeof registry.list !== "function") throw new BridgeError("permission/denied");
-      const workspace = registry?.list().find(item => item.sessionIds.some(id => id === sessionId));
-      const actualWorkspaceId = visibleSession.workspaceId ?? (workspace ? String(workspace.id) : undefined);
-      if (binding.sessionId !== sessionId || binding.treeId !== treeId
-        || typeof binding.botId !== "string" || typeof binding.spaceId !== "string" || typeof binding.threadId !== "string"
-        || typeof binding.workspaceId !== "string" || !Number.isSafeInteger(binding.bindingRevision)
-        || actualWorkspaceId === undefined || actualWorkspaceId !== binding.workspaceId)
-        throw new BridgeError("permission/denied");
-      scope.verifyTimelineBinding?.(binding);
-    }
+    if (!visible.items.some(item => item.sessionId === sessionId && item.origin !== "subagent" && item.blank !== true)) throw new BridgeError("session/not-found");
     const resolved = await this.controller.resolveAgent(sessionId);
     authorize();
     const agent = "agent" in resolved ? resolved.agent as Agent : undefined;
     if (agent?.session?.id !== sessionId) throw new BridgeError("session/not-found");
     const timeline = this.get("timeline") as Timeline | undefined;
     if (!timeline?.available?.(agent.session)) throw new BridgeError("capability/unavailable");
-    const result = timelineSummary(sessionId, timeline.stateOf(agent.session).view, taskId, attemptId, treeId);
+    const { view } = timeline.stateOf(agent.session);
     authorize();
+    return view;
+  }
+
+  async readTimelineSummary(args: { sessionId: string; taskId: string; attemptId: string; treeId: string; binding?: unknown }, scope: RequestScope): Promise<DshTimelineSummary> {
+    const { sessionId, taskId, attemptId, treeId } = args;
+    const view = await this.timelineView(sessionId, scope, args.binding, treeId);
+    const result = timelineSummary(sessionId, view, taskId, attemptId, treeId);
+    scope.authorize();
     return result;
   }
 
   async locateTimeline(args: { sessionId: string; binding: DshTimelineLocateBinding }, scope: RequestScope): Promise<DshTimelineLocateReply> {
     const { sessionId, binding } = args;
-    const authorize = () => {
-      scope.authorize();
-      if (scope.archived(sessionId)) {
-        throw new BridgeError("session/not-found");
-      }
-    };
-    authorize();
-    const visible = await this.controller.list({}, AbortSignal.any([scope.signal, AbortSignal.timeout(5_000)]));
-    authorize();
-    const visibleSession = visible.items.find(item => item.sessionId === sessionId && item.origin !== "subagent");
-    if (!visibleSession) throw new BridgeError("session/not-found");
-    const registry = this.get("workspaceRegistry") as WorkspaceRegistryLike | undefined;
-    if (!registry || typeof registry.list !== "function") throw new BridgeError("permission/denied");
-    const workspace = registry.list().find(item => item.sessionIds.some(id => id === sessionId));
-    const actualWorkspaceId = visibleSession.workspaceId ?? (workspace ? String(workspace.id) : undefined);
-    if (binding.sessionId !== sessionId
-      || typeof binding.botId !== "string" || typeof binding.spaceId !== "string" || typeof binding.threadId !== "string"
-      || typeof binding.workspaceId !== "string" || !Number.isSafeInteger(binding.bindingRevision)
-      || actualWorkspaceId === undefined || actualWorkspaceId !== binding.workspaceId) {
-      throw new BridgeError("permission/denied");
-    }
-    scope.verifyTimelineBinding?.(binding as unknown as Record<string, unknown>);
-    const resolved = await this.controller.resolveAgent(sessionId);
-    authorize();
-    const agent = "agent" in resolved ? resolved.agent as Agent : undefined;
-    if (agent?.session?.id !== sessionId) throw new BridgeError("session/not-found");
-    const timeline = this.get("timeline") as Timeline | undefined;
-    if (!timeline?.available?.(agent.session)) throw new BridgeError("capability/unavailable");
-    const view = timeline.stateOf(agent.session).view;
+    const view = await this.timelineView(sessionId, scope, binding);
     const seen = new Set<string>();
     const treeIds: string[] = [];
     for (const tree of Array.isArray(view.trees) ? view.trees : []) {
@@ -308,7 +275,7 @@ export class CollaborationService {
     const activeTreeId = typeof view.activeTreeId === "string" && seen.has(view.activeTreeId) ? view.activeTreeId : null;
     const reply = parseDshTimelineLocateReply({ schemaVersion: 1, sessionId, activeTreeId, treeIds });
     if (!reply) throw new BridgeError("internal/upstream-error");
-    authorize();
+    scope.authorize();
     return reply;
   }
 
@@ -341,12 +308,13 @@ export class CollaborationService {
     const authorize = () => {
       scope.authorize();
       if (scope.archived(sessionId)) throw new BridgeError("session/not-found");
+      if (!this.supports(method)) throw new BridgeError("protocol/unsupported-capability");
     };
     authorize();
     try {
       const visible = await this.controller.list({}, AbortSignal.any([scope.signal, AbortSignal.timeout(5_000)]));
       authorize();
-      if (!visible.items.some(item => item.sessionId === sessionId && item.origin !== "subagent")) throw new BridgeError("session/not-found");
+      if (!visible.items.some(item => item.sessionId === sessionId && item.origin !== "subagent" && item.blank !== true)) throw new BridgeError("session/not-found");
       if (method === "session/activity/send" && isSessionActivitySendArgs(args)) {
         const check = () => {
           authorize();
@@ -354,7 +322,7 @@ export class CollaborationService {
         };
         check();
         return await this.once(scope.accountId, method, args, () =>
-          this.activity.sendSubagent(args, check, id => !scope.archived(id), scope.signal));
+          this.activity.sendSubagent(args, check, id => !scope.archived(id), scope.signal, scope.captureSubagent));
       }
       const resolved = await this.controller.resolveAgent(sessionId);
       authorize();

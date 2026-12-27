@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { taskHash } from '@dsh-mobile/protocol/task-journal';
 import { CordisTaskHost } from '../lib/task-cordis-host.js';
+import { taskContext, taskRegistry, taskSession, taskWorkspace } from './fixtures/task-environment.mjs';
 
 const scope = { platformId:'plat', accountId:'acc_owner', nodeId:'bn_node', botId:'bot', spaceId:'space', threadId:'main',
   deviceId:'dev', deviceEpoch:1, accountEpoch:1, nodeEpoch:1, botGrantEpoch:1 };
@@ -15,15 +16,16 @@ const now = 1700000000000, hostId = 'host';
 async function fixture(t, workspaces, taskEnvironments) {
   const dir = await realpath(await mkdtemp(join(tmpdir(), 'task-env-')));
   const calls = { create:0, prompt:0 }, agents = new Map();
+  const registry = taskRegistry(workspaces);
   const idle = id => ({status:'idle',inbox:{nextStep:[],nextTurn:[]},
-    session:{id,seq:0,inheritedEventCount:0,snapshotEvents:()=>[]}});
+    session:{...taskSession(id,registry.resolveBySession(id)?.resources?.[0].path),id,seq:0,inheritedEventCount:0,snapshotEvents:()=>[]}});
   for (const ws of workspaces) for (const id of ws.sessionIds) agents.set(id,idle(id));
-  const registry = { get:id => workspaces.find(w => w.id === id), list:() => workspaces, archivedSessionIds:[] };
   const host = new CordisTaskHost({ hostId, dbPath:join(dir, 'host.sqlite'), now:() => now, grant:() => 5, controlPollAgeMs:() => 0,
+    host:taskContext({get:id=>agents.get(id)?.session}),
     workspaceRegistry:() => registry, agents:() => agents, taskEnvironments,
     sessions:() => ({ get:id => agents.get(id)?.session, async flush(session) { return agents.get(session.id)?.session === session; } }),
     sessionController:{
-      async create({sessionId,workspaceId}) { calls.create++; agents.set(sessionId,idle(sessionId)); registry.get(workspaceId).sessionIds.push(sessionId); return {sessionId}; },
+      async create({sessionId,workspaceId}) { calls.create++; registry.get(workspaceId).sessionIds.push(sessionId); agents.set(sessionId,idle(sessionId)); return {sessionId}; },
       async prompt({sessionId}) { calls.prompt++; calls.last = sessionId; return {accepted:true}; },
     } });
   t.after(async () => { host.close(); await rm(dir, {recursive:true,force:true}); });
@@ -65,7 +67,7 @@ async function repositories(t) {
     await mkdir(root);
     await syntheticRepo(root,branch,remote);
     mapping.projects[id] = {root,repoKey,version,runtime:'none',workspaceIdentity:await environmentRootIdentity(root)};
-    workspaces.push({id,title:'SameTitle',path:root,sessionIds:[`native_${id}`]});
+    workspaces.push({...taskWorkspace(id,[`native_${id}`],root),title:'SameTitle'});
     plans.push({ accountId:scope.accountId, hostEpoch:1, grantEpoch:2, policyRevision:3, issuedAt:now-1000, expiresAt:now+30000,
       configDigest:taskHash([id,revision]),environmentRevision:revision,
       host:{hostId,platform:process.platform,arch:process.arch,roots:[{ref:'disk'}],worktreeRootRef:'disk'},
@@ -77,12 +79,16 @@ async function repositories(t) {
   // Synthetic verified-plan boundary. Use the production parser, Git probe, host journal and public Cordis adapter.
   const refresh = async probe => { for (const plan of plans) await probe(structuredClone(plan)); };
   const sessionPaths = new Map();
+  const registry = taskRegistry(workspaces);
+  const sessions = {get:id=>f.agents.get(id)?.session};
   const query = { async observeSession(id) {
-    const cwd = workspaces.find(ws=>ws.sessionIds.includes(id))?.path;
-    return { header:{id,cwd}, cursor:0, projections:{values:{workingDirectory:sessionPaths.get(id) ?? cwd}}, [Symbol.dispose](){} };
+    const session = sessions.get(id);
+    session.states.workingDirectory = sessionPaths.get(id) ?? session.header.cwd;
+    return { source:'live',header:session.header,cursor:-1,data:session.readonlyView(),[Symbol.dispose](){} };
   } };
-  const controller = { async state() { this.sampled = true; return {cursor:0,running:false,pendingInput:[],active:true,queue:[]}; } };
-  const provider = taskEnvironments({authority:()=>auth},refresh,file,id=>workspaces.find(ws=>ws.id===id)?.path,sessionReady(()=>query,controller));
+  const controller = { async state() { this.sampled = true; return {cursor:-1,running:false,pendingInput:[],active:true,queue:[]}; } };
+  const provider = taskEnvironments({authority:()=>auth},refresh,file,id=>registry.get(id)?.resources[0].path,
+    sessionReady(()=>query,controller,()=>registry,taskContext(sessions)));
   const f = await fixture(t,workspaces,provider);
   const report = (label,create,prompt) => {
     assert.deepEqual([f.calls.create,f.calls.prompt],[create,prompt]);
@@ -95,7 +101,7 @@ test('two versions, stable rediscovery, create once and resume native without cr
   const {discover,send,workspaces,report,calls} = await repositories(t);
   const items = await discover();
   assert.deepEqual(items.filter(i=>!i.sessionId).map(i=>[i.projectId,i.versionFamily,i.environmentRevision]),[['demo','4.5.x',7],['demo','5.3.x',9]]);
-  assert.ok(!JSON.stringify(items).includes(workspaces[0].path));
+  assert.ok(!JSON.stringify(items).includes(workspaces[0].resources[0].path));
   const target = items[0];
   workspaces.reverse();
   const filter = {projectId:'demo',versionFamily:'4.5.x',workspaceId:'wa'};
@@ -115,7 +121,7 @@ test('stale authority, missing pins, ambiguity, wrong version, volume and origin
   const {discover,send,plans,workspaces,save,mapping,report,auth,remote} = await repositories(t);
   const [target,native] = await discover({workspaceId:'wa'});
   assert.equal(target.environmentRevision,7);
-  const root = workspaces[0].path;
+  const root = workspaces[0].resources[0].path;
   const blocked = async label => {
     assert.deepEqual(await discover({workspaceId:'wa',projectId:'demo',versionFamily:'4.5.x'}),[],label);
     await assert.rejects(send(target));
@@ -150,13 +156,14 @@ test('stale authority, missing pins, ambiguity, wrong version, volume and origin
 test('busy native, forged coordinates, revision drift after confirmation and drift after create', async t => {
   const {discover,send,agents,plans,report,sessionPaths} = await repositories(t);
   const [target,native] = await discover({workspaceId:'wa'});
+  const original = agents.get(native.sessionId);
   agents.set(native.sessionId,{status:'running'});
   const [busy] = await discover({workspaceId:'wa',sessionId:native.sessionId});
   assert.equal(busy.running,true);
   assert.deepEqual(busy.enforceableActions,[]);
   await assert.rejects(send(native));
   await assert.rejects(send(target));
-  agents.set(native.sessionId,{status:'idle',inbox:{nextStep:[],nextTurn:[]}});
+  agents.set(native.sessionId,original);
   sessionPaths.set(native.sessionId,'/different');
   await assert.rejects(send(native));
   sessionPaths.clear();
@@ -194,7 +201,7 @@ test('revision rollback, replacement at equal revision, and last synchronous gat
 
 test('M1-H inactive state is not idle even with matching cwd, cursor and no pending input', async t => {
   const {discover, controller, send, report} = await repositories(t);
-  controller.state = async () => ({cursor:0, active:false, running:false, queue:null, pendingInput:[]});
+  controller.state = async () => ({cursor:-1, active:false, running:false, queue:null, pendingInput:[]});
   const [native] = await discover({workspaceId:'wa',sessionId:'native_wa'});
   assert.deepEqual(native.enforceableActions,[]);
   assert.notEqual(native.running,false);

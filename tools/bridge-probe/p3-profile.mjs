@@ -88,6 +88,10 @@ async function observe() {
   const state = join(root, 'data/bridge-state.json');
   const pkg = join(dir, 'node_modules', name);
   const backend = ctx.get('sessionPersistence');
+  if (ctx.get('mobilePlatformProviderIdentity')) {
+    assert.equal(backend.capabilities().delete, true);
+    assert.equal(typeof backend.reserveDeletion, 'function');
+  }
   const info = { pid: process.pid, hmr: !!ctx.get('hmr'), scheduler: !!ctx.get('schedule'),
     profile: context.name, root: relative(root, context.dir), version: read(context.installAnchor).version,
     spec: read(join(dir, 'package.json')).dependencies?.[name] ?? null,

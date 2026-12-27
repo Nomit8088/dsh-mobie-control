@@ -184,11 +184,10 @@ test("an oversized history page keeps the newest records adjacent to beforeSeq",
 test("an oversized history page reports hasMore through SessionService.page", async () => {
   const { SessionService } = await import("../src/sessions.ts");
   const big = [];
-  for (let seq = 1; seq <= 300; seq += 1) big.push({ type: "event", event: { type: "assistant/message", seq, time: 1, data: { text: "p".repeat(9_000) } } });
+  for (let seq = 0; seq <= 300; seq += 1) big.push({ type: "event", event: { type: "assistant/message", seq, time: 1, data: { text: "p".repeat(9_000) } } });
   const controller = {
-    page: async () => ({ records: big, hasMore: false }),
+    events: async () => ({ cursor: 300, records: big, hasMore: false }),
     list: async () => ({ items: [] }),
-    search: async () => ({ items: [], hasMore: false }),
     create: async () => ({ sessionId: "s1" }),
     rename: async () => ({ title: "t", seq: 1 }),
     fork: async () => ({ sessionId: "s2" }),
@@ -208,9 +207,12 @@ test("an oversized history page reports hasMore through SessionService.page", as
 
 test("repeated budgeted history pages recover every record without gaps", async (t) => {
   const { SessionService } = await import("../src/sessions.ts");
-  const records = Array.from({ length: 100 }, (_, index) => record(index + 1, "assistant/message", { text: "x".repeat(9000) }));
+  const records = Array.from({ length: 101 }, (_, index) => record(index, "assistant/message", { text: "x".repeat(9000) }));
   const service = new SessionService({
-    page: async ({ beforeSeq }) => ({ records: records.filter((row) => row.event.seq < beforeSeq), hasMore: false }),
+    events: async ({ beforeSeq, throughSeq }) => {
+      assert.equal(throughSeq, 100);
+      return { cursor: 100, records: records.filter((row) => row.event.seq < beforeSeq), hasMore: false };
+    },
   }, { maxFrameBytes: 64 * 1024 });
   t.after(() => service.dispose());
   const recovered = [];
@@ -238,7 +240,7 @@ test("repeated budgeted history pages recover every record without gaps", async 
 
 function bigSessionRecords(count = 300, size = 9_000) {
   const out = [];
-  for (let seq = 1; seq <= count; seq += 1) {
+  for (let seq = 0; seq < count; seq += 1) {
     out.push({ type: "event", event: { type: "assistant/message", seq, time: 1, data: { text: "p".repeat(size) } } });
   }
   return out;
@@ -246,9 +248,8 @@ function bigSessionRecords(count = 300, size = 9_000) {
 
 function stubController(records) {
   return {
-    page: async () => ({ records, hasMore: false }),
+    events: async () => ({ cursor: records.length - 1, records, hasMore: false }),
     list: async () => ({ items: [] }),
-    search: async () => ({ items: [], hasMore: false }),
     create: async () => ({ sessionId: "s1" }),
     rename: async () => ({ title: "t", seq: 1 }),
     fork: async () => ({ sessionId: "s2" }),
@@ -258,7 +259,7 @@ function stubController(records) {
       yield {
         type: "snapshot",
         header: { sessionId: "s1" },
-        cursor: records.length,
+        cursor: records.length - 1,
         records,
         hasMore: false,
         projections: {},
@@ -287,7 +288,7 @@ test("snapshotMaxBytes caps the opening frame well under the transport ceiling",
   assert.ok(opened.snapshot.records.length > 0, "a pageable window is still served");
   assert.ok(opened.snapshot.records.length < records.length, "the older prefix is deferred to session/history");
   // The tail must stay contiguous from the cursor, or the phone cannot render.
-  assert.equal(opened.snapshot.cursor, records.length);
+  assert.equal(opened.snapshot.cursor, records.length - 1);
   assert.equal(opened.snapshot.hasMore, true, "trimming must advertise that older records exist");
 });
 
@@ -310,7 +311,7 @@ test("history paging keeps the FRAME budget, not the smaller opening budget", as
     maxFrameBytes: MIB,
     snapshotMaxBytes: 64 * 1024,
   });
-  const page = await service.page({ sessionId: "s1", throughSeq: records.length });
+  const page = await service.page({ sessionId: "s1", throughSeq: records.length - 1 });
   const bytes = pageBytes(page.records);
   // Paging is an explicit "load more": it must not be squeezed to the opening
   // budget, or the same scroll-back would need many more round trips.

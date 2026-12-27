@@ -72,7 +72,7 @@ test('C03: Gateway paired config leases bind snapshot, bot, route, policy ACK, a
 
   services.control.registerHost({
     hostId, publicKey: hostPub, displayName: 'Host A', description: '',
-    osVersion: 'macOS', dshVersion: '0.3.0-rc.4', bridgeVersion: '0.2.0',
+    osVersion: 'macOS', dshVersion: '0.4.0-rc.1', bridgeVersion: '0.2.0',
     fixedOwnerDomainId: domainId,
     endpoint: { socketUrl: 'wss://100.64.0.10:8443/mobile/v3', tlsSpkiSha256B64: pin },
     botDshEndpoint,

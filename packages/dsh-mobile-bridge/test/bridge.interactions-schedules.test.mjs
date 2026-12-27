@@ -72,14 +72,10 @@ function harness(t, options = {}) {
     list: async () => ({ items: structuredClone(rows) }),
   };
   const host = {
-    capabilities: () => ({ version: 1, pause: true, resume: true, run: true }),
-    catalog: () => { calls.push(['catalog']); return [{ ...record, sessionId: 's1', status: 'active' }]; },
-    history: args => { calls.push(['history', args]); return { id: record.id, records: [], earlierRecordsUnavailable: false, earlierRecordsPruned: false, retention: { days: 30, records: 200 } }; },
-    update: args => { calls.push(['update', args]); return { id: record.id, updated: true, record: { ...record, title: args.title } }; },
-    delete: args => { calls.push(['delete', args]); return { id: record.id, deleted: true }; },
-    pause: args => { calls.push(['pause', args]); return { id: record.id, changed: true, record, status: 'paused' }; },
-    resume: args => { calls.push(['resume', args]); return { id: record.id, changed: true, record, status: 'active' }; },
-    run: args => { calls.push(['run', args]); return { id: record.id, requestId: args.requestId, outcome: 'unknown' }; },
+    catalog: () => { calls.push(['catalog']); return [{ ...record, target: { kind: 'new', create: { workspaceId: 'other' } }, status: 'active' }]; },
+    history: args => { calls.push(['history', args]); return { id: record.id, records: [{ sessionId: 'other' }] }; },
+    edit: args => { calls.push(['edit', args]); },
+    run: args => { calls.push(['run', args]); },
   };
   const ctx = {
     sessionController: controller,
@@ -117,7 +113,8 @@ test('actual Bridge advertises live supported capabilities and registers a usabl
   const h = harness(t); h.register();
   const info = await h.rpc('host/info');
   assert.equal(info.ok, true);
-  for (const cap of [...SCHEDULE_CAPABILITIES, CAP_PLUGIN_INTERACTIONS]) assert.ok(info.value.caps.includes(cap));
+  assert.ok(info.value.caps.includes(CAP_PLUGIN_INTERACTIONS));
+  for (const cap of SCHEDULE_CAPABILITIES) assert.equal(info.value.caps.includes(cap), false);
   const view = await h.card();
   const result = await h.rpc('plugin/interactions/invoke', h.invokeArgs(view));
   assert.deepEqual(result.value, { status: 'completed', effects: [{ type: 'insert', text: 'draft' }] });
@@ -125,15 +122,15 @@ test('actual Bridge advertises live supported capabilities and registers a usabl
   await h.bridge.stop(); assert.equal(h.providers.has('mobileInteractions'), false);
 });
 
-test('actual Bridge routes all eight schedule verbs to Host adapters with original session and request ID', async t => {
+test('an obsolete handshake cannot invoke any of the eight mobile schedule verbs on RC1', async t => {
   const h = harness(t);
+  h.connection.negotiatedCapabilities = [...SCHEDULE_CAPABILITIES];
   for (const [method, args] of [ ['catalog', {}], ['get', { sessionId: 's1', id: record.id }], ['history', { sessionId: 's1', id: record.id }],
     ['update', { ...cas, title: 'Changed' }], ['delete', cas], ['pause', cas], ['resume', { ...cas, expectedStatus: 'paused' }], ['run', { ...cas, requestId: 'run-once' }] ]) {
-    const response = await h.rpc(`schedule/${method}`, args); assert.equal(response.ok, true, JSON.stringify(response));
+    const response = await h.rpc(`schedule/${method}`, args);
+    assert.equal(response.error.code, 'protocol/unsupported-capability', method);
   }
-  assert.deepEqual(h.calls.map(([kind]) => kind), ['catalog', 'catalog', 'history', 'update', 'delete', 'pause', 'resume', 'run']);
-  assert.deepEqual(h.calls.at(-1)[1], { ...cas, requestId: 'run-once' });
-  assert.equal(h.calls.filter(([kind]) => kind === 'run').length, 1);
+  assert.deepEqual(h.calls, []);
 });
 
 test('capability support is conditional and each of eleven methods refuses unnegotiated calls', async t => {
@@ -162,20 +159,6 @@ test('revoked or denied platform admission refuses schedules and plugin interact
     assert.equal((await h.rpc(method, { ...cas, title: 'Changed', requestId: 'run-1' })).error.code, 'auth/role-forbidden');
   assert.equal((await h.rpc('plugin/interactions/list', { sessionId: 's1' })).error.code, 'auth/role-forbidden');
   assert.equal(h.calls.length, 0);
-});
-
-for (const [label, invalidate, code] of [
-  ['replaced connection', h => { h.transport.connections = []; h.transport.connect(); }, 'protocol/not-authenticated'],
-  ['generation changed', h => h.connection.generation++, 'protocol/not-authenticated'],
-  ['binding revoked', h => { h.deny('auth/binding-revoked'); }, 'auth/binding-revoked'],
-  ['role removed', h => { h.deny('auth/role-forbidden'); }, 'auth/role-forbidden'],
-  ['certificate expired', h => { h.deny('auth/expired'); }, 'auth/expired'],
-]) test(`schedule mutation cannot deliver success after ${label} during Host await`, async t => {
-  const h = harness(t), d = deferred(); let calls = 0;
-  h.host.run = () => { calls++; return d.promise; };
-  const pending = h.rpc('schedule/run', { ...cas, requestId: 'run-stable' }); await turn();
-  invalidate(h); d.resolve({ id: record.id, requestId: 'run-stable', outcome: 'accepted', messageId: 'message-1', deliveredAt: '2026-11-05T10:00:01.000Z' });
-  const response = await pending; assert.equal(response.ok, false); assert.equal(response.error.code, code); assert.equal(calls, 1);
 });
 
 test('disconnect aborts pending plugin signal, drops eventual effect and cannot transfer a lease to a new connection', async t => {

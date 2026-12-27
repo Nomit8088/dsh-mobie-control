@@ -1,6 +1,7 @@
 import type { CordisTaskResourceClaims, TaskAgentRegistryLike } from "./task-cordis-host.ts";
 import { TaskResourceClaims, type TaskResource, type TaskResourceClaim, type TaskResourceConflict, type TaskResourceProbe } from "./task-resource-claims.ts";
 import type { WorkspaceRegistryLike } from "./workspaces.ts";
+import { type EnvironmentHost } from "./workspace-environment.ts";
 type Evidence = ReturnType<TaskResourceProbe>;
 export type TaskOccupancy = Evidence["directDsh"];
 export type TaskOwnerRun = Evidence["ownerRun"];
@@ -23,6 +24,8 @@ export interface TaskResourceMapEntry {
  */
 export declare function parseTaskResourceMap(raw: unknown): ReadonlyMap<string, TaskResourceMapEntry>;
 export interface TaskResourceInventoryOptions {
+    host: EnvironmentHost;
+    agents(): TaskAgentRegistryLike | undefined;
     /** Raw host map, re-read on every call. A throw or an invalid map means the inventory is unknown. */
     map(): unknown;
     workspaceRegistry(): WorkspaceRegistryLike | undefined;
@@ -72,6 +75,7 @@ export interface TaskResourceProbeOptions {
 }
 export declare function createTaskResourceProbe(options: TaskResourceProbeOptions): TaskResourceProbe;
 export interface InProcessDshObserverOptions {
+    host: EnvironmentHost;
     workspaceRegistry(): WorkspaceRegistryLike | undefined;
     agents(): TaskAgentRegistryLike | undefined;
     /**

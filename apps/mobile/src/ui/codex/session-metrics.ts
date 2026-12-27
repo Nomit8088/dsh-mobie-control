@@ -37,7 +37,7 @@ export function sessionProjectionAsOfSeq(value: unknown): number | undefined {
   const outer = record(value);
   if (outer === undefined || !Object.hasOwn(outer, "values") || outer.kind === "migration-required") return undefined;
   if (outer.kind !== undefined && outer.kind !== "sequenced") return undefined;
-  return integer(outer.asOfSeq);
+  return outer.asOfSeq === -1 ? -1 : integer(outer.asOfSeq);
 }
 
 /**

@@ -13,6 +13,9 @@ import { TaskResourceClaims } from '../lib/task-resource-claims.js';
 import { assembleSyntheticTaskResourceClaims } from '../lib/task-resource-adapter.js';
 import { idle } from './task-resource-claims.fixture.mjs';
 import { createDsh, makeFence, makeTree } from './task-resource-adapter.fixture.mjs';
+import { afterTaskHandles } from './fixtures/task-environment.mjs';
+
+const directoryLink = (source, target) => symlinkSync(source, target, process.platform === 'win32' ? 'junction' : 'dir');
 
 function setup(t) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'a4-claims-')));
@@ -25,7 +28,7 @@ function setup(t) {
     stores.push(store);
     return store;
   };
-  t.after(() => {
+  afterTaskHandles(t, () => {
     for (const store of stores) { try { store.close(); } catch { /* closed by the test */ } }
     assert.equal(dirname(root), realpathSync(tmpdir()));
     rmSync(root, { recursive: true, force: true });
@@ -50,8 +53,8 @@ test('A4 conflicts() reports symlinks, parent symlinks, nested and case aliases 
   const { root, a, b, open } = setup(t);
   const holder = open(), viewer = open();
   const link = join(root, 'tree-link'), parentLink = join(root, 'root-link'), sub = join(a, 'sub');
-  symlinkSync(a, link);
-  symlinkSync(root, parentLink);
+  directoryLink(a, link);
+  directoryLink(root, parentLink);
   mkdirSync(sub);
   acquire(holder, request('one', dir(a)));
   // A case alias exists only on a case-insensitive file system; elsewhere it is another, missing path.
@@ -70,8 +73,10 @@ test('A4 conflicts() reports symlinks, parent symlinks, nested and case aliases 
 test('A4 conflicts() reports shared resources across different directories, by role and identity', t => {
   const { root, a, b, env, open } = setup(t);
   const holder = open(), viewer = open();
-  const envLink = join(root, 'env-link');
-  symlinkSync(env, envLink);
+  const link = join(root, 'env-link');
+  const envLink = process.platform === 'win32' ? join(link, '.env') : link;
+  if (process.platform === 'win32') directoryLink(root, link);
+  else symlinkSync(env, link);
   acquire(holder, request('one', dir(a), { kind: 'service', id: 'Shared-DB' }, { kind: 'port', port: 23456 },
     { kind: 'environment', path: env }));
   assert.deepEqual(viewer.conflicts([dir(b), { kind: 'service', id: 'shared-db' }]), { state: 'conflict', kind: 'service' });
@@ -131,7 +136,7 @@ test('A4 conflicts() agrees with acquire for every candidate, but only acquire e
   const { root, a, b, env, open } = setup(t);
   const holder = open(), other = open();
   const link = join(root, 'tree-link');
-  symlinkSync(a, link);
+  directoryLink(a, link);
   const held = acquire(holder, request('one', dir(a), { kind: 'database', id: 'db1' }));
   const candidates = [
     [dir(link)], [dir(join(a, '.'))], [dir(b)], [dir(b), { kind: 'database', id: 'DB1' }],
@@ -173,7 +178,7 @@ test('A4 conflicts() sees a claim taken by another process on the same host ledg
 test('A4 assembled conflicts(target) maps workspaces without sessions and never calls the fence', t => {
   const tree = makeTree(t, { withGit: false });
   const alias = join(tree.root, 'repo-alias');
-  symlinkSync(tree.wt1, alias);
+  directoryLink(tree.wt1, alias);
   const map = { version: 1, workspaces: {
     ws_1: { revision: 1, directory: tree.wt1, shared: [] },
     ws_alias: { revision: 1, directory: alias, shared: [] },
@@ -186,6 +191,7 @@ test('A4 assembled conflicts(target) maps workspaces without sessions and never 
   let currentMap = map;
   const adapter = assembleSyntheticTaskResourceClaims({
     assembly: 'synthetic-test', ledgerPath: tree.ledgerPath, machineId: 'mac-synthetic', map: () => currentMap, fence: fence.fence,
+    host: dsh.host, agents: () => dsh.agentRegistry,
     workspaceRegistry: () => dsh.workspaceRegistry, observers: [{ worktree: () => 'clean', run: () => 'notStarted' }],
   });
   t.after(() => adapter.close());

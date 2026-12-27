@@ -220,7 +220,7 @@ export class MobileConnection {
     this.openedAt = now();
     socket.on("message", (data, isBinary) => void this.handleMessage(data, isBinary));
     socket.on("close", (code, reason) => this.handleSocketClose(code, reason.toString()));
-    socket.on("error", (error) => this.transport.log("warn", "mobile connection error: " + error.message));
+    socket.on("error", () => this.transport.log("warn", "mobile connection error"));
     this.platformSession = transport.deps.platformTransport?.createSession();
     this.challengeTimer = setTimeout(() => {
       if (this.state === "awaiting-hello") this.closeWithError(new BridgeError("auth/challenge-expired"));
@@ -643,7 +643,7 @@ export class MobileTransport {
       const detail = this.deps.platformUnavailableReason?.() ?? "platform authority not ready";
       this.log("warn", "platform business endpoint waiting (" + detail + "); /mobile/v3 answers HTTP 503 until ready");
     } else {
-      this.log("info", advertisePath + " listening on " + wsUrl);
+      this.log("info", advertisePath + " listening on port " + port);
     }
     return {
       wsUrl,

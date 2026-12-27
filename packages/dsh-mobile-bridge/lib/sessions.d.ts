@@ -5,24 +5,19 @@
  * (docs/shared/protocol.md §5–§6).
  */
 import type { SessionAttachmentControllerLike } from "./session-attachment.ts";
+import { type ScopedSessionSearch, type SessionSearchController } from "./session-search.ts";
 import { type ArchivedFilter, type MethodArgsMap, type MethodValueMap, type OutboundFrame, type RawSessionEvent, type ResFrame, type SessionRecord, type SessionSummary, type SessionListPageArgs, type SessionListPageValue, type QueueItemAction } from "@dsh-mobile/protocol";
-import { RAW_LIST_TTL_MS, MAX_RAW_LIST_CACHE_ROWS, LIST_SNAPSHOT_TTL_MS, MAX_LIST_SNAPSHOTS, UNGROUPED_CONTAINER_KEY, mapUpstreamError, mapCreateError, hostCreationErrorSessionId, mapSessionSummary, containerKeyFor, effectiveContainerOrder, reorderContainer, projectSessionOrder, type ManualOrderStore, type SearchPage } from "./sessions-organization.ts";
+import { RAW_LIST_TTL_MS, MAX_RAW_LIST_CACHE_ROWS, LIST_SNAPSHOT_TTL_MS, MAX_LIST_SNAPSHOTS, UNGROUPED_CONTAINER_KEY, mapUpstreamError, mapCreateError, hostCreationErrorSessionId, mapSessionSummary, containerKeyFor, effectiveContainerOrder, reorderContainer, projectSessionOrder, type ManualOrderStore } from "./sessions-organization.ts";
 import { truncateEventLeaves, promptHashMaterial, fitSnapshotToBudget, fitPageToBudget, type DsPromptContentPart } from "./sessions-budget.ts";
-export { RAW_LIST_TTL_MS, MAX_RAW_LIST_CACHE_ROWS, LIST_SNAPSHOT_TTL_MS, MAX_LIST_SNAPSHOTS, UNGROUPED_CONTAINER_KEY, mapUpstreamError, mapCreateError, hostCreationErrorSessionId, mapSessionSummary, containerKeyFor, effectiveContainerOrder, reorderContainer, projectSessionOrder, truncateEventLeaves, promptHashMaterial, fitSnapshotToBudget, fitPageToBudget, type ManualOrderStore, type DsPromptContentPart, };
+export { RAW_LIST_TTL_MS, MAX_RAW_LIST_CACHE_ROWS, LIST_SNAPSHOT_TTL_MS, MAX_LIST_SNAPSHOTS, UNGROUPED_CONTAINER_KEY, mapUpstreamError, mapCreateError, hostCreationErrorSessionId, mapSessionSummary, containerKeyFor, effectiveContainerOrder, reorderContainer, projectSessionOrder, truncateEventLeaves, promptHashMaterial, fitSnapshotToBudget, fitPageToBudget, type ManualOrderStore, type DsPromptContentPart, type ScopedSessionSearch, };
 export interface MobileSink {
     readonly id: string;
     readonly signal?: AbortSignal;
     send(frame: OutboundFrame): boolean;
 }
-export interface SessionControllerLike extends SessionAttachmentControllerLike {
+export interface SessionControllerLike extends SessionAttachmentControllerLike, SessionSearchController {
     list(request: unknown, signal: AbortSignal): Promise<{
         items: readonly Record<string, unknown>[];
-    }>;
-    search(request: {
-        query: string;
-    }, signal: AbortSignal): Promise<{
-        items: readonly Record<string, unknown>[];
-        hasMore: boolean;
     }>;
     create(request: Record<string, unknown>): Promise<{
         sessionId: string;
@@ -50,10 +45,6 @@ export interface SessionControllerLike extends SessionAttachmentControllerLike {
     }): {
         accepted: true;
     };
-    page(request: Record<string, unknown>, signal: AbortSignal): Promise<{
-        records: readonly SessionRecord[];
-        hasMore: boolean;
-    }>;
     follow(request: Record<string, unknown>, signal: AbortSignal): AsyncIterable<Record<string, unknown>>;
     projections(request: {
         sessionId: string;
@@ -86,28 +77,8 @@ export interface SessionControllerLike extends SessionAttachmentControllerLike {
         };
     }>;
 }
-/** Optional host query service that filters the corpus before ranking and paging. */
-export interface ScopedSessionSearch {
-    searchSessions(request: {
-        query: string;
-        sessionFilters: [{
-            kind: "id";
-            values: string[];
-        }];
-        cursor?: string;
-    }, options: {
-        signal: AbortSignal;
-    }): Promise<{
-        items: readonly {
-            header: {
-                id: string;
-            };
-        }[];
-        nextCursor?: string;
-    }>;
-}
 export interface SessionServiceOptions {
-    scopedSearch?: ScopedSessionSearch | undefined;
+    scopedSearch?: () => ScopedSessionSearch | undefined;
     maxMessages?: number;
     now?: () => number;
     /** Historical title recovery is only requested for a visible page. */
@@ -175,6 +146,12 @@ export interface SessionListScope {
     authorize(): void;
     connectionId?: string;
 }
+/** RC1 reads a contiguous suffix ending immediately before the exclusive offset. */
+export declare function validEventPage(page: {
+    cursor: number;
+    records: readonly SessionRecord[];
+    hasMore: boolean;
+}, throughSeq?: number, beforeSeq?: number): boolean;
 export declare class SessionService {
     private readonly controller;
     private readonly options;
@@ -182,7 +159,8 @@ export declare class SessionService {
     private rawCache;
     private rawFlight;
     private readonly listSnapshots;
-    private readonly searchContinuations;
+    private readonly searches;
+    private readonly activePages;
     private readonly subscriptions;
     private readonly openingFollows;
     private readonly lifetime;
@@ -192,6 +170,7 @@ export declare class SessionService {
     /** Bridge-owned follow streams used only for settlement evidence (§7.5). */
     private readonly internalWatches;
     constructor(controller: SessionControllerLike, options?: SessionServiceOptions);
+    get searchAvailable(): boolean;
     get scopedSearchAvailable(): boolean;
     private get maxMessages();
     private get timeoutMs();
@@ -262,14 +241,10 @@ export declare class SessionService {
      * the `archived`/`pinned` flags apply, but neither the pinned block nor a
      * saved manual order is projected onto a relevance ranking.
      */
-    search(args: {
-        query: string;
-        archived?: ArchivedFilter;
-        cursor?: string;
-    }, scope?: SessionListScope): Promise<SearchPage>;
+    search(args: MethodArgsMap["session/search"], scope?: SessionListScope & {
+        fullAccess?: boolean;
+    }): Promise<MethodValueMap["session/search"]>;
     private searchVisible;
-    private searchProviderPage;
-    private searchScoped;
     create(args: {
         workspaceId?: string;
         cwd?: string;
@@ -300,6 +275,7 @@ export declare class SessionService {
         maxMessages?: number;
         turnWindow?: unknown;
     }): Promise<{
+        cursor: number;
         records: SessionRecord[];
         hasMore: boolean;
     }>;
@@ -381,6 +357,10 @@ export declare class SessionService {
     maintainInternalWatches(): void;
     closeConnection(connId: string): void;
     retireSession(connId: string, sessionId: string): void;
+    /** A stop can precede a failed deletion. Cancel reads without retiring subscriptions or pagination. */
+    stopSessionWork(sessionId: string): void;
+    /** Confirmed deletion retires every recipient, without erasing request-id evidence. */
+    retireDeletedSession(sessionId: string): void;
     private retireConnectionSessions;
     /** Abort both phone subscriptions and internal settlement watches on unload. */
     dispose(): void;

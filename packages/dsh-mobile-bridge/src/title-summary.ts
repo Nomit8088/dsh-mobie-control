@@ -172,9 +172,10 @@ export class TitleSummaryService {
 
     const startScan = (id: string): void => {
       if (this.disposed) return;
-      if (this.tasks.size >= this.maxQueue + this.concurrency) { overflow = true; return; }
-      const task = this.createTask(id);
-      track(task.promise);
+      const running = this.tasks.get(id);
+      if (!running && this.tasks.size >= this.maxQueue + this.concurrency) { overflow = true; return; }
+      const task = running ?? this.createTask(id);
+      track(task.promise.then((entry) => { if (entry) validated.set(id, entry); }));
       // A scan queued from a confirmation continuation must start now, not on
       // the next request: the caller is already waiting for this page.
       this.pump();
@@ -187,15 +188,14 @@ export class TitleSummaryService {
       const until = this.negative.get(id);
       if (until !== undefined && until > this.now()) continue;
       this.negative.delete(id);
-      const running = this.tasks.get(id);
-      if (running !== undefined) { track(running.promise); continue; }
       const cached = this.cache.get(id);
-      if (cached === undefined) { startScan(id); continue; }
+      if (this.tasks.has(id) || cached === undefined) { startScan(id); continue; }
       // A remembered entry still has to be confirmed against the host, but a
       // confirmation is one stat — never a log read, and never a scan slot.
       const epoch = this.invalidations.get(id) ?? 0;
       track(this.confirm(id, cached, epoch).then((entry) => {
         if (entry !== undefined) { validated.set(id, entry); return; }
+        if ((this.invalidations.get(id) ?? 0) !== epoch || this.cache.get(id) !== cached) return;
         // The stored session changed: the remembered title is stale, so drop it
         // and recover the current one instead of publishing the old value.
         this.cache.delete(id);
@@ -222,8 +222,9 @@ export class TitleSummaryService {
     if (this.disposed) return { items: [...items], pending: false };
     const result = items.map((item) => {
       if (hasTitle(item.title)) return item;
-      const entry = validated.get(item.sessionId) ?? this.cache.get(item.sessionId);
-      if (entry === undefined) return item;
+      const entry = validated.get(item.sessionId);
+      // A timed-out validation cannot vouch for the cache, and a later invalidation supersedes an earlier confirmation.
+      if (entry === undefined || this.cache.get(item.sessionId) !== entry) return item;
       return { ...item, ...(entry.title === undefined ? {} : { title: entry.title }), blank: entry.blank };
     });
     const pending = overflow || [...flags].some((flag) => !flag.done);

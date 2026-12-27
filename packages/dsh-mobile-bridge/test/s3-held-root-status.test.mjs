@@ -32,11 +32,12 @@ function openHost(t, { tree, dsh, fence, map, state, name = "a" }) {
   };
   const adapter = assembleSyntheticTaskResourceClaims({
     assembly: "synthetic-test", ledgerPath: tree.ledgerPath, machineId: "mac-synthetic", map: () => map, fence: fence.fence,
-    workspaceRegistry: () => dsh.workspaceRegistry,
-    observers: [createInProcessDshObserver({ workspaceRegistry: () => dsh.workspaceRegistry, agents: () => dsh.agentRegistry, runOf }),
+    host: dsh.host, agents: () => dsh.agentRegistry, workspaceRegistry: () => dsh.workspaceRegistry,
+    observers: [createInProcessDshObserver({ host: dsh.host, workspaceRegistry: () => dsh.workspaceRegistry, agents: () => dsh.agentRegistry, runOf }),
       { worktree: () => "clean" }],
   });
   host = new CordisTaskHost({
+    host: dsh.host, sessionQuery: () => dsh.sessionQuery,
     taskEnvironments, dbPath: join(tree.root, `task-host-${name}.sqlite`), hostId,
     sessionController: dsh.sessionController, sessions: () => dsh.sessionStore, agents: () => dsh.agentRegistry,
     sessionPersistence: () => dsh.sessionPersistence, workspaceRegistry: () => dsh.workspaceRegistry,
@@ -99,7 +100,7 @@ test("managed live revocation leaves stop undelivered without cancelling the ses
 async function runningRoot(t) {
   const tree = makeTree(t, { withGit: false });
   const alias = join(tree.root, "repo-alias");
-  symlinkSync(tree.wt1, alias);
+  symlinkSync(tree.wt1, alias, process.platform === 'win32' ? 'junction' : 'dir');
   const map = { version: 1, workspaces: { ws_1: { revision: 1, directory: tree.wt1, shared: [] }, ws_alias: { revision: 1, directory: alias, shared: [] } } };
   const dsh = createDsh({ ws_1: tree.wt1, ws_alias: alias });
   const cancels = [];

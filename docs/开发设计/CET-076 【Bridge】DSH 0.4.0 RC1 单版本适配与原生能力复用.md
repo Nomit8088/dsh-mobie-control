@@ -2,7 +2,9 @@
 
 [需求与调查证据](https://app.notion.com/p/443fec54979f813796ccc4dd702c66ae) · [CET-076 明细](https://app.notion.com/p/443fec54979f8192b16dc8f5411d15c9) · [CET-051 消息与调度](https://app.notion.com/p/43dfec54979f81618ff5fbabf9afa871) · [CET-078 个人直连](https://app.notion.com/p/443fec54979f8153bea7eebe8f4bce40)
 
-**状态**　已确认技术方向，待开发。设计基线为 Cetus `e7c7f202`、Bridge `2.0.0` 与 [DSH `0.4.0-rc.1`](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.4.0-rc.1)。本次决定取代原调查的双版本建议。全部目标宿主统一升级，代码、打包、验签和正向测试仅支持这一精确版本。旧版只用于拒绝测试和运维恢复。宿主准备、插件实现、真实链路验收与正式发布分别记录。
+**状态**　[Bridge 2.1.0 已发布](../releases.md#bridge-原生市场发行)。下文保留原设计和当时的实施范围，实际结果见[正式切换记录](../shared/implementation-facts.md#bridge-210-正式切换)与[验收边界](../shared/feature-matrix.md#bridge-宿主适配-cet-076)。
+
+设计基线为 Cetus `e7c7f202`、Bridge `2.0.0` 与 [DSH `0.4.0-rc.1`](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.4.0-rc.1)。本次决定取代原调查的双版本建议。全部目标宿主统一升级，代码、打包、验签和正向测试仅支持这一精确版本。旧版只用于拒绝测试和运维恢复。宿主准备、插件实现、真实链路验收与正式发布分别记录。
 
 ## 需求功能简述
 

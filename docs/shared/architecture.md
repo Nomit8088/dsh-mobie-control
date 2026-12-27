@@ -60,8 +60,12 @@ Google 浏览器 → Bot 域名 HTTPS 回调 → Bot Runtime → Google OAuth / 
 
 ## 会话与手机端
 
-- Bridge 通过 `ctx.sessionController` 把发送、取消、分页和实时跟进映射到 DSH。持久事件及临时 assistant 流进入 App 的[聊天 reducer](../../apps/mobile/src/chat/reducer.ts)。断线用新快照、分页与流基线恢复。
-- Bridge 通过内部 loopback owner 事件客户端进入宿主审批/提问仲裁，pending 服务区分受理与持久结算。可选[通知服务](../../packages/dsh-mobile-bridge/src/notifications.ts)发送当前主会话事件，App 只在有效平台作用域内处理通知和后台动作。
+当前未发布的 [Bridge](../../packages/dsh-mobile-bridge/package.json) 只支持 DSH `0.4.0-rc.1`。[插件入口](../../packages/dsh-mobile-bridge/src/index.ts)按启动器的安装锚点核对宿主。[平台 provider](../../packages/dsh-mobile-bridge/src/platform-provider.ts)另核对同一安装中的 Cordis `4.3.0`、JSONL `0.4.0-rc.1` 和实际会话目录。能打开 Web 页面、平台授权有效和某项业务能力可用须分别确认。见[平台准入](platform.md#生产准入与验收)。
+
+- [会话适配器](../../packages/dsh-mobile-bridge/src/sessions.ts)通过 `ctx.sessionController` 发送和取消。`events` 按会话地址和固定截点分页，`follow` 先返回快照，再跟进持久事件与临时 assistant 流。App 的[聊天 reducer](../../apps/mobile/src/chat/reducer.ts)在断线后以新订阅恢复。协商 `session/subscribe-resume/v1` 后，只有新快照前缀与手机保留记录的摘要一致时才省去对应记录。
+- [工作区](../../packages/dsh-mobile-bridge/src/workspaces.ts)按 `workspaceId` 和宿主注册表组织会话。展示路径来自默认环境，发送、工作区审阅和交付物读取另核对[实际执行环境](security.md#工作台会话协作授权)。手机搜索在 Bridge 内消费宿主结果流，只下发当前主体可见的会话摘要。
+- [内部 owner 客户端](../../packages/dsh-mobile-bridge/src/owner-client.ts)在宿主回环地址用同源 Web 入口换取 Cookie，订阅 `$events` 参与审批与提问仲裁。pending 服务区分受理与持久结算。可选[通知服务](../../packages/dsh-mobile-bridge/src/notifications.ts)发送当前主会话事件，App 只在有效平台作用域内处理通知和后台动作。
+- [协作适配器](../../packages/dsh-mobile-bridge/src/collaboration.ts)按已挂载服务分别判定 Team、子代理直发和 [Timeline](timeline-progress.md) 能力。RC1 工作台关闭 `schedule/*`。独立 Bot 的个人定时任务沿用节点策略。
 - [App store](../../apps/mobile/src/store/store.ts)和[托管业务 store](../../apps/mobile/src/store/platform-business.ts)维护前台状态、授权实例和会话资料。作用域按账号、实例、登记及绑定隔离。原生和传输依赖在 bootstrap 接线。
 - [ControlService](../../apps/mobile/src/device/control-service.ts)管理手机权限、来源、任务和代次，Android 执行层独立复核，SQLite 记录副作用派发及结算。托管 App 当前的手机操作入口在本地助手。见[手机控制](../app/device-control.md)。
 
@@ -69,7 +73,9 @@ Google 浏览器 → Bot 域名 HTTPS 回调 → Bot Runtime → Google OAuth / 
 
 NAS 读取走当前 `mobile/v3` 业务连接。Gateway 保存共享目录、账号授权与各实例的读取证据，Bridge 核对当前授权后从本地只读挂载读取，向 App 返回目录和文件字节。[NAS 平台协议](platform.md#nas-共享目录)
 
-发送附件使用 `attachment/*`，Bridge 转成 DSH 图片 part 或上传 receipt。宿主 `present` 交付物按会话事件坐标读取，App 分片缓存、离线预览并允许用户保存。手机本地文件另走 Android 授权的工作目录和 SAF。更新清单离线签名，App 独立校验清单与 APK 字节后交 Android 安装。[安全模型](security.md) · [网关运维](../gateway/operations.md)
+手机通过 `attachment/*` 分块上传。[Bridge](../../packages/dsh-mobile-bridge/src/attachments.ts) 暂存图片，在发送时生成图片内容，普通文件在提交时取得宿主回执。[历史图片](../../packages/dsh-mobile-bridge/src/session-attachment.ts)另由 Bridge 核实会话中的持久引用。宿主 `present` 交付物按会话事件坐标读取，[Office 预览](../../packages/dsh-mobile-bridge/src/file-preview.ts)通过 `officeKit.convert` 从已授权的源文件生成 PDF。Mac 隔离 Web 实例已验证真实转换，其他实例仍按已加载服务协商。App 分片缓存、离线预览并允许用户保存。
+
+手机本地文件另走 Android 授权的工作目录和 SAF。更新清单离线签名，App 独立校验清单与 APK 字节后交 Android 安装。[安全模型](security.md#文件凭据与结果) · [网关运维](../gateway/operations.md)
 
 ## 工具归属
 

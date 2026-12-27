@@ -5,6 +5,7 @@ import { signBytes, type Ed25519Identity } from './sign.ts';
 import { b64urlDecode, b64urlEncode, utf8 } from './util.ts';
 
 export const RELEASE_MANIFEST_VERSION = 'dshmobile/release-manifest/v1' as const;
+export const BRIDGE_RELEASE_DSH = '0.4.0-rc.1';
 export interface ReleaseManifestBody {
   v: typeof RELEASE_MANIFEST_VERSION;
   product: 'bridge' | 'bot-runtime';
@@ -73,7 +74,7 @@ function validBody(value: unknown, signed: boolean): boolean {
     reference: x => typeof x === 'string', sha256: x => typeof x === 'string',
     ...(bridge || Object.hasOwn(body, 'sizeBytes') ? { sizeBytes: positive } : {}),
     compatibility: c => bridge ? platformExact(c, {
-      protocol: token, dsh: x => typeof x === 'string' && x.length <= 128 && /^\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(x),
+      protocol: token, dsh: x => x === BRIDGE_RELEASE_DSH,
       ...(c && Object.hasOwn(c, 'capabilities') ? { capabilities } : {}),
     }) : platformExact(c, { protocol: token, capabilities, minDatabaseVersion: positive }),
     issuedAt: positive, expiresAt: positive,

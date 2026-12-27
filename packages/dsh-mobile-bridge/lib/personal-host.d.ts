@@ -14,7 +14,7 @@ interface Dependencies {
     approval(session: TaskSessionLike): boolean;
     flush(session: TaskSessionLike): Promise<boolean | void> | undefined;
     /** Read-only fallback matching CET-055 personal dispatch `sendRequestId` to its exact `rpcId` & `textDigest`. */
-    lookupConfigIntent?(sendRequestId: string, sessionId: string): {
+    lookupConfigIntent?(sendRequestId: string, sessionId: string, environmentIdentity: string): {
         rpcId: string;
         digest: string;
     } | undefined;

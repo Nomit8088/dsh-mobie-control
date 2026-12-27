@@ -1,4 +1,4 @@
-import { coordinates, taskEnvironments } from "./fixtures/task-environment.mjs";
+import { afterTaskHandles, coordinates, taskContext, taskEnvironments, taskQuery, taskRegistry, taskSession, taskWorkspace } from "./fixtures/task-environment.mjs";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -19,16 +19,16 @@ import { Bridge } from "../lib/bridge.js";
 const sha = text => createHash("sha256").update(text, "utf8").digest("hex");
 
 /**
- * Self-contained in-memory Cordis DSH 0.2.2-rc.4 simulator matching real public
+ * Self-contained in-memory Cordis simulator matching public
  * SessionController / Agent / SessionPersistence semantics (P1-7):
  * - Lazy `create()`: session header is NOT materialized on disk until `flush()`.
  * - `sessionController.cancel()` throws `session/not-found` on cold/unattached sessions.
  * - `sessionController.list()` exposes titles at `projections.values.title` (no top-level `title`).
- * - `sessionController.page()` requires `{ address: { kind: "session", sessionId } }` and returns `{ records }`.
+ * - `sessionController.events()` requires `{ address: { kind: "session", sessionId } }` and returns `{ records }`.
  * - Live agent exposes async `whenIdle()` that drains before durability flush.
  */
-function createCordisFixture({ workspaces = [{ id: "ws_1", path: "/srv/repo", title: "Demo Repo" }] } = {}) {
-  const wsMap = new Map(workspaces.map(w => [w.id, { ...w, createdAt: "2026-01-01", updatedAt: "2026-01-01", sessionIds: [...(w.sessionIds ?? [])] }]));
+function createCordisFixture({ workspaces = [{ id: "ws_1", title: "Demo Repo" }] } = {}) {
+  const wsMap = new Map(workspaces.map(w => [w.id, { ...taskWorkspace(w.id,w.sessionIds), title:w.title }]));
   const archived = new Set();
   /** @type {Map<string, { id: string; materialized: boolean; events: any[]; inheritedEventCount: number; writeLocked: boolean; appends: any[][]; flushes: number; flushOrder: string[]; throwOnOpen?: Error }>} */
   const disk = new Map();
@@ -65,6 +65,7 @@ function createCordisFixture({ workspaces = [{ id: "ws_1", path: "/srv/repo", ti
     const removeCalls = [];
 
     const session = {
+      ...taskSession(sessionId),
       id: sessionId,
       get seq() { return entry.events.length; },
       get inheritedEventCount() { return entry.inheritedEventCount; },
@@ -226,12 +227,12 @@ function createCordisFixture({ workspaces = [{ id: "ws_1", path: "/srv/repo", ti
       if (!ws) throw new Error("workspace/not-found");
       const sid = req.sessionId ?? `s_auto_${createCalls.length}`;
       if (!ws.sessionIds.includes(sid)) ws.sessionIds.push(sid);
-      // Real DSH 0.2.2-rc.4 JsonlSessionPersistence.create() is LAZY: not materialized on disk until flush().
+      // Simulate a lazy header, materialized at flush().
       if (!agents.has(sid)) makeLiveAgent(sid, { materialized: false });
       return { sessionId: sid };
     },
     async prompt(req, signal) {
-      // Real DSH 0.2.2-rc.4 checks the signal ONCE at entry and then admits without it (R2 N-5).
+      // Simulate a signal checked once on entry, followed by late admission.
       signal?.throwIfAborted();
       promptCalls.push(req);
       const gate = promptGates.get(req.sessionId);
@@ -251,7 +252,6 @@ function createCordisFixture({ workspaces = [{ id: "ws_1", path: "/srv/repo", ti
     async cancel({ sessionId }) {
       cancelControllerCalls.push(sessionId);
       const agent = agents.get(sessionId);
-      // Real DSH 0.2.2-rc.4 throws RemoteError("session/not-found") when session is cold/unattached.
       if (!agent) {
         const err = new Error(`Session not found: ${sessionId}`);
         err.code = "session/not-found";
@@ -261,7 +261,6 @@ function createCordisFixture({ workspaces = [{ id: "ws_1", path: "/srv/repo", ti
       return { canceled: true };
     },
     async list() {
-      // Real DSH 0.2.2-rc.4 SessionSummary stores title under `projections.values.title` (not top-level `title`).
       return {
         items: [...titles.entries()].map(([sessionId, title]) => ({
           sessionId,
@@ -269,8 +268,8 @@ function createCordisFixture({ workspaces = [{ id: "ws_1", path: "/srv/repo", ti
         })),
       };
     },
-    async page(req) {
-      // Real DSH 0.2.2-rc.4 `paginate()`: backwards, message-aligned; `throughSeq` inclusive cut, `beforeSeq` exclusive
+    async events(req) {
+      // Backwards, message-aligned; `throughSeq` inclusive cut, `beforeSeq` exclusive
       // upper offset; `cursor` is the numeric inclusive cut (R2 N-4).
       pageCalls.push(req);
       if (!req?.address || req.address.kind !== "session" || typeof req.address.sessionId !== "string") {
@@ -341,7 +340,7 @@ function createCordisFixture({ workspaces = [{ id: "ws_1", path: "/srv/repo", ti
       let closed = false;
       return {
         id: sessionId,
-        header: { id: sessionId, version: 4, createdAt: 1_700_000_000_000, isSeeded: false },
+        header: { ...taskSession(sessionId).header, version: 4, createdAt: 1_700_000_000_000, isSeeded: false },
         inheritedEventCount: entry.inheritedEventCount,
         access,
         async read(offset = 0) {
@@ -372,13 +371,10 @@ function createCordisFixture({ workspaces = [{ id: "ws_1", path: "/srv/repo", ti
     async flush() {},
   };
 
-  const workspaceRegistry = {
-    list: () => [...wsMap.values()],
-    get: id => wsMap.get(id),
-    get archivedSessionIds() { return [...archived]; },
-  };
+  const workspaceRegistry = taskRegistry(wsMap, archived);
 
   return {
+    host: taskContext(sessions), sessionQuery: taskQuery(disk),
     wsMap,
     archived,
     disk,
@@ -397,7 +393,7 @@ function createCordisFixture({ workspaces = [{ id: "ws_1", path: "/srv/repo", ti
     workspaceRegistry,
     setFlushFails(n) { flushFailsRemaining = n; },
     simulateCrash() {
-      // Drop all in-memory live agents & sessions AND any unmaterialized lazy sessions (real DSH 0.2.2-rc.4 behavior).
+      // Drop in-memory agents and any unmaterialized sessions.
       agents.clear();
       sessions.clear();
       for (const [sid, entry] of [...disk.entries()]) {
@@ -448,7 +444,7 @@ function makeCommand(actor, hostId, taskId, kind, payload, revision = 1) {
 
 test("Plan 1 CordisTaskHost: bind -> submit -> flush -> multi-turn completion with full D8 actions & U3 digest-only status", async t => {
   const dir = mkdtempSync(join(tmpdir(), "cordis-task-host-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  afterTaskHandles(t, () => rmSync(dir, { recursive: true, force: true }));
   const dsh = createCordisFixture();
   const hostId = "h_cordis_1";
   let nowMs = 1_700_000_000_000;
@@ -456,7 +452,7 @@ test("Plan 1 CordisTaskHost: bind -> submit -> flush -> multi-turn completion wi
   let pollAge = 500;
 
   const host = new CordisTaskHost({
-    taskEnvironments,
+    host: dsh.host, sessionQuery: () => dsh.sessionQuery, taskEnvironments,
     dbPath: join(dir, "task-host.sqlite"),
     hostId,
     sessionController: dsh.sessionController,
@@ -560,7 +556,7 @@ test("Plan 1 CordisTaskHost: bind -> submit -> flush -> multi-turn completion wi
 
 test("Plan 1 CordisTaskHost: U1 queued crash recovery appends native inbox cancel, returns turnless cancelled, idempotent across restarts", async t => {
   const dir = mkdtempSync(join(tmpdir(), "cordis-u1-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  afterTaskHandles(t, () => rmSync(dir, { recursive: true, force: true }));
   const dsh = createCordisFixture();
   const hostId = "h_u1";
   let nowMs = 1_700_000_000_000;
@@ -568,7 +564,7 @@ test("Plan 1 CordisTaskHost: U1 queued crash recovery appends native inbox cance
   const dbPath = join(dir, "task-host.sqlite");
 
   const makeHost = (onRecoverStep) => new CordisTaskHost({
-    taskEnvironments,
+    host: dsh.host, sessionQuery: () => dsh.sessionQuery, taskEnvironments,
     dbPath,
     hostId,
     sessionController: dsh.sessionController,
@@ -658,7 +654,7 @@ test("Plan 1 CordisTaskHost: U1 queued crash recovery appends native inbox cance
 
 test("Plan 1 CordisTaskHost: P0-05 mid-turn crash closes open tool calls & step with native interrupted -> failed", async t => {
   const dir = mkdtempSync(join(tmpdir(), "cordis-p005-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  afterTaskHandles(t, () => rmSync(dir, { recursive: true, force: true }));
   const dsh = createCordisFixture();
   const hostId = "h_p005";
   const nowMs = 1_700_000_000_000;
@@ -667,7 +663,7 @@ test("Plan 1 CordisTaskHost: P0-05 mid-turn crash closes open tool calls & step 
   const actor = makeActor();
 
   const makeHost = () => new CordisTaskHost({
-    taskEnvironments,
+    host: dsh.host, sessionQuery: () => dsh.sessionQuery, taskEnvironments,
     dbPath,
     hostId,
     sessionController: dsh.sessionController,
@@ -721,7 +717,7 @@ test("Plan 1 CordisTaskHost: P0-05 mid-turn crash closes open tool calls & step 
 
 test("Plan 1 CordisTaskHost: withdrawn/expired/V-8 roots never touch JSONL and V-2 isolates corrupted roots", async t => {
   const dir = mkdtempSync(join(tmpdir(), "cordis-v2-v8-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  afterTaskHandles(t, () => rmSync(dir, { recursive: true, force: true }));
   const dsh = createCordisFixture();
   const hostId = "h_v2";
   let nowMs = 1_700_000_000_000;
@@ -729,7 +725,7 @@ test("Plan 1 CordisTaskHost: withdrawn/expired/V-8 roots never touch JSONL and V
   const dbPath = join(dir, "task-host.sqlite");
 
   const makeHost = (onRecoverStep) => new CordisTaskHost({
-    taskEnvironments,
+    host: dsh.host, sessionQuery: () => dsh.sessionQuery, taskEnvironments,
     dbPath,
     hostId,
     sessionController: dsh.sessionController,
@@ -747,7 +743,7 @@ test("Plan 1 CordisTaskHost: withdrawn/expired/V-8 roots never touch JSONL and V
   await h1.recover();
   const sessionsByTag = {};
   for (const [tag, acc] of [["ok", "acc_ok"], ["revoked", "acc_revoked"], ["expired", "acc_ok"], ["v8", "acc_v8"], ["bad", "acc_bad"]]) {
-    dsh.wsMap.set(tag, { id:tag, path:`/srv/${tag}`, title:tag, sessionIds:[] });
+    dsh.wsMap.set(tag, taskWorkspace(tag));
     const actor = makeActor({ accountId: acc });
     const exp = tag === "expired" ? nowMs + 10_000 : nowMs + 120_000;
     const bp = { scope: actor, grantId: "g", actions: ["inspect"], contextId: `b_${tag}`, contextDigest: sha(`b_${tag}`), expiresAt: exp, target: { ...coordinates, hostId, workspaceId: tag, grantEpoch: 1 } };
@@ -798,7 +794,7 @@ test("Plan 1 CordisTaskHost: withdrawn/expired/V-8 roots never touch JSONL and V
 
 test("Plan 1 CordisTaskHost: U2 monotonic lease freezes root on disconnect, ignores wall rollback, spares idle sessions, enforces pre-delivery tombstone & retry", async t => {
   const dir = mkdtempSync(join(tmpdir(), "cordis-u2-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  afterTaskHandles(t, () => rmSync(dir, { recursive: true, force: true }));
   const dsh = createCordisFixture();
   const hostId = "h_u2";
   let wallMs = 1_700_000_000_000;
@@ -807,7 +803,7 @@ test("Plan 1 CordisTaskHost: U2 monotonic lease freezes root on disconnect, igno
   let grantEpoch = 9;
 
   const host = new CordisTaskHost({
-    taskEnvironments,
+    host: dsh.host, sessionQuery: () => dsh.sessionQuery, taskEnvironments,
     dbPath: join(dir, "task-host.sqlite"),
     hostId,
     sessionController: dsh.sessionController,
@@ -891,7 +887,7 @@ test("Plan 1 CordisTaskHost: U2 monotonic lease freezes root on disconnect, igno
 
 test("Plan 1 CordisTaskHost: native session resume, archived refusal, actor isolation & 51-item discover pagination", async t => {
   const dir = mkdtempSync(join(tmpdir(), "cordis-disc-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  afterTaskHandles(t, () => rmSync(dir, { recursive: true, force: true }));
   const dsh = createCordisFixture({
     workspaces: [{ id: "ws_1", path: "/Users/secret/path", title: "/Users/secret/path" }],
   });
@@ -905,7 +901,7 @@ test("Plan 1 CordisTaskHost: native session resume, archived refusal, actor isol
   const nowMs = 1_700_000_000_000;
   const grantEpoch = 2;
   const host = new CordisTaskHost({
-    taskEnvironments,
+    host: dsh.host, sessionQuery: () => dsh.sessionQuery, taskEnvironments,
     dbPath: join(dir, "task-host.sqlite"),
     hostId,
     sessionController: dsh.sessionController,
@@ -974,7 +970,7 @@ test("Plan 1 CordisTaskHost: native session resume, archived refusal, actor isol
 
 test("Plan 1 Bridge integration: default config leaves CordisTaskHost off; platformTaskWritesEnabled turns on /mobile/bot-v2 and enforces D2 v1 exclusion", async t => {
   const dir = mkdtempSync(join(tmpdir(), "bridge-plan1-cfg-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  afterTaskHandles(t, () => rmSync(dir, { recursive: true, force: true }));
   const dsh = createCordisFixture();
   const fakeCtx = {
     sessionController: dsh.sessionController,
@@ -1009,7 +1005,7 @@ test("Plan 1 Bridge integration: default config leaves CordisTaskHost off; platf
 
 test("R1 regression P0-1 (R11): untrusted clock / unready authority defers recovery without mass-tombstoning; a trust halt is bounded by the execution lease", async t => {
   const dir = mkdtempSync(join(tmpdir(), "cordis-p0-1-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  afterTaskHandles(t, () => rmSync(dir, { recursive: true, force: true }));
   const dsh = createCordisFixture();
   const hostId = "h_p0_1";
   const dbPath = join(dir, "task-host.sqlite");
@@ -1019,7 +1015,7 @@ test("R1 regression P0-1 (R11): untrusted clock / unready authority defers recov
   const grantEpoch = 4;
 
   const makeHost = () => new CordisTaskHost({
-    taskEnvironments,
+    host: dsh.host, sessionQuery: () => dsh.sessionQuery, taskEnvironments,
     dbPath,
     hostId,
     sessionController: dsh.sessionController,
@@ -1099,7 +1095,7 @@ test("R1 regression P0-1 (R11): untrusted clock / unready authority defers recov
 
 test("R1 regression P0-2: healthy completed multi-turn session survives restart >35 s after Turn 1 without tombstoning", async t => {
   const dir = mkdtempSync(join(tmpdir(), "cordis-p0-2-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  afterTaskHandles(t, () => rmSync(dir, { recursive: true, force: true }));
   const dsh = createCordisFixture();
   const hostId = "h_p0_2";
   const dbPath = join(dir, "task-host.sqlite");
@@ -1107,7 +1103,7 @@ test("R1 regression P0-2: healthy completed multi-turn session survives restart 
   const grantEpoch = 6;
 
   const makeHost = () => new CordisTaskHost({
-    taskEnvironments,
+    host: dsh.host, sessionQuery: () => dsh.sessionQuery, taskEnvironments,
     dbPath,
     hostId,
     sessionController: dsh.sessionController,
@@ -1155,14 +1151,14 @@ test("R1 regression P0-2: healthy completed multi-turn session survives restart 
 
 test("R1 regression P0-3: bind() flushes lazy session to disk before returning bound and evidence() verifies real artifact", async t => {
   const dir = mkdtempSync(join(tmpdir(), "cordis-p0-3-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  afterTaskHandles(t, () => rmSync(dir, { recursive: true, force: true }));
   const dsh = createCordisFixture();
   const hostId = "h_p0_3";
   const dbPath = join(dir, "task-host.sqlite");
   const nowMs = 1_700_000_000_000;
   const grantEpoch = 2;
   const makeHost = () => new CordisTaskHost({
-    taskEnvironments,
+    host: dsh.host, sessionQuery: () => dsh.sessionQuery, taskEnvironments,
     dbPath,
     hostId,
     sessionController: dsh.sessionController,
@@ -1202,14 +1198,14 @@ test("R1 regression P0-3: bind() flushes lazy session to disk before returning b
 
 test("R1 regression P1-1 & P1-2: cold revoke avoids session/not-found, live revoke flushes without cancellation, hung prompt aborts concurrently without head-of-line blocking", async t => {
   const dir = mkdtempSync(join(tmpdir(), "cordis-p1-12-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  afterTaskHandles(t, () => rmSync(dir, { recursive: true, force: true }));
   const dsh = createCordisFixture();
   const hostId = "h_p1_12";
   const nowMs = 1_700_000_000_000;
   let grantEpoch = 5;
 
   const host = new CordisTaskHost({
-    taskEnvironments,
+    host: dsh.host, sessionQuery: () => dsh.sessionQuery, taskEnvironments,
     dbPath: join(dir, "task-host.sqlite"),
     hostId,
     sessionController: dsh.sessionController,
@@ -1226,7 +1222,7 @@ test("R1 regression P1-1 & P1-2: cold revoke avoids session/not-found, live revo
 
   const actor = makeActor();
   // 1) Cold session (bind then drop live agent without withdrawing): reconcileGrants() must NOT call sessionController.cancel()!
-  dsh.wsMap.set("ws_cold", { id:"ws_cold", path:"/srv/cold", title:"cold", sessionIds:[] });
+  dsh.wsMap.set("ws_cold", taskWorkspace('ws_cold'));
   const bpCold = { scope: actor, grantId: "g", actions: ["inspect"], contextId: "bc", contextDigest: sha("bc"), expiresAt: nowMs + 120_000, target: { ...coordinates, hostId, workspaceId: "ws_cold", grantEpoch } };
   const bCold = await host.run(makeCommand(actor, hostId, "t_cold", "bind", bpCold), bpCold, false, () => {}, actor);
   dsh.agents.delete(bCold.sessionId);
@@ -1235,7 +1231,7 @@ test("R1 regression P1-1 & P1-2: cold revoke avoids session/not-found, live revo
   // 2) Live session A with hung prompt() AND live session B running with async whenIdle(30ms).
   const bpA = { scope: actor, grantId: "g", actions: ["writeCode"], contextId: "ba", contextDigest: sha("ba"), expiresAt: nowMs + 120_000, target: { ...coordinates, hostId, workspaceId: "ws_1", grantEpoch } };
   const bA = await host.run(makeCommand(actor, hostId, "t_a", "bind", bpA), bpA, false, () => {}, actor);
-  dsh.wsMap.set("ws_2", { id:"ws_2", path:"/srv/other", title:"other", sessionIds:[] });
+  dsh.wsMap.set("ws_2", taskWorkspace('ws_2'));
   const bpB = { scope: actor, grantId: "g", actions: ["writeCode"], contextId: "bb", contextDigest: sha("bb"), expiresAt: nowMs + 120_000, target: { ...coordinates, hostId, workspaceId: "ws_2", grantEpoch } };
   const bB = await host.run(makeCommand(actor, hostId, "t_b", "bind", bpB), bpB, false, () => {}, actor);
 
@@ -1282,18 +1278,18 @@ test("R1 regression P1-1 & P1-2: cold revoke avoids session/not-found, live revo
   assert.equal(dsh.disk.get(bB.sessionId).flushOrder.at(-1), "flush");
 });
 
-test("R1 regression P1-3, P1-4 & P2-1: real DSH projections title & page({address}) fallback, digest-only auth parity, bounded retryErrors", async t => {
+test("R1 regression P1-3, P1-4 & P2-1: real DSH projections title & events({address}) fallback, digest-only auth parity, bounded retryErrors", async t => {
   const dir = mkdtempSync(join(tmpdir(), "cordis-p1-34-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  afterTaskHandles(t, () => rmSync(dir, { recursive: true, force: true }));
   const dsh = createCordisFixture();
   dsh.seedNativeSession("ws_1", "s_nat_1", "My Real DSH Title");
   const hostId = "h_p1_34";
   const nowMs = 1_700_000_000_000;
   let grantEpoch = 3;
 
-  // Omit `sessionPersistence` to force real `sessionController.page({ address: { kind: 'session', sessionId } })` path!
+  // Omit `sessionPersistence` to force real `sessionController.events({ address: { kind: 'session', sessionId } })` path!
   const host = new CordisTaskHost({
-    taskEnvironments,
+    host: dsh.host, sessionQuery: () => dsh.sessionQuery, taskEnvironments,
     dbPath: join(dir, "task-host.sqlite"),
     hostId,
     sessionController: dsh.sessionController,
@@ -1318,7 +1314,7 @@ test("R1 regression P1-3, P1-4 & P2-1: real DSH projections title & page({addres
   assert.equal(disc.items.length, 1);
   assert.equal(disc.items[0].title, "My Real DSH Title");
 
-  // Submit onto native session, then drop live session so evidence() MUST fall back to `sessionController.page({ address })`!
+  // Submit onto native session, then drop live session so evidence() MUST fall back to `sessionController.events({ address })`!
   const mp = { scope: actor, grantId: "g", actions: ["inspect"], contextId: "m_nat", contextDigest: sha("m_nat"), expiresAt: nowMs + 120_000, target: { ...coordinates, hostId, workspaceId: "ws_1", sessionId: "s_nat_1", grantEpoch }, messages: [{ text: "Page fallback test" }] };
   const cmd = makeCommand(actor, hostId, "t_nat", "message", mp);
   await host.run(cmd, mp, false, () => {}, actor);
@@ -1362,14 +1358,14 @@ test("R1 regression P1-3, P1-4 & P2-1: real DSH projections title & page({addres
 
 test("R9 regression: lease expiry whose stop path rejects (flush on a closed DSH handle) never raises a process-level unhandledRejection", async t => {
   const dir = mkdtempSync(join(tmpdir(), "cordis-lock-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  afterTaskHandles(t, () => rmSync(dir, { recursive: true, force: true }));
   const dsh = createCordisFixture();
   const hostId = "h_lock";
   const nowMs = 1_700_000_000_000;
   const grantEpoch = 2;
   const errors = [];
   const host = new CordisTaskHost({
-    taskEnvironments,
+    host: dsh.host, sessionQuery: () => dsh.sessionQuery, taskEnvironments,
     dbPath: join(dir, "task-host.sqlite"),
     hostId,
     sessionController: dsh.sessionController,

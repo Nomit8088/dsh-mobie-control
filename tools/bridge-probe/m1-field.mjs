@@ -2,6 +2,7 @@ import { readFileSync, realpathSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { checkBridgeRuntime } from './runtime.mjs';
 
 const digest = data => createHash('sha256').update(data).digest('hex');
 const validHash = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
@@ -14,8 +15,11 @@ export function inspect(expected, observed, now = Date.now()) {
   const checks = {};
   const manifest = JSON.parse(readFileSync(resolve(expected.bridgeRoot, 'package.json'), 'utf8'));
   const entry = realpathSync(resolve(expected.bridgeRoot, 'lib/index.js'));
-  const host = JSON.parse(readFileSync(resolve(expected.dshRoot, 'package.json'), 'utf8'));
-  checks.host = host.version === '0.3.0-rc.4' && realpathSync(expected.dshRoot) === realpathSync(observed.dshRoot) && host.name === '@deepseek-ai/dsh' && host.version === manifest.engines.dsh && host.version === observed.runningVersion;
+  try {
+    const version = checkBridgeRuntime(expected.dshRoot);
+    checks.host = realpathSync(expected.dshRoot) === realpathSync(observed.dshRoot)
+      && version === manifest.engines?.dsh && version === observed.runningVersion;
+  } catch { checks.host = false; }
   const version = typeof observed.nodeVersion === 'string' && /^(0|[1-9]\d{0,5})\.(0|[1-9]\d{0,5})\.(0|[1-9]\d{0,5})$/.exec(observed.nodeVersion);
   const [, major, minor, patch] = version ? version.map(Number) : [];
   checks.node = major === 24 && (minor > 22 || minor === 22 && patch >= 3)
