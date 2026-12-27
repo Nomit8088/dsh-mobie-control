@@ -4,6 +4,7 @@
 
 - [模块说明](../../packages/dsh-mobile-bridge/README.md)
 - [构建、安装、配置与排障](development.md)
+- [CET-076 · DSH 0.4.0 RC1 适配方案](../开发设计/CET-076%20【Bridge】DSH%200.4.0%20RC1%20单版本适配与原生能力复用.md)（待开发）
 - [为个人 Bot 登记知识库主机副本](development.md#知识库主机副本)
 - [模块变更记录](../../packages/dsh-mobile-bridge/CHANGELOG.md)
 - [共享协议](../shared/protocol.md)、[安全模型](../shared/security.md)、[宿主实现事实](../shared/implementation-facts.md)、[功能现状与环境依赖](../shared/feature-matrix.md)

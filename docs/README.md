@@ -34,6 +34,7 @@
 
 ## 设计规划
 
+- [CET-076 DSH 0.4.0 RC1 单版本适配与原生能力复用](开发设计/CET-076%20【Bridge】DSH%200.4.0%20RC1%20单版本适配与原生能力复用.md)记录已确认的升级目标、Mac 隔离开发方式、原生能力取舍及验收清单。实施与发布待验证。
 - [CET-075 独立本地审核模型与增量部署](开发设计/CET-075%20【Bot】独立本地审核模型与增量部署.md)保留已确认方案与验收清单。当前实现见[宿主加装](../deploy/bot-runtime/README.md#独立本地审核模型)、[节点授权](gateway/operations.md#独立本地审核)、[手机设置](app/usage.md#在私聊中处理连续审批)与[验证范围](shared/feature-matrix.md#独立本地审核模型)。
 - Cetus Bot 专属会话体验升级（CET-054、056、060、055）见[私聊记录与审批](shared/protocol.md#私聊记录与审批)、[快捷操作](shared/protocol.md#私聊快捷操作)和[派发前配置](gateway/operations.md#派发前配置与旧版兼容)。
 - 多端消息通知与实时送达（CET-19 / CET-20）见[平台推送协议](shared/platform.md#独立推送)、[网关运维](gateway/operations.md#独立推送)和 [App 使用说明](app/usage.md)。
