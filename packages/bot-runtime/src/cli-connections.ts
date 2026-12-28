@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
-import { readFile, rm } from "node:fs/promises";
+import { copyFile, readFile, rename, rm } from "node:fs/promises";
 import { join } from "node:path";
 import {
   BOT_CLI_CONNECTORS,
@@ -9,6 +9,7 @@ import {
   isFeishuVerificationUrl,
   isGitHubDeviceUserCode,
   isGitHubDeviceVerificationUrl,
+  listBotConnectorServiceSpecs,
   type BotCliAttemptState,
   type BotCliChallenge,
   type BotCliConnection,
@@ -16,8 +17,12 @@ import {
   type BotCliConnectionResponse,
   type BotCliConnector,
   type BotCliConnectorsContext,
+  type BotConnectorTarget,
 } from "@dsh-mobile/protocol";
 import type { BotSessionActor } from "./admission.ts";
+import type { ConnectorAccessAdapter, ConnectorAccessService, ConnectorScene } from "./connector-access.ts";
+import { newConnectorGeneration } from "./connector-access-store.ts";
+import type { BotConnectorActor } from "./google-connections.ts";
 import type { BotSandboxFs } from "./capabilities/sandbox-fs.ts";
 import { spawnCli, type CliChild, type CliChildResult, type CliSpawnSpec } from "./cli-process.ts";
 import { BotCliStore, type CliConnectionRow } from "./cli-store.ts";
@@ -47,8 +52,11 @@ export interface CliExecResult {
 interface PendingAttempt {
   readonly id: string;
   readonly owner: string;
+  readonly ownerKey: string;
   readonly accountKey: string;
   readonly connector: BotCliConnector;
+  readonly changeOperationId: string;
+  readonly stagingDir: string;
   readonly phase?: "init" | "login";
   readonly expiresAt: number;
   state: BotCliAttemptState;
@@ -62,14 +70,6 @@ const GITHUB_ALLOWED_SUBCOMMANDS = new Set([
   "issue",
   "pr",
   "search",
-  "run",
-  "workflow",
-  "release",
-  "gist",
-  "label",
-  "project",
-  "api",
-  "status",
 ]);
 
 const GITHUB_BLOCKED_FLAGS = new Set([
@@ -120,6 +120,109 @@ const MAX_ARGS = 48;
 const MAX_ARG_LENGTH = 8_192;
 const MAX_TOOL_OUTPUT_BYTES = 32 * 1024;
 const EXEC_TIMEOUT_MS = 30_000;
+
+export interface CliCommandClassification {
+  readonly service: string;
+  readonly action: string;
+  readonly readOnly: boolean;
+  readonly resourceId?: string;
+}
+
+const GITHUB_REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+
+function extractGitHubRepoArg(args: readonly string[]): string | undefined {
+  for (let i = 1; i < args.length; i++) {
+    const token = args[i]!;
+    if (token === "--repo" || token === "-R") {
+      const next = args[i + 1];
+      return next && GITHUB_REPO_RE.test(next) ? next : undefined;
+    }
+    if (token.startsWith("--repo=")) {
+      const val = token.slice(7);
+      return GITHUB_REPO_RE.test(val) ? val : undefined;
+    }
+    if (token.startsWith("-R=")) {
+      const val = token.slice(3);
+      return GITHUB_REPO_RE.test(val) ? val : undefined;
+    }
+  }
+  // `gh repo view owner/repo`
+  if (args[0] === "repo" && args[1] === "view" && args[2] && !args[2].startsWith("-") && GITHUB_REPO_RE.test(args[2])) {
+    return args[2];
+  }
+  return undefined;
+}
+
+/**
+ * Classifies a validated CLI command into `(service, action, readOnly, resourceId)` using strict fixed templates.
+ * Any unrecognized command, raw API bypass, model identity switch, or unverifiable WeCom write is rejected.
+ */
+export function classifyCliCommand(connector: BotCliConnector, args: readonly string[]): CliCommandClassification {
+  validateCliArgs(connector, args);
+  const sub = args[0]!.toLowerCase();
+  const second = args[1]?.toLowerCase() ?? "";
+
+  if (connector === "github") {
+    const resourceId = extractGitHubRepoArg(args);
+    if ((sub === "repo" || sub === "issue") && (second === "list" || second === "view")) {
+      return { service: "github", action: second, readOnly: true, resourceId };
+    }
+    if (sub === "pr" && (second === "list" || second === "view" || second === "diff" || second === "checks")) {
+      return { service: "github", action: second === "list" ? "list" : "view", readOnly: true, resourceId };
+    }
+    if (sub === "search" && (second === "issues" || second === "prs" || second === "repos" || second === "code")) {
+      return { service: "github", action: "list", readOnly: true, resourceId };
+    }
+    if (sub === "issue" && second === "create") {
+      return { service: "github", action: "create_issue", readOnly: false, resourceId };
+    }
+    if (sub === "issue" && second === "comment") {
+      return { service: "github", action: "comment_issue", readOnly: false, resourceId };
+    }
+    if (sub === "pr" && second === "create") {
+      return { service: "github", action: "create_pr", readOnly: false, resourceId };
+    }
+    if (sub === "pr" && second === "comment") {
+      return { service: "github", action: "comment_pr", readOnly: false, resourceId };
+    }
+    throw new BotError("capability/forbidden", `GitHub CLI 命令模板不受支持：gh ${sub} ${second}`);
+  }
+
+  if (connector === "feishu") {
+    // Prevent model from switching `--as` identity to anything other than `user`.
+    for (let i = 1; i < args.length; i++) {
+      const token = args[i]!;
+      if (token === "--as" && args[i + 1] && args[i + 1] !== "user") {
+        throw new BotError("capability/forbidden", "飞书 CLI 禁止切换非本人身份（仅允许 --as user）");
+      }
+      if (token.startsWith("--as=") && token.slice(5) !== "user") {
+        throw new BotError("capability/forbidden", "飞书 CLI 禁止切换非本人身份（仅允许 --as user）");
+      }
+    }
+    if (sub === "calendar" && second === "+agenda") {
+      return { service: "calendar", action: "read", readOnly: true };
+    }
+    if (sub === "calendar" && second === "+create") {
+      return { service: "calendar", action: "create_event", readOnly: false };
+    }
+    if (sub === "drive" && second === "+search") {
+      return { service: "drive", action: "search", readOnly: true };
+    }
+    if (sub === "im" && second === "+messages-search") {
+      return { service: "im", action: "search", readOnly: true };
+    }
+    if (sub === "im" && second === "+send") {
+      return { service: "im", action: "send", readOnly: false };
+    }
+    throw new BotError("capability/forbidden", `飞书 CLI 命令模板不受支持：lark-cli ${sub} ${second}`);
+  }
+
+  // WeCom: controlled `doc search` read-only; write commands stay disabled until scope/impact can be verified.
+  if (sub === "doc" && second === "search") {
+    return { service: "doc", action: "search", readOnly: true };
+  }
+  throw new BotError("capability/forbidden", "企业微信 CLI 写操作及未核实命令已保持禁用（仅开放受控 doc search 只读查询）");
+}
 
 export function validateCliArgs(connector: BotCliConnector, args: readonly string[]): void {
   if (!Array.isArray(args) || args.length === 0 || args.length > MAX_ARGS) {
@@ -176,6 +279,7 @@ export class BotCliConnections {
   readonly #attempts = new Map<string, PendingAttempt>();
   readonly #starts = new Map<string, number[]>();
   readonly #spawn: (spec: CliSpawnSpec) => CliChild;
+  #access: ConnectorAccessService | null = null;
 
   constructor(
     private readonly options: BotCliOptions,
@@ -185,8 +289,93 @@ export class BotCliConnections {
     private readonly platformOrigin: string,
     private readonly assertAccess: (session: BotSessionActor) => void,
     private readonly now: () => number,
+    access?: ConnectorAccessService,
   ) {
     this.#spawn = options.spawn ?? spawnCli;
+    if (access) this.bindAccess(access);
+  }
+
+  bindAccess(access: ConnectorAccessService): void {
+    this.#access = access;
+    for (const connector of BOT_CLI_CONNECTORS) {
+      access.registerAdapter(this.createAccessAdapter(connector));
+    }
+  }
+
+  private grantedActionsForConnector(connector: BotCliConnector): ReadonlyMap<string, ReadonlySet<string>> {
+    if (connector === "github") {
+      return new Map([["github", new Set(["list", "view", "create_issue", "comment_issue", "create_pr", "comment_pr"])]]);
+    }
+    if (connector === "feishu") {
+      return new Map([
+        ["calendar", new Set(["search", "read", "create_event", "update_event"])],
+        ["drive", new Set(["search", "read"])],
+        ["im", new Set(["search", "read", "send"])],
+      ]);
+    }
+    // WeCom: doc search/read verified; im send remains disabled unless scope/target can be verified
+    return new Map([
+      ["doc", new Set(["search", "read"])],
+      ["im", new Set<string>()],
+    ]);
+  }
+
+  createAccessAdapter(connector: BotCliConnector): ConnectorAccessAdapter {
+    const defaultTarget: BotConnectorTarget = { app: connector, instance: "default" };
+    return {
+      app: connector,
+      listTargets: () => (this.isConfigured(connector) ? [defaultTarget] : []),
+      getSlotStatus: (actor, target) => {
+        if (target.app !== connector || target.instance !== "default" || !this.isConfigured(connector)) return null;
+        const row = this.store.get(this.accountKeyForActor(actor, connector));
+        if (!row.connected || row.revision === 0) {
+          return {
+            target,
+            configured: true,
+            connection: "disconnected",
+            upstream: { state: "unknown", labels: [] },
+            grantedActionsByService: new Map(),
+          };
+        }
+        const currentAccount = row.accountEpoch === actor.authEpoch.account;
+        return {
+          target,
+          configured: true,
+          connection: currentAccount ? "connected" : "reauthorize",
+          accountLabel: row.label || undefined,
+          upstream: {
+            state: connector === "wecom" ? "unknown" : "partial",
+            labels: connector === "github"
+              ? ["gh CLI 登录凭据（隔离目录，按模板收窄）"]
+              : connector === "feishu"
+                ? ["飞书 CLI 授权（按已核实能力开放）"]
+                : ["企业微信 CLI 登录（范围未知，仅开放受控文档查询）"],
+          },
+          grantedActionsByService: currentAccount ? this.grantedActionsForConnector(connector) : new Map(),
+        };
+      },
+      checkAuthRequirement: (actor, _target, policy) => {
+        if (policy.actions.length === 0) return { requiresAuth: false, upstreamAdded: [] };
+        const row = this.store.get(this.accountKeyForActor(actor, connector));
+        const connected = row.connected && row.revision > 0 && row.accountEpoch === actor.authEpoch.account;
+        if (!connected) {
+          return {
+            requiresAuth: true,
+            upstreamAdded: [connector === "github" ? "GitHub CLI 登录" : connector === "feishu" ? "飞书 CLI 授权" : "企业微信扫码登录"],
+          };
+        }
+        return { requiresAuth: false, upstreamAdded: [] };
+      },
+      disconnectSlot: async (session) => {
+        await this.disconnectInternal(session, connector);
+      },
+      cancelAuthAttempt: (attemptId) => {
+        const attempt = this.#attempts.get(attemptId);
+        if (attempt && attempt.state === "pending") {
+          this.finish(attempt, "cancelled");
+        }
+      },
+    };
   }
 
   get hasActiveWork() { return [...this.#attempts.values()].some(attempt => attempt.child && !attempt.settled); }
@@ -216,8 +405,13 @@ export class BotCliConnections {
     return [this.#changes.get(key), this.#changes.get(JSON.stringify([key, session.botId]))];
   }
 
-  isEnabledForBot(session: BotSessionActor, connector: BotCliConnector): boolean {
+  isEnabledForBot(session: BotSessionActor, connector: BotCliConnector, scene: ConnectorScene = "private"): boolean {
     if (!this.isConfigured(connector)) return false;
+    if (this.#access) {
+      const target: BotConnectorTarget = { app: connector, instance: "default" };
+      return listBotConnectorServiceSpecs(connector).some(spec =>
+        this.#access!.resolve({ actor: session, target, service: spec.service, scene }).allowed);
+    }
     const row = this.store.get(this.accountKey(session, connector));
     if (!row.connected || row.accountEpoch !== session.authEpoch.account) return false;
     return !this.isDisabledForBot(row, session);
@@ -238,19 +432,50 @@ export class BotCliConnections {
       case "view":
         return { action: "view", connection: this.view(session, request.connector) };
       case "start":
-        return this.start(session, request.connector);
+        return this.start(session, request.connector, request.changeOperationId);
       case "token":
-        return this.loginWithToken(session, request.token);
+        return this.loginWithToken(session, request.token, request.changeOperationId);
       case "status":
       case "cancel":
         return this.settle(session, request.action, request.attemptId);
-      case "toggle":
-        return { action: "toggle", connection: this.toggle(session, request.connector, request.revision, request.enabled) };
-      case "disconnect":
-        return { action: "disconnect", connection: await this.disconnect(session, request.connector, request.revision) };
       default:
         throw new BotError("protocol/args-invalid");
     }
+  }
+
+  availableActionsForSession(session: BotSessionActor, connector: BotCliConnector, service: string, scene: ConnectorScene = "private"): readonly string[] {
+    if (!this.isConfigured(connector) || !this.#access) return [];
+    const res = this.#access.resolve({
+      actor: session,
+      target: { app: connector, instance: "default" },
+      service,
+      scene,
+    });
+    return res.allowed ? res.effectiveActions : [];
+  }
+
+  resolveSnapshotForSession(
+    session: BotSessionActor,
+    connector: BotCliConnector,
+    service: string,
+    action: string,
+    resourceId?: string,
+    scene: ConnectorScene = "private",
+  ) {
+    this.assertAccess(session);
+    if (!this.isConfigured(connector) || !this.#access) throw new BotError("capability/unavailable");
+    const res = this.#access.resolve({
+      actor: session,
+      target: { app: connector, instance: "default" },
+      service,
+      action,
+      resourceId,
+      scene,
+    });
+    if (!res.allowed) {
+      throw new BotError("permission/denied", `${connector} ${service}:${action} is not permitted (${res.reason})`);
+    }
+    return res.snapshot;
   }
 
   async execute(
@@ -258,13 +483,52 @@ export class BotCliConnections {
     connector: BotCliConnector,
     args: readonly string[],
     signal: AbortSignal,
+    options: {
+      readonly readOnlyOnly?: boolean;
+      readonly scene?: ConnectorScene;
+      readonly approvedSnapshot?: import("./connector-access.ts").ConnectorExecutionSnapshot;
+      readonly beforeOutbound?: () => void;
+    } = {},
   ): Promise<CliExecResult> {
     this.assertAccess(session);
-    validateCliArgs(connector, args);
-    if (!this.isEnabledForBot(session, connector)) {
+    const classified = classifyCliCommand(connector, args);
+    if (options.readOnlyOnly && !classified.readOnly) {
+      throw new BotError("capability/forbidden", `${connector} 只读工具禁止执行写命令，请使用对应的逐笔确认写工具`);
+    }
+    if (!classified.readOnly && !options.approvedSnapshot) {
+      throw new BotError("permission/denied", `${connector} 写入操作必须经过单次人工审批确认`);
+    }
+    const scene: ConnectorScene = options.scene ?? "private";
+    if (this.#access) {
+      if (options.approvedSnapshot) {
+        if (!this.#access.matchesSnapshot(session, options.approvedSnapshot, classified.action, classified.resourceId)) {
+          throw new BotError("capability/unavailable", `${connector} 授权已失效或变更`);
+        }
+      }
+      const resolved = this.#access.resolve({
+        actor: session,
+        target: { app: connector, instance: "default" },
+        service: classified.service,
+        action: classified.action,
+        resourceId: classified.resourceId,
+        scene,
+      });
+      if (!resolved.allowed) {
+        throw new BotError("capability/unavailable", `${connector} ${classified.service}:${classified.action} 不可用 (${resolved.reason})`);
+      }
+    } else if (!this.isEnabledForBot(session, connector, scene)) {
       throw new BotError("capability/unavailable", `${connector} connector is not connected or disabled for this Bot`);
     }
     const dir = await this.authDir(session, connector);
+    if (!classified.readOnly) {
+      signal.throwIfAborted();
+      this.assertAccess(session);
+      if (this.#access && options.approvedSnapshot
+        && !this.#access.matchesSnapshot(session, options.approvedSnapshot, classified.action, classified.resourceId)) {
+        throw new BotError("capability/unavailable", `${connector} 授权在执行前已变更`);
+      }
+      options.beforeOutbound?.();
+    }
     const result = await this.run(connector, dir, args, signal, EXEC_TIMEOUT_MS);
     const redactedOut = this.redact(result.stdout);
     const redactedErr = this.redact(result.stderr);
@@ -292,28 +556,45 @@ export class BotCliConnections {
       label: row.label,
       revision: row.revision,
       state: currentAccount ? "connected" : "reauthorize",
-      enabledForBot: currentAccount && !this.isDisabledForBot(row, session),
+      enabledForBot: currentAccount && this.isEnabledForBot(session, connector),
     };
   }
 
-  private async start(session: BotSessionActor, connector: BotCliConnector): Promise<BotCliConnectionResponse> {
+  private async start(session: BotSessionActor, connector: BotCliConnector, changeOperationId: string): Promise<BotCliConnectionResponse> {
     if (!this.isConfigured(connector)) {
       throw new BotError("capability/unavailable", `${connector} CLI is not installed on this Bot node`);
     }
+    if (!this.#access) throw new BotError("capability/unavailable", "connector access service is not bound");
     this.limit(session.accountId);
+    const attemptId = randomBytes(16).toString("base64url");
+    const target: BotConnectorTarget = { app: connector, instance: "default" };
+    const draft = this.#access.claimAuthOperation(session, changeOperationId, target, attemptId);
     const accountKey = this.accountKey(session, connector);
     for (const attempt of this.#attempts.values()) {
       if (attempt.accountKey === accountKey && attempt.state === "pending") {
         this.finish(attempt, "cancelled");
       }
     }
-    const dir = await this.authDir(session, connector);
-    if (connector === "github") return this.startGitHub(session, dir);
-    if (connector === "feishu") return this.startFeishu(session, dir);
-    return this.startWecom(session, dir);
+    // Login runs in an isolated staging directory; active credentials are never overwritten until verified.
+    const stagingDir = await this.stagingDir(session, connector, attemptId);
+    try {
+      if (connector === "github") return await this.startGitHub(session, stagingDir, attemptId, draft.ownerKey, changeOperationId);
+      if (connector === "feishu") return await this.startFeishu(session, stagingDir, attemptId, draft.ownerKey, changeOperationId);
+      return await this.startWecom(session, stagingDir, attemptId, draft.ownerKey, changeOperationId);
+    } catch (error) {
+      await rm(stagingDir, { recursive: true, force: true }).catch(() => {});
+      this.#access.failAuthOperation(draft.ownerKey, changeOperationId, "failed", error instanceof BotError ? error.code : undefined);
+      throw error;
+    }
   }
 
-  private async startGitHub(session: BotSessionActor, dir: string): Promise<BotCliConnectionResponse> {
+  private async startGitHub(
+    session: BotSessionActor,
+    dir: string,
+    attemptId: string,
+    ownerKey: string,
+    changeOperationId: string,
+  ): Promise<BotCliConnectionResponse> {
     let buffer = "";
     let resolveCode!: (challenge: { userCode: string; verificationUrl: string } | null) => void;
     let resolved = false;
@@ -350,7 +631,7 @@ export class BotCliConnections {
     }
 
     const expiresAt = this.now() + 14 * 60_000;
-    const attempt = this.track(session, "github", expiresAt, child);
+    const attempt = this.track(session, "github", expiresAt, child, attemptId, ownerKey, changeOperationId, dir);
     return {
       action: "start",
       connector: "github",
@@ -364,44 +645,74 @@ export class BotCliConnections {
     };
   }
 
-  private async loginWithToken(session: BotSessionActor, token: string): Promise<BotCliConnectionResponse> {
+  private async loginWithToken(session: BotSessionActor, token: string, changeOperationId: string): Promise<BotCliConnectionResponse> {
     if (!this.options.github) {
       throw new BotError("capability/unavailable", "GitHub CLI is not installed on this Bot node");
     }
+    if (!this.#access) throw new BotError("capability/unavailable", "connector access service is not bound");
     this.limit(session.accountId);
+    const target: BotConnectorTarget = { app: "github", instance: "default" };
+    const draft = this.#access.claimAuthOperation(session, changeOperationId, target);
     const accountKey = this.accountKey(session, "github");
     for (const attempt of this.#attempts.values()) {
       if (attempt.accountKey === accountKey && attempt.state === "pending") {
         this.finish(attempt, "cancelled");
       }
     }
-    const dir = await this.authDir(session, "github");
-    const login = await this.run(
-      "github",
-      dir,
-      ["auth", "login", "-h", "github.com", "-p", "https", "--with-token", "--insecure-storage"],
-      AbortSignal.timeout(20_000),
-      20_000,
-      `${token}\n`,
-    );
-    if (login.code !== 0) {
-      throw new BotError("auth/invalid", "GitHub token login failed");
+    const stagingDir = await this.stagingDir(session, "github", randomBytes(8).toString("hex"));
+    try {
+      const login = await this.run(
+        "github",
+        stagingDir,
+        ["auth", "login", "-h", "github.com", "-p", "https", "--with-token", "--insecure-storage"],
+        AbortSignal.timeout(20_000),
+        20_000,
+        `${token}\n`,
+      );
+      if (login.code !== 0) {
+        throw new BotError("auth/invalid", "GitHub token login failed");
+      }
+      const label = await this.githubLabel(stagingDir);
+      if (!label) {
+        throw new BotError("auth/invalid", "GitHub token verification failed");
+      }
+      await this.promoteStagingDir(session, "github", stagingDir);
+      this.#access.completeAuthOperation({
+        ownerKey: draft.ownerKey,
+        accountId: session.accountId,
+        nodeId: session.nodeId,
+        operationId: changeOperationId,
+        target,
+        grantedActionsByService: this.grantedActionsForConnector("github"),
+        newGeneration: newConnectorGeneration(),
+      });
+      this.persistConnected(session, "github", label);
+      return { action: "token", connection: this.view(session, "github") };
+    } catch (error) {
+      await rm(stagingDir, { recursive: true, force: true }).catch(() => {});
+      this.#access.failAuthOperation(draft.ownerKey, changeOperationId, "failed", error instanceof BotError ? error.code : undefined);
+      throw error;
     }
-    const label = await this.githubLabel(dir);
-    if (!label) {
-      await rm(dir, { recursive: true, force: true }).catch(() => {});
-      throw new BotError("auth/invalid", "GitHub token verification failed");
-    }
-    this.persistConnected(session, "github", label);
-    return { action: "token", connection: this.view(session, "github") };
   }
 
-  private async startFeishu(session: BotSessionActor, dir: string): Promise<BotCliConnectionResponse> {
+  private async startFeishu(
+    session: BotSessionActor,
+    dir: string,
+    attemptId: string,
+    ownerKey: string,
+    changeOperationId: string,
+  ): Promise<BotCliConnectionResponse> {
     const feishu = this.options.feishu;
     if (!feishu) throw new BotError("capability/unavailable");
-    const hasConfiguredApp = Boolean((feishu.appId && feishu.appSecret) || existsSync(join(dir, "config.json")));
+    const activeDir = await this.authDir(session, "feishu");
+    const activeConfig = join(activeDir, "config.json");
+    const stagingConfig = join(dir, "config.json");
+    const hasConfiguredApp = Boolean((feishu.appId && feishu.appSecret) || existsSync(activeConfig) || existsSync(stagingConfig));
     if (!hasConfiguredApp) {
-      return this.startFeishuInit(session, dir);
+      return this.startFeishuInit(session, dir, attemptId, ownerKey, changeOperationId);
+    }
+    if (existsSync(activeConfig) && !existsSync(stagingConfig)) {
+      await copyFile(activeConfig, stagingConfig);
     }
     const loginArgs = feishu.scopes?.trim()
       ? ["auth", "login", "--scope", feishu.scopes.trim(), "--no-wait", "--json"]
@@ -414,12 +725,18 @@ export class BotCliConnections {
     const qr = await this.qr("feishu", dir, qrDir, ["auth", "qrcode", pending.url, "--output", qrPath], qrPath);
     const expiresAt = this.now() + pending.expiresIn * 1000;
     const child = this.background("feishu", dir, ["auth", "login", "--device-code", pending.deviceCode, "--json"]);
-    const attempt = this.track(session, "feishu", expiresAt, child, "login");
+    const attempt = this.track(session, "feishu", expiresAt, child, attemptId, ownerKey, changeOperationId, dir, "login");
     const challenge: BotCliChallenge = qr ? { kind: "url", url: pending.url, qrPngBase64: qr } : { kind: "url", url: pending.url };
     return { action: "start", connector: "feishu", attemptId: attempt.id, expiresAt, challenge };
   }
 
-  private async startFeishuInit(session: BotSessionActor, dir: string): Promise<BotCliConnectionResponse> {
+  private async startFeishuInit(
+    session: BotSessionActor,
+    dir: string,
+    attemptId: string,
+    ownerKey: string,
+    changeOperationId: string,
+  ): Promise<BotCliConnectionResponse> {
     let buffer = "";
     let resolveUrl!: (url: string | null) => void;
     let resolved = false;
@@ -459,15 +776,20 @@ export class BotCliConnections {
     const qrPath = join(qrDir, "login.png");
     const qr = await this.qr("feishu", dir, qrDir, ["auth", "qrcode", url, "--output", qrPath], qrPath);
     const expiresAt = this.now() + 10 * 60_000;
-    const attempt = this.track(session, "feishu", expiresAt, child, "init");
+    const attempt = this.track(session, "feishu", expiresAt, child, attemptId, ownerKey, changeOperationId, dir, "init");
     const challenge: BotCliChallenge = qr ? { kind: "url", url, qrPngBase64: qr } : { kind: "url", url };
     return { action: "start", connector: "feishu", attemptId: attempt.id, expiresAt, challenge };
   }
 
-  private async startWecom(session: BotSessionActor, dir: string): Promise<BotCliConnectionResponse> {
+  private async startWecom(
+    session: BotSessionActor,
+    dir: string,
+    attemptId: string,
+    ownerKey: string,
+    changeOperationId: string,
+  ): Promise<BotCliConnectionResponse> {
     const qrDir = await this.qrDir(session, "wecom");
     const png = join(qrDir, "login.png");
-    // Clear any stale QR from a previous attempt so readQr never serves an old image.
     await rm(png, { force: true }).catch(() => {});
     const child = this.#spawn({
       bin: this.bin("wecom"),
@@ -481,53 +803,50 @@ export class BotCliConnections {
       throw new BotError("auth/invalid", "WeCom login did not produce a QR code");
     }
     const expiresAt = this.now() + 5 * 60_000;
-    const attempt = this.track(session, "wecom", expiresAt, child);
+    const attempt = this.track(session, "wecom", expiresAt, child, attemptId, ownerKey, changeOperationId, dir);
     return { action: "start", connector: "wecom", attemptId: attempt.id, expiresAt, challenge: { kind: "qr", qrPngBase64: qr } };
   }
 
   private async settle(session: BotSessionActor, action: "status" | "cancel", attemptId: string): Promise<BotCliConnectionResponse> {
     const attempt = this.#attempts.get(attemptId);
     if (!attempt || attempt.owner !== this.owner(session)) return { action, state: "expired" };
-    if (attempt.state === "pending" && attempt.expiresAt <= this.now()) this.finish(attempt, "expired");
-    if (action === "cancel" && attempt.state === "pending") this.finish(attempt, "cancelled");
+    if (attempt.state === "pending" && attempt.expiresAt <= this.now()) {
+      this.finish(attempt, "expired");
+      this.#access?.failAuthOperation(attempt.ownerKey, attempt.changeOperationId, "expired");
+    }
+    if (action === "cancel" && attempt.state === "pending") {
+      this.finish(attempt, "cancelled");
+      this.#access?.failAuthOperation(attempt.ownerKey, attempt.changeOperationId, "cancelled");
+    }
     if (attempt.state === "pending" && attempt.settled && attempt.result) {
       attempt.state = await this.settledState(session, attempt);
-      if (attempt.state === "connected") await this.persistAfterAttempt(session, attempt);
+      if (attempt.state === "connected") {
+        try {
+          await this.persistAfterAttempt(session, attempt);
+        } catch (error) {
+          attempt.state = "failed";
+          await rm(attempt.stagingDir, { recursive: true, force: true }).catch(() => {});
+          this.#access?.failAuthOperation(attempt.ownerKey, attempt.changeOperationId, "failed", error instanceof BotError ? error.code : undefined);
+        }
+      } else {
+        await rm(attempt.stagingDir, { recursive: true, force: true }).catch(() => {});
+        this.#access?.failAuthOperation(attempt.ownerKey, attempt.changeOperationId, "failed");
+      }
     }
     return { action, state: attempt.state };
   }
 
-  // lark-cli `auth login --device-code` stores the user token and then exits with a non-zero
-  // code (3, "ExitAuth") when the user completed authorization but not all requested scopes were
-  // granted (e.g. a fresh personal app only has a subset of the business-domain scopes enabled).
-  // A zero exit alone therefore under-reports success: confirm the real token state before
-  // declaring failure, otherwise the app is stuck in "pending/failed" and each retry re-runs the
-  // device flow, invalidating the authorization URL the user just approved.
-  private async settledState(session: BotSessionActor, attempt: PendingAttempt): Promise<BotCliAttemptState> {
+  private async settledState(_session: BotSessionActor, attempt: PendingAttempt): Promise<BotCliAttemptState> {
     if (attempt.result!.code === 0) return "connected";
     if (attempt.connector === "feishu") {
-      const dir = await this.authDir(session, "feishu");
-      if ((await this.feishuAuthStatus(dir)).loggedIn) return "connected";
+      if ((await this.feishuAuthStatus(attempt.stagingDir)).loggedIn) return "connected";
     }
     return "failed";
   }
 
-  private toggle(session: BotSessionActor, connector: BotCliConnector, revision: number, enabled: boolean): BotCliConnection | null {
+  private async disconnectInternal(session: BotSessionActor, connector: BotCliConnector): Promise<void> {
     const key = this.accountKey(session, connector);
     const row = this.store.get(key);
-    if (row.revision !== revision || !row.connected) throw new BotError("cli/connection-conflict");
-    if (row.accountEpoch !== session.authEpoch.account) throw new BotError("permission/denied", "CLI login must be renewed");
-    const disabledBots = row.disabledBots.filter(item => item.botId !== session.botId);
-    if (!enabled) disabledBots.push({ botId: session.botId, epoch: session.authEpoch.botGrant });
-    this.store.write(key, row, { ...row, revision: row.revision + 1, disabledBots });
-    this.#changes.set(JSON.stringify([key, session.botId]), row.revision + 1);
-    return this.view(session, connector);
-  }
-
-  private async disconnect(session: BotSessionActor, connector: BotCliConnector, revision: number): Promise<null> {
-    const key = this.accountKey(session, connector);
-    const row = this.store.get(key);
-    if (row.revision !== revision || !row.connected) throw new BotError("cli/connection-conflict");
     for (const attempt of this.#attempts.values()) {
       if (attempt.accountKey === key && attempt.state === "pending") this.finish(attempt, "cancelled");
     }
@@ -537,19 +856,32 @@ export class BotCliConnections {
     } else if (connector === "feishu") {
       await this.run(connector, dir, ["auth", "logout", "--json"], AbortSignal.timeout(10_000), 10_000).catch(() => {});
     }
-    await rm(dir, { recursive: true, force: true });
-    this.store.write(key, row, { ...row, revision: row.revision + 1, connected: false, label: "", disabledBots: [] });
-    this.#changes.set(key, row.revision + 1);
-    return null;
+    await rm(dir, { recursive: true, force: true }).catch(() => {});
+    if (row.connected) {
+      this.store.write(key, row, { ...row, revision: row.revision + 1, connected: false, label: "", disabledBots: [] });
+      this.#changes.set(key, row.revision + 1);
+    }
   }
 
   private async persistAfterAttempt(session: BotSessionActor, attempt: PendingAttempt): Promise<void> {
-    const dir = await this.authDir(session, attempt.connector);
+    const dir = attempt.stagingDir;
+    const target: BotConnectorTarget = { app: attempt.connector, instance: "default" };
     if (attempt.connector === "feishu" && attempt.phase === "init") {
       const status = await this.feishuAuthStatus(dir);
+      await this.promoteStagingDir(session, "feishu", dir);
       if (status.loggedIn) {
+        this.#access?.completeAuthOperation({
+          ownerKey: attempt.ownerKey,
+          accountId: session.accountId,
+          nodeId: session.nodeId,
+          operationId: attempt.changeOperationId,
+          target,
+          grantedActionsByService: this.grantedActionsForConnector("feishu"),
+          newGeneration: newConnectorGeneration(),
+        });
         this.persistConnected(session, "feishu", status.label);
       } else {
+        this.#access?.failAuthOperation(attempt.ownerKey, attempt.changeOperationId, "failed", "connector/auth-failed");
         const key = this.accountKey(session, "feishu");
         const row = this.store.get(key);
         this.store.write(key, row, {
@@ -567,6 +899,16 @@ export class BotCliConnections {
       : attempt.connector === "feishu"
         ? (await this.feishuAuthStatus(dir)).label
         : "企业微信";
+    await this.promoteStagingDir(session, attempt.connector, dir);
+    this.#access?.completeAuthOperation({
+      ownerKey: attempt.ownerKey,
+      accountId: session.accountId,
+      nodeId: session.nodeId,
+      operationId: attempt.changeOperationId,
+      target,
+      grantedActionsByService: this.grantedActionsForConnector(attempt.connector),
+      newGeneration: newConnectorGeneration(),
+    });
     this.persistConnected(session, attempt.connector, label);
   }
 
@@ -617,13 +959,20 @@ export class BotCliConnections {
     connector: BotCliConnector,
     expiresAt: number,
     child: CliChild,
+    attemptId: string,
+    ownerKey: string,
+    changeOperationId: string,
+    stagingDir: string,
     phase?: "init" | "login",
   ): PendingAttempt {
     const attempt: PendingAttempt = {
-      id: randomBytes(16).toString("base64url"),
+      id: attemptId,
       owner: this.owner(session),
+      ownerKey,
       accountKey: this.accountKey(session, connector),
       connector,
+      changeOperationId,
+      stagingDir,
       ...(phase ? { phase } : {}),
       expiresAt,
       state: "pending",
@@ -641,6 +990,36 @@ export class BotCliConnections {
   private finish(attempt: PendingAttempt, state: BotCliAttemptState): void {
     attempt.child?.kill();
     attempt.state = state;
+    if (state !== "connected") {
+      void rm(attempt.stagingDir, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+
+  private accountKeyForActor(actor: Pick<BotConnectorActor, "nodeId" | "accountId">, connector: BotCliConnector): string {
+    return JSON.stringify([this.platformId, this.platformOrigin, actor.nodeId, actor.accountId, connector]);
+  }
+
+  private async stagingDir(session: BotSessionActor, connector: BotCliConnector, attemptId: string): Promise<string> {
+    return this.sandbox.ensureAccountConfinedSubdir(session.accountId, `cli-staging/${connector}-${attemptId}`);
+  }
+
+  private async promoteStagingDir(session: BotSessionActor, connector: BotCliConnector, stagingDir: string): Promise<void> {
+    const activeDir = await this.authDir(session, connector);
+    const backupDir = `${activeDir}.prev-${randomBytes(4).toString("hex")}`;
+    let movedOld = false;
+    try {
+      if (existsSync(activeDir)) {
+        await rename(activeDir, backupDir);
+        movedOld = true;
+      }
+      await rename(stagingDir, activeDir);
+      if (movedOld) await rm(backupDir, { recursive: true, force: true }).catch(() => {});
+    } catch (error) {
+      if (movedOld && !existsSync(activeDir)) {
+        await rename(backupDir, activeDir).catch(() => {});
+      }
+      throw error;
+    }
   }
 
   private async authDir(session: BotSessionActor, connector: BotCliConnector): Promise<string> {

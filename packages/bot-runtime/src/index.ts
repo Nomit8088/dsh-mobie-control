@@ -51,6 +51,7 @@ import {
   BotConnectorStatusRegistry,
   type BotConnectorStatusProvider,
 } from "./connector-status.ts";
+import { ConnectorAccessService } from "./connector-access.ts";
 import { MastraEngine, type BotModelResolver } from "./engine/mastra-engine.ts";
 import { BotGoogleConnections, type BotGoogleOptions } from "./google-connections.ts";
 import { BotCliConnections, type BotCliOptions } from "./cli-connections.ts";
@@ -499,24 +500,85 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
     if (!session.scope.permissions.connectors || !accountPolicy?.permissions.connectors) {
       throw new BotError("capability/unavailable", "Connectors are unavailable for this account");
     }
+    return accountPolicy.permissions;
   };
 
+  const connectorPolicyKey = options.google?.encryptionKey
+    ?? options.mail?.encryptionKey
+    ?? options.mcp?.encryptionKey
+    ?? new Uint8Array(hkdfSync(
+      "sha256",
+      options.nodeKeyPair.privateKey.export({ format: "der", type: "pkcs8" }),
+      Buffer.from(config.nodeId, "utf8"),
+      Buffer.from("cetus/connector-access-policy/v1", "utf8"),
+      32,
+    ));
+  ledger.connectorAccess.setEncryptionKey(connectorPolicyKey);
+
+  const connectorAccess = new ConnectorAccessService({
+    store: ledger.connectorAccess,
+    platformId: config.platformId,
+    platformOrigin: config.platformOrigin,
+    now: () => getTime().now,
+    assertSessionAccess: assertConnectorsAccess,
+    listEligibleBots: (accountId, _nodeId) => {
+      const fresh = admission.loadFreshPolicy();
+      if (!fresh.ok) return [];
+      const personalById = new Map(ledger.listPersonalBotDefinitions().map(def => [def.botId, def]));
+      const seen = new Set<string>();
+      const out: { botId: string; displayName: string }[] = [];
+      for (const grant of fresh.policy.grants) {
+        if (grant.accountId !== accountId || grant.status !== "enabled" || seen.has(grant.botId)) continue;
+        if (!admission.checkAccountBotAccess(grant.botId, accountId).allowed) continue;
+        seen.add(grant.botId);
+        const personal = personalById.get(grant.botId);
+        const displayName = personal?.displayName?.trim()
+          || admission.getBotConfig(grant.botId)?.displayName?.trim()
+          || grant.botId;
+        out.push({ botId: grant.botId, displayName });
+      }
+      return out;
+    },
+    isBotEligible: (accountId, botId) => admission.checkAccountBotAccess(botId, accountId).allowed,
+    countKnownSchedules: ({ accountId, botId }) => {
+      const fresh = admission.loadFreshPolicy();
+      const botIds = botId
+        ? [botId]
+        : fresh.ok
+          ? [...new Set(fresh.policy.grants.filter(g => g.accountId === accountId && g.status === "enabled").map(g => g.botId))]
+          : [];
+      let active = 0;
+      for (const id of botIds) {
+        active += ledger.listSchedulesForUser(id, accountId).filter(s => s.status === "active").length;
+      }
+      return { count: active, morePossible: active > 0 };
+    },
+    onRevoked: ({ accountId, target, service, botId }) => {
+      ledger.privateRecords.revokePendingByConnector(accountId, target, { service, botId }, getTime().now);
+      engineRef?.invalidateScheduledConnectorRuns(new Set([accountId]));
+    },
+    onChanged: (accountId, nodeId, frame) => {
+      serverRef?.broadcastConnectorChanged(accountId, nodeId, frame);
+    },
+  });
+  connectorAccess.expireInFlightOnStartup();
+
   const google = options.google && new BotGoogleConnections(
-    options.google, ledger.google, config.platformId, config.platformOrigin, assertConnectorsAccess, () => getTime().now,
+    options.google, ledger.google, config.platformId, config.platformOrigin, assertConnectorsAccess, () => getTime().now, connectorAccess,
   );
 
   const cli = options.cli && new BotCliConnections(
-    options.cli, ledger.cli, sandbox, config.platformId, config.platformOrigin, assertConnectorsAccess, () => getTime().now,
+    options.cli, ledger.cli, sandbox, config.platformId, config.platformOrigin, assertConnectorsAccess, () => getTime().now, connectorAccess,
   );
 
   const mcp = options.mcp && new BotMcpConnections(
     { ...options.mcp, readOnlyTools: config.p2?.mcp?.readOnlyTools ?? options.mcp.readOnlyTools,
       writeTools: config.p2?.mcp?.writeTools ?? options.mcp.writeTools },
-    ledger.mcp, config.platformId, config.platformOrigin, assertConnectorsAccess, () => getTime().now,
+    ledger.mcp, config.platformId, config.platformOrigin, assertConnectorsAccess, () => getTime().now, connectorAccess,
   );
 
   const mail = options.mail && new BotMailConnections(
-    options.mail, ledger.mail, config.platformId, config.platformOrigin, assertConnectorsAccess, () => getTime().now,
+    options.mail, ledger.mail, config.platformId, config.platformOrigin, assertConnectorsAccess, () => getTime().now, connectorAccess,
   );
 
   const taskFiles = dshTaskFiles
@@ -650,6 +712,7 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
     computerBridge: computerBridge ?? undefined,
     skillManager: skills,
     appConnections,
+    connectorAccess,
     privateGitlab,
     dshDispatch,
     listEnvironments: (session, filter, signal) => {
@@ -714,6 +777,7 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
     privateGitlab,
     privateChat: config.privateChat,
     admission,
+    connectorAccess,
     google,
     cli,
     mcp,
@@ -1072,6 +1136,7 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
     google?.close();
     cli?.close();
     mcp?.close();
+    connectorAccess.close();
     if (!control) await server.close();
     await spaceRuntime?.close();
     knowledgeDb?.close();

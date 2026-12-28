@@ -8,6 +8,8 @@ import { nodeSha256Hex, type BotAuthenticatedSession } from "./admission.ts";
 import { appConnectorAccessForSession } from "./app-connector-access.ts";
 import { privateChatAccountEnabled } from "./config.ts";
 import { isDshWriteTool } from "./capabilities/dsh-dispatch.ts";
+import { isCet079ConnectorWriteTool } from "./capabilities/google-writes.ts";
+import { canSeeConnectorWriteCard } from "./private-connectors.ts";
 import type { BotAccessRequirement } from "./engine/types.ts";
 import type { PrivateNotice, PrivateVisibility } from "./private-ledger.ts";
 import type { BotWssServerOptions } from "./transport.ts";
@@ -74,7 +76,7 @@ export class PrivateService<P extends Peer> {
 
   private visible(session: Session, threadId: string, turnId: string, confirmId?: string): boolean {
     try {
-      const { ledger, privateGitlab, appConnections, admission } = this.options;
+      const { ledger, privateGitlab, appConnections, admission, connectorAccess } = this.options;
       const owner = ledger.privateRecords.visibility(turnId, confirmId);
       if (!owner || owner.nodeId !== session.nodeId || owner.threadId !== threadId || owner.grantEpoch !== session.authEpoch.botGrant
         || !this.hooks.visible(session, owner, turnId)) return false;
@@ -82,6 +84,12 @@ export class PrivateService<P extends Peer> {
       if (!privateApprovalEnabled(session)) return false;
       const name = owner.toolName;
       if (!name || isDshWriteTool(name)) return false;
+      if (isCet079ConnectorWriteTool(name)) {
+        if (!session.scope.permissions.connectors || !admission.checkAccountBotAccess(session.botId, session.accountId, "connectors").allowed) {
+          return false;
+        }
+        return canSeeConnectorWriteCard(connectorAccess, session, owner.connectorBinding);
+      }
       if (name === "bot_gitlab_write" || name === "bot_obsidian_write") {
         const actor = appConnectorAccessForSession(admission, session);
         if (owner.encrypted) return privateGitlab?.canSee(actor, owner.encrypted, { threadId, confirmId }) === true;
@@ -97,7 +105,14 @@ export class PrivateService<P extends Peer> {
         && admission.checkAccountBotAccess(session.botId, session.accountId, "schedules").allowed;
       if (name.startsWith("bot_browser_")) return session.scope.permissions.browser
         && admission.checkAccountBotAccess(session.botId, session.accountId, "browser").allowed;
-      return true;
+      if (name === "bot_web_search" || name === "bot_read_public_url") return session.scope.permissions.search
+        && admission.checkAccountBotAccess(session.botId, session.accountId, "search").allowed;
+      if (name.startsWith("bot_memory_") || name.startsWith("bot_history_") || name.startsWith("bot_knowledge_")
+        || name.startsWith("bot_skill_") || name.startsWith("bot_reply_")) {
+        return true;
+      }
+      // Fail closed for any unrecognized approval tool (never fall through to allow).
+      return false;
     } catch { return false; }
   }
 

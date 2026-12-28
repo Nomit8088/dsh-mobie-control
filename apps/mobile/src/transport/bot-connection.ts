@@ -55,6 +55,7 @@ import {
   BOT_CAP_TASK_ANCHORS,
   BOT_CAP_TASK_COMMAND_READ,
   BOT_CAP_GITLAB_CONNECTION,
+  BOT_CAP_CONNECTOR_ACCESS,
   BOT_CAP_GOOGLE_CONNECTION,
   BOT_CAP_GROUPS,
   BOT_CAP_MULTI_USER_GROUPS,
@@ -152,6 +153,7 @@ const botClientCaps = () => [
   BOT_CAP_REASONING,
   BOT_CAP_MODEL_OPTIONS,
   BOT_CAP_RECENT_HISTORY,
+  BOT_CAP_CONNECTOR_ACCESS,
   BOT_CAP_GOOGLE_CONNECTION,
   BOT_CAP_CLI_CONNECTORS,
   BOT_CAP_MCP_CONNECTIONS,
@@ -529,6 +531,7 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
     let acceptsPrivateApproval = false;
     let acceptsActions = false;
     let acceptsDispatchConfig = false;
+    let acceptsConnectorAccess = false;
 
     const failAllPending = (error: unknown) => {
       for (const [id, entry] of pendingRpcs.entries()) {
@@ -777,6 +780,8 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
         const acceptsReviewRouting = acceptsAutoReview && offer.caps.includes(BOT_CAP_REVIEW_ROUTING) && supportsBotReviewRouting(ctx);
         acceptsActions = acceptsPrivateRecords && offer.caps.includes(BOT_CAP_REPLY_ACTIONS) && supportsBotReplyActions(ctx);
         acceptsDispatchConfig = acceptsPrivateApproval && offer.caps.includes(BOT_CAP_DISPATCH_CONFIG) && supportsBotDispatchConfig(ctx);
+        acceptsConnectorAccess = !shared && offer.caps.includes(BOT_CAP_CONNECTOR_ACCESS)
+          && ctx.connectorAccess === true && ctx.negotiatedCaps.includes(BOT_CAP_CONNECTOR_ACCESS);
         if (shared && (!acceptsGroupPushes || ctx.multiUserGroups !== true || !ctx.negotiatedCaps.includes(BOT_CAP_MULTI_USER_GROUPS))) {
           stop({ code: 1008, reason: "groups-unsupported", error: new BotError("capability/unavailable") });
           return;
@@ -1051,6 +1056,9 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
             && frame.t !== "bot/group/confirm/request" && frame.t !== "bot/group/confirm/closed"))) options.onPush(frame);
           return;
         }
+        case "bot/connector/changed":
+          if (acceptsConnectorAccess) options.onPush(frame);
+          return;
         case "bot/coord/changed":
           if (acceptsCoordChanges) options.onPush(frame);
           return;

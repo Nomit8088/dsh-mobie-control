@@ -63,8 +63,7 @@ test("T16 calendar and default mailbox are independently projected and read-only
   assert.equal((await google.execute({ action: "read", service: "calendar", id: "1" })).status, "ok");
   assert.deepEqual(calls, [{ action: "list_folders", provider: "qq" }, { action: "read", service: "calendar", id: "1" }]);
   const writable = createConnectorTools(options).bot_google_workspace;
-  assert.match(definition(writable), /create_event/);
-  assert.doesNotMatch(definition(writable), /gmail|drive|create_file|send|mimeType|subject/i);
+  assert.doesNotMatch(definition(writable), /create_event|gmail|drive|create_file|send|mimeType|subject/i);
   enabled = false;
   assert.deepEqual(createConnectorTools({ ...options, unattended: true }), {});
   assert.equal((await mail.execute({ action: "list_folders" })).status, "unavailable");

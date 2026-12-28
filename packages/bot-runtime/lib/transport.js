@@ -11,10 +11,11 @@ import { createServer as createHttpServer } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import { WebSocket, WebSocketServer } from "ws";
-import { BOT_CAP_AUTO_REVIEW, BOT_CAP_COMPUTER, BOT_CAP_MODEL_OPTIONS, BOT_CAP_MANAGED_SKILLS, BOT_CAP_MANAGED_SKILLS_DISPATCH, BOT_CAP_PERSONAL_SETTINGS, BOT_CAP_REASONING, BOT_CAP_SCHEDULES, BOT_CAP_THREAD_SUGGEST, BOT_CLI_CONNECTORS, BOT_DEFAULT_LIMITS, BOT_GROUP_PUSH_MAX_ACCOUNTS, BOT_CAP_GROUPS, BOT_SHARED_GROUP_ANCHOR, botAuthEpochsEqual, isAccountId, isBotGroupRpcMethod, isBotKnowledgeRpcMethod, isBotKnowledgeHubRpcMethod, isBotPrivateMethod, isBotSpaceRpcMethod, makeBotGroupPushEventId, makeBotPushEventId, isBotPersonalAvatar, BOT_GOOGLE_CALLBACK_PATH, BOT_GOOGLE_SERVICES, BOT_MAIL_PROVIDERS, BOT_MCP_CLIENT_METADATA_PATH, BOT_MCP_OAUTH_CALLBACK_PATH, BOT_PROTOCOL_PATH, BOT_PROTOCOL_VERSION, BotError, botMainThreadId, botValueCanonicalJson, checkBotPersonalLegacyInstructions, encodeBotFrame, parseBotClientFrame, toBotWireError, } from "@dsh-mobile/protocol";
+import { BOT_CAP_AUTO_REVIEW, BOT_CAP_COMPUTER, BOT_CAP_CONNECTOR_ACCESS, BOT_CAP_MODEL_OPTIONS, BOT_CAP_MANAGED_SKILLS, BOT_CAP_MANAGED_SKILLS_DISPATCH, BOT_CAP_PERSONAL_SETTINGS, BOT_CAP_REASONING, BOT_CAP_SCHEDULES, BOT_CAP_THREAD_SUGGEST, BOT_CLI_CONNECTORS, BOT_DEFAULT_LIMITS, BOT_GROUP_PUSH_MAX_ACCOUNTS, BOT_CAP_GROUPS, BOT_SHARED_GROUP_ANCHOR, botAuthEpochsEqual, isAccountId, isBotGroupRpcMethod, isBotKnowledgeRpcMethod, isBotKnowledgeHubRpcMethod, isBotPrivateMethod, isBotSpaceRpcMethod, makeBotGroupPushEventId, makeBotPushEventId, isBotPersonalAvatar, BOT_GOOGLE_CALLBACK_PATH, BOT_GOOGLE_SERVICES, BOT_MAIL_PROVIDERS, BOT_MCP_CLIENT_METADATA_PATH, BOT_MCP_OAUTH_CALLBACK_PATH, BOT_PROTOCOL_PATH, BOT_PROTOCOL_VERSION, BotError, botMainThreadId, botValueCanonicalJson, checkBotPersonalLegacyInstructions, encodeBotFrame, parseBotClientFrame, toBotWireError, } from "@dsh-mobile/protocol";
 import { nodeSha256Hex, } from "./admission.js";
 import { appConnectorAccessForSession } from "./app-connector-access.js";
 import { isDshWriteTool } from "./capabilities/dsh-dispatch.js";
+import { isCet079ConnectorWriteTool } from "./capabilities/google-writes.js";
 import { DEFAULT_BOT_MEMORY_CONFIG } from "./config.js";
 import { GroupOrchestrator, resolveGroupExecutionPrivacy } from "./engine/group-orchestrator.js";
 import { TURN_NOT_DISPATCHED_ERROR_CODE } from "./ledger.js";
@@ -200,7 +201,7 @@ export class BotWssServer {
             turnTools: async ({ actor }, signal, assertAccess) => {
                 signal.throwIfAborted();
                 const permissions = this.assertGroupActor(actor);
-                return actor.groupScope ? {} : this.resolveTurnTools(actor, assertAccess, permissions);
+                return actor.groupScope ? {} : this.resolveTurnTools(actor, assertAccess, permissions, "personal_group");
             },
             confirmationVisible: (actor, card) => !isDshWriteTool(card.toolName) || this.canSeeDshHost(actor, card.argsPreview.hostId),
             broadcast: (group, frame) => this.broadcastGroupFrame(group, frame),
@@ -626,7 +627,7 @@ export class BotWssServer {
         const conn = {
             id: `conn_${randomBytes(8).toString("hex")}`,
             ws,
-            handshake: this.#admission.createHandshakeSession(Boolean(this.#options.google), this.#options.cli?.advertised(), this.#options.mcp?.advertised(), this.#options.mail?.advertised(), this.#options.computer ? () => this.#options.computer.getContext() : undefined),
+            handshake: this.#admission.createHandshakeSession(Boolean(this.#options.google), this.#options.cli?.advertised(), this.#options.mcp?.advertised(), this.#options.mail?.advertised(), this.#options.computer ? () => this.#options.computer.getContext() : undefined, Boolean(this.#options.connectorAccess)),
             connectedAt: now,
             lastActivityAt: now,
             authenticated: false,
@@ -709,6 +710,18 @@ export class BotWssServer {
             await this.#engine.suspendAllForUser(botId, accountId);
         }
         return revokedCount;
+    }
+    broadcastConnectorChanged(accountId, nodeId, frame) {
+        for (const conn of this.#connections) {
+            const s = conn.session;
+            if (conn.closed || !s || s.groupScope || s.accountId !== accountId || s.nodeId !== nodeId)
+                continue;
+            if (s.context.connectorAccess !== true || !s.context.negotiatedCaps.includes(BOT_CAP_CONNECTOR_ACCESS))
+                continue;
+            if (!this.#admission.checkRuntimeAccess(s).allowed)
+                continue;
+            this.sendFrame(conn, frame);
+        }
     }
     invalidateConnectorContexts(accountIds) {
         this.#groups.invalidateAccountTools(accountIds);
@@ -2490,6 +2503,13 @@ export class BotWssServer {
                     value = { slug: frame.args.slug, deleted };
                     break;
                 }
+                case "bot/connector/access":
+                    if (!this.#options.connectorAccess || session.context.connectorAccess !== true || session.groupScope
+                        || !session.scope.permissions.connectors || !livePerms?.connectors) {
+                        throw new BotError("capability/unavailable");
+                    }
+                    value = await this.#options.connectorAccess.rpc(session, frame.args);
+                    break;
                 case "bot/google/connection":
                     if (!this.#options.google || !session.context.googleConnection || !session.scope.permissions.connectors || !livePerms?.connectors) {
                         throw new BotError("capability/unavailable");
@@ -2627,6 +2647,9 @@ export class BotWssServer {
                     }
                     const pending = this.#ledger.listPendingConfirmations(session.botId, session.accountId, this.#now())
                         .find(item => item.confirmId === frame.args.confirmId);
+                    if (pending && isCet079ConnectorWriteTool(pending.toolName)) {
+                        throw new BotError("permission/denied", "连接器写入必须通过本人私聊确认卡逐次确认");
+                    }
                     if (pending && !this.visibleConfirmations(session, [pending]).length)
                         throw scopeDenied();
                     if (pending && !isDshWriteTool(pending.toolName) && frame.args.decision.approved) {
@@ -2902,23 +2925,40 @@ export class BotWssServer {
             });
         }
     }
-    async resolveTurnTools(session, assertAccess, livePerms) {
+    async resolveTurnTools(session, assertAccess, livePerms, scene = "private") {
         const google = this.#options.google;
         const cli = this.#options.cli;
         const mcp = this.#options.mcp;
         const mail = this.#options.mail;
         const allowed = session.scope.permissions.connectors && livePerms?.connectors === true;
-        const cliConnectors = cli && allowed && session.context.cliConnectors
+        const cliConnectors = cli && allowed && scene === "private" && session.context.cliConnectors
             ? BOT_CLI_CONNECTORS.filter(connector => cli.isConfigured(connector) && cli.isEnabledForBot(session, connector))
             : [];
         const mailProviders = mail && allowed && session.context.mailConnection
-            ? BOT_MAIL_PROVIDERS.filter(provider => mail.isConfigured(provider) && mail.isAvailable(session, provider))
+            ? BOT_MAIL_PROVIDERS.filter(provider => mail.isConfigured(provider) && mail.isAvailable(session, provider, scene))
             : [];
-        const googleServices = allowed && session.context.googleConnection ? google?.availableServices(session) : undefined;
+        const googleServices = allowed && session.context.googleConnection ? google?.availableServices(session, scene) : undefined;
+        const allowPrivateWrite = scene === "private" && allowed && privateApprovalEnabled(session);
+        const calendarWriteActions = allowPrivateWrite && session.context.googleConnection && google
+            ? google.availableActionsForActor(session, "calendar", () => assertAccess("connectors"), "private")
+                .filter((a) => a === "create_event" || a === "update_event" || a === "delete_event")
+            : [];
+        const gmailWriteActions = allowPrivateWrite && session.context.googleConnection && google
+            ? google.availableActionsForActor(session, "gmail", () => assertAccess("connectors"), "private")
+                .filter((a) => a === "create_draft" || a === "send")
+            : [];
+        const driveWriteActions = allowPrivateWrite && session.context.googleConnection && google
+            ? google.availableActionsForActor(session, "drive", () => assertAccess("connectors"), "private")
+                .filter((a) => a === "create_file" || a === "update_file")
+            : [];
+        const mailWriteActions = allowPrivateWrite && session.context.mailConnection && mail && mail.isConfigured("qq")
+            ? mail.availableActionsForActor(session, "qq", () => assertAccess("connectors"), "private")
+                .filter((a) => a === "create_draft" || a === "mark_read" || a === "mark_unread" || a === "send")
+            : [];
         const connectorVersion = () => JSON.stringify([
             ...cliConnectors.map(c => [c, cli.turnVersion(session, c), cli.isEnabledForBot(session, c)]),
             mailProviders.length && [mail.turnVersion(session), mailProviders.map(p => mail.isAvailable(session, p))],
-            googleServices?.length && [google.turnVersion(session), google.availableServices(session)],
+            google && session.context.googleConnection ? [google.turnVersion(session), google.availableServices(session, scene)] : null,
         ]);
         const version = connectorVersion();
         const check = () => {
@@ -2931,39 +2971,116 @@ export class BotWssServer {
             ...(allowed ? { connectorVersion, appConnectorActor: appConnectorAccessForSession(this.#admission, session) } : {}),
             skillPermissionContext,
             ...(session.context.dshDispatch ? { dshSession: session } : {}),
-            ...(google && googleServices?.length ? { google: {
-                    services: googleServices,
+            ...(google && (googleServices?.length || calendarWriteActions.length || gmailWriteActions.length || driveWriteActions.length) ? { google: {
+                    services: googleServices ?? [],
                     isAvailable: (service) => {
                         check();
-                        return google.availableServices(session).includes(service);
+                        return google.availableServices(session, scene).includes(service);
                     },
                     execute: async (request, signal) => {
                         assertAccess("connectors");
                         signal.throwIfAborted();
-                        if (!google.availableServices(session).includes(request.service)) {
+                        if (!google.availableServices(session, scene).includes(request.service)) {
                             throw new BotError("capability/unavailable", "Google access is unavailable for this Bot");
                         }
-                        const result = await google.execute(session, request, signal);
+                        const result = await google.executeForActor(session, request, () => assertAccess("connectors"), {
+                            signal,
+                            readOnlyOnly: true,
+                            scene,
+                        });
                         signal.throwIfAborted();
                         assertAccess("connectors");
                         return result;
                     },
+                    ...(calendarWriteActions.length ? {
+                        calendarWrite: {
+                            allowedActions: calendarWriteActions,
+                            resolveSnapshot: (action) => google.resolveSnapshotForActor(session, "calendar", action, () => assertAccess("connectors"), "primary", "private"),
+                            inspectEvent: (eventId, signal) => google.inspectCalendarEvent(session, eventId, () => assertAccess("connectors"), { signal }),
+                            executeWrite: (request, opts) => google.executeForActor(session, request, () => assertAccess("connectors"), {
+                                signal: opts.signal,
+                                scene: "private",
+                                resourceId: "primary",
+                                approvedSnapshot: opts.approvedSnapshot,
+                                beforeOutbound: opts.beforeOutbound,
+                            }),
+                        },
+                    } : {}),
+                    ...(gmailWriteActions.length ? {
+                        gmailWrite: {
+                            allowedActions: gmailWriteActions,
+                            resolveSnapshot: (action) => google.resolveSnapshotForActor(session, "gmail", action, () => assertAccess("connectors"), undefined, "private"),
+                            executeWrite: (request, opts) => google.executeForActor(session, request, () => assertAccess("connectors"), {
+                                signal: opts.signal,
+                                scene: "private",
+                                approvedSnapshot: opts.approvedSnapshot,
+                                beforeOutbound: opts.beforeOutbound,
+                            }),
+                        },
+                    } : {}),
+                    ...(driveWriteActions.length ? {
+                        driveWrite: {
+                            allowedActions: driveWriteActions,
+                            resolveSnapshot: (action, resourceId, candidateResourceIds) => google.resolveSnapshotForActor(session, "drive", action, () => assertAccess("connectors"), resourceId, "private", undefined, candidateResourceIds),
+                            inspectFile: (fileId, signal) => google.inspectDriveFile(session, fileId, () => assertAccess("connectors"), { signal }),
+                            executeWrite: (request, opts) => google.executeForActor(session, request, () => assertAccess("connectors"), {
+                                signal: opts.signal,
+                                scene: "private",
+                                resourceId: opts.resourceId,
+                                approvedSnapshot: opts.approvedSnapshot,
+                                beforeOutbound: opts.beforeOutbound,
+                            }),
+                        },
+                    } : {}),
                 } } : {}),
             ...(cli && cliConnectors.length ? {
                 cli: {
                     connectors: cliConnectors,
                     isAvailable: (connector) => {
                         check();
-                        return cli.isEnabledForBot(session, connector);
+                        return cli.isEnabledForBot(session, connector, scene);
                     },
                     execute: async (connector, cliArgs, signal) => {
                         assertAccess("connectors");
                         signal.throwIfAborted();
-                        const result = await cli.execute(session, connector, cliArgs, signal);
+                        const result = await cli.execute(session, connector, cliArgs, signal, { readOnlyOnly: true, scene });
                         signal.throwIfAborted();
                         assertAccess("connectors");
                         return result;
                     },
+                    ...(allowPrivateWrite && cliConnectors.includes("github") ? (() => {
+                        const allowedActions = cli.availableActionsForSession(session, "github", "github", "private")
+                            .filter((a) => a === "create_issue" || a === "comment_issue" || a === "create_pr" || a === "comment_pr");
+                        return allowedActions.length ? {
+                            githubWrite: {
+                                allowedActions,
+                                resolveSnapshot: (action, repo) => cli.resolveSnapshotForSession(session, "github", "github", action, repo, "private"),
+                                executeWrite: (cliArgs, opts) => cli.execute(session, "github", cliArgs, opts.signal, {
+                                    scene: "private",
+                                    approvedSnapshot: opts.approvedSnapshot,
+                                    beforeOutbound: opts.beforeOutbound,
+                                }),
+                            },
+                        } : {};
+                    })() : {}),
+                    ...(allowPrivateWrite && cliConnectors.includes("feishu") ? (() => {
+                        const allowedCalendarActions = cli.availableActionsForSession(session, "feishu", "calendar", "private")
+                            .filter((a) => a === "create_event");
+                        const allowedImActions = cli.availableActionsForSession(session, "feishu", "im", "private")
+                            .filter((a) => a === "send");
+                        return (allowedCalendarActions.length || allowedImActions.length) ? {
+                            feishuWrite: {
+                                allowedCalendarActions,
+                                allowedImActions,
+                                resolveSnapshot: (service, action) => cli.resolveSnapshotForSession(session, "feishu", service, action, undefined, "private"),
+                                executeWrite: (cliArgs, opts) => cli.execute(session, "feishu", cliArgs, opts.signal, {
+                                    scene: "private",
+                                    approvedSnapshot: opts.approvedSnapshot,
+                                    beforeOutbound: opts.beforeOutbound,
+                                }),
+                            },
+                        } : {};
+                    })() : {}),
                 },
             } : {}),
             ...(mcp && allowed && session.context.mcpConnections ? {
@@ -2973,21 +3090,44 @@ export class BotWssServer {
                     return mcp.loadToolsForTurn(session, this.#ledger, signal, serverIds);
                 },
             } : {}),
-            ...(mail && mailProviders.length ? {
+            ...(mail && (mailProviders.length || mailWriteActions.length) ? {
                 mail: {
                     providers: mailProviders,
                     isAvailable: (provider) => {
                         check();
-                        return mail.isAvailable(session, provider);
+                        return mail.isAvailable(session, provider, scene);
                     },
                     execute: async (request, signal) => {
                         assertAccess("connectors");
                         signal.throwIfAborted();
-                        const result = await mail.execute(session, request, signal);
+                        const result = await mail.executeForActor(session, request, () => assertAccess("connectors"), {
+                            signal,
+                            readOnlyOnly: true,
+                            scene,
+                        });
                         signal.throwIfAborted();
                         assertAccess("connectors");
                         return result;
                     },
+                    ...(mailWriteActions.length ? {
+                        mailWrite: {
+                            provider: "qq",
+                            allowedActions: mailWriteActions,
+                            resolveSnapshot: (action) => mail.resolveSnapshotForActor(session, "qq", action, () => assertAccess("connectors"), "private"),
+                            inspectMessage: async (uid, folder, signal) => {
+                                const res = await mail.executeForActor(session, { action: "read", provider: "qq", uid, ...(folder ? { folder } : {}) }, () => assertAccess("connectors"), { signal, readOnlyOnly: true, scene: "private" });
+                                if (res.action !== "read")
+                                    throw new BotError("mail/connect-failed", "无法读取目标邮件元数据");
+                                return res.message;
+                            },
+                            executeWrite: (request, opts) => mail.executeForActor(session, request, () => assertAccess("connectors"), {
+                                signal: opts.signal,
+                                scene: "private",
+                                approvedSnapshot: opts.approvedSnapshot,
+                                beforeOutbound: opts.beforeOutbound,
+                            }),
+                        },
+                    } : {}),
                 },
             } : {}),
         };

@@ -267,23 +267,11 @@ export const BOT_GOOGLE_READ_ONLY_ACTIONS = ["search", "read"];
 export function createGoogleConnectionTool(params) {
     const id = "bot_google_workspace";
     const services = params.google.services;
-    const writable = (name) => !params.readOnlyOnly && services.includes(name);
+    // CET-079: `bot_google_workspace` is strictly read-only. All writes use dedicated approval-gated write tools.
     const actions = [...BOT_GOOGLE_READ_ONLY_ACTIONS];
-    const description = [`Google Workspace (${services.join(", ")}): search (query), read (id).`];
+    const description = [`Google Workspace read-only (${services.join(", ")}): search (query), read (id).`];
     if (services.includes("calendar"))
-        description.push("An empty calendar query lists upcoming events.");
-    if (writable("gmail")) {
-        actions.push("send", "create_draft");
-        description.push("Gmail: send or create_draft (to, subject, body).");
-    }
-    if (writable("calendar")) {
-        actions.push("create_event", "update_event", "delete_event");
-        description.push("Calendar: create_event (summary, start, end), update_event (id + changes), delete_event (id). Dates use YYYY-MM-DD or RFC3339.");
-    }
-    if (writable("drive")) {
-        actions.push("create_file", "update_file");
-        description.push("Drive: create_file (name, content), update_file (id, content).");
-    }
+        description.push("Calendar is scoped to primary only; an empty calendar query lists upcoming events.");
     const quota = params.scope.quotas.maxDailySearches ?? DEFAULT_MAX_DAILY_SEARCHES;
     const maxDailySearches = Math.min(params.options?.maxDailySearches ?? quota, quota);
     const maxBytes = params.options?.maxResultBytes ?? DEFAULT_SEARCH_MAX_RESULT_BYTES;
@@ -292,20 +280,6 @@ export function createGoogleConnectionTool(params) {
         service: z.enum(services),
         query: z.string().max(400).optional(),
         id: z.string().regex(/^[A-Za-z0-9_-]{1,512}$/u).optional(),
-        ...(writable("gmail") && {
-            to: z.string().max(500).optional(), cc: z.string().max(500).optional(), bcc: z.string().max(500).optional(),
-            subject: z.string().max(240).optional(), body: z.string().max(32_768).optional(),
-            threadId: z.string().regex(/^[A-Za-z0-9_-]{1,512}$/u).optional(), inReplyTo: z.string().max(256).optional(),
-        }),
-        ...(writable("calendar") && {
-            summary: z.string().max(240).optional(), start: z.string().max(64).optional(), end: z.string().max(64).optional(),
-            description: z.string().max(4000).optional(), location: z.string().max(400).optional(),
-            attendees: z.array(z.string().max(254)).max(20).optional(),
-        }),
-        ...(writable("drive") && {
-            name: z.string().max(200).optional(), content: z.string().max(32_768).optional(),
-            mimeType: z.string().max(128).optional(), parentId: z.string().regex(/^[A-Za-z0-9_-]{1,512}$/u).optional(),
-        }),
     });
     return createTool({
         id,
@@ -318,8 +292,8 @@ export function createGoogleConnectionTool(params) {
         }),
         requireApproval: false,
         execute: async (input) => {
-            if (params.readOnlyOnly && !BOT_GOOGLE_READ_ONLY_ACTIONS.some(action => action === input.action)) {
-                throw new BotError("capability/forbidden", "scheduled Google Workspace actions must be read-only");
+            if (!BOT_GOOGLE_READ_ONLY_ACTIONS.some(action => action === input.action)) {
+                throw new BotError("capability/forbidden", "bot_google_workspace is strictly read-only");
             }
             // Conditional Zod shapes infer optional fields as unknown even after strict validation.
             const request = buildGoogleToolRequest(input);

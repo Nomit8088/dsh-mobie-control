@@ -1,4 +1,5 @@
 import { actionOf, attemptId, attemptState, bool, connectionState, exact, literal, revision, type ConnectionAttemptState } from "./bot-fields.ts";
+import { isBotPrivateOperationId } from "./bot-private.ts";
 
 export const BOT_CAP_CLI_CONNECTORS = "bot/v1/cli-connectors" as const;
 
@@ -28,15 +29,13 @@ export type BotCliChallenge =
 export type BotCliConnectionRequest =
   | { readonly action: "list" }
   | { readonly action: "view"; readonly connector: BotCliConnector }
-  | { readonly action: "start"; readonly connector: BotCliConnector }
-  | { readonly action: "token"; readonly connector: "github"; readonly token: string }
-  | { readonly action: "status" | "cancel"; readonly attemptId: string }
-  | { readonly action: "toggle"; readonly connector: BotCliConnector; readonly revision: number; readonly enabled: boolean }
-  | { readonly action: "disconnect"; readonly connector: BotCliConnector; readonly revision: number };
+  | { readonly action: "start"; readonly connector: BotCliConnector; readonly changeOperationId: string }
+  | { readonly action: "token"; readonly connector: "github"; readonly token: string; readonly changeOperationId: string }
+  | { readonly action: "status" | "cancel"; readonly attemptId: string };
 
 export type BotCliConnectionResponse =
   | { readonly action: "list"; readonly connections: readonly BotCliConnection[] }
-  | { readonly action: "view" | "token" | "toggle" | "disconnect"; readonly connection: BotCliConnection | null }
+  | { readonly action: "view" | "token"; readonly connection: BotCliConnection | null }
   | { readonly action: "start"; readonly connector: BotCliConnector; readonly attemptId: string; readonly expiresAt: number; readonly challenge: BotCliChallenge }
   | { readonly action: "status" | "cancel"; readonly state: BotCliAttemptState };
 
@@ -131,13 +130,11 @@ export function parseBotCliConnectionRequest(value: unknown): BotCliConnectionRe
   const action = actionOf(value);
   switch (action) {
     case "list": return exact(value, { action: literal(action) }) ? value : null;
-    case "view":
-    case "start": return exact(value, { action: literal(action), connector: isBotCliConnector }) ? value : null;
-    case "token": return exact(value, { action: literal(action), connector: literal("github"), token: tokenOk }) ? value : null;
+    case "view": return exact(value, { action: literal(action), connector: isBotCliConnector }) ? value : null;
+    case "start": return exact(value, { action: literal(action), connector: isBotCliConnector, changeOperationId: isBotPrivateOperationId }) ? value : null;
+    case "token": return exact(value, { action: literal(action), connector: literal("github"), token: tokenOk, changeOperationId: isBotPrivateOperationId }) ? value : null;
     case "status":
     case "cancel": return exact(value, { action: literal(action), attemptId }) ? value : null;
-    case "toggle": return exact(value, { action: literal(action), connector: isBotCliConnector, revision, enabled: bool }) ? value : null;
-    case "disconnect": return exact(value, { action: literal(action), connector: isBotCliConnector, revision }) ? value : null;
     default: return null;
   }
 }
@@ -154,8 +151,6 @@ export function parseBotCliConnectionResponse(value: unknown): BotCliConnectionR
       }) ? value : null;
     case "view":
     case "token":
-    case "toggle":
-    case "disconnect":
       return exact(value, { action: literal(action), connection: nullableConnection }) ? value : null;
     case "start":
       if (!exact<{ action: "start"; connector: BotCliConnector; attemptId: string; expiresAt: number; challenge: unknown }>(value, {

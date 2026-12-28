@@ -46,6 +46,7 @@ export * from "./push.js";
 export * from "./push-webhook.js";
 export * from "./platform-events.js";
 export * from "./bot.js";
+export * from "./bot-connector-access.js";
 export * from "./bot-google.js";
 export * from "./bot-cli-connectors.js";
 export * from "./bot-mcp.js";

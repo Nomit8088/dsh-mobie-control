@@ -3,6 +3,7 @@ import { AppState, Keyboard, Pressable, ScrollView, Text, View } from "react-nat
 import {
   type BotCliConnection,
   type BotCliConnector,
+  type BotConnectorAccessRow,
   type BotContextV1,
   type BotCTeamConnection,
   type BotDshHostsDirectory,
@@ -14,6 +15,7 @@ import {
   type BotMcpServer,
   type BotObsidianConnection,
 } from "@dsh-mobile/protocol";
+import { listAllAccessRows } from "../store/bot-connector-access.ts";
 
 import type { PlatformAccountClient } from "../agent/platform-account.ts";
 import type { PlatformSessionRecord } from "../contracts/platform-session.ts";
@@ -435,6 +437,7 @@ export function AppConnectionsModal({ client, target, initialConnectorId, onClos
 }
 
 interface HubData {
+  readonly access: readonly BotConnectorAccessRow[];
   readonly cli: readonly BotCliConnection[];
   readonly google: BotGoogleConnection | null;
   readonly mail: readonly BotMailConnection[];
@@ -450,7 +453,7 @@ interface HubSummary extends HubData {
 }
 
 const EMPTY_SUMMARY: HubSummary = {
-  reads: {}, context: null, cli: [], google: null, mail: [], mcp: [], gitlab: [], cteam: null, obsidian: null,
+  reads: {}, context: null, access: [], cli: [], google: null, mail: [], mcp: [], gitlab: [], cteam: null, obsidian: null,
 };
 
 function mcpStatus(server: BotMcpServer): ItemStatus {
@@ -499,6 +502,7 @@ function ConnectorHubScreen({ store, target, hasBotTarget, dshDirectory, onRefre
   const summary = current && loadedSummary.context === context ? loadedSummary : EMPTY_SUMMARY;
   const cteamAuthorized = current && store?.isCurrentAppConnection("cteam", context) === true;
 
+  const targetBotId = target?.botId;
   useEffect(() => {
     if (!store || !context || !isCurrent()) {
       setSummary(EMPTY_SUMMARY);
@@ -531,6 +535,14 @@ function ConnectorHubScreen({ store, target, hasBotTarget, dshDirectory, onRefre
       retries.current[key] = load;
       void load();
     }
+    if (store.isCurrentConnectorAccess?.(context)) read("access", async () => {
+      return await listAllAccessRows(
+        store,
+        context,
+        hasBotTarget && targetBotId ? { view: "bot", botId: targetBotId } : { view: "apps" },
+        signal,
+      );
+    });
     if (store.isCurrentCliConnection(context)) read("cli", async () => {
       const res = await store.cliConnection(context, { action: "list" }, signal);
       return res.action === "list" ? res.connections : undefined;
@@ -559,8 +571,11 @@ function ConnectorHubScreen({ store, target, hasBotTarget, dshDirectory, onRefre
       const res = await store.obsidianConnection(context, { action: "view" }, signal);
       return res.action === "view" ? res.connection : undefined;
     });
-    return () => { controller.abort(); retries.current = {}; };
-  }, [context, isCurrent, refreshTick, store]);
+    const unsubChanged = store.isCurrentConnectorAccess?.(context) && store.subscribeConnectorChanged
+      ? store.subscribeConnectorChanged(() => { setRefreshTick(t => t + 1); })
+      : null;
+    return () => { controller.abort(); retries.current = {}; unsubChanged?.(); };
+  }, [context, hasBotTarget, isCurrent, refreshTick, store, targetBotId]);
 
   const reads = Object.values(summary.reads);
   const loading = current && (loadedSummary.context !== context || reads.some(read => read.state === "loading"));
@@ -580,6 +595,15 @@ function ConnectorHubScreen({ store, target, hasBotTarget, dshDirectory, onRefre
     }
     if (app.kind === "google") {
       if (!store?.isCurrentGoogleConnection(context)) return "unavailable";
+      if (store.isCurrentConnectorAccess?.(context) && summary.reads.access?.state === "ready") {
+        const row = summary.access.find(item => item.target.app === "google" && item.service === app.service);
+        if (row) {
+          if (row.connection === "reauthorize") return "reauthorize";
+          if (row.connection === "disconnected") return "disconnected";
+          return row.policy.actions.length > 0 ? "connected" : "disconnected";
+        }
+        if (summary.access.length > 0) return "disconnected";
+      }
       if (!summary.google) return "disconnected";
       if (summary.google.state !== "connected") return "reauthorize";
       return summary.google.services.includes(app.service) ? "connected" : "disconnected";
@@ -844,6 +868,9 @@ function ConnectorHubScreen({ store, target, hasBotTarget, dshDirectory, onRefre
           ) : null}
 
           {failed ? <Hint accessibilityLiveRegion="polite">部分连接状态读取失败。可在应用行重试，或下拉刷新全部。上次核实的状态仅供参考。</Hint> : null}
+          {hasBotTarget && target && current && store?.isCurrentConnectorAccess?.(context) ? (
+            <Hint>{`正在查看「${target.displayName}」的可用应用（同一账号同托管节点共享；可进入具体应用单独关闭此 Bot，或在账号级调整权限）。`}</Hint>
+          ) : null}
           {hasBotTarget && current && store && context.managedSkillSpaceId && category === "all" && !query.trim() ? (
             <BotManagedSkills store={store} context={context} refreshTick={refreshTick} />
           ) : null}

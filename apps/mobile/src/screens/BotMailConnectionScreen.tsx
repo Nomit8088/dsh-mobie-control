@@ -3,10 +3,12 @@ import { Alert, Pressable, Text, TextInput, View } from "react-native";
 import {
   BotError,
   isBotMailAddress,
+  type BotConnectorTarget,
   type BotContextV1,
   type BotMailConnection,
   type BotMailConnectionRequest,
 } from "@dsh-mobile/protocol";
+import { listAllAccessRows, previewAndApplyConnectorChange } from "../store/bot-connector-access.ts";
 import type { BotStore } from "../store/bot-store.ts";
 import { ActionButton, Hint, text } from "../ui/codex/Primitives.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
@@ -170,12 +172,37 @@ function ConnectedMailScreen({ store, context, isCurrent, onClose }: {
     setLocalNotice(null);
     run(async signal => {
       try {
-        const res = await callMail({ action: "connect", provider: "qq", email: cleanEmail, authCode: cleanCode }, signal);
+        const target: BotConnectorTarget = { app: "qq", instance: "default" };
+        const rows = await listAllAccessRows(store, context, { view: "apps" }, signal);
+        const rev = rows.find(r => r.target.app === "qq" && r.service === "mail")?.revision ?? 1;
+        const { applied } = await previewAndApplyConnectorChange(store, context, {
+          target,
+          expectedRevision: rev,
+          change: {
+            kind: "service",
+            email: cleanEmail,
+            policy: {
+              service: "mail",
+              actions: ["list_folders", "list", "search", "read"],
+              resource: { kind: "account" },
+              groupRead: false,
+              scheduleRead: false,
+            },
+          },
+        }, signal);
+        if (!stillCurrent()) return;
+        const res = await callMail({
+          action: "connect",
+          provider: "qq",
+          email: cleanEmail,
+          authCode: cleanCode,
+          changeOperationId: applied.operationId,
+        }, signal);
         if (!stillCurrent() || res.action !== "connect") return;
         setView({ state: "ready", connection: res.connection });
         setAuthCodeInput("");
         setEditing(false);
-        return "QQ 邮箱已验证并连接，账号下全部 Bot 均可直接读写邮件。";
+        return "QQ 邮箱已验证并连接（默认只读），账号下未单独关闭的 Bot 均可查看邮件。";
       } catch (err) {
         return mailError(err, "验证 QQ 邮箱失败，请检查账号和授权码。");
       }
@@ -210,9 +237,16 @@ function ConnectedMailScreen({ store, context, isCurrent, onClose }: {
             setLocalNotice(null);
             run(async signal => {
               try {
-                const res = await callMail({ action: "disconnect", provider: "qq", revision: connection.revision }, signal);
-                if (!stillCurrent() || res.action !== "disconnect") return;
-                setView({ state: "ready", connection: res.connection });
+                const target: BotConnectorTarget = { app: "qq", instance: "default" };
+                const rows = await listAllAccessRows(store, context, { view: "apps" }, signal);
+                const rev = rows.find(r => r.target.app === "qq" && r.service === "mail")?.revision ?? connection.revision;
+                await previewAndApplyConnectorChange(store, context, {
+                  target,
+                  expectedRevision: rev,
+                  change: { kind: "disconnect" },
+                }, signal);
+                if (!stillCurrent()) return;
+                setView({ state: "ready", connection: null });
                 setEditing(false);
                 setAuthCodeInput("");
                 return "已断开 QQ 邮箱连接并清除保存的授权码。";

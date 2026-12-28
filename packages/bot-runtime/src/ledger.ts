@@ -59,6 +59,7 @@ import {
   type TrustState,
 } from "@dsh-mobile/protocol";
 import { BotGoogleStore } from "./google-store.ts";
+import { ConnectorAccessStore } from "./connector-access-store.ts";
 import { BotCliStore } from "./cli-store.ts";
 import { BotMcpStore } from "./mcp-store.ts";
 import { BotMailStore } from "./mail-store.ts";
@@ -439,6 +440,7 @@ export class BotLedger {
   readonly coord: CoordLedger;
   readonly personalOpen: PersonalOpen;
   readonly google: BotGoogleStore;
+  readonly connectorAccess: ConnectorAccessStore;
   readonly cli: BotCliStore;
   readonly mcp: BotMcpStore;
   readonly mail: BotMailStore;
@@ -708,6 +710,7 @@ export class BotLedger {
     this.coord.hasDispatchOccupancy = planItemId => this.dispatchConfig.isOccupiedForPlan(planItemId);
     this.personalOpen = new PersonalOpen(this.#db);
     this.google = new BotGoogleStore(this.#db);
+    this.connectorAccess = new ConnectorAccessStore(this.#db, fn => this.runTransaction(fn));
     this.cli = new BotCliStore(this.#db);
     this.mcp = new BotMcpStore(this.#db);
     this.mail = new BotMailStore(this.#db);

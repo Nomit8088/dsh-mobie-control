@@ -1,17 +1,36 @@
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import { test } from "node:test";
+import { BOT_CAP_CONNECTOR_ACCESS } from "@dsh-mobile/protocol";
+import { ConnectorAccessService } from "../lib/connector-access.js";
 import { BotLedger } from "../lib/ledger.js";
 import { BotMcpConnections } from "../lib/mcp-connections.js";
 import { BotSkillManager, isSkillAuthorizedForScope } from "../lib/skills.js";
 import { restrictSkillContext, spaceToolGate } from "../lib/engine/space-tools.js";
 
-const actor = { accountId: "alice", botId: "bot", nodeId: "node", authEpoch: { account: 1, node: 1, botGrant: 1 } };
+const makeOpId = () => `op_${randomBytes(16).toString("base64url")}`;
+const actor = {
+  accountId: "alice", botId: "bot", nodeId: "node",
+  registrationId: "reg_1", deviceId: "d_1", loginSessionId: "ls_1",
+  deviceKeyFingerprint: "fp_1", bindingId: "bb_1", leaseId: "lease_1",
+  leaseExpiresAt: 10_000_000, loginAbsoluteExpiresAt: 10_000_000,
+  authEpoch: { account: 1, node: 1, registration: 1, botGrant: 1 },
+  scope: { nodeId: "node", botId: "bot", accountId: "alice", threadId: "thr_1", botGrantEpoch: 1, permissions: { connectors: true, search: true } },
+  context: { negotiatedCaps: [BOT_CAP_CONNECTOR_ACCESS], connectorAccess: true },
+};
 const signal = new AbortController().signal;
 
 function fixture(t, onList) {
   const ledger = new BotLedger(":memory:");
+  ledger.connectorAccess.setEncryptionKey(Buffer.alloc(32, 2));
   const requests = [];
   const empty = new Set();
+  const access = new ConnectorAccessService({
+    store: ledger.connectorAccess, platformId: "platform", platformOrigin: "https://example.org", now: () => 1_000_000,
+    assertSessionAccess: s => s.scope.permissions,
+    isBotEligible: (_acc, botId) => botId === "bot" || botId === "other",
+    listEligibleBots: () => [{ botId: "bot", displayName: "Bot" }, { botId: "other", displayName: "Other" }],
+  });
   const service = new BotMcpConnections({
     encryptionKey: Buffer.alloc(32, 1), allowPrivateHosts: true,
     async fetch(input, init) {
@@ -27,15 +46,24 @@ function fixture(t, onList) {
           : { content: [{ type: "text", text: path }] };
       return Response.json({ jsonrpc: "2.0", id, result });
     },
-  }, ledger.mcp, "platform", "https://example.org", () => {}, Date.now);
+  }, ledger.mcp, "platform", "https://example.org", () => {}, () => 1_000_000, access);
   t.after(() => { service.close(); ledger.close(); });
   const create = async (path, name = path) => (await service.request(actor, {
     action: "create", name, url: `https://example.org/${path}`, authMode: "bearer", bearerToken: "private-token",
   })).server;
-  const toggle = async ({ serverId, revision }, enabled) => (await service.request(actor, {
-    action: "toggle", serverId, revision, enabled,
-  })).server;
-  return { service, ledger, create, toggle, requests, empty };
+  const toggle = async ({ serverId }, enabled, targetActor = actor) => {
+    const list = await access.rpc(targetActor, { schemaVersion: 1, action: "list", view: "apps" });
+    const rev = list.items.find(i => i.target.app === "mcp" && i.target.instance === serverId)?.revision ?? 1;
+    const prev = await access.rpc(targetActor, {
+      schemaVersion: 1, action: "preview", target: { app: "mcp", instance: serverId }, expectedRevision: rev,
+      change: { kind: "exception", service: "*", botId: targetActor.botId, blocked: !enabled },
+    });
+    const applied = await access.rpc(targetActor, {
+      schemaVersion: 1, action: "apply", previewId: prev.previewId, expectedRevision: prev.revision, operationId: makeOpId(),
+    });
+    return { serverId, revision: applied.revision };
+  };
+  return { service, access, ledger, create, toggle, requests, empty };
 }
 
 test("T17: server dependencies follow Bot, space and revision across catalog and direct reads", async t => {
@@ -82,7 +110,7 @@ test("T17: server dependencies follow Bot, space and revision across catalog and
 
 test("T17: Bot toggles invalidate only that Bot while an account edit invalidates both", async t => {
   const { service, ledger, create, toggle, requests } = fixture(t);
-  const other = { ...actor, botId: "other" };
+  const other = { ...actor, botId: "other", scope: { ...actor.scope, botId: "other" } };
   const server = await create("shared");
   const before = service.listServersForTurn(other);
   const otherTools = await service.loadToolsForTurn(other, ledger, signal);
@@ -91,17 +119,14 @@ test("T17: Bot toggles invalidate only that Bot while an account edit invalidate
     assert.deepEqual(service.listServersForTurn(actor), []);
     assert.deepEqual(service.listServersForTurn(other), before);
     assert.match(JSON.stringify(await otherTools.tools.mcp_shared_lookup.execute({}, {})), /shared/);
-    const enabled = await toggle(disabled, true);
+    await toggle(disabled, true);
     assert.deepEqual(service.listServersForTurn(other), before);
-    assert.equal((await service.request(other, { action: "list" })).servers[0].revision, server.revision);
     const actorTools = await service.loadToolsForTurn(actor, ledger, signal);
     try {
       const { server: edited } = await service.request(other, {
         action: "update", serverId: server.serverId, revision: server.revision, name: "renamed",
       });
-      assert.ok(edited.revision > enabled.revision);
-      assert.equal(service.listServersForTurn(actor)[0].revision, edited.revision);
-      await assert.rejects(toggle(enabled, false), { code: "mcp/connection-conflict" });
+      assert.ok(edited.revision > server.revision);
       for (const loaded of [actorTools, otherTools]) {
         await assert.rejects(loaded.tools.mcp_shared_lookup.execute({}, {}), { code: "permission/denied" });
       }

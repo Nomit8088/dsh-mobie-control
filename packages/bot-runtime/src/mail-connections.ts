@@ -2,6 +2,7 @@ import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
 import {
   BOT_MAIL_PROVIDERS,
   BotError,
+  type BotConnectorTarget,
   type BotMailConnection,
   type BotMailConnectionContext,
   type BotMailConnectionRequest,
@@ -9,6 +10,8 @@ import {
   type BotMailProvider,
 } from "@dsh-mobile/protocol";
 import type { BotSessionActor } from "./admission.ts";
+import type { ConnectorAccessAdapter, ConnectorAccessService, ConnectorScene } from "./connector-access.ts";
+import { newConnectorGeneration } from "./connector-access-store.ts";
 import type { BotConnectorActor, BotConnectorExecutionOptions } from "./google-connections.ts";
 import {
   BotMailClient,
@@ -33,6 +36,7 @@ interface StoredMailAccount {
   readonly provider: BotMailProvider;
   readonly email: string;
   readonly authCode: string;
+  readonly generation?: string;
   readonly accountEpoch: number;
   readonly nodeEpoch: number;
   readonly state: "connected" | "reauthorize";
@@ -49,7 +53,7 @@ export type BotMailToolRequest =
   | { readonly action: "read"; readonly provider: BotMailProvider; readonly uid: number; readonly folder?: string }
   | ({ readonly action: "send"; readonly provider: BotMailProvider } & MailSendInput)
   | ({ readonly action: "create_draft"; readonly provider: BotMailProvider } & MailSendInput)
-  | { readonly action: "mark_read" | "mark_unread"; readonly provider: BotMailProvider; readonly uid: number; readonly folder?: string }
+  | { readonly action: "mark_read" | "mark_unread"; readonly provider: BotMailProvider; readonly uid: number; readonly folder?: string; readonly expectedUidValidity?: number }
   | { readonly action: "delete"; readonly provider: BotMailProvider; readonly uid: number; readonly folder?: string };
 
 export const BOT_MAIL_READ_ONLY_ACTIONS = ["list_folders", "list", "search", "read"] as const;
@@ -66,10 +70,15 @@ export type BotMailToolResult =
   | { readonly action: "create_draft"; readonly folder: string; readonly subject: string }
   | { readonly action: "mark_read" | "mark_unread" | "delete"; readonly uid: number; readonly ok: true };
 
+export const QQ_MAIL_DEFAULT_TARGET: BotConnectorTarget = { app: "qq", instance: "default" };
+// Note: IMAP directory-wide EXPUNGE cannot guarantee single-message delete; delete remains disabled by default until verified exact UIDPLUS/UID EXPUNGE support is confirmed.
+const QQ_VERIFIED_ACTIONS = new Set(["list_folders", "list", "search", "read", "create_draft", "mark_read", "mark_unread", "send"]);
+
 export class BotMailConnections {
   readonly #key: Buffer;
   readonly #providers: readonly BotMailProvider[];
   readonly #client: BotMailClient;
+  #access: ConnectorAccessService | null = null;
 
   constructor(
     options: BotMailOptions,
@@ -78,6 +87,7 @@ export class BotMailConnections {
     private readonly platformOrigin: string,
     private readonly assertAccess: (session: BotSessionActor) => void,
     private readonly now: () => number,
+    access?: ConnectorAccessService,
   ) {
     if (options.encryptionKey.byteLength !== 32) {
       throw new Error("Mail connections require a 32-byte encryption key");
@@ -86,6 +96,67 @@ export class BotMailConnections {
     const providers = options.providers?.length ? [...new Set(options.providers)] : [...BOT_MAIL_PROVIDERS];
     this.#providers = providers;
     this.#client = new BotMailClient({ connect: options.connect, timeoutMs: options.timeoutMs });
+    if (access) this.bindAccess(access);
+  }
+
+  bindAccess(access: ConnectorAccessService): void {
+    this.#access = access;
+    access.registerAdapter(this.createAccessAdapter());
+  }
+
+  createAccessAdapter(): ConnectorAccessAdapter {
+    return {
+      app: "qq",
+      listTargets: () => (this.isConfigured("qq") ? [QQ_MAIL_DEFAULT_TARGET] : []),
+      getSlotStatus: (actor, target) => {
+        if (target.app !== "qq" || target.instance !== "default" || !this.isConfigured("qq")) return null;
+        const loaded = this.loadAccounts(this.accountKey(actor));
+        const entry = loaded.accounts.find(item => item.provider === "qq");
+        if (!entry) {
+          return {
+            target,
+            configured: true,
+            connection: "disconnected",
+            upstream: { state: "unknown", labels: [] },
+            grantedActionsByService: new Map(),
+          };
+        }
+        const connected = this.isConnected(entry, actor) && Boolean(entry.generation);
+        return {
+          target,
+          configured: true,
+          connection: connected ? "connected" : "reauthorize",
+          ...(entry.generation ? { generation: entry.generation } : {}),
+          accountLabel: entry.email,
+          upstream: {
+            state: connected ? "partial" : "unknown",
+            labels: connected ? ["IMAP/SMTP 授权码（本地按动作收窄）"] : [],
+          },
+          grantedActionsByService: connected ? new Map([["mail", QQ_VERIFIED_ACTIONS]]) : new Map(),
+        };
+      },
+      checkAuthRequirement: (actor, _target, policy, _activePolicies, email) => {
+        if (policy.actions.length === 0) return { requiresAuth: false, upstreamAdded: [] };
+        const loaded = this.loadAccounts(this.accountKey(actor));
+        const entry = loaded.accounts.find(item => item.provider === "qq");
+        const connected = Boolean(entry && this.isConnected(entry, actor) && entry.generation);
+        if (!connected) {
+          return { requiresAuth: true, upstreamAdded: ["QQ 邮箱 IMAP/SMTP 授权码验证"] };
+        }
+        if (email && normalizeEmail(email) !== entry!.email) {
+          return { requiresAuth: true, upstreamAdded: ["更换 QQ 邮箱账号验证"] };
+        }
+        return { requiresAuth: false, upstreamAdded: [] };
+      },
+      disconnectSlot: (session) => {
+        const key = this.accountKey(session);
+        const loaded = this.loadAccounts(key);
+        const remaining = loaded.accounts.filter(item => item.provider !== "qq");
+        if (remaining.length !== loaded.accounts.length) {
+          this.saveAccounts(key, loaded.row, remaining, loaded.row.revision + 1);
+        }
+      },
+    };
   }
 
   advertised(): BotMailConnectionContext | undefined {
@@ -98,18 +169,53 @@ export class BotMailConnections {
   }
 
   turnVersion(actor: BotConnectorActor) {
+    if (this.#access) return this.#access.serviceDependencyVersion(actor, QQ_MAIL_DEFAULT_TARGET, "mail");
     return this.store.get(this.accountKey(actor)).revision;
   }
 
-  isAvailable(session: BotSessionActor, provider: BotMailProvider): boolean {
-    return this.isAvailableForActor(session, provider, () => this.assertAccess(session));
+  isAvailable(session: BotSessionActor, provider: BotMailProvider, scene: ConnectorScene = "private"): boolean {
+    return this.isAvailableForActor(session, provider, () => this.assertAccess(session), scene);
   }
 
-  isAvailableForActor(actor: BotConnectorActor, provider: BotMailProvider, assertAccess: () => void): boolean {
+  isAvailableForActor(
+    actor: BotConnectorActor,
+    provider: BotMailProvider,
+    assertAccess: () => void,
+    scene: ConnectorScene = "private",
+  ): boolean {
     assertAccess();
     if (!this.isConfigured(provider)) return false;
+    if (this.#access) {
+      return this.#access.resolve({ actor, target: QQ_MAIL_DEFAULT_TARGET, service: "mail", scene }).allowed;
+    }
     const loaded = this.loadAccounts(this.accountKey(actor));
     return loaded.accounts.some(entry => entry.provider === provider && this.isConnected(entry, actor));
+  }
+
+  availableActionsForActor(
+    actor: BotConnectorActor,
+    provider: BotMailProvider,
+    assertAccess: () => void,
+    scene: ConnectorScene = "private",
+  ): readonly string[] {
+    assertAccess();
+    if (!this.isConfigured(provider) || !this.#access) return [];
+    const res = this.#access.resolve({ actor, target: QQ_MAIL_DEFAULT_TARGET, service: "mail", scene });
+    return res.allowed ? res.effectiveActions : [];
+  }
+
+  resolveSnapshotForActor(
+    actor: BotConnectorActor,
+    provider: BotMailProvider,
+    action: string,
+    assertAccess: () => void,
+    scene: ConnectorScene = "private",
+  ) {
+    assertAccess();
+    if (!this.isConfigured(provider) || !this.#access) throw new BotError("capability/unavailable");
+    const res = this.#access.resolve({ actor, target: QQ_MAIL_DEFAULT_TARGET, service: "mail", action, scene });
+    if (!res.allowed) throw new BotError("permission/denied", `QQ Mail ${action} is unavailable (${res.reason})`);
+    return res.snapshot;
   }
 
   private isConnected(entry: StoredMailAccount, actor: BotConnectorActor): boolean {
@@ -134,11 +240,9 @@ export class BotMailConnections {
         return { action: "view", connection: found ? this.toView(found, loaded.row.revision, session) : null };
       }
       case "connect":
-        return this.connect(session, key, request.provider, request.email, request.authCode);
+        return this.connect(session, key, request.provider, request.email, request.authCode, request.changeOperationId);
       case "test":
         return this.test(session, key, request.provider);
-      case "disconnect":
-        return this.disconnect(key, request.provider, request.revision);
     }
   }
 
@@ -156,10 +260,34 @@ export class BotMailConnections {
     if (options.readOnlyOnly && !isBotMailReadOnlyAction(request.action)) {
       throw new BotError("permission/denied", "Only QQ Mail list, search and read are available in scheduled turns");
     }
+    if (request.action === "delete") {
+      throw new BotError("capability/unavailable", "QQ Mail single-message delete is disabled until exact UID deletion is verified");
+    }
     assertAccess();
     const { signal } = options;
     if (signal?.aborted) throw new BotError("turn/cancelled");
     this.ensureProvider(request.provider);
+    const scene: ConnectorScene = options.scene ?? (options.readOnlyOnly ? "schedule" : "private");
+    if (this.#access) {
+      if (!isBotMailReadOnlyAction(request.action) && !options.approvedSnapshot) {
+        throw new BotError("permission/denied", "QQ Mail write actions require a verified single-use approval snapshot");
+      }
+      if (options.approvedSnapshot && !this.#access.matchesSnapshot(actor, options.approvedSnapshot, request.action, options.resourceId, options.spaceGate)) {
+        throw new BotError("capability/unavailable", "QQ Mail authorization snapshot is no longer valid");
+      }
+      const resolved = this.#access.resolve({
+        actor,
+        target: QQ_MAIL_DEFAULT_TARGET,
+        service: "mail",
+        action: request.action,
+        resourceId: options.resourceId,
+        scene,
+        spaceGate: options.spaceGate,
+      });
+      if (!resolved.allowed) {
+        throw new BotError("capability/unavailable", `QQ Mail ${request.action} is unavailable (${resolved.reason})`);
+      }
+    }
     const key = this.accountKey(actor);
     const loaded = this.loadAccounts(key);
     const entry = loaded.accounts.find(item => item.provider === request.provider);
@@ -173,6 +301,13 @@ export class BotMailConnections {
       if (this.store.get(key).revision !== loaded.row.revision) {
         throw new BotError("capability/unavailable", "QQ 邮箱连接已变更");
       }
+      if (this.#access && options.approvedSnapshot && !this.#access.matchesSnapshot(actor, options.approvedSnapshot, request.action, options.resourceId, options.spaceGate)) {
+        throw new BotError("capability/unavailable", "QQ 邮箱权限已变更");
+      }
+    };
+    const claimBeforeOutbound = () => {
+      checkCurrent();
+      options.beforeOutbound?.();
     };
     const creds = { provider: entry.provider, email: entry.email, authCode: entry.authCode };
     const invoke = async (): Promise<BotMailToolResult> => {
@@ -203,22 +338,29 @@ export class BotMailConnections {
             message: await this.#client.readMessage(creds, { uid: request.uid, folder: request.folder }, signal),
           };
         case "send": {
-          const sent = await this.#client.sendMessage(creds, request, signal);
+          const sent = await this.#client.sendMessage(creds, request, signal, claimBeforeOutbound);
           return { action: "send", accepted: sent.accepted, to: request.to, subject: request.subject };
         }
         case "create_draft": {
-          const draft = await this.#client.createDraft(creds, request, signal);
+          const draft = await this.#client.createDraft(creds, request, signal, claimBeforeOutbound);
           return { action: "create_draft", folder: draft.folder, subject: request.subject };
         }
         case "mark_read":
-          await this.#client.setSeenFlag(creds, { uid: request.uid, folder: request.folder, seen: true }, signal);
+          await this.#client.setSeenFlag(
+            creds,
+            { uid: request.uid, folder: request.folder, seen: true, expectedUidValidity: request.expectedUidValidity },
+            signal,
+            claimBeforeOutbound,
+          );
           return { action: "mark_read", uid: request.uid, ok: true };
         case "mark_unread":
-          await this.#client.setSeenFlag(creds, { uid: request.uid, folder: request.folder, seen: false }, signal);
+          await this.#client.setSeenFlag(
+            creds,
+            { uid: request.uid, folder: request.folder, seen: false, expectedUidValidity: request.expectedUidValidity },
+            signal,
+            claimBeforeOutbound,
+          );
           return { action: "mark_unread", uid: request.uid, ok: true };
-        case "delete":
-          await this.#client.deleteMessage(creds, { uid: request.uid, folder: request.folder }, signal);
-          return { action: "delete", uid: request.uid, ok: true };
       }
     };
     let result: BotMailToolResult;
@@ -245,8 +387,10 @@ export class BotMailConnections {
     provider: BotMailProvider,
     rawEmail: string,
     authCode: string,
+    changeOperationId: string,
   ): Promise<BotMailConnectionResponse> {
     this.ensureProvider(provider);
+    if (!this.#access) throw new BotError("capability/unavailable", "connector access service is not bound");
     const email = normalizeEmail(rawEmail);
     const ep = MAIL_PROVIDER_ENDPOINTS[provider];
     const domain = email.split("@")[1] ?? "";
@@ -254,9 +398,17 @@ export class BotMailConnections {
       throw new BotError("protocol/args-invalid", "请填写有效的 QQ 邮箱地址（@qq.com、@foxmail.com 或 @vip.qq.com）");
     }
 
+    const draft = this.#access.claimAuthOperation(session, changeOperationId, QQ_MAIL_DEFAULT_TARGET);
+    if (draft.email && normalizeEmail(draft.email) !== email) {
+      this.#access.failAuthOperation(draft.ownerKey, changeOperationId, "failed", "connector/conflict");
+      throw new BotError("connector/conflict", "输入的邮箱地址与预览确认不一致");
+    }
+
     try {
       await this.#client.verifyCredentials({ provider, email, authCode });
     } catch (error) {
+      const code = error instanceof MailClientError && error.code === "auth-failed" ? "mail/auth-failed" : "mail/connect-failed";
+      this.#access.failAuthOperation(draft.ownerKey, changeOperationId, "failed", code);
       if (error instanceof MailClientError) {
         if (error.code === "auth-failed") throw new BotError("mail/auth-failed", error.message);
         throw new BotError("mail/connect-failed", error.message);
@@ -267,10 +419,20 @@ export class BotMailConnections {
     // Re-check live access after async network verification.
     this.assertAccess(session);
     const loaded = this.loadAccounts(key);
+    const committed = this.#access.completeAuthOperation({
+      ownerKey: draft.ownerKey,
+      accountId: session.accountId,
+      nodeId: session.nodeId,
+      operationId: changeOperationId,
+      target: QQ_MAIL_DEFAULT_TARGET,
+      grantedActionsByService: new Map([["mail", QQ_VERIFIED_ACTIONS]]),
+      newGeneration: newConnectorGeneration(),
+    });
     const nextEntry: StoredMailAccount = {
       provider,
       email,
       authCode,
+      generation: committed.generation,
       accountEpoch: session.authEpoch.account,
       nodeEpoch: session.authEpoch.node,
       state: "connected",
@@ -279,7 +441,7 @@ export class BotMailConnections {
     const nextRevision = loaded.row.revision + 1;
     this.saveAccounts(key, loaded.row, nextAccounts, nextRevision);
     void this.now();
-    return { action: "connect", connection: this.toView(nextEntry, nextRevision, session) };
+    return { action: "connect", connection: this.toView(nextEntry, committed.revision, session) };
   }
 
   private async test(
@@ -295,30 +457,11 @@ export class BotMailConnections {
     try {
       await this.#client.verifyCredentials({ provider: found.provider, email: found.email, authCode: found.authCode });
       this.assertAccess(session);
-      if (
-        found.state !== "connected"
-        || found.accountEpoch !== session.authEpoch.account
-        || found.nodeEpoch !== session.authEpoch.node
-      ) {
-        const refreshed = this.loadAccounts(key);
-        const current = refreshed.accounts.find(item => item.provider === provider);
-        if (!current) return { action: "test", connection: null };
-        const updated: StoredMailAccount = {
-          ...current,
-          state: "connected",
-          accountEpoch: session.authEpoch.account,
-          nodeEpoch: session.authEpoch.node,
-        };
-        const nextRevision = refreshed.row.revision + 1;
-        this.saveAccounts(
-          key,
-          refreshed.row,
-          refreshed.accounts.map(item => item.provider === provider ? updated : item),
-          nextRevision,
-        );
-        return { action: "test", connection: this.toView(updated, nextRevision, session) };
-      }
-      return { action: "test", connection: this.toView(found, loaded.row.revision, session) };
+      // `test` only verifies credentials and MUST NOT revive revoked/reauthorize authorization!
+      const rev = this.#access
+        ? this.#access.store.currentRevision(this.#access.slotKey(session, QQ_MAIL_DEFAULT_TARGET))
+        : loaded.row.revision;
+      return { action: "test", connection: this.toView(found, rev, session) };
     } catch (error) {
       if (error instanceof MailClientError && error.code === "auth-failed") {
         this.markReauthorize(key, provider);
@@ -329,19 +472,6 @@ export class BotMailConnections {
       }
       throw error;
     }
-  }
-
-  private disconnect(key: string, provider: BotMailProvider, expectedRevision: number): BotMailConnectionResponse {
-    this.ensureProvider(provider);
-    const loaded = this.loadAccounts(key);
-    const exists = loaded.accounts.some(item => item.provider === provider);
-    if (!exists || loaded.row.revision !== expectedRevision) {
-      throw new BotError("mail/connection-conflict");
-    }
-    const remaining = loaded.accounts.filter(item => item.provider !== provider);
-    const nextRevision = loaded.row.revision + 1;
-    this.saveAccounts(key, loaded.row, remaining, nextRevision);
-    return { action: "disconnect", connection: null };
   }
 
   private markReauthorize(key: string, provider: BotMailProvider, expectedRevision?: number): void {

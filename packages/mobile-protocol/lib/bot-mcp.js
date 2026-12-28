@@ -1,5 +1,6 @@
 import { isPlatformBase64url, platformExact, platformInteger } from "./platform.js";
 import { actionOf, attemptId, attemptState, bool, literal, revision } from "./bot-fields.js";
+import { isBotPrivateOperationId } from "./bot-private.js";
 export const BOT_CAP_MCP_CONNECTIONS = "bot/v1/mcp-connections";
 export const BOT_MCP_OAUTH_CALLBACK_PATH = "/oauth/mcp/callback";
 export const BOT_MCP_CLIENT_METADATA_PATH = "/oauth/mcp/client-metadata.json";
@@ -160,18 +161,14 @@ export function parseBotMcpConnectionRequest(value) {
                 return null;
             return value;
         case "oauth_start":
-            return platformExact(value, { action: literal(action), serverId: isBotMcpServerId, revision }) ? value : null;
+            return platformExact(value, { action: literal(action), serverId: isBotMcpServerId, revision, changeOperationId: isBotPrivateOperationId })
+                ? value
+                : null;
         case "oauth_status":
         case "oauth_cancel":
             return platformExact(value, { action: literal(action), attemptId }) ? value : null;
         case "test":
             return platformExact(value, { action: literal(action), serverId: isBotMcpServerId }) ? value : null;
-        case "toggle":
-            return platformExact(value, { action: literal(action), serverId: isBotMcpServerId, revision, enabled: bool })
-                ? value
-                : null;
-        case "delete":
-            return platformExact(value, { action: literal(action), serverId: isBotMcpServerId, revision }) ? value : null;
         default:
             return null;
     }
@@ -188,10 +185,7 @@ export function parseBotMcpConnectionResponse(value) {
         case "create":
         case "update":
         case "test":
-        case "toggle":
             return platformExact(value, { action: literal(action), server: isServer }) ? value : null;
-        case "delete":
-            return platformExact(value, { action: literal(action), serverId: isBotMcpServerId }) ? value : null;
         case "oauth_start":
             return platformExact(value, {
                 action: literal(action),

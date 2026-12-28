@@ -15,7 +15,7 @@ import { replyReadLabels, type ReplyRead } from "./reply-action-read.ts";
 export interface PrivateVisibility {
   accountId: string; botId: string; nodeId: string; threadId: string; grantEpoch: number;
   space?: BotTurnSpaceRoute; toolName?: string; encrypted?: string;
-  instanceId?: string; connectorRevision?: number;
+  instanceId?: string; connectorRevision?: number; connectorBinding?: string;
 }
 export interface PrivateNotice {
   id: string; kind: "request" | "closed" | "card" | "operation"; accountId: string; botId: string;
@@ -27,7 +27,7 @@ export interface ApprovalTransfer {
 type Visible = (turnId: string, confirmId?: string) => boolean;
 type StepState = BotPrivateStep["state"];
 type Stored = { card: BotPrivateCard; toolName: string; instanceId?: string; connectorRevision?: number;
-  textDigest?: string; sealed?: string; receipt?: string };
+  textDigest?: string; sealed?: string; receipt?: string; connectorBinding?: string; reconcileData?: string };
 type Retry = { owner: PrivateVisibility; operationId: string; toolCallId: string; args: { query: string; maxResults?: number }; expiresAt: number };
 const id = () => randomBytes(16).toString("base64url");
 const validId = (s: string) => /^[A-Za-z0-9._:-]{1,128}$/.test(s);
@@ -39,6 +39,13 @@ function stepLabel(tool: string) {
   if (tool === "bot_reply_issue_check") return "核对查询条件";
   if (tool === "bot_web_search") return "搜索公开网页";
   if (tool === "bot_read_public_url") return "读取公开网页";
+  if (tool === "bot_google_calendar_write") return "更新 Google 日历";
+  if (tool === "bot_google_gmail_write") return "操作 Gmail";
+  if (tool === "bot_google_drive_write") return "更新 Google Drive";
+  if (tool === "bot_mail_write") return "操作 QQ 邮箱";
+  if (tool === "bot_github_write") return "更新 GitHub";
+  if (tool === "bot_feishu_write") return "更新飞书";
+  if (tool === "bot_google_workspace") return "查询 Google 应用";
   if (tool.startsWith("bot_gitlab_")) return tool.endsWith("_write") ? "更新 GitLab" : "查询 GitLab";
   if (tool.startsWith("bot_schedule_")) return "处理定时任务";
   if (tool === "bot_dsh_read") return "查询电脑与工作区";
@@ -125,7 +132,8 @@ export class PrivateLedger {
     const record = this.stored(confirmId);
     if (!record || record.card.turnId !== turnId) return;
     return { ...owner, toolName: record.toolName, encrypted: record.sealed ?? record.receipt,
-      instanceId: record.instanceId, connectorRevision: record.connectorRevision };
+      instanceId: record.instanceId, connectorRevision: record.connectorRevision,
+      connectorBinding: record.connectorBinding };
   }
   matchesAssistant(source: BotPrivateSource) {
     if (source.sourceKind !== "assistant") return false;
@@ -347,7 +355,7 @@ export class PrivateLedger {
       const { card } = data;
       if (next === "running" && (card.execution !== "waiting" || (card.mode === "detached" && card.expiresAt <= now))) throw new BotError("private/stale");
       if (card.execution !== "running" && !(card.execution === "waiting" && ["not_executed", "running", "unknown"].includes(next))
-        && !(card.execution === "unknown" && next === "succeeded" && data.receipt)) throw new BotError("private/conflict");
+        && !(card.execution === "unknown" && next === "succeeded" && (data.receipt || data.reconcileData || data.connectorBinding))) throw new BotError("private/conflict");
       card.execution = next;
       if (reasonCode) card.reasonCode = reasonCode;
       else delete card.reasonCode;
@@ -364,14 +372,78 @@ export class PrivateLedger {
         AND g.status='enabled' AND g.grant_epoch=r.grant_epoch)`)
       .run(receipt, confirmId).changes) throw new BotError("private/conflict");
   }
-  liveExecution(turnId: string, call: string, state: "running" | "succeeded" | "failed" | "unknown" | "not_executed", now: number) {
+  liveExecution(turnId: string, call: string, state: "running" | "succeeded" | "failed" | "unknown" | "not_executed", now: number, reasonCode?: string) {
     const row = this.#db.prepare("SELECT body FROM private_cards WHERE turn_id=? AND tool_call_id=?").get(turnId, call);
     if (!row) return false;
     const { card }: Stored = JSON.parse(String(row.body));
-    if (card.mode === "live" && card.decision === "approved" && card.execution === (state === "running" ? "waiting" : "running")) {
-      this.execution(card.confirmId, state, now);
+    const allowedFrom = state === "running"
+      ? card.execution === "waiting"
+      : state === "not_executed"
+        ? (card.execution === "waiting" || card.execution === "running")
+        : card.execution === "running";
+    if (card.mode === "live" && card.decision === "approved" && allowedFrom) {
+      this.execution(card.confirmId, state, now, reasonCode);
     } else if (state === "running") throw new BotError("confirm/already-consumed");
     return true;
+  }
+  /** Atomic outbound send-right claim right before a single external connector write. */
+  claimLiveOutbound(turnId: string, call: string, now: number, reconcileData?: Record<string, unknown>): string {
+    return this.#atomic(() => {
+      const row = this.#db.prepare("SELECT body FROM private_cards WHERE turn_id=? AND tool_call_id=? AND phase=-1").get(turnId, call);
+      if (!row) throw new BotError("confirm/not-found");
+      const data: Stored = JSON.parse(String(row.body));
+      const { card } = data;
+      if (card.mode !== "live" || card.decision !== "approved" || card.execution !== "waiting") {
+        throw new BotError("confirm/already-consumed");
+      }
+      if (card.expiresAt <= now) {
+        card.execution = "not_executed";
+        card.reasonCode = "expired";
+        this.publish(data, now);
+        throw new BotError("confirm/expired");
+      }
+      if (reconcileData) {
+        data.reconcileData = JSON.stringify(reconcileData);
+      }
+      card.execution = "running";
+      delete card.reasonCode;
+      this.publish(data, now);
+      return card.confirmId;
+    });
+  }
+  revokePendingByConnector(
+    accountId: string,
+    target: { app: string; instance: string },
+    options: { service?: string; botId?: string } = {},
+    now = Date.now(),
+  ): number {
+    return this.#atomic(() => {
+      const rows = this.#db.prepare(`
+        SELECT c.confirm_id, c.body, o.bot_id
+        FROM private_cards c
+        JOIN private_operations o USING(turn_id)
+        WHERE c.phase=-1
+          AND o.account_id=?
+          AND json_extract(c.body,'$.card.decision')='pending'
+          AND json_extract(c.body,'$.connectorBinding') IS NOT NULL
+      `).all(accountId);
+      let count = 0;
+      for (const row of rows) {
+        if (options.botId && String(row.bot_id) !== options.botId) continue;
+        const stored: Stored = JSON.parse(String(row.body));
+        if (!stored.connectorBinding) continue;
+        try {
+          const binding = JSON.parse(stored.connectorBinding) as { app?: string; instance?: string; service?: string };
+          if (binding.app !== target.app || binding.instance !== target.instance) continue;
+          if (options.service && options.service !== "*" && binding.service !== options.service) continue;
+          this.retire(String(row.confirm_id), "revoked", now);
+          count++;
+        } catch {
+          // Ignore malformed binding
+        }
+      }
+      return count;
+    });
   }
   private retire(confirmId: string, decision: "revoked" | "expired", now: number) {
     const data = this.stored(confirmId);
@@ -415,9 +487,16 @@ export class PrivateLedger {
     this.#reads.clear();
     for (const row of this.#db.prepare(`SELECT body FROM private_cards WHERE phase=-1 AND (json_extract(body,'$.card.execution') IN ('waiting','running')
       OR (json_extract(body,'$.card.mode')='live' AND json_extract(body,'$.card.decision')='pending'))`).all()) {
-      const { card }: Stored = JSON.parse(String(row.body));
+      const stored: Stored = JSON.parse(String(row.body));
+      const { card } = stored;
       if (card.decision === "pending") this.retire(card.confirmId, "expired", now);
-      else this.execution(card.confirmId, card.mode === "detached" && card.execution === "waiting" ? "not_executed" : "unknown", now);
+      else this.execution(
+        card.confirmId,
+        card.execution === "waiting" && (card.mode === "detached" || Boolean(stored.connectorBinding))
+          ? "not_executed"
+          : "unknown",
+        now,
+      );
     }
     for (const row of this.#db.prepare(`SELECT turn_id FROM turn_intents WHERE status IN ('intent','dispatched')`).all()) this.finish(String(row.turn_id), "unknown", now);
     this.sweep(now);

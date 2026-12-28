@@ -7,6 +7,8 @@ import {
   isPlatformBase64url,
   isPublicPlatformOrigin,
   type BotAuthEpoch,
+  type BotConnectorPolicy,
+  type BotConnectorTarget,
   type BotGoogleAttemptState,
   type BotGoogleConnection,
   type BotGoogleConnectionRequest,
@@ -14,12 +16,31 @@ import {
   type BotGoogleService,
 } from "@dsh-mobile/protocol";
 import type { BotSessionActor } from "./admission.ts";
-import { GoogleApi, GoogleApiError, type GoogleOAuthTokens } from "./google-api.ts";
+import {
+  type ConnectorAccessAdapter,
+  type ConnectorAccessService,
+  type ConnectorExecutionSnapshot,
+  type ConnectorScene,
+} from "./connector-access.ts";
+import { newConnectorGeneration } from "./connector-access-store.ts";
+import type { SpaceToolGate } from "./engine/space-tools.ts";
+import {
+  GOOGLE_SCOPE_DRIVE_READONLY,
+  GoogleApi,
+  GoogleApiError,
+  googleGrantedActionsFromScopes,
+  googleScopeLabels,
+  googleScopesForPolicy,
+  type GoogleCalendarEventMeta,
+  type GoogleDriveFileMeta,
+  type GoogleOAuthTokens,
+} from "./google-api.ts";
 import type { BotGoogleStore, GoogleConnectionRow } from "./google-store.ts";
 
 const ATTEMPT_TTL_MS = 10 * 60_000;
 const REFRESH_MARGIN_MS = 30_000;
 const MAX_ATTEMPTS = 256;
+export const GOOGLE_DEFAULT_TARGET: BotConnectorTarget = { app: "google", instance: "default" };
 
 export interface BotGoogleOptions {
   readonly clientId: string;
@@ -29,31 +50,29 @@ export interface BotGoogleOptions {
   readonly fetch?: typeof fetch;
 }
 
-interface GoogleBotGrant {
-  readonly botId: string;
-  readonly epoch: number;
-  readonly services: readonly BotGoogleService[];
-}
-
 interface StoredConnection {
   readonly clientId: string;
+  readonly generation: string;
   readonly subject: string;
   readonly email: string;
   readonly accountEpoch: number;
   readonly nodeEpoch: number;
+  readonly grantedScopes: readonly string[];
   readonly services: readonly BotGoogleService[];
-  readonly grants: readonly GoogleBotGrant[];
   readonly accessToken: string;
   readonly refreshToken: string;
   readonly accessExpiresAt: number;
 }
 
 interface GoogleAttempt {
+  readonly id: string;
   readonly owner: string;
+  readonly ownerKey: string;
   readonly accountKey: string;
+  readonly changeOperationId: string;
   readonly expectedRevision: number;
   readonly stateDigest: string;
-  readonly services: readonly BotGoogleService[];
+  readonly requestedScopes: readonly string[];
   readonly session: BotSessionActor;
   readonly expiresAt: number;
   verifier: string | null;
@@ -68,6 +87,12 @@ export type BotConnectorActor = Pick<BotSessionActor, "nodeId" | "botId" | "acco
 export interface BotConnectorExecutionOptions {
   readonly signal?: AbortSignal;
   readonly readOnlyOnly?: boolean;
+  readonly scene?: ConnectorScene;
+  readonly spaceGate?: SpaceToolGate;
+  readonly resourceId?: string;
+  readonly approvedSnapshot?: ConnectorExecutionSnapshot;
+  /** Invoked synchronously right before the single outbound write request to atomically claim `running`. */
+  readonly beforeOutbound?: () => void;
 }
 
 export type BotGoogleToolRequest =
@@ -87,24 +112,36 @@ export type BotGoogleToolRequest =
   | {
       readonly action: "create_event";
       readonly service: "calendar";
+      readonly id?: string;
       readonly summary: string;
       readonly start: string;
       readonly end: string;
+      readonly timeZone?: string;
       readonly description?: string;
       readonly location?: string;
       readonly attendees?: readonly string[];
+      readonly sendUpdates?: "all" | "externalOnly" | "none";
     }
   | {
       readonly action: "update_event";
       readonly service: "calendar";
       readonly id: string;
+      readonly ifMatch?: string;
       readonly summary?: string;
       readonly start?: string;
       readonly end?: string;
+      readonly timeZone?: string;
       readonly description?: string;
       readonly location?: string;
+      readonly sendUpdates?: "all" | "externalOnly" | "none";
     }
-  | { readonly action: "delete_event"; readonly service: "calendar"; readonly id: string }
+  | {
+      readonly action: "delete_event";
+      readonly service: "calendar";
+      readonly id: string;
+      readonly ifMatch?: string;
+      readonly sendUpdates?: "all" | "externalOnly" | "none";
+    }
   | {
       readonly action: "create_file";
       readonly service: "drive";
@@ -122,7 +159,7 @@ export type BotGoogleToolRequest =
     };
 
 const digest = (value: string) => createHash("sha256").update(value).digest("base64url");
-const orderedServices = (values: readonly BotGoogleService[]) => BOT_GOOGLE_SERVICES.filter(service => values.includes(service));
+const isReadAction = (action: BotGoogleToolRequest["action"]) => action === "search" || action === "read";
 
 export class BotGoogleConnections {
   readonly #api: GoogleApi;
@@ -130,6 +167,7 @@ export class BotGoogleConnections {
   readonly #attempts = new Map<string, GoogleAttempt>();
   readonly #refreshes = new Map<string, Promise<void>>();
   readonly #shutdown = new AbortController();
+  #access: ConnectorAccessService | null = null;
 
   constructor(
     private readonly options: BotGoogleOptions,
@@ -138,13 +176,28 @@ export class BotGoogleConnections {
     private readonly platformOrigin: string,
     private readonly assertAccess: (session: BotSessionActor) => void,
     private readonly now: () => number,
+    access?: ConnectorAccessService,
   ) {
     if (!isPublicPlatformOrigin(options.publicOrigin) || options.publicOrigin === platformOrigin || options.encryptionKey.length !== 32) {
       throw new Error("Google requires a separate public Bot HTTPS origin and a 32-byte encryption key");
     }
     this.#encryptionKey = Buffer.from(options.encryptionKey);
-    this.#api = new GoogleApi({ clientId: options.clientId, clientSecret: options.clientSecret,
-      redirectUri: options.publicOrigin + BOT_GOOGLE_CALLBACK_PATH }, options.fetch);
+    this.#api = new GoogleApi({
+      clientId: options.clientId,
+      clientSecret: options.clientSecret,
+      redirectUri: options.publicOrigin + BOT_GOOGLE_CALLBACK_PATH,
+    }, options.fetch);
+    if (access) this.bindAccess(access);
+  }
+
+  bindAccess(access: ConnectorAccessService): void {
+    this.#access = access;
+    access.registerAdapter(this.createAccessAdapter());
+  }
+
+  private requireAccess(): ConnectorAccessService {
+    if (!this.#access) throw new BotError("capability/unavailable", "connector access service is not bound");
+    return this.#access;
   }
 
   get hasActiveWork() { return this.#refreshes.size > 0; }
@@ -155,7 +208,7 @@ export class BotGoogleConnections {
     this.#attempts.clear();
   }
 
-  private accountKey(actor: BotConnectorActor): string {
+  private accountKey(actor: Pick<BotConnectorActor, "nodeId" | "accountId">): string {
     return JSON.stringify([this.platformId, this.platformOrigin, actor.nodeId, actor.accountId]);
   }
 
@@ -177,7 +230,8 @@ export class BotGoogleConnections {
       const decipher = createDecipheriv("aes-256-gcm", this.#encryptionKey, bytes.subarray(0, 12));
       decipher.setAAD(this.aad(key, row.revision));
       decipher.setAuthTag(bytes.subarray(12, 28));
-      return JSON.parse(Buffer.concat([decipher.update(bytes.subarray(28)), decipher.final()]).toString("utf8"));
+      const parsed = JSON.parse(Buffer.concat([decipher.update(bytes.subarray(28)), decipher.final()]).toString("utf8"));
+      return parsed as StoredConnection;
     } catch {
       throw new BotError("authority/unavailable", "Google connection credentials are unavailable");
     }
@@ -192,99 +246,246 @@ export class BotGoogleConnections {
     this.store.write(key, row, { revision, sealed: Buffer.concat([iv, cipher.getAuthTag(), encrypted]).toString("base64url") });
   }
 
-  private currentEpoch(record: StoredConnection, actor: BotConnectorActor): boolean {
+  private currentEpoch(record: StoredConnection, actor: Pick<BotConnectorActor, "authEpoch">): boolean {
     return record.accountEpoch === actor.authEpoch.account && record.nodeEpoch === actor.authEpoch.node;
   }
 
-  private usable(record: StoredConnection, actor: BotConnectorActor): boolean {
-    return this.currentEpoch(record, actor) && record.clientId === this.options.clientId && Boolean(record.refreshToken);
+  private usable(record: StoredConnection, actor: Pick<BotConnectorActor, "authEpoch">): boolean {
+    return this.currentEpoch(record, actor)
+      && record.clientId === this.options.clientId
+      && Boolean(record.refreshToken)
+      && typeof record.generation === "string"
+      && /^[0-9a-f]{32}$/.test(record.generation)
+      && Array.isArray(record.grantedScopes);
   }
 
-  private grantServices(record: StoredConnection, actor: BotConnectorActor): readonly BotGoogleService[] {
-    if (!this.currentEpoch(record, actor)) return [];
-    const override = record.grants.find(item => item.botId === actor.botId && item.epoch === actor.authEpoch.botGrant);
-    if (!override) return record.services;
-    return record.services.filter(service => override.services.includes(service));
+  createAccessAdapter(): ConnectorAccessAdapter {
+    return {
+      app: "google",
+      listTargets: () => [GOOGLE_DEFAULT_TARGET],
+      getSlotStatus: (actor, target) => {
+        if (target.app !== "google" || target.instance !== "default") return null;
+        const key = this.accountKey(actor);
+        let record: StoredConnection | null;
+        try {
+          record = this.open(key, this.store.get(key));
+        } catch {
+          return {
+            target,
+            configured: true,
+            connection: "reauthorize",
+            upstream: { state: "unknown", labels: [] },
+            grantedActionsByService: new Map(),
+          };
+        }
+        if (!record) {
+          return {
+            target,
+            configured: true,
+            connection: "disconnected",
+            upstream: { state: "unknown", labels: [] },
+            grantedActionsByService: new Map(),
+          };
+        }
+        if (!this.usable(record, actor)) {
+          return {
+            target,
+            configured: true,
+            connection: "reauthorize",
+            accountLabel: record.email,
+            upstream: { state: "unknown", labels: [] },
+            grantedActionsByService: new Map(),
+          };
+        }
+        const actionsMap = googleGrantedActionsFromScopes(record.grantedScopes);
+        return {
+          target,
+          configured: true,
+          connection: "connected",
+          generation: record.generation,
+          accountLabel: record.email,
+          upstream: {
+            state: "verified",
+            labels: googleScopeLabels(record.grantedScopes),
+          },
+          grantedActionsByService: actionsMap,
+        };
+      },
+      checkAuthRequirement: (actor, _target, policy, _activePolicies) => {
+        const neededScopes = googleScopesForPolicy(policy);
+        if (neededScopes.length === 0) return { requiresAuth: false, upstreamAdded: [] };
+        const key = this.accountKey(actor);
+        let record: StoredConnection | null = null;
+        try {
+          record = this.open(key, this.store.get(key));
+        } catch {
+          record = null;
+        }
+        if (!record || !this.usable(record, actor)) {
+          return { requiresAuth: true, upstreamAdded: googleScopeLabels(neededScopes) };
+        }
+        const grantedActions = googleGrantedActionsFromScopes(record.grantedScopes).get(policy.service as BotGoogleService) ?? new Set<string>();
+        const hasScopes = policy.actions.every(action => grantedActions.has(action));
+        // Drive full-account read requires explicit drive.readonly or full drive scope.
+        const driveAccountOk = policy.service !== "drive"
+          || policy.resource.kind !== "account"
+          || (!policy.actions.includes("search") && !policy.actions.includes("read"))
+          || record.grantedScopes.includes(GOOGLE_SCOPE_DRIVE_READONLY)
+          || record.grantedScopes.includes("https://www.googleapis.com/auth/drive");
+        if (hasScopes && driveAccountOk) {
+          return { requiresAuth: false, upstreamAdded: [] };
+        }
+        const existingScopes = new Set(record.grantedScopes);
+        const added = neededScopes.filter(scope => !existingScopes.has(scope));
+        return {
+          requiresAuth: true,
+          upstreamAdded: googleScopeLabels(added.length ? added : neededScopes),
+        };
+      },
+      disconnectSlot: (session) => {
+        const key = this.accountKey(session);
+        const row = this.store.get(key);
+        if (row.sealed !== null) {
+          this.store.write(key, row, { revision: row.revision + 1, sealed: null });
+        }
+        for (const attempt of this.#attempts.values()) {
+          if (attempt.accountKey === key && attempt.status === "pending") {
+            this.endAttempt(attempt, "cancelled");
+          }
+        }
+      },
+      cancelAuthAttempt: (attemptId) => {
+        const attempt = this.#attempts.get(attemptId);
+        if (attempt && attempt.status === "pending") {
+          this.endAttempt(attempt, "cancelled");
+        }
+      },
+    };
   }
 
   private view(session: BotSessionActor, key: string): BotGoogleConnection | null {
     const row = this.store.get(key);
     const record = this.open(key, row);
     if (!record) return null;
-    return { email: record.email, revision: row.revision, state: this.usable(record, session) ? "connected" : "reauthorize",
-      services: record.services, grantedServices: this.grantServices(record, session) };
+    const access = this.#access;
+    const activeServices: BotGoogleService[] = [];
+    const grantedForBot: BotGoogleService[] = [];
+    if (access && this.usable(record, session)) {
+      const activePolicies = access.getActivePoliciesForSlot(session, GOOGLE_DEFAULT_TARGET);
+      for (const svc of BOT_GOOGLE_SERVICES) {
+        if ((activePolicies.get(svc)?.actions.length ?? 0) > 0) {
+          activeServices.push(svc);
+        }
+        const res = access.resolve({
+          actor: session,
+          target: GOOGLE_DEFAULT_TARGET,
+          service: svc,
+          scene: "private",
+        });
+        if (res.allowed) grantedForBot.push(svc);
+      }
+    }
+    const settingsRevision = access
+      ? access.store.currentRevision(access.slotKey(session, GOOGLE_DEFAULT_TARGET))
+      : Math.max(1, row.revision);
+    return {
+      email: record.email,
+      revision: settingsRevision,
+      state: this.usable(record, session) ? "connected" : "reauthorize",
+      services: activeServices,
+      grantedServices: grantedForBot.filter(s => activeServices.includes(s)),
+    };
   }
 
   request(session: BotSessionActor, request: BotGoogleConnectionRequest): BotGoogleConnectionResponse {
     this.assertAccess(session);
     const key = this.accountKey(session);
     switch (request.action) {
-      case "view": return { action: request.action, connection: this.view(session, key) };
-      case "start": return this.start(session, key, request.services);
+      case "view":
+        return { action: "view", connection: this.view(session, key) };
+      case "start":
+        return this.start(session, key, request.changeOperationId);
       case "status":
       case "cancel": {
         const attempt = this.#attempts.get(request.attemptId);
         if (!attempt || attempt.owner !== this.owner(session) || attempt.expiresAt <= this.now()) {
           return { action: request.action, state: "expired" };
         }
-        if (request.action === "cancel" && attempt.status === "pending") this.endAttempt(attempt, "cancelled");
+        if (request.action === "cancel" && attempt.status === "pending") {
+          this.endAttempt(attempt, "cancelled");
+          this.#access?.failAuthOperation(attempt.ownerKey, attempt.changeOperationId, "cancelled");
+        }
         return { action: request.action, state: attempt.status };
-      }
-      case "grant": {
-        const row = this.store.get(key);
-        const record = this.open(key, row);
-        if (!record || row.revision !== request.revision) throw new BotError("google/connection-conflict");
-        if (request.services.length > 0 && (!this.usable(record, session) || request.services.some(service => !record.services.includes(service)))) {
-          throw new BotError("permission/denied", "Google authorization is required for those services");
-        }
-        const grants = record.grants.filter(grant => grant.botId !== session.botId);
-        const nextServices = orderedServices(request.services);
-        const matchesAll = nextServices.length === record.services.length
-          && record.services.every(service => nextServices.includes(service));
-        if (!matchesAll) {
-          grants.push({ botId: session.botId, epoch: session.authEpoch.botGrant, services: nextServices });
-        }
-        this.save(key, row, { ...record, grants }, true);
-        this.#changes.set(JSON.stringify([key, session.botId]), row.revision + 1);
-        return { action: request.action, connection: this.view(session, key) };
-      }
-      case "disconnect": {
-        const row = this.store.get(key);
-        if (!row.sealed || row.revision !== request.revision) throw new BotError("google/connection-conflict");
-        this.store.write(key, row, { revision: row.revision + 1, sealed: null });
-        this.#changes.set(key, row.revision + 1);
-        for (const attempt of this.#attempts.values()) {
-          if (attempt.accountKey === key && attempt.status === "pending") this.endAttempt(attempt, "cancelled");
-        }
-        return { action: request.action, connection: null };
       }
     }
   }
 
-  private start(session: BotSessionActor, key: string, services: readonly BotGoogleService[]): BotGoogleConnectionResponse {
+  private start(session: BotSessionActor, key: string, changeOperationId: string): BotGoogleConnectionResponse {
+    const access = this.requireAccess();
     const now = this.now();
     const owner = this.owner(session);
     for (const [id, attempt] of this.#attempts) {
       if (attempt.expiresAt <= now || attempt.owner === owner) {
-        this.endAttempt(attempt, "cancelled");
+        if (attempt.status === "pending") {
+          this.endAttempt(attempt, "cancelled");
+          access.failAuthOperation(attempt.ownerKey, attempt.changeOperationId, "cancelled");
+        }
         this.#attempts.delete(id);
       } else if (attempt.accountKey === key && attempt.status === "pending") {
         throw new BotError("transport/rate-limited", "A Google authorization is already in progress for this account");
       }
     }
     if (this.#attempts.size >= MAX_ATTEMPTS) throw new BotError("transport/rate-limited");
-    const row = this.store.get(key);
-    const record = this.open(key, row);
-    const expiresAt = Math.min(now + ATTEMPT_TTL_MS, session.leaseExpiresAt, session.loginAbsoluteExpiresAt);
-    if (expiresAt <= now) throw new BotError("auth/expired");
+
     const attemptId = randomBytes(16).toString("base64url");
+    const draft = access.claimAuthOperation(session, changeOperationId, GOOGLE_DEFAULT_TARGET, attemptId);
+
+    const row = this.store.get(key);
+    let record: StoredConnection | null = null;
+    try {
+      record = this.open(key, row);
+    } catch {
+      record = null;
+    }
+
+    // Minimal scope set: ONLY retained active Cetus policies + the requested draft policy.
+    // Unselected services (e.g. Gmail/Drive when selecting Calendar) are NEVER added.
+    const activePolicies = access.getActivePoliciesForSlot(session, GOOGLE_DEFAULT_TARGET);
+    const mergedPolicies = new Map<string, BotConnectorPolicy>(activePolicies);
+    mergedPolicies.set(draft.policy.service, draft.policy);
+    const requestedScopes = [...new Set([...mergedPolicies.values()].flatMap(googleScopesForPolicy))];
+    if (requestedScopes.length === 0) {
+      access.failAuthOperation(draft.ownerKey, changeOperationId, "failed", "protocol/args-invalid");
+      throw new BotError("protocol/args-invalid", "No OAuth scopes required for empty policy");
+    }
+
+    const expiresAt = Math.min(draft.expiresAt, now + ATTEMPT_TTL_MS, session.leaseExpiresAt, session.loginAbsoluteExpiresAt);
+    if (expiresAt <= now) {
+      access.failAuthOperation(draft.ownerKey, changeOperationId, "expired");
+      throw new BotError("auth/expired");
+    }
     const state = randomBytes(32).toString("base64url");
     const verifier = randomBytes(32).toString("base64url");
-    const requested = orderedServices([...services, ...(record?.services ?? [])]);
-    const authorizationUrl = this.#api.authorizationUrl(state, digest(verifier), requested, record?.email);
-    if (!isBotGoogleAuthorizationUrl(authorizationUrl)) throw new BotError("authority/unavailable");
-    this.#attempts.set(attemptId, { session, owner, accountKey: key, stateDigest: digest(state), expectedRevision: row.revision,
-      services: requested, expiresAt, verifier, status: "pending", controller: new AbortController() });
+    const authorizationUrl = this.#api.authorizationUrl(state, digest(verifier), requestedScopes, record?.email);
+    if (!isBotGoogleAuthorizationUrl(authorizationUrl)) {
+      access.failAuthOperation(draft.ownerKey, changeOperationId, "failed", "authority/unavailable");
+      throw new BotError("authority/unavailable");
+    }
+    this.#attempts.set(attemptId, {
+      id: attemptId,
+      session,
+      owner,
+      ownerKey: draft.ownerKey,
+      accountKey: key,
+      changeOperationId,
+      expectedRevision: row.revision,
+      stateDigest: digest(state),
+      requestedScopes,
+      expiresAt,
+      verifier,
+      status: "pending",
+      controller: new AbortController(),
+    });
     return { action: "start", attemptId, expiresAt, authorizationUrl };
   }
 
@@ -298,10 +499,13 @@ export class BotGoogleConnections {
     attempt.controller.signal.throwIfAborted();
     this.assertAccess(attempt.session);
     if (attempt.expiresAt <= this.now()) throw new BotError("auth/expired");
-    if (attempt.expectedRevision !== this.store.get(attempt.accountKey).revision) throw new BotError("google/connection-conflict");
+    if (attempt.expectedRevision !== this.store.get(attempt.accountKey).revision) {
+      throw new BotError("google/connection-conflict");
+    }
   }
 
   async callback(params: URLSearchParams): Promise<boolean> {
+    const access = this.requireAccess();
     const [state, duplicateState] = params.getAll("state");
     if (duplicateState !== undefined || !isPlatformBase64url(state, 32)) return false;
     const stateDigest = digest(state);
@@ -310,7 +514,9 @@ export class BotGoogleConnections {
     const codes = params.getAll("code");
     const errors = params.getAll("error");
     if (errors.length === 1 && codes.length === 0) {
-      this.endAttempt(attempt, errors[0] === "access_denied" ? "cancelled" : "failed");
+      const nextState = errors[0] === "access_denied" ? "cancelled" : "failed";
+      this.endAttempt(attempt, nextState);
+      access.failAuthOperation(attempt.ownerKey, attempt.changeOperationId, nextState);
       return false;
     }
     if (errors.length || codes.length !== 1 || !codes[0]) return false;
@@ -322,76 +528,176 @@ export class BotGoogleConnections {
       this.checkAttempt(attempt);
       const identity = await this.#api.identity(tokens.accessToken, attempt.controller.signal);
       this.checkAttempt(attempt);
+
+      // First-time / auth callback MUST return explicit scope evidence.
+      if (!tokens.scopes || tokens.scopes.length === 0) {
+        throw new BotError("permission/denied", "Google did not return verified OAuth scopes");
+      }
+
       const key = attempt.accountKey;
       const row = this.store.get(key);
-      const previous = this.open(key, row);
-      if (previous && previous.subject !== identity.subject) throw new BotError("permission/denied");
-      const services = attempt.services.filter(service => tokens.services?.includes(service));
-      const sameClient = previous?.clientId === this.options.clientId;
-      const refreshToken = tokens.refreshToken ?? (sameClient ? previous.refreshToken : null);
-      if (!refreshToken || services.length === 0) throw new BotError("permission/denied");
+      let previous: StoredConnection | null = null;
+      try {
+        previous = this.open(key, row);
+      } catch {
+        previous = null;
+      }
+      // Same email with different Google subject cannot silently replace an active connection.
+      if (previous && previous.subject !== identity.subject) {
+        throw new BotError("permission/denied", "Google account subject mismatch");
+      }
+      const sameClientAndSubject = previous?.clientId === this.options.clientId && previous?.subject === identity.subject;
+      const refreshToken = tokens.refreshToken ?? (sameClientAndSubject ? previous!.refreshToken : null);
+      if (!refreshToken) {
+        throw new BotError("permission/denied", "Google refresh token unavailable");
+      }
+
+      const grantedActionsByService = googleGrantedActionsFromScopes(tokens.scopes);
+      const existingSlot = access.store.getSlot(access.slotKey(attempt.session, GOOGLE_DEFAULT_TARGET));
+      const keepGeneration = Boolean(previous && this.usable(previous, attempt.session) && existingSlot && previous.generation === existingSlot.generation);
+      const nextGeneration = keepGeneration ? previous!.generation : newConnectorGeneration();
+
+      const committed = access.completeAuthOperation({
+        ownerKey: attempt.ownerKey,
+        accountId: attempt.session.accountId,
+        nodeId: attempt.session.nodeId,
+        operationId: attempt.changeOperationId,
+        target: GOOGLE_DEFAULT_TARGET,
+        grantedActionsByService,
+        newGeneration: nextGeneration,
+        shrinkMissingRetained: true,
+      });
+
       const { account, node } = attempt.session.authEpoch;
-      const grants = previous && this.currentEpoch(previous, attempt.session) && sameClient ? previous.grants : [];
-      this.save(key, row, { ...identity, clientId: this.options.clientId, accountEpoch: account, nodeEpoch: node,
-        services, grants: this.restrictGrants(grants, services), ...this.tokenFields(tokens, refreshToken) }, true);
-      this.#changes.set(key, row.revision + 1);
+      const services = BOT_GOOGLE_SERVICES.filter(svc => (grantedActionsByService.get(svc)?.size ?? 0) > 0);
+      this.save(key, row, {
+        ...identity,
+        clientId: this.options.clientId,
+        generation: committed.generation,
+        accountEpoch: account,
+        nodeEpoch: node,
+        grantedScopes: tokens.scopes,
+        services,
+        ...this.tokenFields(tokens, refreshToken),
+      }, true);
       this.endAttempt(attempt, "connected");
       return true;
-    } catch {
+    } catch (error) {
+      const code = error instanceof BotError ? error.code : undefined;
       if (attempt.status === "pending") this.endAttempt(attempt, "failed");
+      access.failAuthOperation(attempt.ownerKey, attempt.changeOperationId, "failed", code);
       return false;
     }
-  }
-
-  private restrictGrants(grants: readonly GoogleBotGrant[], permitted: readonly BotGoogleService[]): GoogleBotGrant[] {
-    return grants.map(grant => ({ ...grant, services: grant.services.filter(service => permitted.includes(service)) }));
   }
 
   private tokenFields(tokens: GoogleOAuthTokens, refreshToken: string) {
     return { accessToken: tokens.accessToken, refreshToken, accessExpiresAt: this.now() + tokens.expiresIn * 1000 };
   }
 
-  readonly #changes = new Map<string, number>();
   turnVersion(actor: BotConnectorActor) {
-    const key = this.accountKey(actor);
-    return [this.#changes.get(key), this.#changes.get(JSON.stringify([key, actor.botId]))];
+    const access = this.#access;
+    if (!access) return [this.store.get(this.accountKey(actor)).revision];
+    return BOT_GOOGLE_SERVICES.map(svc => access.serviceDependencyVersion(actor, GOOGLE_DEFAULT_TARGET, svc));
   }
 
-  availableServices(session: BotSessionActor): readonly BotGoogleService[] {
-    return this.availableServicesForActor(session, () => this.assertAccess(session));
+  serviceTurnVersion(actor: BotConnectorActor, service: BotGoogleService): string {
+    const access = this.#access;
+    if (!access) return String(this.store.get(this.accountKey(actor)).revision);
+    return access.serviceDependencyVersion(actor, GOOGLE_DEFAULT_TARGET, service);
   }
 
-  availableServicesForActor(actor: BotConnectorActor, assertAccess: () => void): readonly BotGoogleService[] {
+  availableServices(session: BotSessionActor, scene: ConnectorScene = "private", spaceGate?: SpaceToolGate): readonly BotGoogleService[] {
+    return this.availableServicesForActor(session, () => this.assertAccess(session), scene, spaceGate);
+  }
+
+  availableServicesForActor(
+    actor: BotConnectorActor,
+    assertAccess: () => void,
+    scene: ConnectorScene = "private",
+    spaceGate?: SpaceToolGate,
+  ): readonly BotGoogleService[] {
     assertAccess();
-    const key = this.accountKey(actor);
-    try {
-      const record = this.open(key, this.store.get(key));
-      return record && this.usable(record, actor) ? this.grantServices(record, actor) : [];
-    } catch {
-      // A stranded Google credential must not make ordinary chat unavailable.
-      return [];
+    const access = this.#access;
+    if (!access) return [];
+    const out: BotGoogleService[] = [];
+    for (const service of BOT_GOOGLE_SERVICES) {
+      const res = access.resolve({ actor, target: GOOGLE_DEFAULT_TARGET, service, scene, spaceGate });
+      if (res.allowed) out.push(service);
     }
+    return out;
   }
 
-  private granted(actor: BotConnectorActor, key: string, service: BotGoogleService, expectedRevision?: number) {
-    const row = this.store.get(key);
-    const record = this.open(key, row);
-    if (!record || !this.usable(record, actor) || !this.grantServices(record, actor).includes(service) ||
-        (expectedRevision !== undefined && row.revision !== expectedRevision)) {
-      throw new BotError("capability/unavailable", "Google access is unavailable for this Bot");
-    }
-    return { row, record };
+  availableActionsForActor(
+    actor: BotConnectorActor,
+    service: BotGoogleService,
+    assertAccess: () => void,
+    scene: ConnectorScene = "private",
+    spaceGate?: SpaceToolGate,
+  ): readonly string[] {
+    assertAccess();
+    const access = this.#access;
+    if (!access) return [];
+    const res = access.resolve({ actor, target: GOOGLE_DEFAULT_TARGET, service, scene, spaceGate });
+    return res.allowed ? res.effectiveActions : [];
   }
 
-  private async refresh(key: string, row: GoogleConnectionRow, record: StoredConnection): Promise<void> {
+  resolveSnapshotForActor(
+    actor: BotConnectorActor,
+    service: BotGoogleService,
+    action: string,
+    assertAccess: () => void,
+    resourceId?: string,
+    scene: ConnectorScene = "private",
+    spaceGate?: SpaceToolGate,
+    candidateResourceIds?: readonly string[],
+  ) {
+    assertAccess();
+    const access = this.requireAccess();
+    const candidates = candidateResourceIds?.length ? candidateResourceIds : [resourceId];
+    let lastReason = "unavailable";
+    for (const candidate of candidates) {
+      const res = access.resolve({
+        actor,
+        target: GOOGLE_DEFAULT_TARGET,
+        service,
+        action,
+        resourceId: candidate,
+        scene,
+        spaceGate,
+      });
+      if (res.allowed) return res.snapshot;
+      lastReason = res.reason;
+    }
+    throw new BotError("permission/denied", `Google ${service} ${action} is not permitted (${lastReason})`);
+  }
+
+  private async refresh(
+    actor: Pick<BotConnectorActor, "nodeId" | "accountId">,
+    key: string,
+    row: GoogleConnectionRow,
+    record: StoredConnection,
+  ): Promise<void> {
     try {
       const tokens = await this.#api.refresh(record.refreshToken, this.#shutdown.signal);
       this.#shutdown.signal.throwIfAborted();
       if (this.store.get(key).sealed !== row.sealed) return;
-      const services = tokens.services === undefined ? record.services : record.services.filter(service => tokens.services?.includes(service));
+      // Preserve prior scopes only when refresh omitted scope on the same refresh chain.
+      const nextScopes = tokens.scopes !== undefined ? tokens.scopes : record.grantedScopes;
+      const actionsMap = googleGrantedActionsFromScopes(nextScopes);
+      const services = BOT_GOOGLE_SERVICES.filter(svc => (actionsMap.get(svc)?.size ?? 0) > 0);
       const refreshToken = services.length ? tokens.refreshToken ?? record.refreshToken : "";
-      this.save(key, row, { ...record, services, grants: this.restrictGrants(record.grants, services),
-        ...this.tokenFields(tokens, refreshToken) }, services.length !== record.services.length);
+      const scopesChanged = tokens.scopes !== undefined
+        && JSON.stringify([...nextScopes].sort()) !== JSON.stringify([...record.grantedScopes].sort());
+      this.save(key, row, {
+        ...record,
+        grantedScopes: nextScopes,
+        services,
+        ...this.tokenFields(tokens, refreshToken),
+      }, scopesChanged || !refreshToken);
+      if (tokens.scopes !== undefined && this.#access) {
+        // Upstream narrowed scopes immediately shrink local policies; broader upstream scopes never widen local policies!
+        this.#access.handleUpstreamScopeShrink(actor, GOOGLE_DEFAULT_TARGET, actionsMap);
+      }
     } catch (error) {
       if (!(error instanceof GoogleApiError) || error.code !== "unauthorized") throw error;
       if (!this.#shutdown.signal.aborted && this.store.get(key).sealed === row.sealed) {
@@ -400,16 +706,125 @@ export class BotGoogleConnections {
     }
   }
 
-  private getRefresh(key: string, row: GoogleConnectionRow, record: StoredConnection): Promise<void> {
+  private getRefresh(
+    actor: Pick<BotConnectorActor, "nodeId" | "accountId">,
+    key: string,
+    row: GoogleConnectionRow,
+    record: StoredConnection,
+  ): Promise<void> {
     const running = this.#refreshes.get(key);
     if (running) return running;
-    const refresh = this.refresh(key, row, record).finally(() => this.#refreshes.delete(key));
+    const refresh = this.refresh(actor, key, row, record).finally(() => this.#refreshes.delete(key));
     this.#refreshes.set(key, refresh);
     return refresh;
   }
 
+  /** Pure-read metadata inspection used for approval previews & post-write reconciliation. */
+  async inspectCalendarEvent(
+    actor: BotConnectorActor,
+    eventId: string,
+    assertAccess: () => void,
+    options: Pick<BotConnectorExecutionOptions, "signal" | "spaceGate" | "approvedSnapshot"> = {},
+  ): Promise<GoogleCalendarEventMeta | null> {
+    const signal = options.signal ?? this.#shutdown.signal;
+    const access = this.requireAccess();
+    const key = this.accountKey(actor);
+    const verify = () => {
+      assertAccess();
+      if (options.approvedSnapshot) {
+        if (!access.matchesSnapshot(actor, options.approvedSnapshot, "read", "primary", options.spaceGate)
+            && !access.matchesSnapshot(actor, options.approvedSnapshot, "update_event", "primary", options.spaceGate)
+            && !access.matchesSnapshot(actor, options.approvedSnapshot, "create_event", "primary", options.spaceGate)
+            && !access.matchesSnapshot(actor, options.approvedSnapshot, "delete_event", "primary", options.spaceGate)) {
+          throw new BotError("capability/unavailable", "Google Calendar authorization changed");
+        }
+      } else {
+        const res = access.resolve({
+          actor,
+          target: GOOGLE_DEFAULT_TARGET,
+          service: "calendar",
+          action: "read",
+          resourceId: "primary",
+          scene: "private",
+          spaceGate: options.spaceGate,
+        });
+        if (!res.allowed) throw new BotError("capability/unavailable", "Google Calendar read is unavailable");
+      }
+      const row = this.store.get(key);
+      const record = this.open(key, row);
+      if (!record || !this.usable(record, actor)) throw new BotError("capability/unavailable");
+      return { row, record };
+    };
+    let { row, record } = verify();
+    signal.throwIfAborted();
+    if (record.accessExpiresAt <= this.now() + REFRESH_MARGIN_MS) {
+      await this.getRefresh(actor, key, row, record);
+      signal.throwIfAborted();
+      ({ row, record } = verify());
+    }
+    let meta: GoogleCalendarEventMeta | null;
+    try {
+      meta = await this.#api.readCalendarEventMeta(record.accessToken, eventId, signal);
+    } catch (error) {
+      if (!(error instanceof GoogleApiError) || error.code !== "unauthorized") throw error;
+      signal.throwIfAborted();
+      const current = verify();
+      if (current.record.accessToken === record.accessToken) await this.getRefresh(actor, key, current.row, current.record);
+      signal.throwIfAborted();
+      ({ record } = verify());
+      meta = await this.#api.readCalendarEventMeta(record.accessToken, eventId, signal);
+    }
+    signal.throwIfAborted();
+    verify();
+    return meta;
+  }
+
+  /** Pure-read Drive metadata inspection for resource scope enforcement & update version checks. */
+  async inspectDriveFile(
+    actor: BotConnectorActor,
+    fileId: string,
+    assertAccess: () => void,
+    options: Pick<BotConnectorExecutionOptions, "signal" | "spaceGate"> = {},
+  ): Promise<GoogleDriveFileMeta | null> {
+    const signal = options.signal ?? this.#shutdown.signal;
+    const access = this.requireAccess();
+    const key = this.accountKey(actor);
+    const verify = () => {
+      assertAccess();
+      const res = access.resolve({
+        actor,
+        target: GOOGLE_DEFAULT_TARGET,
+        service: "drive",
+        action: "read",
+        scene: "private",
+        spaceGate: options.spaceGate,
+      });
+      if (!res.allowed) throw new BotError("capability/unavailable", "Google Drive read is unavailable");
+      const row = this.store.get(key);
+      const record = this.open(key, row);
+      if (!record || !this.usable(record, actor)) throw new BotError("capability/unavailable");
+      return { row, record, policy: res.policy };
+    };
+    let { row, record, policy } = verify();
+    signal.throwIfAborted();
+    if (record.accessExpiresAt <= this.now() + REFRESH_MARGIN_MS) {
+      await this.getRefresh(actor, key, row, record);
+      signal.throwIfAborted();
+      ({ row, record, policy } = verify());
+    }
+    const meta = await this.#api.readDriveFileMeta(record.accessToken, fileId, signal);
+    signal.throwIfAborted();
+    verify();
+    if (meta && policy.resource.kind === "selected") {
+      const allowed = new Set(policy.resource.ids);
+      const inScope = allowed.has(meta.id) || meta.parents.some(p => allowed.has(p));
+      if (!inScope) throw new BotError("permission/denied", "Drive file is outside selected resource scope");
+    }
+    return meta;
+  }
+
   execute(session: BotSessionActor, request: BotGoogleToolRequest, signal: AbortSignal) {
-    return this.executeForActor(session, request, () => this.assertAccess(session), { signal });
+    return this.executeForActor(session, request, () => this.assertAccess(session), { signal, scene: "private" });
   }
 
   async executeForActor(
@@ -419,24 +834,77 @@ export class BotGoogleConnections {
     options: BotConnectorExecutionOptions = {},
   ) {
     const request = { ...input };
-    if (options.readOnlyOnly && request.action !== "search" && request.action !== "read") {
-      throw new BotError("permission/denied", "Only Google search and read are available in scheduled turns");
+    const readOnly = isReadAction(request.action);
+    const scene: ConnectorScene = options.scene ?? (options.readOnlyOnly ? "schedule" : "private");
+    if (options.readOnlyOnly && !readOnly) {
+      throw new BotError("permission/denied", "Only Google search and read are available in read-only mode");
     }
+    if (!readOnly && !options.approvedSnapshot) {
+      throw new BotError("permission/denied", "Google write actions require a verified single-use approval snapshot");
+    }
+
+    const access = this.requireAccess();
     const signal = options.signal ?? this.#shutdown.signal;
     const key = this.accountKey(actor);
-    const checkGrant = (expectedRevision?: number) => {
+    const resourceId = request.service === "calendar"
+      ? (options.resourceId ?? "primary")
+      : options.resourceId;
+
+    const checkGrant = () => {
       assertAccess();
-      return this.granted(actor, key, request.service, expectedRevision);
+      if (options.approvedSnapshot) {
+        if (!access.matchesSnapshot(actor, options.approvedSnapshot, request.action, resourceId, options.spaceGate)) {
+          throw new BotError("capability/unavailable", "Google authorization snapshot is no longer valid");
+        }
+      }
+      const resolved = access.resolve({
+        actor,
+        target: GOOGLE_DEFAULT_TARGET,
+        service: request.service,
+        action: request.action,
+        resourceId,
+        scene,
+        spaceGate: options.spaceGate,
+      });
+      if (!resolved.allowed) {
+        throw new BotError("capability/unavailable", `Google ${request.service} ${request.action} is unavailable (${resolved.reason})`);
+      }
+      const row = this.store.get(key);
+      const record = this.open(key, row);
+      if (!record || !this.usable(record, actor)) {
+        throw new BotError("capability/unavailable", "Google access is unavailable for this Bot");
+      }
+      return { row, record, resolved };
     };
-    const initial = checkGrant();
-    const revision = initial.row.revision;
-    let { record } = initial;
+
+    let { row, record, resolved } = checkGrant();
+    const initialSnapshot = options.approvedSnapshot ?? resolved.snapshot;
+
+    // For Drive with selected resource scope, enforce ID/parentId scope before read/write!
+    if (request.service === "drive" && resolved.policy.resource.kind === "selected") {
+      const allowedIds = new Set(resolved.policy.resource.ids);
+      if (request.action === "read" || request.action === "update_file") {
+        const meta = await this.inspectDriveFile(actor, request.id, assertAccess, { signal, spaceGate: options.spaceGate });
+        if (!meta || (!allowedIds.has(meta.id) && !meta.parents.some(p => allowedIds.has(p)))) {
+          throw new BotError("permission/denied", "Drive file is outside allowed resource scope");
+        }
+      } else if (request.action === "create_file") {
+        if (!request.parentId || !allowedIds.has(request.parentId)) {
+          throw new BotError("permission/denied", "Drive parent folder is outside allowed resource scope");
+        }
+      }
+    }
+
     signal.throwIfAborted();
     if (record.accessExpiresAt <= this.now() + REFRESH_MARGIN_MS) {
-      await this.getRefresh(key, initial.row, record);
+      await this.getRefresh(actor, key, row, record);
       signal.throwIfAborted();
-      ({ record } = checkGrant(revision));
+      ({ row, record } = checkGrant());
+      if (!access.matchesSnapshot(actor, initialSnapshot, request.action, resourceId, options.spaceGate)) {
+        throw new BotError("capability/unavailable", "Google authorization changed during token refresh");
+      }
     }
+
     const invoke = () => {
       switch (request.action) {
         case "search": return this.#api.search(record.accessToken, request.service, request.query, signal);
@@ -445,25 +913,48 @@ export class BotGoogleConnections {
         case "create_draft": return this.#api.createDraft(record.accessToken, request, signal);
         case "create_event": return this.#api.createCalendarEvent(record.accessToken, request, signal);
         case "update_event": return this.#api.updateCalendarEvent(record.accessToken, request, signal);
-        case "delete_event": return this.#api.deleteCalendarEvent(record.accessToken, request.id, signal);
+        case "delete_event": return this.#api.deleteCalendarEvent(record.accessToken, request.id, signal, {
+          ifMatch: request.ifMatch,
+          sendUpdates: request.sendUpdates,
+        });
         case "create_file": return this.#api.createDriveFile(record.accessToken, request, signal);
         case "update_file": return this.#api.updateDriveFile(record.accessToken, request, signal);
       }
     };
+
+    // For write actions: synchronously re-verify authorization AND atomically claim outbound send right!
+    if (!readOnly) {
+      signal.throwIfAborted();
+      ({ record } = checkGrant());
+      if (!access.matchesSnapshot(actor, initialSnapshot, request.action, resourceId, options.spaceGate)) {
+        throw new BotError("capability/unavailable", "Google authorization changed before outbound write");
+      }
+      options.beforeOutbound?.();
+    }
+
     let result;
     try {
       result = await invoke();
     } catch (error) {
-      if (!(error instanceof GoogleApiError) || error.code !== "unauthorized") throw error;
+      // NEVER retry writes on 401! Only read actions may refresh and retry once.
+      if (!readOnly || !(error instanceof GoogleApiError) || error.code !== "unauthorized") throw error;
       signal.throwIfAborted();
-      const current = checkGrant(revision);
-      if (current.record.accessToken === record.accessToken) await this.getRefresh(key, current.row, current.record);
+      const current = checkGrant();
+      if (current.record.accessToken === record.accessToken) await this.getRefresh(actor, key, current.row, current.record);
       signal.throwIfAborted();
-      ({ record } = checkGrant(revision));
+      ({ record } = checkGrant());
+      if (!access.matchesSnapshot(actor, initialSnapshot, request.action, resourceId, options.spaceGate)) {
+        throw new BotError("capability/unavailable", "Google authorization changed during retry refresh");
+      }
       result = await invoke();
     }
+
     signal.throwIfAborted();
-    checkGrant(revision);
+    // Re-check authorization before delivering any protected content back to caller!
+    if (!access.matchesSnapshot(actor, initialSnapshot, request.action, resourceId, options.spaceGate)) {
+      throw new BotError("capability/unavailable", "Google authorization revoked before result delivery");
+    }
+    checkGrant();
     return Array.isArray(result) ? result : result ? [result] : [];
   }
 }

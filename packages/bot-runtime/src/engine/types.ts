@@ -246,12 +246,17 @@ export interface BotSendTurnInput {
       readonly url?: string;
       readonly excerpt: string;
     }[]>;
+    readonly calendarWrite?: import("../capabilities/google-writes.ts").GoogleCalendarWriteAdapter;
+    readonly gmailWrite?: import("../capabilities/google-writes.ts").GoogleGmailWriteAdapter;
+    readonly driveWrite?: import("../capabilities/google-writes.ts").GoogleDriveWriteAdapter;
   };
   /** Unified CLI connectors (GitHub `gh`, Feishu `lark-cli`, WeCom `wecom-cli`) bound to the account. */
   readonly cli?: {
     readonly connectors: readonly BotCliConnector[];
     readonly isAvailable?: (connector: BotCliConnector) => boolean;
     readonly execute: (connector: BotCliConnector, args: readonly string[], signal: AbortSignal) => Promise<CliExecResult>;
+    readonly githubWrite?: import("../capabilities/cli.ts").GitHubWriteAdapter;
+    readonly feishuWrite?: import("../capabilities/cli.ts").FeishuWriteAdapter;
   };
   /** Custom remote MCP servers configured by the account on this Bot node. */
   readonly listUserMcpServers?: () => readonly import("../mcp-connections.ts").UserMcpServerSummary[];
@@ -262,6 +267,7 @@ export interface BotSendTurnInput {
     readonly providers: readonly BotMailProvider[];
     readonly isAvailable?: (provider: BotMailProvider) => boolean;
     readonly execute: (request: BotMailToolRequest, signal: AbortSignal) => Promise<BotMailToolResult>;
+    readonly mailWrite?: import("../capabilities/mail.ts").MailWriteAdapter;
   };
 }
 

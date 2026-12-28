@@ -17,6 +17,7 @@ import { randomBytes } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { BOT_DEFAULT_LIMITS, BOT_REASONING_EFFORTS, BotError, DEFAULT_BOT_ACCOUNT_QUOTAS, checkBotPersonalLegacyInstructions, isBotConnectorHints, isBotMemoryChangeEvents, isBotThreadSuggestion, isBotPersonaPreset, isBotTurnSources, isBotAutoReviewSettings, isBotChatModelId, botCanonicalJson, parseBotComputerSettings, parseBotComputerSettingsSetArgs, parseBotDshDispatches, parseBotLoginRevocation, parseBotPersonalSettings, parseBotPersonalSettingsSetArgs, parseBotSigned, parseTrustState, trustEffectiveKeyset, } from "@dsh-mobile/protocol";
 import { BotGoogleStore } from "./google-store.js";
+import { ConnectorAccessStore } from "./connector-access-store.js";
 import { BotCliStore } from "./cli-store.js";
 import { BotMcpStore } from "./mcp-store.js";
 import { BotMailStore } from "./mail-store.js";
@@ -236,6 +237,7 @@ export class BotLedger {
     coord;
     personalOpen;
     google;
+    connectorAccess;
     cli;
     mcp;
     mail;
@@ -471,6 +473,7 @@ export class BotLedger {
         this.coord.hasDispatchOccupancy = planItemId => this.dispatchConfig.isOccupiedForPlan(planItemId);
         this.personalOpen = new PersonalOpen(this.#db);
         this.google = new BotGoogleStore(this.#db);
+        this.connectorAccess = new ConnectorAccessStore(this.#db, fn => this.runTransaction(fn));
         this.cli = new BotCliStore(this.#db);
         this.mcp = new BotMcpStore(this.#db);
         this.mail = new BotMailStore(this.#db);

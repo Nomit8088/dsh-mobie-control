@@ -1,11 +1,13 @@
 import type { LibSQLStore } from "@mastra/libsql";
 import { type BotPrivateCard, type BotPrivateCardArgs, type BotPrivateCardResult, type BotPrivateDecideArgs, type BotPrivateDecideResult, type BotPrivateSource } from "@dsh-mobile/protocol";
 import type { BotConfirmationRow, BotLedger } from "../ledger.ts";
+import { type PrivateConnectorReconcileDeps } from "../private-connectors.ts";
 import type { PrivateGitlab, GitLabApprovalContext } from "../private-gitlab.ts";
 import type { ReplyIssue } from "../reply-action-read.ts";
 import { type ApprovalTransfer } from "../private-ledger.ts";
 import type { PrivateContext } from "./types.ts";
-export declare function liveRecord(row: BotConfirmationRow, source: BotPrivateSource): {
+export declare function liveRecord(row: BotConfirmationRow, source: BotPrivateSource, connectorBinding?: string): {
+    connectorBinding?: string | undefined;
     card: BotPrivateCard;
     toolName: string;
 };
@@ -15,6 +17,7 @@ type Options = {
     ledger: BotLedger;
     storage: LibSQLStore;
     gitlab?: PrivateGitlab;
+    connectors?: PrivateConnectorReconcileDeps;
     now: () => number;
     original: (botId: string, accountId: string, threadId: string, messageId: string) => string | null;
     originalAssistant: (botId: string, accountId: string, threadId: string, messageId: string) => string | null;

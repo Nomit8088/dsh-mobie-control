@@ -863,6 +863,8 @@ export interface BotContextV1 {
   readonly modelOptions?: true;
   /** Explicit node support. Older runtimes can echo the requested capability without supporting it. */
   readonly googleConnection?: true;
+  /** Explicit node support for unified connector access (`bot/connector/access`, `bot/connector/changed`). */
+  readonly connectorAccess?: true;
   /** Explicit node support. Requires {@link BOT_CAP_CLI_CONNECTORS}. Only configured connectors are present. */
   readonly cliConnectors?: BotCliConnectorsContext;
   /** Explicit node support. Requires {@link BOT_CAP_MCP_CONNECTIONS}. */

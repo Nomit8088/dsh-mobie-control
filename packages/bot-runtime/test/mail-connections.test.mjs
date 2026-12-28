@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import { Duplex } from "node:stream";
 import { test } from "node:test";
-import { BotError } from "@dsh-mobile/protocol";
+import { BOT_CAP_CONNECTOR_ACCESS, BotError } from "@dsh-mobile/protocol";
+import { ConnectorAccessService } from "../lib/connector-access.js";
 import { BotLedger } from "../lib/ledger.js";
 import {
   decodeImapUtf7,
@@ -10,10 +12,11 @@ import {
   extractEmailAddresses,
   extractMimeContent,
 } from "../lib/mail-client.js";
-import { BotMailConnections } from "../lib/mail-connections.js";
+import { BotMailConnections, QQ_MAIL_DEFAULT_TARGET } from "../lib/mail-connections.js";
 import { createMailConnectorTools } from "../lib/capabilities/mail.js";
 import { createBotTurnSourceCollector } from "../lib/engine/turn-sources.js";
 
+const makeOpId = () => `op_${randomBytes(16).toString("base64url")}`;
 const account = {
   nodeId: "node",
   botId: "first",
@@ -22,12 +25,16 @@ const account = {
   registrationId: "registration",
   deviceId: "device",
   deviceKeyFingerprint: "fingerprint",
+  leaseId: "lease_1",
+  bindingId: "bb_1",
   authEpoch: { account: 1, node: 1, registration: 1, botGrant: 1 },
   leaseExpiresAt: 10_000_000,
   loginAbsoluteExpiresAt: 10_000_000,
+  scope: { nodeId: "node", botId: "first", accountId: "alice", threadId: "thr_1", botGrantEpoch: 1, permissions: { search: true, browser: false, schedules: true, connectors: true } },
+  context: { negotiatedCaps: [BOT_CAP_CONNECTOR_ACCESS], connectorAccess: true },
 };
-const otherBot = { ...account, botId: "second" };
-const otherAccount = { ...account, accountId: "bob" };
+const otherBot = { ...account, botId: "second", scope: { ...account.scope, botId: "second" } };
+const otherAccount = { ...account, accountId: "bob", scope: { ...account.scope, accountId: "bob" } };
 
 function createMockMailServers() {
   let validAuthCode = "abcd1234efgh5678";
@@ -291,24 +298,45 @@ test("IMAP UTF-7, RFC 2047, MIME extraction and recipient validation handle Chin
 test("BotMailConnections encrypts QQ Mail credentials, verifies IMAP/SMTP, isolates accounts, and runs bot_mail tools", async t => {
   const mock = createMockMailServers();
   const ledger = new BotLedger(":memory:");
+  ledger.connectorAccess.setEncryptionKey(Buffer.alloc(32, 6));
   t.after(() => ledger.close());
 
+  const access = new ConnectorAccessService({
+    store: ledger.connectorAccess, platformId: "platform", platformOrigin: "https://cetus.example", now: () => 1_000_000,
+    assertSessionAccess: s => s.scope.permissions,
+    isBotEligible: (_acc, botId) => botId === "first" || botId === "second",
+    listEligibleBots: () => [{ botId: "first", displayName: "First" }, { botId: "second", displayName: "Second" }],
+  });
   const service = new BotMailConnections({
     encryptionKey: Buffer.alloc(32, 5),
     connect: mock.connect,
-  }, ledger.mail, "platform", "https://cetus.example", () => {}, () => 1_000_000);
+  }, ledger.mail, "platform", "https://cetus.example", () => {}, () => 1_000_000, access);
+
+  async function stageConnect(email = "123456@qq.com", actions = ["list_folders", "list", "search", "read", "create_draft", "mark_read", "mark_unread", "send"]) {
+    const list = await access.rpc(account, { schemaVersion: 1, action: "list", view: "apps" });
+    const rev = list.items.find(i => i.target.app === "qq")?.revision ?? 1;
+    const prev = await access.rpc(account, {
+      schemaVersion: 1, action: "preview", target: QQ_MAIL_DEFAULT_TARGET, expectedRevision: rev,
+      change: { kind: "service", policy: { service: "mail", actions, resource: { kind: "account" }, groupRead: false, scheduleRead: true }, email },
+    });
+    const opId = makeOpId();
+    await access.rpc(account, {
+      schemaVersion: 1, action: "apply", previewId: prev.previewId, expectedRevision: prev.revision, operationId: opId,
+    });
+    return opId;
+  }
 
   assert.deepEqual(service.advertised(), { providers: ["qq"] });
 
   // Reject non-QQ domains
   await assert.rejects(
-    service.request(account, { action: "connect", provider: "qq", email: "user@gmail.com", authCode: "abcd1234efgh5678" }),
+    service.request(account, { action: "connect", provider: "qq", email: "user@gmail.com", authCode: "abcd1234efgh5678", changeOperationId: await stageConnect("user@gmail.com") }),
     err => err instanceof BotError && err.code === "protocol/args-invalid",
   );
 
   // Reject invalid auth code without storing
   await assert.rejects(
-    service.request(account, { action: "connect", provider: "qq", email: "123456@qq.com", authCode: "wrongcode1234567" }),
+    service.request(account, { action: "connect", provider: "qq", email: "123456@qq.com", authCode: "wrongcode1234567", changeOperationId: await stageConnect("123456@qq.com") }),
     err => err instanceof BotError && err.code === "mail/auth-failed",
   );
   assert.equal((await service.request(account, { action: "view", provider: "qq" })).connection, null);
@@ -319,6 +347,7 @@ test("BotMailConnections encrypts QQ Mail credentials, verifies IMAP/SMTP, isola
     provider: "qq",
     email: "123456@QQ.COM",
     authCode: "abcd1234efgh5678",
+    changeOperationId: await stageConnect("123456@qq.com"),
   });
   assert.equal(connected.connection.email, "123456@qq.com");
   assert.equal(connected.connection.state, "connected");
@@ -343,33 +372,39 @@ test("BotMailConnections encrypts QQ Mail credentials, verifies IMAP/SMTP, isola
   assert.match(detail.message.body, /本月发票明细/);
   assert.deepEqual(detail.message.attachments, ["invoice.pdf"]);
 
-  // Send email via SMTP TLS & save draft via IMAP APPEND & mark_read & delete
-  const sent = await service.execute(otherBot, {
+  // Writes require a verified single-use approval snapshot; delete stays disabled!
+  const snapSend = service.resolveSnapshotForActor(otherBot, "qq", "send", () => {});
+  const sent = await service.executeForActor(otherBot, {
     action: "send",
     provider: "qq",
     to: "friend@foxmail.com",
     cc: "team@qq.com",
     subject: "测试主题",
     body: "你好\n.单独一行点号",
-  });
+  }, () => {}, { approvedSnapshot: snapSend });
   assert.equal(sent.accepted, 2);
   assert.equal(mock.sentMessages.length, 1);
   assert.deepEqual(mock.sentMessages[0].rcpts, ["<friend@foxmail.com>", "<team@qq.com>"]);
 
-  const draft = await service.execute(otherBot, {
+  const snapDraft = service.resolveSnapshotForActor(otherBot, "qq", "create_draft", () => {});
+  const draft = await service.executeForActor(otherBot, {
     action: "create_draft",
     provider: "qq",
     to: "boss@qq.com",
     subject: "周报草稿",
     body: "本周完成连接器优化。",
-  });
+  }, () => {}, { approvedSnapshot: snapDraft });
   assert.equal(draft.folder, "草稿箱");
   assert.equal(mock.drafts.length, 1);
 
-  await service.execute(otherBot, { action: "mark_read", provider: "qq", uid: 102 });
-  await service.execute(otherBot, { action: "delete", provider: "qq", uid: 102 });
-  assert.equal(mock.storedFlags.length, 2);
-  assert.equal(mock.getExpunged(), 1);
+  const snapMark = service.resolveSnapshotForActor(otherBot, "qq", "mark_read", () => {});
+  await service.executeForActor(otherBot, { action: "mark_read", provider: "qq", uid: 102 }, () => {}, { approvedSnapshot: snapMark });
+  await assert.rejects(
+    service.executeForActor(otherBot, { action: "delete", provider: "qq", uid: 102 }, () => {}, { approvedSnapshot: snapMark }),
+    { code: "capability/unavailable" },
+  );
+  assert.equal(mock.storedFlags.length, 1);
+  assert.equal(mock.getExpunged(), 0);
 
   // Tool & turn-sources projection
   const tools = createMailConnectorTools({
@@ -420,27 +455,39 @@ test("BotMailConnections encrypts QQ Mail credentials, verifies IMAP/SMTP, isola
   hintCollector.addToolResult("bot_mail", unavailOut);
   assert.deepEqual(hintCollector.snapshot().connectorHints, ["mail"]);
 
-  // Disconnect with CAS revision check
+  // Disconnect through bot/connector/access with revision CAS check
+  const curList = await access.rpc(account, { schemaVersion: 1, action: "list", view: "apps" });
+  const curRev = curList.items.find(i => i.target.app === "qq").revision;
   await assert.rejects(
-    service.request(account, { action: "disconnect", provider: "qq", revision: 1 }),
-    err => err instanceof BotError && err.code === "mail/connection-conflict",
+    access.rpc(account, { schemaVersion: 1, action: "preview", target: QQ_MAIL_DEFAULT_TARGET, expectedRevision: curRev + 99, change: { kind: "disconnect" } }),
+    { code: "connector/conflict" },
   );
-  const disconnected = await service.request(account, {
-    action: "disconnect",
-    provider: "qq",
-    revision: afterFail.connection.revision,
-  });
-  assert.equal(disconnected.connection, null);
+  const discPrev = await access.rpc(account, { schemaVersion: 1, action: "preview", target: QQ_MAIL_DEFAULT_TARGET, expectedRevision: curRev, change: { kind: "disconnect" } });
+  await access.rpc(account, { schemaVersion: 1, action: "apply", previewId: discPrev.previewId, expectedRevision: discPrev.revision, operationId: makeOpId() });
+  assert.equal((await service.request(account, { action: "view", provider: "qq" })).connection, null);
 });
 
 test("QQ Mail account actors honor live policy, current connection revision and a read-only tool schema", async t => {
   const mock = createMockMailServers();
   const ledger = new BotLedger(":memory:");
+  ledger.connectorAccess.setEncryptionKey(Buffer.alloc(32, 6));
   t.after(() => ledger.close());
+  const access = new ConnectorAccessService({
+    store: ledger.connectorAccess, platformId: "platform", platformOrigin: "https://cetus.example", now: () => 1_000_000,
+    assertSessionAccess: s => s.scope.permissions,
+    isBotEligible: (_acc, botId) => botId === "first" || botId === "second",
+    listEligibleBots: () => [{ botId: "first", displayName: "First" }, { botId: "second", displayName: "Second" }],
+  });
   const service = new BotMailConnections({ encryptionKey: Buffer.alloc(32, 5), connect: mock.connect },
-    ledger.mail, "platform", "https://cetus.example", () => {}, () => 1_000_000);
-  const connected = await service.request(account, {
-    action: "connect", provider: "qq", email: "123456@qq.com", authCode: "abcd1234efgh5678",
+    ledger.mail, "platform", "https://cetus.example", () => {}, () => 1_000_000, access);
+  const prev = await access.rpc(account, {
+    schemaVersion: 1, action: "preview", target: QQ_MAIL_DEFAULT_TARGET, expectedRevision: 1,
+    change: { kind: "service", policy: { service: "mail", actions: ["list_folders", "list", "search", "read"], resource: { kind: "account" }, groupRead: false, scheduleRead: true }, email: "123456@qq.com" },
+  });
+  const opId = makeOpId();
+  await access.rpc(account, { schemaVersion: 1, action: "apply", previewId: prev.previewId, expectedRevision: prev.revision, operationId: opId });
+  await service.request(account, {
+    action: "connect", provider: "qq", email: "123456@qq.com", authCode: "abcd1234efgh5678", changeOperationId: opId,
   });
   const actor = { nodeId: "node", botId: "second", accountId: "alice", authEpoch: { account: 1, node: 1, botGrant: 1 } };
   let allowed = true;
@@ -449,16 +496,16 @@ test("QQ Mail account actors honor live policy, current connection revision and 
   };
   const readOnlyOnly = true;
   const signal = new AbortController().signal;
-  const execute = (request, signal) => service.executeForActor(actor, request, assertAccess, { signal, readOnlyOnly });
-  const available = provider => service.isAvailableForActor(actor, provider, assertAccess);
+  const execute = (request, signal) => service.executeForActor(actor, request, assertAccess, { signal, readOnlyOnly, scene: "schedule" });
+  const available = provider => service.isAvailableForActor(actor, provider, assertAccess, "schedule");
   const { bot_mail: tool } = createMailConnectorTools({
     scope: actor, ledger, mail: { providers: ["qq"], isAvailable: available, execute },
     signal, now: () => 1_000_000, readOnlyOnly,
   });
 
   assert.equal(available("qq"), true);
-  assert.equal(service.isAvailableForActor({ ...actor, accountId: "bob" }, "qq", assertAccess), false);
-  assert.equal(service.isAvailableForActor({ ...actor, authEpoch: { ...actor.authEpoch, account: 2 } }, "qq", assertAccess), false);
+  assert.equal(service.isAvailableForActor({ ...actor, accountId: "bob" }, "qq", assertAccess, "schedule"), false);
+  assert.equal(service.isAvailableForActor({ ...actor, authEpoch: { ...actor.authEpoch, account: 2 } }, "qq", assertAccess, "schedule"), false);
   assert.equal(tool.inputSchema.safeParse({ action: "list" }).success, true);
   assert.equal(tool.inputSchema.safeParse({ action: "list", to: "user@qq.com" }).success, false);
   const initialConnects = mock.getConnections();
@@ -480,9 +527,14 @@ test("QQ Mail account actors honor live policy, current connection revision and 
   allowed = true;
   let disconnect;
   mock.onList(() => {
-    disconnect = service.request(account, { action: "disconnect", provider: "qq", revision: connected.connection.revision });
+    disconnect = (async () => {
+      const list = await access.rpc(account, { schemaVersion: 1, action: "list", view: "apps" });
+      const rev = list.items.find(i => i.target.app === "qq").revision;
+      const p = await access.rpc(account, { schemaVersion: 1, action: "preview", target: QQ_MAIL_DEFAULT_TARGET, expectedRevision: rev, change: { kind: "disconnect" } });
+      await access.rpc(account, { schemaVersion: 1, action: "apply", previewId: p.previewId, expectedRevision: p.revision, operationId: makeOpId() });
+    })();
   });
   await assert.rejects(execute(folders, signal), { code: "capability/unavailable" });
-  assert.equal((await disconnect).connection, null);
+  await disconnect;
   assert.equal(available("qq"), false);
 });

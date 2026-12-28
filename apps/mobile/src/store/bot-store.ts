@@ -65,7 +65,13 @@ import {
   type BotTaskView,
   type TaskRpcMethod,
   BOT_CAP_GITLAB_CONNECTION,
+  BOT_CAP_CONNECTOR_ACCESS,
   BOT_CAP_GOOGLE_CONNECTION,
+  parseBotConnectorAccessRequest,
+  parseBotConnectorAccessResponse,
+  type BotConnectorAccessRequest,
+  type BotConnectorAccessResponse,
+  type BotConnectorChangedFrame,
   BOT_CAP_MAIL_CONNECTION,
   BOT_CAP_MCP_CONNECTIONS,
   BOT_CAP_MEMORY,
@@ -3363,6 +3369,21 @@ export class BotStore {
       }
       return;
     }
+    if (frame.t === "bot/connector/changed") {
+      const ctx = active.context;
+      if (!ctx || !this.isCurrentConnectorAccess(ctx)) return;
+      const slotId = `${ctx.accountId}:${ctx.nodeId}:${frame.target.app}:${frame.target.instance}`;
+      const prev = this.connectorSlotRevisions.get(slotId) ?? 0;
+      if (frame.revision <= prev) return;
+      this.connectorSlotRevisions.set(slotId, frame.revision);
+      if (supportsBotPrivateRecords(ctx) && this.connection && this.isCurrentAuthorizedConnection(this.connection)) {
+        void this.refreshPrivateRecords();
+      }
+      for (const listener of this.connectorChangedListeners) {
+        try { listener(frame); } catch { /* observer */ }
+      }
+      return;
+    }
     if ("threadId" in frame && isBotCoordTopicId(frame.threadId)) return;
     if (frame.t === "bot/private/changed") {
       if (!supportsBotPrivateRecords(active.context) || !this.connection || !this.isCurrentAuthorizedConnection(this.connection)) return;
@@ -4824,6 +4845,52 @@ export class BotStore {
       }));
     }
     if (supportsBotSpaces(conn.context)) this.spaces.markScopeDenied();
+  }
+
+  private readonly connectorSlotRevisions = new Map<string, number>();
+  private readonly connectorChangedListeners = new Set<(frame: BotConnectorChangedFrame) => void>();
+
+  subscribeConnectorChanged(listener: (frame: BotConnectorChangedFrame) => void): () => void {
+    this.connectorChangedListeners.add(listener);
+    return () => { this.connectorChangedListeners.delete(listener); };
+  }
+
+  isCurrentConnectorAccess(context: BotContextV1): boolean {
+    return this.connection?.context === context
+      && !context.multiUserGroups
+      && context.connectorAccess === true
+      && this.isCurrentCapabilityConnection(BOT_CAP_CONNECTOR_ACCESS)
+      && Math.min(context.leaseExpiresAt, context.policyExpiresAt) > this.now();
+  }
+
+  async connectorAccess(
+    context: BotContextV1,
+    request: BotConnectorAccessRequest,
+    signal?: AbortSignal,
+  ): Promise<BotConnectorAccessResponse> {
+    const conn = this.connection;
+    const current = () => this.connection === conn && this.isCurrentConnectorAccess(context);
+    if (!conn || !current()) throw new BotError("capability/unavailable", "Connector access requires the current Bot connection");
+    const parsed = parseBotConnectorAccessRequest(request);
+    if (!parsed) throw new BotError("protocol/args-invalid", "Invalid connector access request");
+    const assertCurrent = () => {
+      if (signal?.aborted || !current()) throw new BotError("turn/cancelled", "Connector connection changed");
+    };
+    assertCurrent();
+    let raw: unknown;
+    try {
+      raw = await conn.rpc("bot/connector/access", parsed, { signal });
+    } catch (error) {
+      if (error instanceof BotError && (error.code === "authority/unavailable" || error.code === "auth/expired")) throw error;
+      assertCurrent();
+      throw error;
+    }
+    assertCurrent();
+    const result = parseBotConnectorAccessResponse(raw);
+    if (!result || result.action !== parsed.action) {
+      throw new BotError("protocol/bad-frame", "Invalid connector access response");
+    }
+    return result;
   }
 
   isCurrentGoogleConnection(context: BotContextV1): boolean {

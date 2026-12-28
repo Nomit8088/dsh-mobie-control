@@ -11,8 +11,11 @@ import {
   type BotCliConnection,
   type BotCliConnectionRequest,
   type BotCliConnector,
+  type BotConnectorPolicy,
+  type BotConnectorTarget,
   type BotContextV1,
 } from "@dsh-mobile/protocol";
+import { listAllAccessRows, previewAndApplyConnectorChange } from "../store/bot-connector-access.ts";
 import type { PluginClipboard } from "../contracts/plugin-interactions.ts";
 import type { BotStore } from "../store/bot-store.ts";
 import { ActionButton, Card, Hint, text } from "../ui/codex/Primitives.tsx";
@@ -257,11 +260,34 @@ function CliConnectionPage({ store, context, botName, connector, isCurrent, clip
     }
   }, [busy, foregroundPass, refresh]);
 
+  function defaultReadPolicyForCli(): BotConnectorPolicy {
+    if (connector === "github") {
+      return { service: "github", actions: ["list", "view"], resource: { kind: "account" }, groupRead: false, scheduleRead: false };
+    }
+    if (connector === "feishu") {
+      return { service: "calendar", actions: ["search", "read"], resource: { kind: "primary" }, groupRead: false, scheduleRead: false };
+    }
+    return { service: "doc", actions: ["search", "read"], resource: { kind: "account" }, groupRead: false, scheduleRead: false };
+  }
+
   function startLogin() {
     if (attempt) return;
     run(async signal => {
       try {
-        const result = await request({ action: "start", connector }, signal);
+        const target: BotConnectorTarget = { app: connector, instance: "default" };
+        const rows = await listAllAccessRows(store, context, { view: "apps" }, signal);
+        const rev = rows.find(r => r.target.app === connector)?.revision ?? 1;
+        const { applied } = await previewAndApplyConnectorChange(store, context, {
+          target,
+          expectedRevision: rev,
+          change: { kind: "service", policy: defaultReadPolicyForCli() },
+        }, signal);
+        if (!current(signal)) return;
+        if (applied.state === "applied") {
+          await readView(signal);
+          return `${meta.title} 权限已更新。`;
+        }
+        const result = await request({ action: "start", connector, changeOperationId: applied.operationId }, signal);
         if (result?.action !== "start" || !current(signal)) return;
         const bad = validateChallenge(connector, result.challenge);
         if (bad) return bad;
@@ -305,13 +331,22 @@ function CliConnectionPage({ store, context, botName, connector, isCurrent, clip
     if (connector !== "github" || !token) return;
     run(async signal => {
       try {
-        const result = await request({ action: "token", connector: "github", token }, signal);
+        const target: BotConnectorTarget = { app: "github", instance: "default" };
+        const rows = await listAllAccessRows(store, context, { view: "apps" }, signal);
+        const rev = rows.find(r => r.target.app === "github")?.revision ?? 1;
+        const { applied } = await previewAndApplyConnectorChange(store, context, {
+          target,
+          expectedRevision: rev,
+          change: { kind: "service", policy: defaultReadPolicyForCli() },
+        }, signal);
+        if (!current(signal)) return;
+        const result = await request({ action: "token", connector: "github", token, changeOperationId: applied.operationId }, signal);
         if (result?.action !== "token" || !current(signal)) return;
         setPatInput("");
         setPatOpen(false);
         setAttempt(null);
         setView({ state: "ready", connection: result.connection });
-        return "GitHub Token 登录成功，全部 Bot 已自动启用。";
+        return "GitHub Token 登录成功（默认只读），未单独关闭的 Bot 均可查看。";
       } catch (error) {
         if (current(signal)) return cliError(error, "Token 登录失败，请确认格式和权限后重试。");
       }
@@ -319,7 +354,7 @@ function CliConnectionPage({ store, context, botName, connector, isCurrent, clip
   }
 
   function confirmDisconnect(connection: BotCliConnection) {
-    Alert.alert(`断开 ${meta.title}？`, `将删除当前账号的 ${meta.title} 登录状态，你的所有 Bot 都将停止访问 ${meta.title}。`, [
+    Alert.alert(`断开 ${meta.title}？`, `将删除当前账号的 ${meta.title} 登录状态，你的所有 Bot 都将停止访问 ${meta.title}（保留单 Bot 例外）。`, [
       { text: "取消", style: "cancel" },
       {
         text: "断开",
@@ -327,9 +362,16 @@ function CliConnectionPage({ store, context, botName, connector, isCurrent, clip
         onPress: () => {
           run(async signal => {
             try {
-              const result = await request({ action: "disconnect", connector, revision: connection.revision }, signal);
-              if (result?.action !== "disconnect" || !current(signal)) return;
-              setView({ state: "ready", connection: result.connection });
+              const target: BotConnectorTarget = { app: connector, instance: "default" };
+              const rows = await listAllAccessRows(store, context, { view: "apps" }, signal);
+              const rev = rows.find(r => r.target.app === connector)?.revision ?? connection.revision;
+              await previewAndApplyConnectorChange(store, context, {
+                target,
+                expectedRevision: rev,
+                change: { kind: "disconnect" },
+              }, signal);
+              if (!current(signal)) return;
+              setView({ state: "ready", connection: null });
               return `已断开 ${meta.title} 连接。`;
             } catch (error) {
               if (current(signal)) setView({ state: "error", message: cliError(error, `断开 ${meta.title} 失败，请刷新核对。`) });
@@ -434,13 +476,20 @@ function CliConnectionPage({ store, context, botName, connector, isCurrent, clip
             />
           </ConnectorInfoCard>
 
-          {disabledForBot ? <ActionButton label={`为 ${botName} 启用${meta.title}`} disabled={busy || !!attempt}
+          {disabledForBot ? <ActionButton label={`恢复 ${botName} 访问 ${meta.title}`} disabled={busy || !!attempt}
             onPress={() => run(async signal => {
               try {
-                const result = await request({ action: "toggle", connector, revision: connection.revision, enabled: true }, signal);
-                if (result?.action === "toggle" && result.connection?.connector === connector) setView({ state: "ready", connection: result.connection });
+                const target: BotConnectorTarget = { app: connector, instance: "default" };
+                const rows = await listAllAccessRows(store, context, { view: "apps" }, signal);
+                const rev = rows.find(r => r.target.app === connector)?.revision ?? connection.revision;
+                await previewAndApplyConnectorChange(store, context, {
+                  target,
+                  expectedRevision: rev,
+                  change: { kind: "exception", service: "*", botId: context.botId, blocked: false },
+                }, signal);
+                if (current(signal)) await readView(signal);
               } catch (error) {
-                if (current(signal)) return cliError(error, "无法启用，请刷新核对。");
+                if (current(signal)) return cliError(error, "无法恢复访问，请刷新核对。");
               }
             })} /> : null}
           <ActionButton

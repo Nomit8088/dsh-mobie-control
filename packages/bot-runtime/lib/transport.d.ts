@@ -5,7 +5,7 @@ import type { TaskCall, TaskLookup } from "./task-command.ts";
 import type { TaskExportReader, TaskFileStore } from "./task-files.ts";
 import type { QueueSources } from "./task-queue.ts";
 import type { TaskScope } from "./task-context.ts";
-import { type BotActiveTurnSnapshot, type BotTurnTerminalStatus } from "@dsh-mobile/protocol";
+import { type BotActiveTurnSnapshot, type BotConnectorChangedFrame, type BotTurnTerminalStatus } from "@dsh-mobile/protocol";
 import { type BotAdmissionController, type BotAuthenticatedSession, type BotSessionActor } from "./admission.ts";
 import type { BotAppConnections } from "./app-connections.ts";
 import type { BotSandboxFs } from "./capabilities/sandbox-fs.ts";
@@ -13,6 +13,7 @@ import type { BotCliConnections } from "./cli-connections.ts";
 import type { ComputerBridgeServer } from "./computer-bridge.ts";
 import type { BotDshDispatch } from "./dsh-dispatch.ts";
 import type { BotConnectorStatusRegistry } from "./connector-status.ts";
+import type { ConnectorAccessService } from "./connector-access.ts";
 import { type BotMemoryConfig } from "./config.ts";
 import type { BotEngine } from "./engine/types.ts";
 import type { BotGoogleConnections } from "./google-connections.ts";
@@ -37,6 +38,7 @@ export interface BotWssServerOptions {
     readonly maxBufferedEventsPerTurn?: number;
     readonly maxRetainedTurnsPerUser?: number;
     readonly now?: () => number;
+    readonly connectorAccess?: ConnectorAccessService;
     readonly google?: BotGoogleConnections;
     readonly cli?: BotCliConnections;
     readonly mcp?: BotMcpConnections;
@@ -220,6 +222,7 @@ export declare class BotWssServer {
      * aborted, and is closed immediately.
      */
     enforcePolicyNow(): Promise<number>;
+    broadcastConnectorChanged(accountId: string, nodeId: string, frame: BotConnectorChangedFrame): void;
     invalidateConnectorContexts(accountIds: ReadonlySet<string>): void;
     private enforceComputerPolicyNow;
     private broadcastComputerState;

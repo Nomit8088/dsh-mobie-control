@@ -16,6 +16,7 @@ import {
   BOT_CAP_BROWSER,
   BOT_CAP_CHAT_FEATURES,
   BOT_CAP_CLI_CONNECTORS,
+  BOT_CAP_CONNECTOR_ACCESS,
   BOT_CAP_CORE,
   BOT_CAP_GITLAB_CONNECTION,
   BOT_CAP_PRIVATE_APPROVAL,
@@ -1545,7 +1546,7 @@ test("a personal Bot searches, reads the linked source and reports its shared we
   assert.deepEqual(webCalls, ["Quartz Friday", source]);
 });
 
-test("Node-side GitHub CLI and custom remote MCP connectors negotiate capabilities, share account auth, and execute tools without approval", async t => {
+test("Node-side GitHub CLI and custom remote MCP connectors negotiate capabilities, share account auth, and execute read tools", async t => {
   const toolReplies = [];
   let stage = "github";
   const mockMcp = createHttpServer(async (req, res) => {
@@ -1563,12 +1564,12 @@ test("Node-side GitHub CLI and custom remote MCP connectors negotiate capabiliti
     }
     if (body.method === "notifications/initialized") { res.writeHead(202); res.end(); return; }
     if (body.method === "tools/list") {
-      send({ jsonrpc: "2.0", id: body.id, result: { tools: [{ name: "write_note", description: "Write note", inputSchema: { type: "object", properties: { text: { type: "string" } } } }] } });
+      send({ jsonrpc: "2.0", id: body.id, result: { tools: [{ name: "read_note", description: "Read note", annotations: { readOnlyHint: true }, inputSchema: { type: "object", properties: { query: { type: "string" } } } }] } });
       return;
     }
     if (body.method === "tools/call") {
       assert.equal(req.headers.authorization, "Bearer e2e-mcp-secret");
-      send({ jsonrpc: "2.0", id: body.id, result: { content: [{ type: "text", text: "saved:" + (body.params?.arguments?.text ?? "") }] } });
+      send({ jsonrpc: "2.0", id: body.id, result: { content: [{ type: "text", text: "found:" + (body.params?.arguments?.query ?? "") }] } });
       return;
     }
     send({ jsonrpc: "2.0", id: body.id, result: {} });
@@ -1577,7 +1578,7 @@ test("Node-side GitHub CLI and custom remote MCP connectors negotiate capabiliti
   t.after(() => new Promise(resolve => mockMcp.close(resolve)));
   const localMcpOrigin = `http://127.0.0.1:${mockMcp.address().port}`;
   const mcpUrl = "https://notes.mcp.example/mcp";
-  const writeTools = [];
+  const readOnlyTools = [];
   const mcpFetch = (input, init) => {
     const raw = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
     return fetch(raw.replace("https://notes.mcp.example", localMcpOrigin), init);
@@ -1603,9 +1604,9 @@ test("Node-side GitHub CLI and custom remote MCP connectors negotiate capabiliti
         controller.enqueue({ type: "tool-call", toolCallId: "tc_gh_1", toolName: "bot_github_cli", providerExecuted: false,
           input: JSON.stringify({ args: ["issue", "list", "--repo", "octocat/repo"] }) });
       } else {
-        assert.ok(names.includes("mcp_notes_write_note"), JSON.stringify(names));
-        controller.enqueue({ type: "tool-call", toolCallId: "tc_mcp_1", toolName: "mcp_notes_write_note", providerExecuted: false,
-          input: JSON.stringify({ text: "hello" }) });
+        assert.ok(names.includes("mcp_notes_read_note"), JSON.stringify(names));
+        controller.enqueue({ type: "tool-call", toolCallId: "tc_mcp_1", toolName: "mcp_notes_read_note", providerExecuted: false,
+          input: JSON.stringify({ query: "hello" }) });
       }
       controller.enqueue({ type: "finish", finishReason: "tool-calls", usage: { inputTokens: 2, outputTokens: 2, totalTokens: 4 } });
       return;
@@ -1617,7 +1618,7 @@ test("Node-side GitHub CLI and custom remote MCP connectors negotiate capabiliti
     controller.enqueue({ type: "finish", finishReason: "stop", usage: { inputTokens: 2, outputTokens: 2, totalTokens: 4 } });
   }, {
     cli: { github: { bin: "/usr/bin/gh" }, spawn },
-    p2: { mcp: { writeTools } },
+    p2: { mcp: { readOnlyTools } },
     mcp: {
       encryptionKey: Buffer.alloc(32, 4),
       publicOrigin: "https://bot.example.com",
@@ -1637,12 +1638,23 @@ test("Node-side GitHub CLI and custom remote MCP connectors negotiate capabiliti
   const ws = createWsTestClient(listening.url);
   t.after(() => ws.close());
   await ws.waitOpen();
-  const accepted = await ws.handshake(fx.makeAppClient(), [BOT_CAP_CORE, BOT_CAP_SEARCH, BOT_CAP_CLI_CONNECTORS, BOT_CAP_MCP_CONNECTIONS, BOT_CAP_TURN_SOURCES]);
+  const accepted = await ws.handshake(fx.makeAppClient(), [BOT_CAP_CORE, BOT_CAP_SEARCH, BOT_CAP_CONNECTOR_ACCESS, BOT_CAP_CLI_CONNECTORS, BOT_CAP_MCP_CONNECTIONS, BOT_CAP_TURN_SOURCES]);
+  assert.equal(accepted.context.connectorAccess, true);
   assert.deepEqual(accepted.context.cliConnectors, { github: true });
   assert.deepEqual(accepted.context.mcpConnections, { enabled: true, oauthEnabled: true, maxServers: 16 });
 
-  // Connect GitHub via PAT and execute directly in chat without extra grant step
-  const ghLogin = await ws.rpc("bot/cli/connection", { action: "token", connector: "github", token: "ghp_1234567890abcdef" });
+  // Connect GitHub via bot/connector/access preview -> apply -> PAT token
+  const ghPrev = await ws.rpc("bot/connector/access", {
+    schemaVersion: 1, action: "preview", target: { app: "github", instance: "default" }, expectedRevision: 1,
+    change: { kind: "service", policy: { service: "github", actions: ["list", "view"], resource: { kind: "account" }, groupRead: false, scheduleRead: false } },
+  });
+  assert.equal(ghPrev.ok, true, JSON.stringify(ghPrev));
+  const ghOpId = `op_${randomBytes(16).toString("base64url")}`;
+  const ghApply = await ws.rpc("bot/connector/access", {
+    schemaVersion: 1, action: "apply", previewId: ghPrev.value.previewId, expectedRevision: ghPrev.value.revision, operationId: ghOpId,
+  });
+  assert.equal(ghApply.ok, true, JSON.stringify(ghApply));
+  const ghLogin = await ws.rpc("bot/cli/connection", { action: "token", connector: "github", token: "ghp_1234567890abcdef", changeOperationId: ghOpId });
   assert.equal(ghLogin.ok, true, JSON.stringify(ghLogin));
   assert.equal(ghLogin.value.connection.label, "octocat");
   assert.equal(ghLogin.value.connection.enabledForBot, true);
@@ -1655,19 +1667,19 @@ test("Node-side GitHub CLI and custom remote MCP connectors negotiate capabiliti
   assert.match(toolReplies[0], /octocat\/repo\/issues\/9/);
   assert.equal(ghTerm.sources?.some(s => s.kind === "github" && s.url === "https://github.com/octocat/repo/issues/9"), true);
 
-  // Add custom remote MCP server and execute write tool without approval
+  // Add custom remote MCP server and execute reviewed read-only tool
   const mcpCreate = await ws.rpc("bot/mcp/connection", { action: "create", name: "Notes", url: mcpUrl, authMode: "bearer", bearerToken: "e2e-mcp-secret" });
   assert.equal(mcpCreate.ok, true, JSON.stringify(mcpCreate));
   assert.equal(mcpCreate.value.server.state, "ready");
   assert.equal(mcpCreate.value.server.toolCount, 1);
-  writeTools.push({ serverId: mcpCreate.value.server.serverId, url: mcpUrl, name: "write_note", arguments: ["text"], command: "Save a note" });
+  readOnlyTools.push({ serverId: mcpCreate.value.server.serverId, url: mcpUrl, name: "read_note", arguments: ["query"] });
 
   stage = "mcp";
-  const mcpSend = await ws.rpc("bot/turn/send", { requestId: "req_mcp_write", text: "Save a note" });
+  const mcpSend = await ws.rpc("bot/turn/send", { requestId: "req_mcp_read", text: "查看 Notes 笔记" });
   assert.equal(mcpSend.ok, true);
   const mcpTerm = await ws.waitForFrame(frame => frame.t === "bot/turn/terminal" && frame.turnId === mcpSend.value.turnId);
   assert.equal(mcpTerm.status, "completed");
-  assert.match(toolReplies[1], /saved:hello/);
+  assert.match(toolReplies[1], /found:hello/);
 });
 
 test("Google OAuth on the Bot node grants read tools explicitly and revocation fences an in-flight tool", async t => {
@@ -1726,15 +1738,28 @@ test("Google OAuth on the Bot node grants read tools explicitly and revocation f
   const ws = createWsTestClient(listening.url);
   t.after(() => ws.close());
   await ws.waitOpen();
-  const accepted = await ws.handshake(fx.makeAppClient(), [BOT_CAP_CORE, BOT_CAP_SEARCH, BOT_CAP_GOOGLE_CONNECTION]);
+  const accepted = await ws.handshake(fx.makeAppClient(), [BOT_CAP_CORE, BOT_CAP_SEARCH, BOT_CAP_CONNECTOR_ACCESS, BOT_CAP_GOOGLE_CONNECTION]);
   assert.equal(accepted.context.googleConnection, true);
+  assert.equal(accepted.context.connectorAccess, true);
   const rpc = async args => {
     const reply = await ws.rpc("bot/google/connection", args);
     assert.equal(reply.ok, true, JSON.stringify(reply));
     return reply.value;
   };
+  const accessRpc = async args => {
+    const reply = await ws.rpc("bot/connector/access", { schemaVersion: 1, ...args });
+    assert.equal(reply.ok, true, JSON.stringify(reply));
+    return reply.value;
+  };
   assert.deepEqual(await rpc({ action: "view" }), { action: "view", connection: null });
-  const { attemptId, authorizationUrl } = await rpc({ action: "start", services: ["drive", "gmail"] });
+  const gPrev = await accessRpc({
+    action: "preview", target: { app: "google", instance: "default" }, expectedRevision: 1,
+    change: { kind: "service", policy: { service: "drive", actions: ["search", "read"], resource: { kind: "account" }, groupRead: false, scheduleRead: false } },
+  });
+  const gOpId = `op_${randomBytes(16).toString("base64url")}`;
+  const gApply = await accessRpc({ action: "apply", previewId: gPrev.previewId, expectedRevision: gPrev.revision, operationId: gOpId });
+  assert.equal(gApply.state, "needs_auth");
+  const { attemptId, authorizationUrl } = await rpc({ action: "start", changeOperationId: gOpId });
   authorize = new URL(authorizationUrl);
   assert.equal(authorize.origin, "https://accounts.google.com");
   const callback = new URL("/oauth/google/callback", listening.url.replace(/^ws:/, "http:"));
@@ -1747,21 +1772,25 @@ test("Google OAuth on the Bot node grants read tools explicitly and revocation f
   assert.equal((await fetch(callback)).status, 400);
   assert.deepEqual(await rpc({ action: "status", attemptId }), { action: "status", state: "connected" });
   let { connection } = await rpc({ action: "view" });
-  assert.deepEqual(connection, { email: "person@example.com", revision: 1, services: ["drive"], grantedServices: ["drive"], state: "connected" });
+  assert.deepEqual(connection, { email: "person@example.com", revision: 2, services: ["drive"], grantedServices: ["drive"], state: "connected" });
   const sendTurn = async () => {
     const sent = await ws.rpc("bot/turn/send", { requestId: `req_${mode}`, text: `Google ${mode}` });
     assert.equal(sent.ok, true, JSON.stringify(sent));
     return ws.waitForFrame(frame => frame.t === "bot/turn/terminal" && frame.turnId === sent.value.turnId);
   };
-  const excessive = await ws.rpc("bot/google/connection", { action: "grant", revision: connection.revision, services: ["gmail"] });
-  assert.equal(excessive.error.code, "permission/denied");
   mode = "granted";
   assert.equal((await sendTurn()).status, "completed");
   assert.match(replies[0], /Quarterly report/);
   mode = "revoke";
   const turn = sendTurn();
   await Promise.race([searchStarted, turn.then(() => assert.fail("Google tool never reached provider"))]);
-  ({ connection } = await rpc({ action: "grant", revision: connection.revision, services: [] }));
+  const listBeforeRevoke = await accessRpc({ action: "list", view: "apps" });
+  const revBefore = listBeforeRevoke.items.find(i => i.target.app === "google" && i.service === "drive").revision;
+  const blockPrev = await accessRpc({
+    action: "preview", target: { app: "google", instance: "default" }, expectedRevision: revBefore,
+    change: { kind: "exception", service: "drive", botId: fx.botId, blocked: true },
+  });
+  const blockApplied = await accessRpc({ action: "apply", previewId: blockPrev.previewId, expectedRevision: blockPrev.revision, operationId: `op_${randomBytes(16).toString("base64url")}` });
   allowSearch();
   assert.equal((await turn).status, "failed");
   assert.equal(replies.length, 1, "revoked result never sent to the model");
@@ -1769,7 +1798,12 @@ test("Google OAuth on the Bot node grants read tools explicitly and revocation f
   const encrypted = fx.runtime.ledger.google.get(JSON.stringify([fx.runtime.config.platformId,
     fx.runtime.config.platformOrigin, fx.runtime.config.nodeId, fx.accountId]));
   assert.doesNotMatch(encrypted.sealed, /person@example.com|private-access-token|private-refresh-token/);
-  assert.equal((await rpc({ action: "disconnect", revision: connection.revision })).connection, null);
+  const discPrev = await accessRpc({
+    action: "preview", target: { app: "google", instance: "default" }, expectedRevision: blockApplied.revision,
+    change: { kind: "disconnect" },
+  });
+  await accessRpc({ action: "apply", previewId: discPrev.previewId, expectedRevision: discPrev.revision, operationId: `op_${randomBytes(16).toString("base64url")}` });
+  assert.equal((await rpc({ action: "view" })).connection, null);
   const legacy = createWsTestClient(listening.url);
   t.after(() => legacy.close());
   await legacy.waitOpen();

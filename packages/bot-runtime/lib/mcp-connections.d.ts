@@ -1,5 +1,6 @@
 import { type BotMcpConnectionRequest, type BotMcpConnectionResponse, type BotMcpConnectionsContext } from "@dsh-mobile/protocol";
 import type { BotSessionActor } from "./admission.ts";
+import type { ConnectorAccessAdapter, ConnectorAccessService } from "./connector-access.ts";
 import { type EgressDnsResolver } from "./capabilities/egress-proxy.ts";
 import type { BotToolMap } from "./capabilities/registry.ts";
 import type { McpActionPolicy } from "./config.ts";
@@ -42,7 +43,11 @@ export declare class BotMcpConnections {
     private readonly assertAccess;
     private readonly now;
     get hasActiveWork(): boolean;
-    constructor(options: BotMcpOptions, store: BotMcpStore, platformId: string, platformOrigin: string, assertAccess: (session: BotSessionActor) => void, now: () => number);
+    constructor(options: BotMcpOptions, store: BotMcpStore, platformId: string, platformOrigin: string, assertAccess: (session: BotSessionActor) => void, now: () => number, access?: ConnectorAccessService);
+    bindAccess(access: ConnectorAccessService): void;
+    private accountKeyForActor;
+    private ruleVersionFor;
+    createAccessAdapter(): ConnectorAccessAdapter;
     close(): void;
     advertised(): BotMcpConnectionsContext;
     clientMetadataDocument(): Record<string, unknown> | null;
@@ -57,8 +62,7 @@ export declare class BotMcpConnections {
     private startOAuth;
     private testServer;
     private probeAndPersistTools;
-    private toggleServer;
-    private deleteServer;
+    private deleteServerInternal;
     private discoverOAuth;
     private resolveOAuthClient;
     private resolveAuthHeaders;

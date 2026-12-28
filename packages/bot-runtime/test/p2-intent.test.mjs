@@ -247,6 +247,7 @@ test("approved connectors still limit CLI commands and Google services by intent
   tools.bot_feishu_cli = tools.bot_wecom_cli = { inputSchema: z.strictObject({ args: z.array(z.string()) }), execute };
   tools.bot_google_workspace = { inputSchema: z.strictObject({ service: z.enum(["gmail", "calendar", "drive"]),
     action: z.enum(["read", "search", "send", "create_event", "delete_event", "create_file"]), body: z.string().optional(), summary: z.string().optional() }), execute };
+  tools.bot_google_calendar_write = { requireApproval: true, inputSchema: z.strictObject({ action: z.enum(["create_event", "update_event", "delete_event"]), summary: z.string().optional() }), execute };
   for (const dynamic of [true, false]) {
     const select = text => project(text, scope, dynamic).tools;
     const feishu = select("查看飞书日历").bot_feishu_cli;
@@ -255,10 +256,12 @@ test("approved connectors still limit CLI commands and Google services by intent
     const wecom = select("查企业微信文档").bot_wecom_cli;
     await wecom.execute({ args: ["doc", "search", "--json", "{}"] });
     await assert.rejects(wecom.execute({ args: ["doc", "delete"] }), { code: "permission/denied" });
-    const calendar = select("请创建 Google 日历事件").bot_google_workspace;
-    await calendar.execute({ service: "calendar", action: "create_event", summary: "meeting" });
-    await assert.rejects(calendar.execute({ service: "calendar", action: "delete_event" }), { code: "permission/denied" });
-    await assert.rejects(calendar.execute({ service: "gmail", action: "send", body: "no" }), { code: "permission/denied" });
+    const calendarTurn = select("请创建 Google 日历事件");
+    // CET-079: bot_google_workspace stays strictly read-only; writes go through approval-gated bot_google_calendar_write.
+    assert.equal(calendarTurn.bot_google_calendar_write?.requireApproval, true);
+    await assert.rejects(calendarTurn.bot_google_workspace.execute({ service: "calendar", action: "create_event", summary: "meeting" }), { code: "permission/denied" });
+    await assert.rejects(calendarTurn.bot_google_workspace.execute({ service: "calendar", action: "delete_event" }), { code: "permission/denied" });
+    await assert.rejects(calendarTurn.bot_google_workspace.execute({ service: "gmail", action: "send", body: "no" }), { code: "permission/denied" });
   }
 });
 
@@ -380,10 +383,12 @@ test("Option 1 static mode allows cross-tool A2A collaboration while keeping una
     await assert.rejects(selected.bot_mail.execute({ action: "send", body: "x" }), { code: "permission/denied" });
   }
 
-  // Explicit connector write request still unlocks only the requested service/action while keeping DSH available.
+  // CET-079: bot_google_workspace stays strictly read-only even on explicit write turns; writes use dedicated approval-gated tools while keeping DSH available.
+  tools.bot_google_calendar_write = { requireApproval: true, inputSchema: z.strictObject({ action: z.enum(["create_event", "update_event", "delete_event"]), summary: z.string().optional() }), execute };
   const calendarTurn = project("请创建 Google 日历事件", scope, false).tools;
   assert.ok(calendarTurn.bot_dsh_read && calendarTurn.bot_dsh_dispatch);
-  await calendarTurn.bot_google_workspace.execute({ service: "calendar", action: "create_event", summary: "sync" });
+  assert.equal(calendarTurn.bot_google_calendar_write?.requireApproval, true);
+  await assert.rejects(calendarTurn.bot_google_workspace.execute({ service: "calendar", action: "create_event", summary: "sync" }), { code: "permission/denied" });
   await assert.rejects(calendarTurn.bot_google_workspace.execute({ service: "calendar", action: "delete_event" }), { code: "permission/denied" });
   await assert.rejects(calendarTurn.bot_google_workspace.execute({ service: "gmail", action: "send", body: "no" }), { code: "permission/denied" });
 });

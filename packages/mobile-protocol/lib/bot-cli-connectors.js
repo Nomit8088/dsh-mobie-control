@@ -1,4 +1,5 @@
 import { actionOf, attemptId, attemptState, bool, connectionState, exact, literal, revision } from "./bot-fields.js";
+import { isBotPrivateOperationId } from "./bot-private.js";
 export const BOT_CAP_CLI_CONNECTORS = "bot/v1/cli-connectors";
 export const BOT_CLI_CONNECTORS = ["github", "feishu", "wecom"];
 const FEISHU_HOSTS = new Set([
@@ -88,13 +89,11 @@ export function parseBotCliConnectionRequest(value) {
     const action = actionOf(value);
     switch (action) {
         case "list": return exact(value, { action: literal(action) }) ? value : null;
-        case "view":
-        case "start": return exact(value, { action: literal(action), connector: isBotCliConnector }) ? value : null;
-        case "token": return exact(value, { action: literal(action), connector: literal("github"), token: tokenOk }) ? value : null;
+        case "view": return exact(value, { action: literal(action), connector: isBotCliConnector }) ? value : null;
+        case "start": return exact(value, { action: literal(action), connector: isBotCliConnector, changeOperationId: isBotPrivateOperationId }) ? value : null;
+        case "token": return exact(value, { action: literal(action), connector: literal("github"), token: tokenOk, changeOperationId: isBotPrivateOperationId }) ? value : null;
         case "status":
         case "cancel": return exact(value, { action: literal(action), attemptId }) ? value : null;
-        case "toggle": return exact(value, { action: literal(action), connector: isBotCliConnector, revision, enabled: bool }) ? value : null;
-        case "disconnect": return exact(value, { action: literal(action), connector: isBotCliConnector, revision }) ? value : null;
         default: return null;
     }
 }
@@ -109,8 +108,6 @@ export function parseBotCliConnectionResponse(value) {
             }) ? value : null;
         case "view":
         case "token":
-        case "toggle":
-        case "disconnect":
             return exact(value, { action: literal(action), connection: nullableConnection }) ? value : null;
         case "start":
             if (!exact(value, {

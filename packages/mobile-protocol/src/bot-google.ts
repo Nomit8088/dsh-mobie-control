@@ -1,4 +1,5 @@
 import { actionOf, attemptId, attemptState, connectionState, exact, literal, revision, type ConnectionAttemptState } from "./bot-fields.ts";
+import { isBotPrivateOperationId } from "./bot-private.ts";
 
 export const BOT_CAP_GOOGLE_CONNECTION = "bot/v1/google-connection" as const;
 export const BOT_GOOGLE_CALLBACK_PATH = "/oauth/google/callback" as const;
@@ -16,13 +17,11 @@ export interface BotGoogleConnection {
 
 export type BotGoogleConnectionRequest =
   | { readonly action: "view" }
-  | { readonly action: "start"; readonly services: readonly BotGoogleService[] }
-  | { readonly action: "status" | "cancel"; readonly attemptId: string }
-  | { readonly action: "grant"; readonly revision: number; readonly services: readonly BotGoogleService[] }
-  | { readonly action: "disconnect"; readonly revision: number };
+  | { readonly action: "start"; readonly changeOperationId: string }
+  | { readonly action: "status" | "cancel"; readonly attemptId: string };
 
 export type BotGoogleConnectionResponse =
-  | { readonly action: "view" | "grant" | "disconnect"; readonly connection: BotGoogleConnection | null }
+  | { readonly action: "view"; readonly connection: BotGoogleConnection | null }
   | { readonly action: "start"; readonly attemptId: string; readonly authorizationUrl: string; readonly expiresAt: number }
   | { readonly action: "status" | "cancel"; readonly state: BotGoogleAttemptState };
 
@@ -54,11 +53,9 @@ export function parseBotGoogleConnectionRequest(value: unknown): BotGoogleConnec
   const action = actionOf(value);
   switch (action) {
     case "view": return exact(value, { action: literal(action) }) ? value : null;
-    case "start": return exact(value, { action: literal(action), services }) && value.services.length ? value : null;
+    case "start": return exact(value, { action: literal(action), changeOperationId: isBotPrivateOperationId }) ? value : null;
     case "status":
     case "cancel": return exact(value, { action: literal(action), attemptId }) ? value : null;
-    case "grant": return exact(value, { action: literal(action), revision, services }) ? value : null;
-    case "disconnect": return exact(value, { action: literal(action), revision }) ? value : null;
     default: return null;
   }
 }
@@ -66,9 +63,7 @@ export function parseBotGoogleConnectionRequest(value: unknown): BotGoogleConnec
 export function parseBotGoogleConnectionResponse(value: unknown): BotGoogleConnectionResponse | null {
   const action = actionOf(value);
   switch (action) {
-    case "view":
-    case "grant":
-    case "disconnect": return exact(value, { action: literal(action), connection }) ? value : null;
+    case "view": return exact(value, { action: literal(action), connection }) ? value : null;
     case "start": return exact(value, { action: literal(action), attemptId, authorizationUrl: isBotGoogleAuthorizationUrl, expiresAt: revision }) ? value : null;
     case "status":
     case "cancel": return exact(value, { action: literal(action), state: attemptState }) ? value : null;

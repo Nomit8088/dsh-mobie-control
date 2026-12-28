@@ -1480,13 +1480,15 @@ test("turn status validates exact query arguments and response records", () => {
   assert.equal(accessed, false);
 });
 
-test("Google authorization validates scopes, exact response records and browser destination", () => {
-  const start = { action: "start", services: ["gmail", "calendar"] };
+test("Google authorization binds changeOperationId, exact response records and browser destination", () => {
+  const changeOperationId = `op_${"A".repeat(22)}`;
+  const start = { action: "start", changeOperationId };
   assert.deepEqual(parseBotRpcArgs("bot/google/connection", start), start);
-  assert.equal(parseBotGoogleConnectionRequest({ ...start, services: ["drive", "drive"] }), null);
-  assert.equal(parseBotGoogleConnectionRequest({ ...start, services: [] }), null);
-  assert.equal(parseBotGoogleConnectionRequest({ ...start, services: ["contacts"] }), null);
+  assert.equal(parseBotGoogleConnectionRequest({ action: "start", services: ["gmail", "calendar"] }), null);
+  assert.equal(parseBotGoogleConnectionRequest({ action: "start", changeOperationId: "bad" }), null);
   assert.equal(parseBotGoogleConnectionRequest({ ...start, accountId: "different-account" }), null);
+  assert.equal(parseBotGoogleConnectionRequest({ action: "grant", revision: 1, services: ["calendar"] }), null);
+  assert.equal(parseBotGoogleConnectionRequest({ action: "disconnect", revision: 1 }), null);
   const reply = { action: "start", attemptId: "A".repeat(22), expiresAt: 2000,
     authorizationUrl: "https://accounts.google.com/o/oauth2/v2/auth?state=fixture" };
   assert.deepEqual(parseBotGoogleConnectionResponse(reply), reply);
@@ -1501,15 +1503,17 @@ test("Google authorization validates scopes, exact response records and browser 
   assert.equal(parseBotGoogleConnectionResponse({ ...connected, connection: { ...connected.connection, refreshToken: "secret" } }), null);
 });
 
-test("CLI connector authorization validates GitHub device codes, Feishu URLs and WeCom QR payloads", () => {
-  const githubStart = { action: "start", connector: "github" };
+test("CLI connector authorization binds changeOperationId and validates GitHub device codes, Feishu URLs and WeCom QR payloads", () => {
+  const changeOperationId = `op_${"B".repeat(21)}A`;
+  const githubStart = { action: "start", connector: "github", changeOperationId };
   assert.deepEqual(parseBotRpcArgs("bot/cli/connection", githubStart), githubStart);
   assert.deepEqual(parseBotCliConnectionRequest({ action: "list" }), { action: "list" });
-  assert.deepEqual(parseBotCliConnectionRequest({ action: "token", connector: "github", token: "ghp_1234567890abcdef" }),
-    { action: "token", connector: "github", token: "ghp_1234567890abcdef" });
-  assert.equal(parseBotCliConnectionRequest({ action: "token", connector: "feishu", token: "ghp_1234567890abcdef" }), null);
-  assert.deepEqual(parseBotCliConnectionRequest({ action: "toggle", connector: "github", revision: 1, enabled: false }),
-    { action: "toggle", connector: "github", revision: 1, enabled: false });
+  assert.deepEqual(parseBotCliConnectionRequest({ action: "token", connector: "github", token: "ghp_1234567890abcdef", changeOperationId }),
+    { action: "token", connector: "github", token: "ghp_1234567890abcdef", changeOperationId });
+  assert.equal(parseBotCliConnectionRequest({ action: "token", connector: "feishu", token: "ghp_1234567890abcdef", changeOperationId }), null);
+  assert.equal(parseBotCliConnectionRequest({ action: "start", connector: "github" }), null);
+  assert.equal(parseBotCliConnectionRequest({ action: "toggle", connector: "github", revision: 1, enabled: false }), null);
+  assert.equal(parseBotCliConnectionRequest({ action: "disconnect", connector: "github", revision: 1 }), null);
   const attemptId = "A".repeat(22);
   const githubReply = {
     action: "start", connector: "github", attemptId, expiresAt: 2_000,
@@ -1535,7 +1539,7 @@ test("CLI connector authorization validates GitHub device codes, Feishu URLs and
   assert.equal(parseBotCliConnectionResponse({ ...wecomReply, deviceCode: "secret" }), null);
 });
 
-test("custom remote MCP connector contracts validate HTTPS URLs, auth modes, and responses", () => {
+test("custom remote MCP connector contracts validate HTTPS URLs, auth modes, changeOperationId, and responses", () => {
   const createOAuth = { action: "create", name: "Notion", url: "https://mcp.notion.com/mcp", authMode: "oauth" };
   assert.deepEqual(parseBotRpcArgs("bot/mcp/connection", createOAuth), createOAuth);
   assert.equal(parseBotMcpConnectionRequest({ ...createOAuth, url: "http://mcp.notion.com/mcp" }), null);
@@ -1552,6 +1556,14 @@ test("custom remote MCP connector contracts validate HTTPS URLs, auth modes, and
   assert.deepEqual(parseBotMcpConnectionRequest(createHeaders), createHeaders);
   assert.equal(parseBotMcpConnectionRequest({ ...createHeaders, headers: [{ name: "Host", value: "evil" }] }), null);
   const serverId = `mcp_${"A".repeat(22)}`;
+  const changeOperationId = `op_${"C".repeat(21)}A`;
+  assert.deepEqual(
+    parseBotRpcArgs("bot/mcp/connection", { action: "oauth_start", serverId, revision: 1, changeOperationId }),
+    { action: "oauth_start", serverId, revision: 1, changeOperationId },
+  );
+  assert.equal(parseBotMcpConnectionRequest({ action: "oauth_start", serverId, revision: 1 }), null);
+  assert.equal(parseBotMcpConnectionRequest({ action: "toggle", serverId, revision: 1, enabled: false }), null);
+  assert.equal(parseBotMcpConnectionRequest({ action: "delete", serverId, revision: 1 }), null);
   const server = {
     serverId, name: "Notion", url: "https://mcp.notion.com/mcp", authMode: "oauth",
     revision: 1, state: "needs_auth", enabledForBot: true, toolCount: null,
@@ -1560,16 +1572,17 @@ test("custom remote MCP connector contracts validate HTTPS URLs, auth modes, and
   assert.equal(parseBotMcpConnectionResponse({ action: "create", server: { ...server, bearerToken: "leaked" } }), null);
 });
 
-test("mail connector contracts validate QQ Mail connect/view/test/disconnect and context negotiation", () => {
-  const connect = { action: "connect", provider: "qq", email: "123456@qq.com", authCode: "abcd1234efgh5678" };
+test("mail connector contracts validate QQ Mail connect with changeOperationId, view/test and reject legacy disconnect", () => {
+  const changeOperationId = `op_${"D".repeat(21)}A`;
+  const connect = { action: "connect", provider: "qq", email: "123456@qq.com", authCode: "abcd1234efgh5678", changeOperationId };
   assert.deepEqual(parseBotRpcArgs("bot/mail/connection", connect), connect);
+  assert.equal(parseBotMailConnectionRequest({ action: "connect", provider: "qq", email: "123456@qq.com", authCode: "abcd1234efgh5678" }), null);
   assert.equal(parseBotMailConnectionRequest({ ...connect, email: "not-an-email" }), null);
   assert.equal(parseBotMailConnectionRequest({ ...connect, authCode: "bad code with spaces" }), null);
   assert.equal(parseBotMailConnectionRequest({ ...connect, provider: "other" }), null);
   assert.deepEqual(parseBotRpcArgs("bot/mail/connection", { action: "list" }), { action: "list" });
   assert.deepEqual(parseBotRpcArgs("bot/mail/connection", { action: "test", provider: "qq" }), { action: "test", provider: "qq" });
-  assert.deepEqual(parseBotRpcArgs("bot/mail/connection", { action: "disconnect", provider: "qq", revision: 2 }),
-    { action: "disconnect", provider: "qq", revision: 2 });
+  assert.equal(parseBotMailConnectionRequest({ action: "disconnect", provider: "qq", revision: 2 }), null);
   const conn = { provider: "qq", email: "123456@qq.com", revision: 1, state: "connected" };
   assert.deepEqual(parseBotMailConnectionResponse({ action: "connect", connection: conn }), { action: "connect", connection: conn });
   assert.deepEqual(parseBotMailConnectionResponse({ action: "list", connections: [conn] }), { action: "list", connections: [conn] });

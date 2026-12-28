@@ -1,5 +1,6 @@
 import { isPlatformBase64url, platformExact, platformInteger } from "./platform.ts";
 import { actionOf, attemptId, attemptState, bool, literal, revision, type ConnectionAttemptState } from "./bot-fields.ts";
+import { isBotPrivateOperationId } from "./bot-private.ts";
 
 export const BOT_CAP_MCP_CONNECTIONS = "bot/v1/mcp-connections" as const;
 export const BOT_MCP_OAUTH_CALLBACK_PATH = "/oauth/mcp/callback" as const;
@@ -58,16 +59,13 @@ export type BotMcpConnectionRequest =
       readonly serverId: string;
       readonly revision: number;
     } & Partial<BotMcpServerMutationFields>)
-  | { readonly action: "oauth_start"; readonly serverId: string; readonly revision: number }
+  | { readonly action: "oauth_start"; readonly serverId: string; readonly revision: number; readonly changeOperationId: string }
   | { readonly action: "oauth_status" | "oauth_cancel"; readonly attemptId: string }
-  | { readonly action: "test"; readonly serverId: string }
-  | { readonly action: "toggle"; readonly serverId: string; readonly revision: number; readonly enabled: boolean }
-  | { readonly action: "delete"; readonly serverId: string; readonly revision: number };
+  | { readonly action: "test"; readonly serverId: string };
 
 export type BotMcpConnectionResponse =
   | { readonly action: "list"; readonly servers: readonly BotMcpServer[] }
-  | { readonly action: "create" | "update" | "test" | "toggle"; readonly server: BotMcpServer }
-  | { readonly action: "delete"; readonly serverId: string }
+  | { readonly action: "create" | "update" | "test"; readonly server: BotMcpServer }
   | {
       readonly action: "oauth_start";
       readonly serverId: string;
@@ -213,18 +211,14 @@ export function parseBotMcpConnectionRequest(value: unknown): BotMcpConnectionRe
       if (record.authMode !== undefined && !isBotMcpAuthMode(record.authMode)) return null;
       return value as BotMcpConnectionRequest;
     case "oauth_start":
-      return platformExact(value, { action: literal(action), serverId: isBotMcpServerId, revision }) ? (value as BotMcpConnectionRequest) : null;
+      return platformExact(value, { action: literal(action), serverId: isBotMcpServerId, revision, changeOperationId: isBotPrivateOperationId })
+        ? (value as BotMcpConnectionRequest)
+        : null;
     case "oauth_status":
     case "oauth_cancel":
       return platformExact(value, { action: literal(action), attemptId }) ? (value as BotMcpConnectionRequest) : null;
     case "test":
       return platformExact(value, { action: literal(action), serverId: isBotMcpServerId }) ? (value as BotMcpConnectionRequest) : null;
-    case "toggle":
-      return platformExact(value, { action: literal(action), serverId: isBotMcpServerId, revision, enabled: bool })
-        ? (value as BotMcpConnectionRequest)
-        : null;
-    case "delete":
-      return platformExact(value, { action: literal(action), serverId: isBotMcpServerId, revision }) ? (value as BotMcpConnectionRequest) : null;
     default:
       return null;
   }
@@ -243,10 +237,7 @@ export function parseBotMcpConnectionResponse(value: unknown): BotMcpConnectionR
     case "create":
     case "update":
     case "test":
-    case "toggle":
       return platformExact(value, { action: literal(action), server: isServer }) ? (value as BotMcpConnectionResponse) : null;
-    case "delete":
-      return platformExact(value, { action: literal(action), serverId: isBotMcpServerId }) ? (value as BotMcpConnectionResponse) : null;
     case "oauth_start":
       return platformExact(value, {
         action: literal(action),

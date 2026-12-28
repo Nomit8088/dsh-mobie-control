@@ -122,6 +122,13 @@ import {
 } from "./bot-managed-skills.ts";
 import { isSkillResourceId } from "./skill-resources.ts";
 import {
+  BOT_CAP_CONNECTOR_ACCESS,
+  type BotConnectorAccessRequest,
+  type BotConnectorChangedFrame,
+  isBotConnectorChangedFrame,
+  parseBotConnectorAccessRequest,
+} from "./bot-connector-access.ts";
+import {
   BOT_CAP_GOOGLE_CONNECTION,
   type BotGoogleConnectionRequest,
   parseBotGoogleConnectionRequest,
@@ -420,6 +427,7 @@ export interface BotRpcArgsMap extends BotGroupRpcArgsMap, TaskRpcArgsMap, BotRo
   "bot/skill/get": BotSkillGetArgs;
   "bot/skill/upsert": BotSkillUpsertArgs;
   "bot/skill/delete": BotSkillDeleteArgs;
+  "bot/connector/access": BotConnectorAccessRequest;
   "bot/google/connection": BotGoogleConnectionRequest;
   "bot/cli/connection": BotCliConnectionRequest;
   "bot/mcp/connection": BotMcpConnectionRequest;
@@ -481,6 +489,7 @@ export const BOT_RPC_METHODS: readonly BotRpcMethod[] = [
   "bot/skill/get",
   "bot/skill/upsert",
   "bot/skill/delete",
+  "bot/connector/access",
   "bot/google/connection",
   "bot/cli/connection",
   "bot/mcp/connection",
@@ -632,6 +641,7 @@ export interface BotAccessRevokedFrame {
 export type BotPushFrame =
   | BotCoordChanged
   | BotPrivateChanged
+  | BotConnectorChangedFrame
   | BotDispatchTaskChanged
   | BotDispatchPreviewChanged
   | BotTurnStartedFrame
@@ -980,6 +990,7 @@ const checkBotContextV1: Check = v => {
     modelEfforts,
     selectedReasoningEffort,
     modelOptions,
+    connectorAccess,
     googleConnection,
     cliConnectors,
     mcpConnections,
@@ -1009,6 +1020,8 @@ const checkBotContextV1: Check = v => {
   if (!checkBotContextBase(rest)) return false;
   const context = rest as unknown as BotContextV1;
   if (Object.hasOwn(v, "modelOptions") && (modelOptions !== true || !context.negotiatedCaps.includes(BOT_CAP_MODEL_OPTIONS))) return false;
+  if (Object.hasOwn(v, "connectorAccess") && (connectorAccess !== true || context.botId === BOT_SHARED_GROUP_ANCHOR
+    || context.threadId.startsWith("group:") || !context.negotiatedCaps.includes(BOT_CAP_CONNECTOR_ACCESS))) return false;
   if (Object.hasOwn(v, "googleConnection") && (googleConnection !== true || !context.negotiatedCaps.includes(BOT_CAP_GOOGLE_CONNECTION))) return false;
   if (Object.hasOwn(v, "cliConnectors") && (!context.negotiatedCaps.includes(BOT_CAP_CLI_CONNECTORS) || !isBotCliConnectorsContext(cliConnectors))) return false;
   if (Object.hasOwn(v, "mcpConnections") && (!context.negotiatedCaps.includes(BOT_CAP_MCP_CONNECTIONS) || !isBotMcpConnectionsContext(mcpConnections))) return false;
@@ -1553,6 +1566,12 @@ export function parseBotRpcArgs(method: BotRpcMethod, rawArgs: unknown): unknown
       return parsed;
     }
 
+    case "bot/connector/access": {
+      const request = parseBotConnectorAccessRequest(args);
+      if (!request) throw new BotError("protocol/args-invalid", "invalid connector access request");
+      return request;
+    }
+
     case "bot/google/connection": {
       const request = parseBotGoogleConnectionRequest(args);
       if (!request) throw new BotError("protocol/args-invalid", "invalid Google connection request");
@@ -1947,6 +1966,9 @@ export function parseBotServerFrame(
   }
 
   switch (snap.t) {
+    case "bot/connector/changed":
+      if (!isBotConnectorChangedFrame(snap)) throw new BotError("protocol/bad-frame");
+      return snap;
     case "bot/private/changed":
       if (!isBotPrivateChanged(snap) && !isBotDispatchTaskChanged(snap) && !isBotDispatchPreviewChanged(snap)) throw new BotError("protocol/bad-frame");
       return snap;

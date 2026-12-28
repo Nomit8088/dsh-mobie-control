@@ -1,9 +1,50 @@
-import { type BotGoogleService } from "@dsh-mobile/protocol";
+import { type BotConnectorPolicy, type BotGoogleService } from "@dsh-mobile/protocol";
+export declare const GOOGLE_SCOPE_CALENDAR_READONLY: "https://www.googleapis.com/auth/calendar.events.owned.readonly";
+export declare const GOOGLE_SCOPE_CALENDAR_WRITE: "https://www.googleapis.com/auth/calendar.events.owned";
+export declare const GOOGLE_SCOPE_GMAIL_READONLY: "https://www.googleapis.com/auth/gmail.readonly";
+export declare const GOOGLE_SCOPE_GMAIL_COMPOSE: "https://www.googleapis.com/auth/gmail.compose";
+export declare const GOOGLE_SCOPE_GMAIL_SEND: "https://www.googleapis.com/auth/gmail.send";
+export declare const GOOGLE_SCOPE_DRIVE_READONLY: "https://www.googleapis.com/auth/drive.readonly";
+export declare const GOOGLE_SCOPE_DRIVE_FILE: "https://www.googleapis.com/auth/drive.file";
+export declare function googleScopesForPolicy(policy: BotConnectorPolicy): string[];
+export declare function googleGrantedActionsFromScopes(scopes: readonly string[]): Map<BotGoogleService, Set<string>>;
+export declare function googleScopeShortLabel(scope: string): string;
+export declare function googleScopeLabels(scopes: readonly string[]): string[];
 export interface GoogleOAuthTokens {
     accessToken: string;
     refreshToken?: string;
     expiresIn: number;
+    scopes?: readonly string[];
     services?: readonly BotGoogleService[];
+}
+export interface GoogleCalendarEventMeta {
+    readonly id: string;
+    readonly etag: string;
+    readonly summary: string;
+    readonly description?: string;
+    readonly location?: string;
+    readonly start: string;
+    readonly end: string;
+    readonly startTimeZone?: string;
+    readonly endTimeZone?: string;
+    readonly allDay: boolean;
+    readonly organizerEmail?: string;
+    readonly attendees: readonly string[];
+    readonly recurringEventId?: string;
+    readonly hasRecurrence: boolean;
+    readonly status?: string;
+    readonly updated?: string;
+    readonly url?: string;
+}
+export interface GoogleDriveFileMeta {
+    readonly id: string;
+    readonly name: string;
+    readonly mimeType?: string;
+    readonly parents: readonly string[];
+    readonly version?: string;
+    readonly modifiedTime?: string;
+    readonly trashed: boolean;
+    readonly shared: boolean;
 }
 export interface GoogleItem {
     title: string;
@@ -16,6 +57,8 @@ export interface GoogleSearchResult extends GoogleItem {
 declare const ERROR_MESSAGES: {
     readonly unauthorized: "Google authorization is invalid or expired.";
     readonly forbidden: "Google denied access to the requested resource.";
+    readonly "not-found": "Google resource was not found.";
+    readonly "precondition-failed": "Google resource changed before update; re-read and confirm again.";
     readonly "rate-limited": "Google is rate limiting requests.";
     readonly timeout: "Google request timed out.";
     readonly cancelled: "Google request was cancelled.";
@@ -36,7 +79,7 @@ type GoogleConfig = {
 export declare class GoogleApi {
     #private;
     constructor(config: GoogleConfig, fetcher?: typeof fetch);
-    authorizationUrl(state: string, challenge: string, services: readonly BotGoogleService[], loginHint?: string): string;
+    authorizationUrl(state: string, challenge: string, scopes: readonly string[], loginHint?: string): string;
     exchange(code: string, verifier: string, signal?: AbortSignal): Promise<GoogleOAuthTokens>;
     refresh(refreshToken: string, signal?: AbortSignal): Promise<GoogleOAuthTokens>;
     identity(accessToken: string, signal?: AbortSignal): Promise<{
@@ -62,23 +105,40 @@ export declare class GoogleApi {
         readonly bcc?: string;
         readonly threadId?: string;
     }, signal?: AbortSignal): Promise<GoogleSearchResult>;
+    readCalendarEventMeta(accessToken: string, id: string, signal?: AbortSignal): Promise<GoogleCalendarEventMeta | null>;
+    readDriveFileMeta(accessToken: string, id: string, signal?: AbortSignal): Promise<GoogleDriveFileMeta | null>;
     createCalendarEvent(accessToken: string, input: {
+        readonly id?: string;
         readonly summary: string;
         readonly start: string;
         readonly end: string;
+        readonly timeZone?: string;
         readonly description?: string;
         readonly location?: string;
         readonly attendees?: readonly string[];
-    }, signal?: AbortSignal): Promise<GoogleSearchResult>;
+        readonly sendUpdates?: "all" | "externalOnly" | "none";
+    }, signal?: AbortSignal): Promise<GoogleSearchResult & {
+        readonly etag?: string;
+        readonly updated?: string;
+    }>;
     updateCalendarEvent(accessToken: string, input: {
         readonly id: string;
+        readonly ifMatch?: string;
         readonly summary?: string;
         readonly start?: string;
         readonly end?: string;
+        readonly timeZone?: string;
         readonly description?: string;
         readonly location?: string;
-    }, signal?: AbortSignal): Promise<GoogleSearchResult>;
-    deleteCalendarEvent(accessToken: string, id: string, signal?: AbortSignal): Promise<GoogleItem>;
+        readonly sendUpdates?: "all" | "externalOnly" | "none";
+    }, signal?: AbortSignal): Promise<GoogleSearchResult & {
+        readonly etag?: string;
+        readonly updated?: string;
+    }>;
+    deleteCalendarEvent(accessToken: string, id: string, signal?: AbortSignal, options?: {
+        readonly ifMatch?: string;
+        readonly sendUpdates?: "all" | "externalOnly" | "none";
+    }): Promise<GoogleItem>;
     createDriveFile(accessToken: string, input: {
         readonly name: string;
         readonly content: string;

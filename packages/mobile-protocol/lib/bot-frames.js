@@ -6,6 +6,7 @@ import { BOT_CAP_THREADS, isBotCoordTopicId, isBotThreadSuggestion, isBotThreads
 import { BOT_CAP_SKILLS, isBotSkillsContext, parseBotSkillDeleteArgs, parseBotSkillGetArgs, parseBotSkillListArgs, parseBotSkillUpsertArgs, } from "./bot-skills.js";
 import { BOT_CAP_MANAGED_SKILLS, parseBotManagedSkillListArgs, parseBotManagedSkillSetArgs, } from "./bot-managed-skills.js";
 import { isSkillResourceId } from "./skill-resources.js";
+import { BOT_CAP_CONNECTOR_ACCESS, isBotConnectorChangedFrame, parseBotConnectorAccessRequest, } from "./bot-connector-access.js";
 import { BOT_CAP_GOOGLE_CONNECTION, parseBotGoogleConnectionRequest, } from "./bot-google.js";
 import { BOT_CAP_CLI_CONNECTORS, isBotCliConnectorsContext, parseBotCliConnectionRequest, } from "./bot-cli-connectors.js";
 import { BOT_CAP_MCP_CONNECTIONS, isBotMcpConnectionsContext, parseBotMcpConnectionRequest, } from "./bot-mcp.js";
@@ -61,6 +62,7 @@ export const BOT_RPC_METHODS = [
     "bot/skill/get",
     "bot/skill/upsert",
     "bot/skill/delete",
+    "bot/connector/access",
     "bot/google/connection",
     "bot/cli/connection",
     "bot/mcp/connection",
@@ -352,11 +354,14 @@ const checkBotChatFeatures = v => platformExact(v, {
 const checkBotContextV1 = v => {
     if (!isPlainRecord(v))
         return false;
-    const { modelEfforts, selectedReasoningEffort, modelOptions, googleConnection, cliConnectors, mcpConnections, mailConnection, gitlabConnection, cteamConnection, obsidianConnection, pendingDispatch, coordView, coordTopics, coordPlan, taskPush, dshDispatch, routeOptions, personal, tasks, tasksView, taskInteractions, taskFiles, taskFileRefs, taskQueue, tasksExecute, taskAnchors, taskCommandRead, spaces, knowledge, knowledgeHub, computer, chatFeatures, turnStatus, recentHistory, turnSources, memory, threadsSummary, privateRecords, privateApproval, autoReview, reviewRouting, replyActions, dispatchConfig, agentProfile, skills, managedSkillSpaceId, groups, groupSenderName, multiUserGroups, ...rest } = v;
+    const { modelEfforts, selectedReasoningEffort, modelOptions, connectorAccess, googleConnection, cliConnectors, mcpConnections, mailConnection, gitlabConnection, cteamConnection, obsidianConnection, pendingDispatch, coordView, coordTopics, coordPlan, taskPush, dshDispatch, routeOptions, personal, tasks, tasksView, taskInteractions, taskFiles, taskFileRefs, taskQueue, tasksExecute, taskAnchors, taskCommandRead, spaces, knowledge, knowledgeHub, computer, chatFeatures, turnStatus, recentHistory, turnSources, memory, threadsSummary, privateRecords, privateApproval, autoReview, reviewRouting, replyActions, dispatchConfig, agentProfile, skills, managedSkillSpaceId, groups, groupSenderName, multiUserGroups, ...rest } = v;
     if (!checkBotContextBase(rest))
         return false;
     const context = rest;
     if (Object.hasOwn(v, "modelOptions") && (modelOptions !== true || !context.negotiatedCaps.includes(BOT_CAP_MODEL_OPTIONS)))
+        return false;
+    if (Object.hasOwn(v, "connectorAccess") && (connectorAccess !== true || context.botId === BOT_SHARED_GROUP_ANCHOR
+        || context.threadId.startsWith("group:") || !context.negotiatedCaps.includes(BOT_CAP_CONNECTOR_ACCESS)))
         return false;
     if (Object.hasOwn(v, "googleConnection") && (googleConnection !== true || !context.negotiatedCaps.includes(BOT_CAP_GOOGLE_CONNECTION)))
         return false;
@@ -921,6 +926,12 @@ export function parseBotRpcArgs(method, rawArgs) {
                 throw new BotError("protocol/args-invalid", "invalid bot/skill/delete args");
             return parsed;
         }
+        case "bot/connector/access": {
+            const request = parseBotConnectorAccessRequest(args);
+            if (!request)
+                throw new BotError("protocol/args-invalid", "invalid connector access request");
+            return request;
+        }
         case "bot/google/connection": {
             const request = parseBotGoogleConnectionRequest(args);
             if (!request)
@@ -1283,6 +1294,10 @@ export function parseBotServerFrame(rawText, maxBytes = BOT_DEFAULT_LIMITS.maxFr
         throw new BotError("protocol/bad-frame", "frame must be an object with string field t");
     }
     switch (snap.t) {
+        case "bot/connector/changed":
+            if (!isBotConnectorChangedFrame(snap))
+                throw new BotError("protocol/bad-frame");
+            return snap;
         case "bot/private/changed":
             if (!isBotPrivateChanged(snap) && !isBotDispatchTaskChanged(snap) && !isBotDispatchPreviewChanged(snap))
                 throw new BotError("protocol/bad-frame");

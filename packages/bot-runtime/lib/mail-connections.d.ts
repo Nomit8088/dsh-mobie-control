@@ -1,5 +1,6 @@
-import { type BotMailConnectionContext, type BotMailConnectionRequest, type BotMailConnectionResponse, type BotMailProvider } from "@dsh-mobile/protocol";
+import { type BotConnectorTarget, type BotMailConnectionContext, type BotMailConnectionRequest, type BotMailConnectionResponse, type BotMailProvider } from "@dsh-mobile/protocol";
 import type { BotSessionActor } from "./admission.ts";
+import type { ConnectorAccessAdapter, ConnectorAccessService, ConnectorScene } from "./connector-access.ts";
 import type { BotConnectorActor, BotConnectorExecutionOptions } from "./google-connections.ts";
 import { type MailFolderInfo, type MailMessageDetail, type MailMessageSummary, type MailSendInput, type MailTlsConnector } from "./mail-client.ts";
 import type { BotMailStore } from "./mail-store.ts";
@@ -40,6 +41,7 @@ export type BotMailToolRequest = {
     readonly provider: BotMailProvider;
     readonly uid: number;
     readonly folder?: string;
+    readonly expectedUidValidity?: number;
 } | {
     readonly action: "delete";
     readonly provider: BotMailProvider;
@@ -71,6 +73,7 @@ export type BotMailToolResult = {
     readonly uid: number;
     readonly ok: true;
 };
+export declare const QQ_MAIL_DEFAULT_TARGET: BotConnectorTarget;
 export declare class BotMailConnections {
     #private;
     private readonly store;
@@ -78,19 +81,22 @@ export declare class BotMailConnections {
     private readonly platformOrigin;
     private readonly assertAccess;
     private readonly now;
-    constructor(options: BotMailOptions, store: BotMailStore, platformId: string, platformOrigin: string, assertAccess: (session: BotSessionActor) => void, now: () => number);
+    constructor(options: BotMailOptions, store: BotMailStore, platformId: string, platformOrigin: string, assertAccess: (session: BotSessionActor) => void, now: () => number, access?: ConnectorAccessService);
+    bindAccess(access: ConnectorAccessService): void;
+    createAccessAdapter(): ConnectorAccessAdapter;
     advertised(): BotMailConnectionContext | undefined;
     isConfigured(provider: BotMailProvider): boolean;
-    turnVersion(actor: BotConnectorActor): number;
-    isAvailable(session: BotSessionActor, provider: BotMailProvider): boolean;
-    isAvailableForActor(actor: BotConnectorActor, provider: BotMailProvider, assertAccess: () => void): boolean;
+    turnVersion(actor: BotConnectorActor): string | number;
+    isAvailable(session: BotSessionActor, provider: BotMailProvider, scene?: ConnectorScene): boolean;
+    isAvailableForActor(actor: BotConnectorActor, provider: BotMailProvider, assertAccess: () => void, scene?: ConnectorScene): boolean;
+    availableActionsForActor(actor: BotConnectorActor, provider: BotMailProvider, assertAccess: () => void, scene?: ConnectorScene): readonly string[];
+    resolveSnapshotForActor(actor: BotConnectorActor, provider: BotMailProvider, action: string, assertAccess: () => void, scene?: ConnectorScene): import("./connector-access.ts").ConnectorExecutionSnapshot;
     private isConnected;
     request(session: BotSessionActor, request: BotMailConnectionRequest): Promise<BotMailConnectionResponse>;
     execute(session: BotSessionActor, request: BotMailToolRequest, signal?: AbortSignal): Promise<BotMailToolResult>;
     executeForActor(actor: BotConnectorActor, input: BotMailToolRequest, assertAccess: () => void, options?: BotConnectorExecutionOptions): Promise<BotMailToolResult>;
     private connect;
     private test;
-    private disconnect;
     private markReauthorize;
     private ensureProvider;
     private accountKey;

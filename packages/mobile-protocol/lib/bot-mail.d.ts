@@ -20,19 +20,16 @@ export type BotMailConnectionRequest = {
     readonly provider: BotMailProvider;
     readonly email: string;
     readonly authCode: string;
+    readonly changeOperationId: string;
 } | {
     readonly action: "test";
     readonly provider: BotMailProvider;
-} | {
-    readonly action: "disconnect";
-    readonly provider: BotMailProvider;
-    readonly revision: number;
 };
 export type BotMailConnectionResponse = {
     readonly action: "list";
     readonly connections: readonly BotMailConnection[];
 } | {
-    readonly action: "view" | "connect" | "test" | "disconnect";
+    readonly action: "view" | "connect" | "test";
     readonly connection: BotMailConnection | null;
 };
 export declare function isBotMailProvider(value: unknown): value is BotMailProvider;

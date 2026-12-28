@@ -1,21 +1,27 @@
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, readFile, writeFile, chmod } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
+import { mkdtemp, mkdir, readFile, writeFile, chmod, readdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { BotError } from "@dsh-mobile/protocol";
+import { BOT_CAP_CONNECTOR_ACCESS, BotError } from "@dsh-mobile/protocol";
 import { BotSandboxFs } from "../lib/capabilities/sandbox-fs.js";
+import { ConnectorAccessService } from "../lib/connector-access.js";
 import { BotLedger } from "../lib/ledger.js";
 import { BotCliConnections } from "../lib/cli-connections.js";
 
+const makeOpId = () => `op_${randomBytes(16).toString("base64url")}`;
 const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
 const account = {
   nodeId: "node", botId: "first", accountId: "alice", loginSessionId: "login",
   registrationId: "registration", deviceId: "device", deviceKeyFingerprint: "fingerprint",
+  leaseId: "lease_1", bindingId: "bb_1", leaseExpiresAt: 20_000_000, loginAbsoluteExpiresAt: 20_000_000,
   authEpoch: { account: 1, node: 1, registration: 1, botGrant: 1 },
+  scope: { nodeId: "node", botId: "first", accountId: "alice", threadId: "thr_1", botGrantEpoch: 1, permissions: { connectors: true } },
+  context: { negotiatedCaps: [BOT_CAP_CONNECTOR_ACCESS], connectorAccess: true },
 };
-const otherBot = { ...account, botId: "second" };
-const otherAccount = { ...account, accountId: "bob" };
+const otherBot = { ...account, botId: "second", scope: { ...account.scope, botId: "second" } };
+const otherAccount = { ...account, accountId: "bob", scope: { ...account.scope, accountId: "bob" } };
 
 const script = `
 const fs = require("node:fs");
@@ -156,16 +162,37 @@ async function fixture(t, overrides = () => ({})) {
   await writeFile(bin, `#!/bin/bash\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(program)} "$@"\n`);
   await chmod(bin, 0o755);
   const ledger = new BotLedger(":memory:");
+  ledger.connectorAccess.setEncryptionKey(Buffer.alloc(32, 4));
   const sandbox = new BotSandboxFs(dataDir);
   let now = 1_000_000;
+  const access = new ConnectorAccessService({
+    store: ledger.connectorAccess, platformId: "platform", platformOrigin: "https://cetus.example", now: () => now,
+    assertSessionAccess: s => s.scope.permissions,
+    isBotEligible: (_acc, botId) => botId === "first" || botId === "second",
+    listEligibleBots: () => [{ botId: "first", displayName: "First" }, { botId: "second", displayName: "Second" }],
+  });
   const service = new BotCliConnections({
     github: { bin },
     feishu: { bin, appId: "cli_fixture", appSecret: "fixture-secret" },
     wecom: { bin },
     ...overrides(bin),
-  }, ledger.cli, sandbox, "platform", "https://cetus.example", () => {}, () => now);
+  }, ledger.cli, sandbox, "platform", "https://cetus.example", () => {}, () => now, access);
   t.after(() => { service.close(); ledger.close(); });
-  return { service, dataDir, elapsed: ms => { now += ms; } };
+  async function stageAuth(connector, policy) {
+    const list = await access.rpc(account, { schemaVersion: 1, action: "list", view: "apps" });
+    const rev = list.items.find(i => i.target.app === connector)?.revision ?? 1;
+    const prev = await access.rpc(account, {
+      schemaVersion: 1, action: "preview", target: { app: connector, instance: "default" }, expectedRevision: rev,
+      change: { kind: "service", policy },
+    });
+    const opId = makeOpId();
+    await access.rpc(account, { schemaVersion: 1, action: "apply", previewId: prev.previewId, expectedRevision: prev.revision, operationId: opId });
+    return opId;
+  }
+  async function stagingDirFor(connector, attemptId) {
+    return join(dataDir, "accounts", account.accountId, "cli-staging", `${connector}-${attemptId}`);
+  }
+  return { service, access, dataDir, stageAuth, stagingDirFor, elapsed: ms => { now += ms; } };
 }
 
 function accountDir(dataDir, connector, accountId = account.accountId) {
@@ -185,12 +212,13 @@ test("GitHub gh CLI device flow & PAT login share account auth across Bots, allo
   const fx = await fixture(t);
   assert.deepEqual(fx.service.advertised(), { github: true, feishu: true, wecom: true });
 
-  // Device flow login
-  const started = await fx.service.request(account, { action: "start", connector: "github" });
+  // Device flow login in isolated staging directory
+  const ghPolicy = { service: "github", actions: ["list", "view", "create_issue"], resource: { kind: "account" }, groupRead: false, scheduleRead: false };
+  const started = await fx.service.request(account, { action: "start", connector: "github", changeOperationId: await fx.stageAuth("github", ghPolicy) });
   assert.equal(started.challenge.kind, "device_code");
   assert.equal(started.challenge.userCode, "AB12-CD34");
   assert.equal(started.challenge.verificationUrl, "https://github.com/login/device");
-  await writeFile(join(accountDir(fx.dataDir, "github"), "approved"), "1");
+  await writeFile(join(await fx.stagingDirFor("github", started.attemptId), "approved"), "1");
   assert.equal((await until(fx.service, started.attemptId)).state, "connected");
 
   // Auto-enabled across ALL Bots of the same account, isolated from other accounts
@@ -202,8 +230,9 @@ test("GitHub gh CLI device flow & PAT login share account auth across Bots, allo
   assert.equal(secondView.enabledForBot, true);
   assert.equal((await fx.service.request(otherAccount, { action: "view", connector: "github" })).connection, null);
 
-  // Read & write commands work immediately with token redaction and URL extraction
-  const created = await fx.service.execute(otherBot, "github", ["issue", "create", "--repo", "octocat/demo", "--title", "Bug"], new AbortController().signal);
+  // Read works directly; write requires approvedSnapshot with token redaction and URL extraction
+  const snapIssue = fx.service.resolveSnapshotForSession(otherBot, "github", "github", "create_issue", "octocat/demo");
+  const created = await fx.service.execute(otherBot, "github", ["issue", "create", "--repo", "octocat/demo", "--title", "Bug"], new AbortController().signal, { approvedSnapshot: snapIssue });
   assert.equal(created.exitCode, 0);
   assert.deepEqual(created.urls, ["https://github.com/octocat/demo/issues/42"]);
   assert.equal(created.stdout.includes("gho_should_be_redacted"), false);
@@ -225,11 +254,16 @@ test("GitHub gh CLI device flow & PAT login share account auth across Bots, allo
     );
   }
 
-  // Per-Bot opt-out disables only that Bot while other Bots keep access
-  const toggledOff = (await fx.service.request(account, {
-    action: "toggle", connector: "github", revision: firstView.revision, enabled: false,
-  })).connection;
-  assert.equal(toggledOff.enabledForBot, false);
+  // Per-Bot exception disables only that Bot while other Bots keep access
+  const listGh = await fx.access.rpc(account, { schemaVersion: 1, action: "list", view: "apps" });
+  const ghRev = listGh.items.find(i => i.target.app === "github").revision;
+  const pBlock = await fx.access.rpc(account, {
+    schemaVersion: 1, action: "preview", target: { app: "github", instance: "default" }, expectedRevision: ghRev,
+    change: { kind: "exception", service: "*", botId: account.botId, blocked: true },
+  });
+  const aBlock = await fx.access.rpc(account, {
+    schemaVersion: 1, action: "apply", previewId: pBlock.previewId, expectedRevision: pBlock.revision, operationId: makeOpId(),
+  });
   await assert.rejects(
     fx.service.execute(account, "github", ["pr", "list"], new AbortController().signal),
     { code: "capability/unavailable" },
@@ -237,35 +271,49 @@ test("GitHub gh CLI device flow & PAT login share account auth across Bots, allo
   const stillWorks = await fx.service.execute(otherBot, "github", ["pr", "list"], new AbortController().signal);
   assert.equal(stillWorks.exitCode, 0);
 
-  // Disconnect deletes account auth directory
-  await fx.service.request(account, { action: "disconnect", connector: "github", revision: toggledOff.revision });
+  // Disconnect deletes account auth directory via unified bot/connector/access
+  const pDisc = await fx.access.rpc(account, {
+    schemaVersion: 1, action: "preview", target: { app: "github", instance: "default" }, expectedRevision: aBlock.revision,
+    change: { kind: "disconnect" },
+  });
+  await fx.access.rpc(account, {
+    schemaVersion: 1, action: "apply", previewId: pDisc.previewId, expectedRevision: pDisc.revision, operationId: makeOpId(),
+  });
   await assert.rejects(readFile(accountDir(fx.dataDir, "github")), error => error.code === "ENOENT");
 
-  // Direct PAT login also works
-  const pat = await fx.service.request(account, { action: "token", connector: "github", token: "ghp_1234567890abcdef" });
+  // Direct PAT login also works; per CET-079, Bot `account`'s previous block persists across disconnect & reconnect, while `otherBot` stays enabled
+  const pat = await fx.service.request(account, {
+    action: "token", connector: "github", token: "ghp_1234567890abcdef",
+    changeOperationId: await fx.stageAuth("github", ghPolicy),
+  });
   assert.equal(pat.connection.label, "octocat");
-  assert.equal(pat.connection.enabledForBot, true);
+  assert.equal(pat.connection.enabledForBot, false);
+  const patOther = (await fx.service.request(otherBot, { action: "view", connector: "github" })).connection;
+  assert.equal(patOther.enabledForBot, true);
 });
 
-test("Feishu and WeCom share account login across Bots, auto-enable on connect, and allow read/write business commands", async t => {
+test("Feishu and WeCom share account login across Bots, auto-enable on connect, and enforce read/write templates", async t => {
   const fx = await fixture(t);
 
-  const feishu = await fx.service.request(account, { action: "start", connector: "feishu" });
+  const fsPolicy = { service: "calendar", actions: ["search", "read", "create_event"], resource: { kind: "primary" }, groupRead: false, scheduleRead: false };
+  const feishu = await fx.service.request(account, { action: "start", connector: "feishu", changeOperationId: await fx.stageAuth("feishu", fsPolicy) });
   assert.equal(feishu.challenge.kind, "url");
   assert.equal(feishu.challenge.qrPngBase64, PNG);
-  await writeFile(join(accountDir(fx.dataDir, "feishu"), "approved"), "1");
+  await writeFile(join(await fx.stagingDirFor("feishu", feishu.attemptId), "approved"), "1");
   assert.equal((await until(fx.service, feishu.attemptId)).state, "connected");
   const fView = (await fx.service.request(otherBot, { action: "view", connector: "feishu" })).connection;
   assert.equal(fView.label, "Ada");
   assert.equal(fView.enabledForBot, true);
-  const fRes = await fx.service.execute(otherBot, "feishu", ["calendar", "event", "create", "--summary", "Standup"], new AbortController().signal);
+  const fSnap = fx.service.resolveSnapshotForSession(otherBot, "feishu", "calendar", "create_event");
+  const fRes = await fx.service.execute(otherBot, "feishu", ["calendar", "+create", "--as", "user", "--summary", "Standup"], new AbortController().signal, { approvedSnapshot: fSnap });
   assert.equal(fRes.exitCode, 0);
   assert.deepEqual(fRes.urls, ["https://example.feishu.cn/docx/doxcn123"]);
   await assert.rejects(fx.service.execute(otherBot, "feishu", ["auth", "status"], new AbortController().signal), { code: "capability/forbidden" });
 
-  const wecom = await fx.service.request(account, { action: "start", connector: "wecom" });
+  const wcPolicy = { service: "doc", actions: ["search", "read"], resource: { kind: "account" }, groupRead: false, scheduleRead: false };
+  const wecom = await fx.service.request(account, { action: "start", connector: "wecom", changeOperationId: await fx.stageAuth("wecom", wcPolicy) });
   assert.equal(wecom.challenge.kind, "qr");
-  await writeFile(join(accountDir(fx.dataDir, "wecom"), "scanned"), "1");
+  await writeFile(join(await fx.stagingDirFor("wecom", wecom.attemptId), "scanned"), "1");
   assert.equal((await until(fx.service, wecom.attemptId)).state, "connected");
   const wRes = await fx.service.execute(otherBot, "wecom", ["doc", "search", "--json", "{\"keywords\":[\"周报\"]}"], new AbortController().signal);
   assert.equal(wRes.exitCode, 0);
@@ -275,13 +323,14 @@ test("Feishu and WeCom share account login across Bots, auto-enable on connect, 
 test("Feishu supports zero-config per-user app init followed by user OAuth login", async t => {
   const fx = await fixture(t, bin => ({ feishu: { bin } }));
   assert.equal(fx.service.advertised()?.feishu, true);
+  const fsPolicy = { service: "calendar", actions: ["search", "read"], resource: { kind: "primary" }, groupRead: false, scheduleRead: false };
 
   // Step 1: no node appId/secret and no config.json -> runs `config init --new`
-  const initAttempt = await fx.service.request(account, { action: "start", connector: "feishu" });
+  const initAttempt = await fx.service.request(account, { action: "start", connector: "feishu", changeOperationId: await fx.stageAuth("feishu", fsPolicy) });
   assert.equal(initAttempt.challenge.kind, "url");
   assert.equal(initAttempt.challenge.url, "https://open.feishu.cn/page/cli?user_code=INIT-1234");
   assert.equal(initAttempt.challenge.qrPngBase64, PNG);
-  await writeFile(join(accountDir(fx.dataDir, "feishu"), "init-done"), "1");
+  await writeFile(join(await fx.stagingDirFor("feishu", initAttempt.attemptId), "init-done"), "1");
   assert.equal((await until(fx.service, initAttempt.attemptId)).state, "connected");
 
   // App is initialized but user login still required -> reauthorize state, execution blocked
@@ -294,10 +343,10 @@ test("Feishu supports zero-config per-user app init followed by user OAuth login
   );
 
   // Step 2: config.json now exists -> runs `auth login --no-wait --json`
-  const loginAttempt = await fx.service.request(account, { action: "start", connector: "feishu" });
+  const loginAttempt = await fx.service.request(account, { action: "start", connector: "feishu", changeOperationId: await fx.stageAuth("feishu", fsPolicy) });
   assert.equal(loginAttempt.challenge.kind, "url");
   assert.equal(loginAttempt.challenge.url, "https://accounts.feishu.cn/oauth/v2/authorize?user_code=ABCD");
-  await writeFile(join(accountDir(fx.dataDir, "feishu"), "approved"), "1");
+  await writeFile(join(await fx.stagingDirFor("feishu", loginAttempt.attemptId), "approved"), "1");
   assert.equal((await until(fx.service, loginAttempt.attemptId)).state, "connected");
 
   const finalView = (await fx.service.request(otherBot, { action: "view", connector: "feishu" })).connection;
@@ -307,18 +356,15 @@ test("Feishu supports zero-config per-user app init followed by user OAuth login
 });
 
 test("Feishu login is treated as connected when lark-cli stores the token but exits non-zero on partial scope grant", async t => {
-  // Configures a node app (appId/secret), so start() runs `auth login --no-wait --json`.
   const fx = await fixture(t);
-  const started = await fx.service.request(account, { action: "start", connector: "feishu" });
+  const fsPolicy = { service: "calendar", actions: ["search", "read"], resource: { kind: "primary" }, groupRead: false, scheduleRead: false };
+  const started = await fx.service.request(account, { action: "start", connector: "feishu", changeOperationId: await fx.stageAuth("feishu", fsPolicy) });
   assert.equal(started.challenge.kind, "url");
 
-  // The user authorizes on Feishu: the token is stored, but lark-cli exits 3 (ExitAuth) because
-  // a freshly created personal app does not have every requested business-domain scope enabled.
-  const dir = accountDir(fx.dataDir, "feishu");
+  const dir = await fx.stagingDirFor("feishu", started.attemptId);
   await writeFile(join(dir, "approved"), "1");
   await writeFile(join(dir, "partial-scope"), "1");
 
-  // A non-zero exit must not be reported as failure when auth status confirms a valid login.
   assert.equal((await until(fx.service, started.attemptId)).state, "connected");
   const view = (await fx.service.request(account, { action: "view", connector: "feishu" })).connection;
   assert.equal(view.state, "connected");

@@ -1,19 +1,32 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { Alert, AppState, Linking, View } from "react-native";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Alert, AppState, Linking, Pressable, Switch, Text, View } from "react-native";
 import {
-  BOT_GOOGLE_SERVICES,
   BotError,
   isBotGoogleAuthorizationUrl,
+  type BotConnectorAccessRow,
+  type BotConnectorMemberRow,
+  type BotConnectorPolicy,
+  type BotConnectorTarget,
   type BotContextV1,
-  type BotGoogleAttemptState,
-  type BotGoogleConnection,
-  type BotGoogleConnectionRequest,
   type BotGoogleService,
 } from "@dsh-mobile/protocol";
+import {
+  buildCalendarPolicy,
+  calendarModeOf,
+  clearPendingConnectorOp,
+  clearPendingConnectorOpsForOtherAccounts,
+  createConnectorOperationId,
+  formatPolicySummary,
+  getPendingConnectorOp,
+  listAllAccessRows,
+  listAllMemberRows,
+  rememberPendingConnectorOp,
+  type CalendarPermissionMode,
+} from "../store/bot-connector-access.ts";
 import type { BotStore } from "../store/bot-store.ts";
 import { ConnectorIcon, type ConnectorIconKind } from "../ui/codex/ConnectorIcon.tsx";
-import { ActionButton, Hint } from "../ui/codex/Primitives.tsx";
-import { metrics } from "../ui/codex/tokens.ts";
+import { ActionButton, Hint, text } from "../ui/codex/Primitives.tsx";
+import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
 import { usePlatformAction } from "../ui/codex/usePlatformAction.ts";
 import type { ConnectionBotTarget } from "./bot-connector-types.ts";
 import {
@@ -26,48 +39,63 @@ import {
   useConnectorTarget,
 } from "./connector-ui.tsx";
 
+const GOOGLE_TARGET: BotConnectorTarget = { app: "google", instance: "default" };
+
 const SERVICE_META = {
+  calendar: {
+    name: "Google Calendar",
+    icon: "google-calendar" as ConnectorIconKind,
+    description: "仅主日历 · 默认只读，修改与删除分别控制",
+  },
   gmail: {
     name: "Gmail",
     icon: "gmail" as ConnectorIconKind,
-    description: "搜索、阅读、撰写与发送邮件",
+    description: "读取、撰写草稿与发信独立授权",
   },
   drive: {
     name: "Google Drive",
     icon: "google-drive" as ConnectorIconKind,
-    description: "搜索、读取、创建与更新云端文件",
-  },
-  calendar: {
-    name: "Google Calendar",
-    icon: "google-calendar" as ConnectorIconKind,
-    description: "查看、创建、修改与删除主日历日程",
+    description: "按选择的文件或目录范围访问与更新",
   },
 } satisfies Record<BotGoogleService, { name: string; icon: ConnectorIconKind; description: string }>;
 
-const DISPLAY_ORDER: readonly BotGoogleService[] = ["gmail", "drive", "calendar"];
+const DISPLAY_ORDER: readonly BotGoogleService[] = ["calendar", "gmail", "drive"];
 
-const unavailable = "当前服务节点尚未配置 Google OAuth 客户端凭据，请联系节点管理员配置后启用。";
-const attemptNotices: Record<BotGoogleAttemptState, string> = {
-  pending: "Google 尚未完成授权。请在浏览器完成后返回检查。",
-  connected: "Google 授权已完成，Gmail、Google Drive 与 Google Calendar 已对全部 Bot 生效。",
-  failed: "Google 授权未完成，请重新连接。",
-  expired: "授权请求已过期，请重新连接。",
-  cancelled: "已取消本次 Google 授权。",
+const unavailable = "当前服务节点尚未启用新版应用权限或未配置 Google OAuth 凭据，请联系节点管理员。";
+
+type ActiveAuth = {
+  readonly attemptId: string;
+  readonly operationId: string;
+  readonly scope: string;
 };
 
-type Attempt = { id: string; scope: string; services: readonly BotGoogleService[] };
-type ConnectionView =
-  | { state: "loading" }
-  | { state: "ready"; connection: BotGoogleConnection | null }
-  | { state: "error"; message: string };
+type PreviewState = {
+  readonly response: Extract<Awaited<ReturnType<BotStore["connectorAccess"]>>, { action: "preview" }>;
+  readonly label: string;
+  readonly dangerous?: boolean;
+};
+
+type AccessSnapshot =
+  | { readonly state: "loading" }
+  | { readonly state: "ready"; readonly rows: readonly BotConnectorAccessRow[]; readonly members: readonly BotConnectorMemberRow[] }
+  | { readonly state: "error"; readonly message: string };
 
 function googleError(error: unknown, fallback: string) {
   if (error instanceof BotError) {
     if (error.code === "protocol/unknown-method" || error.code === "capability/unavailable") return unavailable;
-    if (error.code === "google/connection-conflict") return "Google 连接已更新，请刷新后重试。";
-    if (error.code === "transport/rate-limited") return "此节点目前无法发起新的 Google 授权，请稍后重试。";
+    if (error.code === "connector/conflict" || error.code === "google/connection-conflict") return "权限设置已更新，请刷新后重试。";
+    if (error.code === "permission/denied") return "当前账号或此 Bot 无权执行此操作。";
+    if (error.code === "transport/rate-limited") return "此节点目前无法发起新的授权，请稍后重试。";
+    if (error.code === "auth/expired") return "本次预览或授权已过期，请重新确认。";
   }
   return fallback;
+}
+
+function defaultPolicyFor(service: BotGoogleService): BotConnectorPolicy {
+  if (service === "calendar") {
+    return { service: "calendar", actions: [], resource: { kind: "primary" }, groupRead: false, scheduleRead: false };
+  }
+  return { service, actions: [], resource: { kind: "account" }, groupRead: false, scheduleRead: false };
 }
 
 function heroMeta(focusService?: BotGoogleService): { title: string; icon: ConnectorIconKind; subtitle: string } {
@@ -75,14 +103,14 @@ function heroMeta(focusService?: BotGoogleService): { title: string; icon: Conne
     return {
       title: "Google",
       icon: "google",
-      subtitle: "一次授权即可同时启用 Gmail、Google Drive 和 Google Calendar",
+      subtitle: "按服务选择访问范围，同一账号同节点的现有及新建 Bot 默认共享",
     };
   }
   const item = SERVICE_META[focusService];
   return {
     title: item.name,
     icon: item.icon,
-    subtitle: `${item.description} · 一次授权同步启用全部 Google 服务`,
+    subtitle: item.description,
   };
 }
 
@@ -95,24 +123,26 @@ export function BotGoogleConnectionScreen({ store, target, botName, focusService
   onClose: () => void;
 }) {
   const { context, scope } = useConnectorTarget(store, target);
-  const [attempt, setAttempt] = useState<Attempt | null>(null);
+  const [auth, setAuth] = useState<ActiveAuth | null>(null);
   useEffect(() => {
-    if (scope && attempt && attempt.scope !== scope) setAttempt(null);
-  }, [attempt, scope]);
+    if (scope && auth && auth.scope !== scope) setAuth(null);
+  }, [auth, scope]);
 
   const hero = heroMeta(focusService);
 
-  if (store && context && scope && isCurrent() && store.isCurrentGoogleConnection(context)) {
+  if (store && context && scope && isCurrent() && store.isCurrentGoogleConnection(context) && store.isCurrentConnectorAccess(context)) {
     return (
-      <GoogleConnectionPage
+      <GoogleAccessPage
         key={context.leaseId}
         store={store}
         context={context}
-        botName={botName}
+        botId={target.botId}
+        botName={botName ?? target.displayName}
+        initialService={focusService ?? "calendar"}
         hero={hero}
         isCurrent={isCurrent}
-        attempt={attempt?.scope === scope ? attempt : null}
-        setAttempt={value => setAttempt(value && { ...value, scope })}
+        auth={auth?.scope === scope ? auth : null}
+        setAuth={value => setAuth(value && { ...value, scope })}
         onClose={onClose}
       />
     );
@@ -131,7 +161,7 @@ export function BotGoogleConnectionScreen({ store, target, botName, focusService
       <ConnectorInfoCard>
         <View style={{ padding: metrics.space.lg, gap: metrics.space.sm }}>
           <Hint accessibilityLiveRegion="polite">
-            {context ? unavailable : "正在连接账号服务，请稍候或返回重试管理 Google 连接。"}
+            {context ? unavailable : "正在连接账号服务，请稍候或返回重试管理 Google 权限。"}
           </Hint>
         </View>
       </ConnectorInfoCard>
@@ -139,81 +169,123 @@ export function BotGoogleConnectionScreen({ store, target, botName, focusService
   );
 }
 
-function GoogleConnectionPage({ store, context, botName, hero, isCurrent, attempt, setAttempt, onClose }: {
+function GoogleAccessPage({ store, context, botId, botName, initialService, hero, isCurrent, auth, setAuth, onClose }: {
   store: BotStore;
   context: BotContextV1;
-  botName?: string;
+  botId: string;
+  botName: string;
+  initialService: BotGoogleService;
   hero: { title: string; icon: ConnectorIconKind; subtitle: string };
   isCurrent: () => boolean;
-  attempt: Attempt | null;
-  setAttempt: (value: Omit<Attempt, "scope"> | null) => void;
+  auth: ActiveAuth | null;
+  setAuth: (value: Omit<ActiveAuth, "scope"> | null) => void;
   onClose: () => void;
 }) {
+  const colors = useCodexColors();
+  const fonts = useCodexFonts();
   const { busy, notice, run } = usePlatformAction(context);
-  const [view, setView] = useState<ConnectionView>({ state: "loading" });
+  const [snapshot, setSnapshot] = useState<AccessSnapshot>({ state: "loading" });
+  const [selectedService, setSelectedService] = useState<BotGoogleService>(initialService);
+  const [editingService, setEditingService] = useState<BotGoogleService | null>(null);
+  const [draftPolicy, setDraftPolicy] = useState<BotConnectorPolicy | null>(null);
+  const [preview, setPreview] = useState<PreviewState | null>(null);
+  const [showUpstreamDetail, setShowUpstreamDetail] = useState(false);
   const [foregroundPass, setForegroundPass] = useState(0);
   const handledPass = useRef(-1);
   const mounted = useRef(false);
+
   useEffect(() => {
     mounted.current = true;
+    clearPendingConnectorOpsForOtherAccounts(context.accountId);
     return () => { mounted.current = false; };
-  }, []);
+  }, [context.accountId]);
 
   const current = useCallback((signal: AbortSignal) => mounted.current && !signal.aborted
-    && isCurrent() && store.isCurrentGoogleConnection(context), [context, isCurrent, store]);
+    && isCurrent() && store.isCurrentGoogleConnection(context) && store.isCurrentConnectorAccess(context), [context, isCurrent, store]);
 
-  const request = useCallback(async (input: BotGoogleConnectionRequest, signal: AbortSignal) => {
-    if (!current(signal)) return;
-    const result = await store.googleConnection(context, input, signal);
-    if (current(signal)) return result;
-  }, [context, current, store]);
-
-  const readView = useCallback(async (signal: AbortSignal) => {
-    setView(prev => prev.state === "error" ? { state: "loading" } : prev);
+  const loadSnapshot = useCallback(async (signal: AbortSignal, memberService: BotGoogleService = selectedService) => {
+    setSnapshot(prev => prev.state === "error" ? { state: "loading" } : prev);
     try {
-      const result = await request({ action: "view" }, signal);
-      if (result?.action === "view") {
-        setView({ state: "ready", connection: result.connection });
-        return result.connection;
-      }
-      if (current(signal)) setView({ state: "error", message: "未能核实 Google 连接，请重试。" });
+      const [rows, members] = await Promise.all([
+        listAllAccessRows(store, context, { view: "apps" }, signal),
+        listAllMemberRows(store, context, GOOGLE_TARGET, memberService, signal).catch(() => []),
+      ]);
+      if (!current(signal)) return;
+      const googleRows = rows.filter(r => r.target.app === "google");
+      setSnapshot({ state: "ready", rows: googleRows, members });
     } catch (error) {
-      if (current(signal)) setView({ state: "error", message: googleError(error, "无法读取 Google 连接，请刷新。") });
+      if (current(signal)) {
+        setSnapshot({ state: "error", message: googleError(error, "无法读取 Google 权限，请刷新核实。") });
+      }
     }
-  }, [current, request]);
+  }, [context, current, selectedService, store]);
 
-  const settleAttempt = useCallback((action: "status" | "cancel") => {
-    if (!attempt) return;
+  const settleAuth = useCallback((action: "status" | "cancel") => {
+    const pendingOp = auth?.operationId ?? getPendingConnectorOp(context.accountId, context.nodeId, GOOGLE_TARGET)?.operationId;
+    if (!auth && !pendingOp) return;
     run(async signal => {
       try {
-        const result = await request({ action, attemptId: attempt.id }, signal);
-        if (!result || !("state" in result)) return;
-        if (result.state === "pending") return attemptNotices.pending;
-        setAttempt(null);
-        const connection = await readView(signal);
-        if (!current(signal)) return;
-        if (result.state === "connected" && connection && attempt.services.some(service => !connection.services.includes(service))) {
-          return "Google 只批准了部分服务，已批准的服务已自动生效。";
+        if (auth) {
+          const gRes = await store.googleConnection(context, { action, attemptId: auth.attemptId }, signal);
+          if (!current(signal)) return;
+          if (gRes.action === "status" && gRes.state === "pending") {
+            return "Google 尚未完成授权。请在浏览器完成后返回检查。";
+          }
         }
-        return attemptNotices[result.state];
+        if (pendingOp) {
+          const opRes = await store.connectorAccess(context, {
+            schemaVersion: 1,
+            action: action === "cancel" ? "cancel" : "status",
+            operationId: pendingOp,
+          }, signal);
+          if (!current(signal)) return;
+          if (opRes.action === "status" && (opRes.state === "needs_auth" || opRes.state === "pending")) {
+            return "授权处理中，请稍候刷新核对。";
+          }
+          clearPendingConnectorOp(context.accountId, context.nodeId, GOOGLE_TARGET);
+          setAuth(null);
+          await loadSnapshot(signal);
+          if (opRes.action === "status" || opRes.action === "cancel") {
+            if (opRes.state === "applied") return "权限已更新，同一账号下未单独关闭的 Bot 均已跟随。";
+            if (opRes.state === "cancelled") return "已取消本次 Google 授权，原设置未改变。";
+            if (opRes.state === "expired") return "本次授权已过期，原设置未改变。";
+            return "Google 授权未完成，原设置未改变。";
+          }
+        }
+        setAuth(null);
+        await loadSnapshot(signal);
       } catch (error) {
-        if (current(signal)) return googleError(error, action === "cancel" ? "无法取消 Google 授权，请重试。" : "无法检查 Google 授权，请重试。");
+        if (current(signal)) return googleError(error, "无法检查 Google 授权状态，请重试。");
       }
     });
-  }, [attempt, current, readView, request, run, setAttempt]);
+  }, [auth, context, current, loadSnapshot, run, setAuth, store]);
 
   const refresh = useCallback(() => {
-    if (attempt) settleAttempt("status");
-    else run(async signal => { await readView(signal); });
-  }, [attempt, readView, run, settleAttempt]);
+    setPreview(null);
+    if (auth || getPendingConnectorOp(context.accountId, context.nodeId, GOOGLE_TARGET)) {
+      settleAuth("status");
+    } else {
+      run(async signal => { await loadSnapshot(signal); });
+    }
+  }, [auth, context.accountId, context.nodeId, loadSnapshot, run, settleAuth]);
+
+  useEffect(() => {
+    const unsub = store.subscribeConnectorChanged(frame => {
+      if (frame.target.app === "google") {
+        setPreview(null);
+        run(async signal => { await loadSnapshot(signal); });
+      }
+    });
+    return unsub;
+  }, [loadSnapshot, run, store]);
 
   useEffect(() => {
     let previous = AppState.currentState;
-    const subscription = AppState.addEventListener("change", next => {
-      if (next === "active" && previous !== "active") setForegroundPass(pass => pass + 1);
+    const sub = AppState.addEventListener("change", next => {
+      if (next === "active" && previous !== "active") setForegroundPass(p => p + 1);
       previous = next;
     });
-    return () => subscription.remove();
+    return () => sub.remove();
   }, []);
 
   useEffect(() => {
@@ -223,165 +295,518 @@ function GoogleConnectionPage({ store, context, botName, hero, isCurrent, attemp
     }
   }, [busy, foregroundPass, refresh]);
 
-  function startAll() {
-    if (attempt) return;
-    const requested = BOT_GOOGLE_SERVICES;
+  const rowsByService = useMemo(() => {
+    const map = new Map<BotGoogleService, BotConnectorAccessRow>();
+    if (snapshot.state === "ready") {
+      for (const row of snapshot.rows) map.set(row.service as BotGoogleService, row);
+    }
+    return map;
+  }, [snapshot]);
+
+  const activeRow = rowsByService.get(selectedService);
+  const slotRevision = activeRow?.revision ?? (snapshot.state === "ready" ? (snapshot.rows[0]?.revision ?? 1) : 1);
+  const connectionState = activeRow?.connection ?? "disconnected";
+  const accountLabel = activeRow?.accountLabel;
+  const upstream = activeRow?.upstream ?? { state: "unknown" as const, labels: [] };
+
+  function openServiceEditor(service: BotGoogleService) {
+    setSelectedService(service);
+    const existing = rowsByService.get(service)?.policy ?? defaultPolicyFor(service);
+    setDraftPolicy(existing);
+    setEditingService(service);
+    setPreview(null);
+  }
+
+  function requestPreview(
+    change: Parameters<BotStore["connectorAccess"]>[1] extends infer R ? R extends { action: "preview"; change: infer C } ? C : never : never,
+    label: string,
+    dangerous?: boolean,
+  ) {
     run(async signal => {
       try {
-        const result = await request({ action: "start", services: requested }, signal);
-        if (result?.action !== "start" || !current(signal)) return;
-        if (!isBotGoogleAuthorizationUrl(result.authorizationUrl)) return "节点返回的 Google 授权链接无效。";
-        setAttempt({ id: result.attemptId, services: requested });
-        if (AppState.currentState !== "active") return "请取消本次授权，然后在 Cetus 前台重试。";
-        try {
-          await Linking.openURL(result.authorizationUrl);
-        } catch {
-          if (current(signal)) return "无法打开浏览器。请取消本次授权后重试。";
-        }
+        const res = await store.connectorAccess(context, {
+          schemaVersion: 1,
+          action: "preview",
+          target: GOOGLE_TARGET,
+          expectedRevision: slotRevision,
+          change,
+        }, signal);
+        if (!current(signal) || res.action !== "preview") return;
+        setPreview({ response: res, label, dangerous });
       } catch (error) {
-        if (current(signal)) return googleError(error, "无法发起 Google 授权，请重试。");
+        if (current(signal)) return googleError(error, "无法生成权限变更预览，请刷新重试。");
       }
     });
   }
 
-  function disconnect(connection: BotGoogleConnection) {
-    Alert.alert("断开 Google 账号？", `将断开 ${connection.email}，当前账号下的所有 Bot 都将停止访问 Gmail、Google Drive 与 Google Calendar。`, [
-      { text: "取消", style: "cancel" },
-      {
-        text: "断开",
-        style: "destructive",
-        onPress: () => {
-          run(async signal => {
-            try {
-              const result = await request({ action: "disconnect", revision: connection.revision }, signal);
-              if (!result || !("connection" in result)) return;
-              setView({ state: "ready", connection: result.connection });
-              return result.connection ? "Google 账号仍已连接，请刷新。" : "已断开 Google 账号。";
-            } catch (error) {
-              if (!current(signal)) return;
-              setView({ state: "error", message: googleError(error, "无法确认 Google 断开结果，请刷新核对。") });
-            }
-          });
-        },
-      },
-    ]);
+  function commitPreview() {
+    if (!preview) return;
+    const targetPreview = preview.response;
+    run(async signal => {
+      try {
+        const operationId = createConnectorOperationId();
+        rememberPendingConnectorOp({
+          accountId: context.accountId,
+          nodeId: context.nodeId,
+          target: GOOGLE_TARGET,
+          operationId,
+          revision: targetPreview.revision,
+          updatedAt: Date.now(),
+        });
+        const applied = await store.connectorAccess(context, {
+          schemaVersion: 1,
+          action: "apply",
+          previewId: targetPreview.previewId,
+          expectedRevision: targetPreview.revision,
+          operationId,
+        }, signal);
+        if (!current(signal) || applied.action !== "apply") return;
+        setPreview(null);
+        setEditingService(null);
+        setDraftPolicy(null);
+        if (applied.state === "applied") {
+          clearPendingConnectorOp(context.accountId, context.nodeId, GOOGLE_TARGET);
+          await loadSnapshot(signal);
+          return "权限设置已生效。";
+        }
+        if (applied.state === "needs_auth") {
+          const started = await store.googleConnection(context, {
+            action: "start",
+            changeOperationId: operationId,
+          }, signal);
+          if (!current(signal) || started.action !== "start") return;
+          if (!isBotGoogleAuthorizationUrl(started.authorizationUrl)) {
+            return "节点返回的 Google 授权链接无效。";
+          }
+          setAuth({ attemptId: started.attemptId, operationId });
+          if (AppState.currentState !== "active") return "请取消本次授权，然后在 Cetus 前台重试。";
+          try {
+            await Linking.openURL(started.authorizationUrl);
+          } catch {
+            if (current(signal)) return "无法打开系统浏览器，请取消本次授权后重试。";
+          }
+          return "请在浏览器中仅确认所选服务，完成后返回检查。";
+        }
+        clearPendingConnectorOp(context.accountId, context.nodeId, GOOGLE_TARGET);
+        await loadSnapshot(signal);
+        return "权限变更未生效，请刷新核对当前状态。";
+      } catch (error) {
+        clearPendingConnectorOp(context.accountId, context.nodeId, GOOGLE_TARGET);
+        if (current(signal)) return googleError(error, "无法应用权限变更，请刷新核对。");
+      }
+    });
   }
 
-  const connection = view.state === "ready" ? view.connection : null;
-  const canUse = connection?.state === "connected";
-  const approved = connection?.services ?? [];
-  const missingServices = BOT_GOOGLE_SERVICES.filter(service => !approved.includes(service));
-  const needsAuthAction = !connection || !canUse || missingServices.length > 0;
+  function quickConnectCalendar() {
+    const policy = buildCalendarPolicy({ mode: "read", allowDelete: false, groupRead: false, scheduleRead: false });
+    setSelectedService("calendar");
+    requestPreview({ kind: "service", policy }, "连接 Google 主日历（仅查看）");
+  }
 
-  const heroStatus = view.state === "loading"
+  function toggleBotException(member: BotConnectorMemberRow, service: string) {
+    const nextBlocked = !member.blocked;
+    requestPreview(
+      { kind: "exception", service, botId: member.botId, blocked: nextBlocked },
+      nextBlocked ? `仅关闭「${member.displayName}」的访问` : `恢复「${member.displayName}」跟随账号`,
+      nextBlocked,
+    );
+  }
+
+  function requestDisconnect() {
+    requestPreview({ kind: "disconnect" }, "断开 Google 账号", true);
+  }
+
+  const heroStatus = snapshot.state === "loading"
     ? { label: "同步中…", tone: "muted" as const }
-    : view.state === "error" ? { label: "读取失败", tone: "warn" as const }
-    : !connection
-      ? { label: "未连接", tone: "idle" as const }
-      : canUse
+    : snapshot.state === "error"
+      ? { label: "待核实", tone: "warn" as const }
+      : connectionState === "connected"
         ? { label: "已连接", tone: "connected" as const }
-        : { label: "需重新授权", tone: "warn" as const };
+        : connectionState === "reauthorize"
+          ? { label: "需重新授权", tone: "warn" as const }
+          : { label: "未连接", tone: "idle" as const };
 
   return (
     <ConnectorPage
-      title={hero.title}
-      onBack={onClose}
+      title={editingService ? `${SERVICE_META[editingService].name} 权限` : preview ? "确认权限变更" : hero.title}
+      onBack={() => {
+        if (preview) { setPreview(null); return; }
+        if (editingService) { setEditingService(null); setDraftPolicy(null); return; }
+        onClose();
+      }}
       refreshing={busy}
       onRefresh={refresh}
-      trailing={<ConnectorHeaderPill label={view.state === "error" ? "重试" : "刷新"} disabled={busy} onPress={refresh} />}
+      trailing={<ConnectorHeaderPill label={snapshot.state === "error" ? "重试" : "刷新"} disabled={busy} onPress={refresh} />}
     >
       <ConnectorDetailHero
-        icon={hero.icon}
-        title={hero.title}
-        subtitle={hero.subtitle}
+        icon={editingService ? SERVICE_META[editingService].icon : hero.icon}
+        title={editingService ? SERVICE_META[editingService].name : hero.title}
+        subtitle={accountLabel ? `${accountLabel} · 当前 Bot「${botName}」 · 同账号同节点` : hero.subtitle}
         statusLabel={heroStatus.label}
         statusTone={heroStatus.tone}
       />
 
       {notice ? <Hint accessibilityLiveRegion="polite">{notice}</Hint> : null}
 
-      {attempt ? (
-        <ConnectorInfoCard title="浏览器授权">
-          <ConnectorCardRow label="正在等待 Google 授权" subtitle="请在浏览器完成登录后返回 Cetus 检查结果。" />
-          <ConnectorCardRow label="检查授权结果" divider disabled={busy} onPress={() => settleAttempt("status")} />
-          <ConnectorCardRow label="取消本次授权" divider disabled={busy} onPress={() => settleAttempt("cancel")} />
+      {auth ? (
+        <ConnectorInfoCard title="等待第三方授权">
+          <ConnectorCardRow label="正在等待 Google 授权" subtitle="只申请你本次选择的最小范围，完成后返回检查。" />
+          <ConnectorCardRow label="检查授权结果" divider disabled={busy} onPress={() => settleAuth("status")} />
+          <ConnectorCardRow label="取消本次授权" divider disabled={busy} onPress={() => settleAuth("cancel")} />
         </ConnectorInfoCard>
       ) : null}
 
-      {view.state === "loading" && !attempt ? <Hint accessibilityLiveRegion="polite">正在读取 Google 连接…</Hint> : null}
-      {view.state === "error" ? <Hint accessibilityLiveRegion="polite">{view.message}</Hint> : null}
+      {snapshot.state === "loading" && !auth ? <Hint accessibilityLiveRegion="polite">正在核对当前应用权限…</Hint> : null}
+      {snapshot.state === "error" ? <Hint accessibilityLiveRegion="polite">{snapshot.message}</Hint> : null}
 
-      {view.state === "ready" ? (
+      {/* Preview confirmation card */}
+      {preview ? (
         <>
           <ConnectorInfoCard
-            title="Google 账号"
-            hint="凭据按当前账号加密保存，授权一次即可在全部 Bot 中共享使用。更换 Google 账号前请先断开。"
+            title={preview.label}
+            hint="此变更仅影响 Cetus 账号级授权范围。单笔日程修改、发信或删除在执行前仍须本人逐次确认。"
           >
             <ConnectorCardRow
-              label={connection?.email ?? "未连接"}
-              subtitle={connection ? (canUse ? "账号已连接" : "授权已失效，请重新连接") : "一次授权同时连接三项 Google Workspace 应用"}
-              value={
-                connection ? (
-                  <ConnectorStatusBadge label={canUse ? "已连接" : "需重连"} tone={canUse ? "connected" : "warn"} />
-                ) : undefined
-              }
+              label="生效范围"
+              value={`跟随 ${preview.response.affected.following} 只 · 保留例外 ${preview.response.affected.excluded} 只`}
             />
+            <ConnectorCardRow
+              label="第三方新增授权"
+              divider
+              subtitle={preview.response.requiresAuth
+                ? `需要向 Google 申请：${preview.response.upstreamAdded.join("、") || "账号验证"}`
+                : "无需新增 Google 授权，仅调整 Cetus 本地访问范围"}
+            />
+            {preview.response.affected.pendingCards > 0 ? (
+              <ConnectorCardRow
+                label="待确认操作"
+                divider
+                subtitle={`有 ${preview.response.affected.pendingCards} 笔待确认审批可能因此失效`}
+              />
+            ) : null}
+            {preview.response.affected.knownSchedules > 0 || preview.response.affected.morePossible ? (
+              <ConnectorCardRow
+                label="定时简报"
+                divider
+                subtitle={`可能影响 ${preview.response.affected.knownSchedules} 个已知定时任务`}
+              />
+            ) : null}
           </ConnectorInfoCard>
+          <View style={{ gap: metrics.space.sm }}>
+            <ActionButton
+              label={preview.response.requiresAuth ? "继续前往 Google 授权" : preview.dangerous ? "确认执行" : "确认变更"}
+              variant={preview.dangerous ? "danger" : "primary"}
+              disabled={busy}
+              onPress={commitPreview}
+            />
+            <ActionButton label="返回修改" variant="secondary" disabled={busy} onPress={() => setPreview(null)} />
+          </View>
+        </>
+      ) : null}
 
-          <ConnectorInfoCard title="包含的 Google 应用">
-            {DISPLAY_ORDER.map((service, index) => {
-              const meta = SERVICE_META[service];
-              const isGranted = canUse && approved.includes(service);
+      {/* Service policy editor (Calendar / Gmail / Drive) */}
+      {!preview && editingService && draftPolicy ? (
+        <ServicePolicyEditor
+          service={editingService}
+          policy={draftPolicy}
+          currentPolicy={rowsByService.get(editingService)?.policy ?? defaultPolicyFor(editingService)}
+          busy={busy}
+          colors={colors}
+          fonts={fonts}
+          onChange={setDraftPolicy}
+          onPreview={() => requestPreview({ kind: "service", policy: draftPolicy }, `更新 ${SERVICE_META[editingService].name} 权限`, draftPolicy.actions.length === 0)}
+          onCancel={() => { setEditingService(null); setDraftPolicy(null); }}
+        />
+      ) : null}
+
+      {/* Main overview */}
+      {!preview && !editingService && snapshot.state === "ready" ? (
+        <>
+          <ConnectorInfoCard
+            title="服务权限（同一账号下所有未关闭的 Bot 默认共享）"
+            hint="首次连接主日历默认仅开放查看，不同时请求 Gmail、Google Drive 或日历写入。"
+          >
+            {DISPLAY_ORDER.map((svc, idx) => {
+              const meta = SERVICE_META[svc];
+              const row = rowsByService.get(svc);
+              const policy = row?.policy ?? defaultPolicyFor(svc);
+              const enabled = row?.connection === "connected" && policy.actions.length > 0;
               return (
                 <ConnectorCardRow
-                  key={service}
-                  divider={index > 0}
-                  leading={<ConnectorIcon kind={meta.icon} size={34} muted={!!connection && !isGranted} />}
+                  key={svc}
+                  divider={idx > 0}
+                  leading={<ConnectorIcon kind={meta.icon} size={34} muted={!enabled} />}
                   label={meta.name}
-                  subtitle={meta.description}
-                  value={
-                    connection ? (
-                      <ConnectorStatusBadge
-                        label={isGranted ? "已授权" : "未授权"}
-                        tone={isGranted ? "connected" : "idle"}
-                      />
-                    ) : "读写权限"
-                  }
+                  subtitle={enabled
+                    ? `${svc === "calendar" ? "仅主日历 · " : ""}${row!.following} 只跟随${row!.excluded ? `，${row!.excluded} 只单独关闭` : ""}`
+                    : meta.description}
+                  value={<ConnectorStatusBadge label={formatPolicySummary(policy)} tone={enabled ? "connected" : "idle"} />}
+                  onPress={() => openServiceEditor(svc)}
                 />
               );
             })}
           </ConnectorInfoCard>
 
-          {botName && canUse ? approved.filter(service => !connection.grantedServices.includes(service)).map(service => (
-            <ActionButton key={service} label={`为 ${botName} 启用 ${SERVICE_META[service].name}`} disabled={busy || !!attempt}
-              onPress={() => run(async signal => {
-                try {
-                  const result = await request({ action: "grant", revision: connection.revision, services: [...connection.grantedServices, service] }, signal);
-                  if (result?.action === "grant") setView({ state: "ready", connection: result.connection });
-                } catch (error) {
-                  if (current(signal)) return googleError(error, "无法启用，请刷新核对。");
+          {/* Two-way Bot member lookup & single-Bot exceptions */}
+          <ConnectorInfoCard
+            title={`${SERVICE_META[selectedService].name} · 获权 Bot 与单独关闭`}
+            hint="单独关闭某只 Bot 后，后续扩权、重连或重启均不会自动恢复该 Bot。"
+          >
+            {snapshot.members.length === 0 ? (
+              <ConnectorCardRow label="暂无可管理 Bot" subtitle="新建 Bot 将自动跟随已开放服务。" />
+            ) : snapshot.members.map((member, idx) => (
+              <ConnectorCardRow
+                key={member.botId}
+                divider={idx > 0}
+                label={`${member.displayName}${member.botId === botId ? "（当前）" : ""}`}
+                subtitle={member.blocked
+                  ? member.blockedBy === "app" ? "已整应用单独关闭" : "已单独关闭此服务"
+                  : member.effectiveActions.length > 0 ? "跟随账号权限" : "未开放"}
+                value={
+                  <ConnectorStatusBadge
+                    label={member.blocked ? "已单独关闭" : member.effectiveActions.length > 0 ? "可用" : "未开放"}
+                    tone={member.blocked ? "warn" : member.effectiveActions.length > 0 ? "connected" : "idle"}
+                  />
                 }
-              })} />
-          )) : null}
-          {needsAuthAction ? (
-            <ActionButton
-              label={!connection ? "连接 Google" : canUse ? "补充授权剩余服务" : "重新授权 Google"}
-              variant="primary"
-              disabled={busy || !!attempt}
-              onPress={startAll}
-            />
-          ) : null}
+                disabled={busy}
+                onPress={() => toggleBotException(member, selectedService)}
+              />
+            ))}
+          </ConnectorInfoCard>
 
-          {connection ? (
-            <ActionButton
-              label="断开 Google 账号"
-              variant="danger"
-              disabled={busy || !!attempt}
-              onPress={() => disconnect(connection)}
+          {/* Upstream vs local scope disclosure */}
+          <ConnectorInfoCard title="第三方实际授权范围">
+            <ConnectorCardRow
+              label={showUpstreamDetail ? "收起 Google 授予的权限范围" : "查看 Google 授予了哪些权限？"}
+              subtitle={upstream.state === "verified"
+                ? `已核实 ${upstream.labels.length} 项范围，Cetus 按上方本地设置进一步收窄`
+                : "尚未连接或待核实"}
+              onPress={() => setShowUpstreamDetail(prev => !prev)}
             />
-          ) : null}
+            {showUpstreamDetail ? (
+              <ConnectorCardRow
+                divider
+                label="上游已授范围"
+                subtitle={upstream.labels.length ? upstream.labels.join(" · ") : "无已核实的第三方业务范围"}
+              />
+            ) : null}
+          </ConnectorInfoCard>
+
+          <View style={{ gap: metrics.space.sm }}>
+            {connectionState !== "connected" ? (
+              <ActionButton label="连接 Google 主日历（仅查看）" disabled={busy} onPress={quickConnectCalendar} />
+            ) : (
+              <ActionButton
+                label="断开 Google 账号"
+                variant="danger"
+                disabled={busy}
+                onPress={() => {
+                  Alert.alert(
+                    "预览断开 Google 账号",
+                    "断开将移除节点凭据并停用所有服务，但保留单 Bot 单独关闭记录。",
+                    [
+                      { text: "取消", style: "cancel" },
+                      { text: "查看影响预览", style: "destructive", onPress: requestDisconnect },
+                    ],
+                  );
+                }}
+              />
+            )}
+          </View>
         </>
       ) : null}
     </ConnectorPage>
+  );
+}
+
+function ServicePolicyEditor({ service, policy, currentPolicy, busy, colors, fonts, onChange, onPreview, onCancel }: {
+  service: BotGoogleService;
+  policy: BotConnectorPolicy;
+  currentPolicy: BotConnectorPolicy;
+  busy: boolean;
+  colors: ReturnType<typeof useCodexColors>;
+  fonts: ReturnType<typeof useCodexFonts>;
+  onChange: (next: BotConnectorPolicy) => void;
+  onPreview: () => void;
+  onCancel: () => void;
+}) {
+  const unchanged = JSON.stringify(policy) === JSON.stringify(currentPolicy);
+  if (service === "calendar") {
+    const cal = calendarModeOf(policy);
+    const setMode = (mode: CalendarPermissionMode) => {
+      onChange(buildCalendarPolicy({
+        mode,
+        allowDelete: mode === "write" ? cal.allowDelete : false,
+        groupRead: mode === "disabled" ? false : cal.groupRead,
+        scheduleRead: mode === "disabled" ? false : cal.scheduleRead,
+      }));
+    };
+    const options: Array<{ mode: CalendarPermissionMode; title: string; desc: string }> = [
+      { mode: "disabled", title: "不允许", desc: "停止所有 Bot 使用主日历，保留账号连接与例外" },
+      { mode: "read", title: "仅查看", desc: "搜索和查看主日历中的日程（默认）" },
+      { mode: "write", title: "修改前询问", desc: "可查看、创建和修改日程，每次写入前须本人确认" },
+    ];
+    return (
+      <>
+        <ConnectorInfoCard title="主日历私聊权限（仅 primary 日历）">
+          {options.map((opt, idx) => {
+            const active = cal.mode === opt.mode;
+            return (
+              <Pressable
+                key={opt.mode}
+                accessibilityRole="radio"
+                accessibilityState={{ selected: active }}
+                onPress={() => setMode(opt.mode)}
+                style={{
+                  minHeight: 54,
+                  paddingHorizontal: metrics.space.lg,
+                  paddingVertical: metrics.space.md,
+                  borderTopWidth: idx > 0 ? 1 : 0,
+                  borderTopColor: colors.border,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: metrics.space.md,
+                }}
+              >
+                <View style={{ flex: 1 }}>
+                  <Text style={text(fonts.body, { color: colors.text, weight: "600" })}>{opt.title}</Text>
+                  <Text style={text(fonts.small, { color: colors.textSecondary })}>{opt.desc}</Text>
+                </View>
+                <ConnectorStatusBadge label={active ? "已选" : "选择"} tone={active ? "connected" : "idle"} />
+              </Pressable>
+            );
+          })}
+        </ConnectorInfoCard>
+
+        {cal.mode === "write" ? (
+          <ConnectorInfoCard title="敏感动作">
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", padding: metrics.space.lg, minHeight: 54 }}>
+              <View style={{ flex: 1, paddingRight: metrics.space.md }}>
+                <Text style={text(fonts.body, { color: colors.text, weight: "600" })}>允许删除日程</Text>
+                <Text style={text(fonts.small, { color: colors.textSecondary })}>默认关闭；开启后每次删除仍须本人单独确认</Text>
+              </View>
+              <Switch
+                value={cal.allowDelete}
+                onValueChange={v => onChange(buildCalendarPolicy({ ...cal, allowDelete: v }))}
+              />
+            </View>
+          </ConnectorInfoCard>
+        ) : null}
+
+        {cal.mode !== "disabled" ? (
+          <ConnectorInfoCard title="其他使用场景（仅只读）" hint="多账号群和个人直连 Bot 始终无权访问。">
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", padding: metrics.space.lg, minHeight: 54 }}>
+              <View style={{ flex: 1, paddingRight: metrics.space.md }}>
+                <Text style={text(fonts.body, { color: colors.text, weight: "600" })}>个人群聊可查看</Text>
+                <Text style={text(fonts.small, { color: colors.textSecondary })}>仅限本人单账号群，群内禁止写入</Text>
+              </View>
+              <Switch
+                value={cal.groupRead}
+                onValueChange={v => onChange(buildCalendarPolicy({ ...cal, groupRead: v }))}
+              />
+            </View>
+            <View style={{
+              flexDirection: "row", alignItems: "center", justifyContent: "space-between",
+              padding: metrics.space.lg, minHeight: 54, borderTopWidth: 1, borderTopColor: colors.border,
+            }}>
+              <View style={{ flex: 1, paddingRight: metrics.space.md }}>
+                <Text style={text(fonts.body, { color: colors.text, weight: "600" })}>定时简报可查看</Text>
+                <Text style={text(fonts.small, { color: colors.textSecondary })}>仅允许读取日程，禁止任何写入</Text>
+              </View>
+              <Switch
+                value={cal.scheduleRead}
+                onValueChange={v => onChange(buildCalendarPolicy({ ...cal, scheduleRead: v }))}
+              />
+            </View>
+          </ConnectorInfoCard>
+        ) : null}
+
+        <View style={{ gap: metrics.space.sm }}>
+          <ActionButton label="预览变更" disabled={busy || unchanged} onPress={onPreview} />
+          <ActionButton label="取消" variant="secondary" disabled={busy} onPress={onCancel} />
+        </View>
+      </>
+    );
+  }
+
+  // Gmail & Drive granular action toggles
+  const actionSet = new Set(policy.actions);
+  const toggleAction = (action: string, enabled: boolean) => {
+    const next = new Set(actionSet);
+    if (enabled) next.add(action);
+    else next.delete(action);
+    const hasRead = next.has("search") || next.has("read");
+    onChange({
+      ...policy,
+      actions: [...next],
+      groupRead: hasRead ? policy.groupRead : false,
+      scheduleRead: hasRead ? policy.scheduleRead : false,
+    });
+  };
+  const toggleRead = (enabled: boolean) => {
+    const next = new Set(actionSet);
+    if (enabled) { next.add("search"); next.add("read"); }
+    else { next.delete("search"); next.delete("read"); }
+    onChange({
+      ...policy,
+      actions: [...next],
+      groupRead: enabled ? policy.groupRead : false,
+      scheduleRead: enabled ? policy.scheduleRead : false,
+    });
+  };
+  const hasRead = actionSet.has("search") || actionSet.has("read");
+
+  return (
+    <>
+      <ConnectorInfoCard title={`${SERVICE_META[service].name} 动作权限`}>
+        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", padding: metrics.space.lg, minHeight: 54 }}>
+          <View style={{ flex: 1, paddingRight: metrics.space.md }}>
+            <Text style={text(fonts.body, { color: colors.text, weight: "600" })}>搜索与查看</Text>
+            <Text style={text(fonts.small, { color: colors.textSecondary })}>{service === "gmail" ? "读取邮件（gmail.readonly）" : "搜索和查看文件（drive.readonly）"}</Text>
+          </View>
+          <Switch value={hasRead} onValueChange={toggleRead} />
+        </View>
+        {service === "gmail" ? (
+          <>
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", padding: metrics.space.lg, minHeight: 54, borderTopWidth: 1, borderTopColor: colors.border }}>
+              <View style={{ flex: 1, paddingRight: metrics.space.md }}>
+                <Text style={text(fonts.body, { color: colors.text, weight: "600" })}>创建草稿（逐次确认）</Text>
+                <Text style={text(fonts.small, { color: colors.textSecondary })}>不自动解锁发送邮件</Text>
+              </View>
+              <Switch value={actionSet.has("create_draft")} onValueChange={v => toggleAction("create_draft", v)} />
+            </View>
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", padding: metrics.space.lg, minHeight: 54, borderTopWidth: 1, borderTopColor: colors.border }}>
+              <View style={{ flex: 1, paddingRight: metrics.space.md }}>
+                <Text style={text(fonts.body, { color: colors.text, weight: "600" })}>发送邮件（敏感 · 逐次确认）</Text>
+                <Text style={text(fonts.small, { color: colors.textSecondary })}>支持仅发不读；发信前展示收件人、主题与完整正文</Text>
+              </View>
+              <Switch value={actionSet.has("send")} onValueChange={v => toggleAction("send", v)} />
+            </View>
+          </>
+        ) : (
+          <>
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", padding: metrics.space.lg, minHeight: 54, borderTopWidth: 1, borderTopColor: colors.border }}>
+              <View style={{ flex: 1, paddingRight: metrics.space.md }}>
+                <Text style={text(fonts.body, { color: colors.text, weight: "600" })}>创建文件（逐次确认）</Text>
+                <Text style={text(fonts.small, { color: colors.textSecondary })}>仅在允许的目录或应用创建范围内写入</Text>
+              </View>
+              <Switch value={actionSet.has("create_file")} onValueChange={v => toggleAction("create_file", v)} />
+            </View>
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", padding: metrics.space.lg, minHeight: 54, borderTopWidth: 1, borderTopColor: colors.border }}>
+              <View style={{ flex: 1, paddingRight: metrics.space.md }}>
+                <Text style={text(fonts.body, { color: colors.text, weight: "600" })}>更新文件（逐次确认）</Text>
+                <Text style={text(fonts.small, { color: colors.textSecondary })}>写前核对文件 ID 与版本</Text>
+              </View>
+              <Switch value={actionSet.has("update_file")} onValueChange={v => toggleAction("update_file", v)} />
+            </View>
+          </>
+        )}
+      </ConnectorInfoCard>
+      <View style={{ gap: metrics.space.sm }}>
+        <ActionButton label="预览变更" disabled={busy || unchanged} onPress={onPreview} />
+        <ActionButton label="取消" variant="secondary" disabled={busy} onPress={onCancel} />
+      </View>
+    </>
   );
 }

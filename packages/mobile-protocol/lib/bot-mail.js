@@ -1,4 +1,5 @@
 import { actionOf, connectionState, exact, literal, revision } from "./bot-fields.js";
+import { isBotPrivateOperationId } from "./bot-private.js";
 export const BOT_CAP_MAIL_CONNECTION = "bot/v1/mail-connection";
 export const BOT_MAIL_PROVIDERS = ["qq"];
 export function isBotMailProvider(value) {
@@ -52,12 +53,7 @@ export function parseBotMailConnectionRequest(value) {
                 provider: isBotMailProvider,
                 email: isBotMailAddress,
                 authCode: isBotMailAuthCode,
-            }) ? value : null;
-        case "disconnect":
-            return exact(value, {
-                action: literal(action),
-                provider: isBotMailProvider,
-                revision,
+                changeOperationId: isBotPrivateOperationId,
             }) ? value : null;
         default:
             return null;
@@ -83,7 +79,6 @@ export function parseBotMailConnectionResponse(value) {
         case "view":
         case "connect":
         case "test":
-        case "disconnect":
             return exact(value, { action: literal(action), connection: isNullableConnection }) ? value : null;
         default:
             return null;

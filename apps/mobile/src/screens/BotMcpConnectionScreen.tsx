@@ -12,6 +12,7 @@ import {
   type BotMcpHeaderEntry,
   type BotMcpServer,
 } from "@dsh-mobile/protocol";
+import { previewAndApplyConnectorChange } from "../store/bot-connector-access.ts";
 import type { BotStore } from "../store/bot-store.ts";
 import { ConnectorIcon } from "../ui/codex/ConnectorIcon.tsx";
 import { ActionButton, Card, Hint, Pill, text } from "../ui/codex/Primitives.tsx";
@@ -253,7 +254,22 @@ function McpConnectionPage({ store, context, oauthEnabled, maxServers, isCurrent
     if (attempt) return;
     run(async signal => {
       try {
-        const result = await request({ action: "oauth_start", serverId: server.serverId, revision: server.revision }, signal);
+        const { applied } = await previewAndApplyConnectorChange(
+          store,
+          context,
+          {
+            target: { app: "mcp", instance: server.serverId },
+            expectedRevision: Math.max(1, server.revision),
+            change: { kind: "service", policy: { service: "mcp", actions: ["read"], resource: { kind: "account" }, groupRead: false, scheduleRead: false } },
+          },
+          signal,
+        );
+        const result = await request({
+          action: "oauth_start",
+          serverId: server.serverId,
+          revision: server.revision,
+          changeOperationId: applied.operationId,
+        }, signal);
         if (result?.action !== "oauth_start" || !current(signal)) return;
         if (!isBotMcpAuthorizationUrl(result.authorizationUrl)) return "节点返回的 OAuth 授权链接无效。";
         setAttempt({ id: result.attemptId, serverId: server.serverId });
@@ -294,8 +310,17 @@ function McpConnectionPage({ store, context, oauthEnabled, maxServers, isCurrent
         onPress: () => {
           run(async signal => {
             try {
-              const result = await request({ action: "delete", serverId: server.serverId, revision: server.revision }, signal);
-              if (result?.action !== "delete" || !current(signal)) return;
+              await previewAndApplyConnectorChange(
+                store,
+                context,
+                {
+                  target: { app: "mcp", instance: server.serverId },
+                  expectedRevision: Math.max(1, server.revision),
+                  change: { kind: "disconnect" },
+                },
+                signal,
+              );
+              if (!current(signal)) return;
               setView(prev => prev.state === "ready"
                 ? { state: "ready", servers: prev.servers.filter(item => item.serverId !== server.serverId) }
                 : prev);

@@ -807,7 +807,7 @@ test("Google RPC verifies response shape and action on the authenticated Bot soc
   await assert.rejects(h.store.googleConnection(context, view), /Invalid Google connection response/);
   h.setGoogleHandler(({ action }, reply) => reply({ action, attemptId: b64urlEncode(randomBytes(16)),
     authorizationUrl: "https://accounts.google.com.evil.test/o/oauth2/v2/auth?state=demo", expiresAt: Date.now() + 60_000 }));
-  await assert.rejects(h.store.googleConnection(context, { action: "start", services: ["gmail"] }), /Invalid Google connection response/);
+  await assert.rejects(h.store.googleConnection(context, { action: "start", changeOperationId: `op_${"A".repeat(22)}` }), /Invalid Google connection response/);
   await h.store.reconnectActive();
   await assert.rejects(h.store.googleConnection(context, view), { code: "capability/unavailable" });
 });

@@ -35,28 +35,21 @@ export type BotCliConnectionRequest = {
 } | {
     readonly action: "start";
     readonly connector: BotCliConnector;
+    readonly changeOperationId: string;
 } | {
     readonly action: "token";
     readonly connector: "github";
     readonly token: string;
+    readonly changeOperationId: string;
 } | {
     readonly action: "status" | "cancel";
     readonly attemptId: string;
-} | {
-    readonly action: "toggle";
-    readonly connector: BotCliConnector;
-    readonly revision: number;
-    readonly enabled: boolean;
-} | {
-    readonly action: "disconnect";
-    readonly connector: BotCliConnector;
-    readonly revision: number;
 };
 export type BotCliConnectionResponse = {
     readonly action: "list";
     readonly connections: readonly BotCliConnection[];
 } | {
-    readonly action: "view" | "token" | "toggle" | "disconnect";
+    readonly action: "view" | "token";
     readonly connection: BotCliConnection | null;
 } | {
     readonly action: "start";

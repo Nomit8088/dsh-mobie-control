@@ -6,7 +6,9 @@ import {
 } from "@dsh-mobile/protocol";
 import type { BotConfirmationRow, BotLedger } from "../ledger.ts";
 import { nodeSha256Hex } from "../admission.ts";
+import { isCet079ConnectorWriteTool } from "../capabilities/google-writes.ts";
 import { MAC_BROWSER_CONFIRM } from "../capabilities/mac-browser.ts";
+import { parseConnectorWriteBinding, reconcileConnectorWrite, type PrivateConnectorReconcileDeps } from "../private-connectors.ts";
 import type { PrivateGitlab, GitLabApprovalContext } from "../private-gitlab.ts";
 import type { ReplyIssue } from "../reply-action-read.ts";
 import { detectMemorySecret } from "../memory-guard.ts";
@@ -19,6 +21,31 @@ const protectedText = (value: string) => detectMemorySecret(value).rejected || /
 function livePresentation(row: BotConfirmationRow) {
   const { toolName, summary } = row;
   const target = summary.length <= 512 && !protectedText(summary) ? summary : "目标信息不完整";
+  if (toolName === "bot_google_calendar_write") {
+    const action = typeof row.argsPreview?.["动作"] === "string" ? row.argsPreview["动作"] : "修改主日历日程";
+    return {
+      title: action.includes("删除") ? "确认删除主日历日程" : action.includes("创建") ? "确认创建主日历日程" : "确认修改主日历日程",
+      target,
+      impact: typeof row.argsPreview?.["通知影响"] === "string"
+        ? `仅作用于 Google 主日历 (primary)；${row.argsPreview["通知影响"]}`
+        : "向 Google 主日历提交单次写入变更",
+      risk: action.includes("删除")
+        ? "删除日程属于高风险敏感操作，删除后无法自动恢复。"
+        : "确认后仅执行一次外部写入，外部日历变更不可自动回滚。",
+    };
+  }
+  if (toolName === "bot_google_gmail_write") return { title: "确认操作 Gmail", target,
+    impact: "在 Gmail 中创建草稿或发送邮件", risk: "发送邮件不可撤回，请仔细核对收件人、主题与正文。" };
+  if (toolName === "bot_google_drive_write") return { title: "确认更新 Google Drive", target,
+    impact: "在已授权的 Google Drive 范围内创建或更新文件", risk: "可能覆盖目标文件原内容。" };
+  if (toolName === "bot_mail_write") return { title: "确认操作 QQ 邮箱", target,
+    impact: "在 QQ 邮箱中创建草稿、修改已读状态或发送邮件", risk: "发送邮件不可撤回，请核对收件人与完整内容。" };
+  if (toolName === "bot_github_write") return { title: "确认更新 GitHub", target,
+    impact: "在目标仓库创建或评论 Issue / PR", risk: "仓库协作者可能立即看到该变更并收到通知。" };
+  if (toolName === "bot_feishu_write") return { title: "确认更新飞书", target,
+    impact: "在已授权的飞书服务中提交写入", risk: "外部变更可能对团队成员可见并触发通知。" };
+  if (toolName.startsWith("mcp_")) return { title: "确认调用远程 MCP 写入", target,
+    impact: "向已连接的远程 MCP 服务提交单次写入调用", risk: "外部服务变更可能不可撤销；如回执丢失将保持待核实且不自动重发。" };
   if (toolName === "bot_gitlab_write") return { title: "更新 GitLab", target,
     impact: "向指定项目提交变更", risk: "项目成员可能看到变更，并收到通知。" };
   if (toolName === "bot_obsidian_write") return { title: "修改笔记", target,
@@ -34,12 +61,13 @@ function livePresentation(row: BotConfirmationRow) {
   return { title: "确认工具操作", target, impact: "影响范围尚未核实", risk: "请拒绝并重新生成可核对的预览。" };
 }
 
-export function liveRecord(row: BotConfirmationRow, source: BotPrivateSource) {
+export function liveRecord(row: BotConfirmationRow, source: BotPrivateSource, connectorBinding?: string) {
   const { confirmId, turnId, toolCallId, argsDigest, createdAt, expiresAt, toolName } = row;
+  const allowTurnGrant = isCet079ConnectorWriteTool(toolName) ? false : !!row.allowTurnGrant;
   const card: BotPrivateCard = { confirmId, turnId, toolCallId, argsDigest, source, mode: "live", revision: 1,
-    ...livePresentation(row), needsSecondCheck: !row.allowTurnGrant, allowTurnGrant: !!row.allowTurnGrant,
+    ...livePresentation(row), needsSecondCheck: !allowTurnGrant, allowTurnGrant,
     expiresAt, updatedAt: createdAt, decision: "pending", execution: "not_started" };
-  return { card, toolName };
+  return { card, toolName, ...(connectorBinding ? { connectorBinding } : {}) };
 }
 
 function liveDetails(card: BotPrivateCard, row: BotConfirmationRow | null): BotPrivateCardResult {
@@ -68,7 +96,7 @@ export function verifyLivePreview(card: BotPrivateCard, row: BotConfirmationRow)
 }
 
 type Options = {
-  ledger: BotLedger; storage: LibSQLStore; gitlab?: PrivateGitlab; now: () => number;
+  ledger: BotLedger; storage: LibSQLStore; gitlab?: PrivateGitlab; connectors?: PrivateConnectorReconcileDeps; now: () => number;
   original: (botId: string, accountId: string, threadId: string, messageId: string) => string | null;
   originalAssistant: (botId: string, accountId: string, threadId: string, messageId: string) => string | null;
   confirmationTtlMs?: number;
@@ -210,9 +238,37 @@ export class PrivateApprovals {
     const { ledger, gitlab, now } = this.#options;
     ctx.assertAccess();
     ledger.privateRecords.sweep(now());
-    const { card, sealed, receipt, textDigest } = ledger.privateRecords.material(ctx.scope, args.confirmId);
+    const { card, sealed, receipt, textDigest, connectorBinding, reconcileData } = ledger.privateRecords.material(ctx.scope, args.confirmId);
     if (card.source.threadId !== args.threadId || ((args.spaceId || args.contextId) && !sameTopic(card.source, args))) throw new BotError("confirm/not-found");
-    if (card.mode === "live") return liveDetails(card, ledger.getConfirmation(card.confirmId));
+    if (card.mode === "live") {
+      if (card.execution === "unknown" && connectorBinding && this.#options.connectors && ctx.actor) {
+        const parsed = parseConnectorWriteBinding(connectorBinding);
+        if (parsed) {
+          const reconciledBinding = reconcileData
+            ? { ...parsed, reconcile: { ...parsed.reconcile, ...JSON.parse(reconcileData) } }
+            : parsed;
+          const outcome = await reconcileConnectorWrite(
+            this.#options.connectors,
+            ctx.actor,
+            reconciledBinding,
+            () => ctx.assertAccess("connectors"),
+            ctx.signal,
+          );
+          if (outcome === "revoked") {
+            return { schemaVersion: 1, card, details: [], complete: false };
+          }
+          if (outcome === "succeeded") {
+            ctx.assertAccess("connectors");
+            const current = ledger.privateRecords.material(ctx.scope, card.confirmId).card;
+            const checked = current.execution === "unknown"
+              ? ledger.privateRecords.execution(card.confirmId, "succeeded", now())
+              : current;
+            return liveDetails(checked, ledger.getConfirmation(card.confirmId));
+          }
+        }
+      }
+      return liveDetails(card, ledger.getConfirmation(card.confirmId));
+    }
     if (!gitlab || !(sealed || receipt)) return { schemaVersion: 1, card, details: [], complete: false };
     const access = this.context(ctx, card, textDigest);
     const details = gitlab.details(access, (sealed ?? receipt)!);

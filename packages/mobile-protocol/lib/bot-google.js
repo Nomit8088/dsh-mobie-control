@@ -1,4 +1,5 @@
 import { actionOf, attemptId, attemptState, connectionState, exact, literal, revision } from "./bot-fields.js";
+import { isBotPrivateOperationId } from "./bot-private.js";
 export const BOT_CAP_GOOGLE_CONNECTION = "bot/v1/google-connection";
 export const BOT_GOOGLE_CALLBACK_PATH = "/oauth/google/callback";
 export const BOT_GOOGLE_SERVICES = ["gmail", "calendar", "drive"];
@@ -23,20 +24,16 @@ export function parseBotGoogleConnectionRequest(value) {
     const action = actionOf(value);
     switch (action) {
         case "view": return exact(value, { action: literal(action) }) ? value : null;
-        case "start": return exact(value, { action: literal(action), services }) && value.services.length ? value : null;
+        case "start": return exact(value, { action: literal(action), changeOperationId: isBotPrivateOperationId }) ? value : null;
         case "status":
         case "cancel": return exact(value, { action: literal(action), attemptId }) ? value : null;
-        case "grant": return exact(value, { action: literal(action), revision, services }) ? value : null;
-        case "disconnect": return exact(value, { action: literal(action), revision }) ? value : null;
         default: return null;
     }
 }
 export function parseBotGoogleConnectionResponse(value) {
     const action = actionOf(value);
     switch (action) {
-        case "view":
-        case "grant":
-        case "disconnect": return exact(value, { action: literal(action), connection }) ? value : null;
+        case "view": return exact(value, { action: literal(action), connection }) ? value : null;
         case "start": return exact(value, { action: literal(action), attemptId, authorizationUrl: isBotGoogleAuthorizationUrl, expiresAt: revision }) ? value : null;
         case "status":
         case "cancel": return exact(value, { action: literal(action), state: attemptState }) ? value : null;

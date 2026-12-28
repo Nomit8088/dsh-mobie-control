@@ -311,7 +311,7 @@ export declare class BotAdmissionController {
         readonly publicCount: number;
         readonly privateCount: number;
     } | null;
-    createHandshakeSession(googleConnectionEnabled?: boolean, cliConnectors?: import("@dsh-mobile/protocol").BotCliConnectorsContext, mcpConnections?: import("@dsh-mobile/protocol").BotMcpConnectionsContext, mailConnection?: import("@dsh-mobile/protocol").BotMailConnectionContext, getComputerContext?: () => BotComputerContext | null): BotNodeHandshakeSession;
+    createHandshakeSession(googleConnectionEnabled?: boolean, cliConnectors?: import("@dsh-mobile/protocol").BotCliConnectorsContext, mcpConnections?: import("@dsh-mobile/protocol").BotMcpConnectionsContext, mailConnection?: import("@dsh-mobile/protocol").BotMailConnectionContext, getComputerContext?: () => BotComputerContext | null, connectorAccessEnabled?: boolean): BotNodeHandshakeSession;
 }
 export declare class BotNodeHandshakeSession {
     #private;
@@ -320,7 +320,8 @@ export declare class BotNodeHandshakeSession {
     private readonly mcpConnections?;
     private readonly mailConnection?;
     private readonly getComputerContext?;
-    constructor(controller: BotAdmissionController, googleConnectionEnabled?: boolean, cliConnectors?: import("@dsh-mobile/protocol").BotCliConnectorsContext | undefined, mcpConnections?: import("@dsh-mobile/protocol").BotMcpConnectionsContext | undefined, mailConnection?: import("@dsh-mobile/protocol").BotMailConnectionContext | undefined, getComputerContext?: (() => BotComputerContext | null) | undefined);
+    private readonly connectorAccessEnabled;
+    constructor(controller: BotAdmissionController, googleConnectionEnabled?: boolean, cliConnectors?: import("@dsh-mobile/protocol").BotCliConnectorsContext | undefined, mcpConnections?: import("@dsh-mobile/protocol").BotMcpConnectionsContext | undefined, mailConnection?: import("@dsh-mobile/protocol").BotMailConnectionContext | undefined, getComputerContext?: (() => BotComputerContext | null) | undefined, connectorAccessEnabled?: boolean);
     handleOffer(rawFrame: unknown): BotNodeHandshakeStep;
     handleHello(rawFrame: unknown): BotNodeHandshakeStep;
 }

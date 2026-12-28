@@ -16,8 +16,6 @@ test("connector actions use own data fields and share the same positive revision
     assert.equal(parse(invalid), null);
   }
   for (const [kind, args] of [
-    ["google", { action: "disconnect" }], ["cli", { action: "disconnect", connector: "github" }],
-    ["mail", { action: "disconnect", provider: "qq" }], ["mcp", { action: "delete", serverId: `mcp_${"A".repeat(22)}` }],
     ["cteam", { action: "disconnect" }], ["gitlab", { action: "disconnect", instanceId }], ["obsidian", { action: "disconnect" }],
   ]) {
     const method = `bot/${kind}/connection`;
@@ -26,6 +24,17 @@ test("connector actions use own data fields and share the same positive revision
     for (const revision of [0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, "1"]) {
       assert.throws(() => parseBotRpcArgs(method, { ...args, revision }), { code: "protocol/args-invalid" });
     }
+  }
+  for (const [method, legacyArgs] of [
+    ["bot/google/connection", { action: "disconnect", revision: 1 }],
+    ["bot/google/connection", { action: "grant", revision: 1, services: ["calendar"] }],
+    ["bot/cli/connection", { action: "disconnect", connector: "github", revision: 1 }],
+    ["bot/cli/connection", { action: "toggle", connector: "github", revision: 1, enabled: false }],
+    ["bot/mail/connection", { action: "disconnect", provider: "qq", revision: 1 }],
+    ["bot/mcp/connection", { action: "delete", serverId: `mcp_${"A".repeat(22)}`, revision: 1 }],
+    ["bot/mcp/connection", { action: "toggle", serverId: `mcp_${"A".repeat(22)}`, revision: 1, enabled: false }],
+  ]) {
+    assert.throws(() => parseBotRpcArgs(method, legacyArgs), { code: "protocol/args-invalid" });
   }
 });
 

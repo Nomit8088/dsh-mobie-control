@@ -68,6 +68,13 @@ import {
 } from "../capabilities/registry.ts";
 import type { BotSandboxFs } from "../capabilities/sandbox-fs.ts";
 import { createConnectorTools } from "./connector-tools.ts";
+import {
+  CET079_CONNECTOR_WRITE_TOOLS,
+  isCet079ConnectorWriteTool,
+  type ConnectorOutboundClaimContext,
+  type ConnectorPreparedApproval,
+} from "../capabilities/google-writes.ts";
+import type { ConnectorAccessService } from "../connector-access.ts";
 import { createContextAccess, projectGroupContext, type ContextAccess } from "./context-access.ts";
 import { ActionTools } from "./action-tools.ts";
 import { BotSchedules } from "./schedules.ts";
@@ -189,6 +196,7 @@ export interface MastraEngineOptions {
   readonly localReview?: LocalReviewAccess;
   readonly skillManager?: BotSkillManager;
   readonly appConnections?: BotAppConnections;
+  readonly connectorAccess?: ConnectorAccessService;
   readonly privateGitlab?: PrivateGitlab;
   readonly dshDispatch?: BotDshDispatch;
   readonly executionTargets?: boolean;
@@ -843,7 +851,9 @@ export class MastraEngine implements BotEngine {
       url: `file:${this.#mastraDbPath}`,
     });
     this.#privateApprovals = new PrivateApprovals({ ledger: this.#ledger, storage: this.#storage,
-      now: this.#now, gitlab: options.privateGitlab, confirmationTtlMs: options.confirmationTtlMs,
+      now: this.#now, gitlab: options.privateGitlab,
+      connectors: { connectorAccess: options.connectorAccess, google: options.scheduledGoogle, mail: options.scheduledMail },
+      confirmationTtlMs: options.confirmationTtlMs,
       originalAssistant: (botId, accountId, threadId, messageId) => this.readReplyText({ botId, accountId, threadId }, messageId),
       original: (botId, accountId, threadId, messageId) => this.readTaskText({ botId, accountId, threadId }, messageId) });
     this.#memory = new Memory({
@@ -1541,13 +1551,13 @@ export class MastraEngine implements BotEngine {
         assertAccess("connectors");
         if (!actor?.permissions().connectors) throw new BotError("capability/unavailable");
       };
-      const google = this.#options.scheduledGoogle;
-      const services = actor && google ? google.availableServicesForActor(actor, assertConnectors) : [];
-      const mail = this.#options.scheduledMail;
-      const providers = actor && mail ? (mail.advertised()?.providers ?? [])
-        .filter(provider => mail.isAvailableForActor(actor, provider, assertConnectors)) : [];
       // Unattended runs of unassigned or legacy topics keep their read-only connectors; a space narrows them.
       const scheduleGate = spaceRoute?.spaceId ? spaceToolGate(spaceRoute) : undefined;
+      const google = this.#options.scheduledGoogle;
+      const services = actor && google ? google.availableServicesForActor(actor, assertConnectors, "schedule", scheduleGate) : [];
+      const mail = this.#options.scheduledMail;
+      const providers = actor && mail ? (mail.advertised()?.providers ?? [])
+        .filter(provider => mail.isAvailableForActor(actor, provider, assertConnectors, "schedule")) : [];
       const rawSkillPermCtx: BotSkillPermissionContext = {
         accountId: owner.accountId,
         botId: owner.botId,
@@ -1590,13 +1600,18 @@ export class MastraEngine implements BotEngine {
         appConnectorActor: actor,
         google: actor && google && services.length ? {
           services,
-          isAvailable: service => google.availableServicesForActor(actor, assertConnectors).includes(service),
-          execute: (request, signal) => google.executeForActor(actor, request, assertConnectors, { signal, readOnlyOnly: true }),
+          isAvailable: service => google.availableServicesForActor(actor, assertConnectors, "schedule", scheduleGate).includes(service),
+          execute: (request, signal) => google.executeForActor(actor, request, assertConnectors, {
+            signal,
+            readOnlyOnly: true,
+            scene: "schedule",
+            spaceGate: scheduleGate,
+          }),
         } : undefined,
         mail: actor && mail && providers.length ? {
           providers,
-          isAvailable: provider => mail.isAvailableForActor(actor, provider, assertConnectors),
-          execute: (request, signal) => mail.executeForActor(actor, request, assertConnectors, { signal, readOnlyOnly: true }),
+          isAvailable: provider => mail.isAvailableForActor(actor, provider, assertConnectors, "schedule"),
+          execute: (request, signal) => mail.executeForActor(actor, request, assertConnectors, { signal, readOnlyOnly: true, scene: "schedule", spaceGate: scheduleGate }),
         } : undefined,
         personalAgentContext: {
           threadId: owner.threadId,
@@ -1932,6 +1947,7 @@ export class MastraEngine implements BotEngine {
     groupContext?: GroupExecutionContext;
     loadPublicMcp?: boolean;
     privateTurnId?: string;
+    privateApproval?: boolean;
   }): Promise<{
     tools: BotToolMap;
     cleanup: () => Promise<void>;
@@ -1942,7 +1958,7 @@ export class MastraEngine implements BotEngine {
   }> {
     const { bot, scope, signal, assertAccess, google, cli, loadUserMcpTools, mail, unattended,
       computerContext, personalAgentContext, appConnectorActor, consumeAppWriteApproval,
-      dshTools, groupContext, loadPublicMcp = true, privateTurnId } = input;
+      dshTools, groupContext, loadPublicMcp = true, privateTurnId, privateApproval } = input;
     const sharedGroup = groupContext?.visibilityMode === "multi_account";
     const searchCfg = sharedGroup ? this.#options.defaultSearch
       : resolveBotSearchOptions(bot.botId, this.#options.searchByBot, this.#options.defaultSearch);
@@ -2059,10 +2075,11 @@ export class MastraEngine implements BotEngine {
       }
 
       for (const name of Object.keys(assembled)) {
-        if (/^bot_(?:google_workspace|(?:github|feishu|wecom)_cli|mail|(?:gitlab|cteam|obsidian)_(?:read|write))$/.test(name)) delete assembled[name];
+        if (/^bot_(?:google_workspace|google_(?:calendar|gmail|drive)_write|(?:github|feishu|wecom)_(?:cli|write)|mail(?:_write)?|(?:gitlab|cteam|obsidian)_(?:read|write))$/.test(name)) delete assembled[name];
       }
       Object.assign(assembled, createConnectorTools({ scope, ledger: this.#ledger, google, cli, mail, assertAccess,
-        options: searchCfg, signal, now: this.#now, gate, unattended, actor: appConnectorActor,
+        options: searchCfg, signal, now: this.#now, gate, unattended, isGroup: Boolean(groupContext),
+        privateApproval: Boolean(privateApproval), actor: appConnectorActor,
         connectors: this.#options.appConnections, consumeApproval: consumeAppWriteApproval }));
 
       if (loadingUserMcp) {
@@ -2139,18 +2156,59 @@ export class MastraEngine implements BotEngine {
                 : key.startsWith("bot_computer_")
                   ? "computer"
                   : key === "bot_google_workspace" || key === "bot_github_cli" || key === "bot_feishu_cli"
-                      || key === "bot_wecom_cli" || key === "bot_mail" || key.startsWith("mcp_")
+                      || key === "bot_wecom_cli" || key === "bot_mail" || isCet079ConnectorWriteTool(key) || key.startsWith("mcp_")
                     ? "connectors"
                     : undefined;
         const groupToolPermission = key.startsWith("bot_dsh_") || key === "bot_resolve_execution_target" ? "dshDispatch"
           : /^(?:bot_gitlab_|bot_cteam_|bot_obsidian_)/.test(key) ? "connectors" : undefined;
         const permission = requiredPerm ?? groupToolPermission;
+        const isDeferredOutboundWrite = CET079_CONNECTOR_WRITE_TOOLS.has(key)
+          || (key.startsWith("mcp_") && Boolean(
+            (tool as { requireApproval?: boolean }).requireApproval
+            || typeof (tool as { prepareConnectorApproval?: unknown }).prepareConnectorApproval === "function",
+          ));
         const wrapped = Object.create(Object.getPrototypeOf(tool)) as typeof tool;
         Object.assign(wrapped, tool, {
           execute: async (inputData: unknown, ctx: unknown) => {
             assertAccess?.(permission);
             const callId = (ctx as { agent?: { toolCallId?: string } } | undefined)?.agent?.toolCallId;
             const records = privateTurnId && callId ? this.#ledger.privateRecords : undefined;
+            if (isDeferredOutboundWrite) {
+              if (!records) throw new BotError("permission/denied", "Connector write requires a private approval record");
+              let claimed = false;
+              const claimCtx: ConnectorOutboundClaimContext = {
+                claimOutbound: (reconcileData?: Record<string, unknown>) => {
+                  assertAccess?.(permission);
+                  if (claimed) throw new BotError("confirm/already-consumed");
+                  records.claimLiveOutbound(privateTurnId!, callId!, this.#now(), reconcileData);
+                  claimed = true;
+                },
+              };
+              const mergedCtx = ctx && typeof ctx === "object" ? Object.assign(Object.create(Object.getPrototypeOf(ctx)), ctx, claimCtx) : claimCtx;
+              try {
+                const result = await origExecute(inputData as any, mergedCtx as any);
+                if (!claimed) {
+                  records.liveExecution(privateTurnId!, callId!, "not_executed", this.#now());
+                } else {
+                  records.liveExecution(privateTurnId!, callId!, "succeeded", this.#now());
+                }
+                if (permission || groupContext) {
+                  signal.throwIfAborted();
+                  assertAccess?.(permission);
+                }
+                return result;
+              } catch (error) {
+                if (!claimed) {
+                  records.liveExecution(privateTurnId!, callId!, "not_executed", this.#now(), "pre_outbound_aborted");
+                } else {
+                  const failed = error instanceof BotError && [
+                    "connector/conflict", "connector/auth-failed", "protocol/args-invalid",
+                  ].includes(error.code);
+                  records.liveExecution(privateTurnId!, callId!, failed ? "failed" : "unknown", this.#now(), failed ? error.code : undefined);
+                }
+                throw error;
+              }
+            }
             const gated = records?.liveExecution(privateTurnId!, callId!, "running", this.#now());
             const browser = gated && key === MAC_BROWSER_CONFIRM ? browserApproval?.(toRecordPreview(inputData))?.pending : undefined;
             if (records && !gated) {
@@ -2916,6 +2974,7 @@ export class MastraEngine implements BotEngine {
         groupContext,
         loadPublicMcp: !dynamic || mountPublic,
         privateTurnId: operation ? turnId : undefined,
+        privateApproval: Boolean(input.privateApproval),
       });
       if (!assembled.computerMounted && computerTurnState) {
         this.#computerTurns.delete(turnId);
@@ -3487,10 +3546,50 @@ export class MastraEngine implements BotEngine {
         }
 
         if (pendingApproval) {
+          const isConnectorWrite = isCet079ConnectorWriteTool(pendingApproval.toolName);
+          let connectorDetails: ConnectorPreparedApproval | undefined;
+          if (isConnectorWrite) {
+            if (!operation || !input.privateApproval || groupContext) {
+              currentStream = await agent.declineToolCall({
+                runId: pendingApproval.runId,
+                toolCallId: pendingApproval.toolCallId,
+                reason: "连接器写入必须在私聊确认卡中由本人逐次确认。",
+                ...streamOptions(),
+              });
+              continueLoop = true;
+              continue;
+            }
+            const mountedTool = assembled.tools[pendingApproval.toolName] as {
+              prepareConnectorApproval?: (rawArgs: unknown, toolCallId?: string) => Promise<ConnectorPreparedApproval>;
+            } | undefined;
+            if (!mountedTool?.prepareConnectorApproval) {
+              currentStream = await agent.declineToolCall({
+                runId: pendingApproval.runId,
+                toolCallId: pendingApproval.toolCallId,
+                reason: "连接器写入工具当前不可用。",
+                ...streamOptions(),
+              });
+              continueLoop = true;
+              continue;
+            }
+            try {
+              connectorDetails = await mountedTool.prepareConnectorApproval(pendingApproval.args, pendingApproval.toolCallId);
+            } catch (error) {
+              const reason = error instanceof BotError ? error.message : "写入目标或权限无法在确认前核实。";
+              currentStream = await agent.declineToolCall({
+                runId: pendingApproval.runId,
+                toolCallId: pendingApproval.toolCallId,
+                reason,
+                ...streamOptions(),
+              });
+              continueLoop = true;
+              continue;
+            }
+          }
           const dshDetails = isDshWriteTool(pendingApproval.toolName) ? dsh?.approvalDetails(pendingApproval.toolName, pendingApproval.args) : undefined;
           const isBrowserConfirmation = pendingApproval.toolName === MAC_BROWSER_CONFIRM;
           const browserDetails = isBrowserConfirmation ? assembled.browserApproval?.(pendingApproval.args) : undefined;
-          const approvalDetails = browserDetails ?? dshDetails;
+          const approvalDetails = connectorDetails ?? browserDetails ?? dshDetails;
           if ((isBrowserConfirmation || isDshWriteTool(pendingApproval.toolName)) && !approvalDetails) {
             currentStream = await agent.declineToolCall({
               runId: pendingApproval.runId,
@@ -3578,7 +3677,8 @@ export class MastraEngine implements BotEngine {
 
           // Only L2 `bot_computer_exec` under `smart` policy permits the turn-scoped grant option.
           const allowTurnGrant = Boolean(
-            isComputerExec &&
+            !isConnectorWrite &&
+              isComputerExec &&
               execRisk?.level === "standard" &&
               liveBotComputerSettings?.execPolicy === "smart",
           );
@@ -3639,7 +3739,7 @@ export class MastraEngine implements BotEngine {
               break;
             }
           }
-          const reviewed = browserDetails && computerTurnState?.review
+          const reviewed = !isConnectorWrite && browserDetails && computerTurnState?.review
             ? await computerTurnState.review.evaluate(browserDetails, confirmId, approvalCount !== 1 || !hasReviewBudget())
             : undefined;
           if (reviewed?.usage) {
@@ -3669,7 +3769,11 @@ export class MastraEngine implements BotEngine {
           const created = this.#ledger.coord.atomic(() => {
             const row = this.#ledger.createConfirmation(live);
             if (operation && input.privateApproval && !isDshWriteTool(row.toolName)) {
-              const record = liveRecord(row, operation.source);
+              const record = liveRecord(
+                row,
+                operation.source,
+                connectorDetails ? JSON.stringify(connectorDetails.connectorBinding) : undefined,
+              );
               if (reviewed) {
                 const card = record.card;
                 let review = reviewed.review;

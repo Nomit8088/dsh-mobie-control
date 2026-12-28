@@ -236,38 +236,43 @@ Gateway 开启个人技能库模式时，这一栏改名为「个人技能库」
 
 ### 连接应用
 
-当管理员在 Gateway 为当前账号开启「连接器与自定义 MCP (`connectors`)」权限后，可通过Bot 设置里的「应用与设备 → 连接应用」、Bots 首页左下角连接器按钮或侧栏「账号管理 → 连接应用」打开账号级连接中心。每项授权默认对当前账号在该节点的全部 Bot 生效。GitLab、CTeam 和 Obsidian 支持在详情中关闭「允许此 Bot 使用」，账号级断开会收回所有 Bot 对该连接的访问。交互回合的写入条件见各应用说明。[Bot 架构](../bot/architecture.md#11-连接应用)
+当管理员在 Gateway 为当前账号开启「连接器与自定义 MCP (`connectors`)」权限后，可通过 Bot 设置里的「应用与设备 → 连接应用」、Bots 首页左下角连接器按钮或侧栏「账号管理 → 连接应用」打开账号级连接中心。
+
+- **连接一次、按服务开放、默认只读**：同一账号、同一托管节点下所有符合条件的现有及新建 Bot 自动共享已开放服务，无需逐只 Bot 授权。默认仅申请并开启只读能力，所有写入与敏感删除动作默认关闭，开启后在私聊中由本人逐次确认（不可经 Auto Review 或本回合免再问绕过）。
+- **双向查询与持久例外**：可从应用侧反查具有访问资格的 Bot，也可从单只 Bot 查看其有效权限；支持按整应用或单服务主动关闭某只 Bot，扩权、重连、重启与授权代次变化均不自动清除关闭项。个人群聊读与定时简报读分别默认关闭，开启后仍只读；多账号群与 CET-078 个人直连不接入托管连接器凭据。
+- **变更预览与结果核实**：扩大权限或断开前会展示变化范围、影响对象、第三方实际授权与保留例外。写操作如遇断网或回执丢失显示「结果待核实」，可点击「核实原操作」执行纯只读查证（撤权后不再查证，禁止自动重发）。[Bot 架构](../bot/architecture.md#11-连接应用)
 
 #### GitHub
 
-1. 打开「GitHub」，点击「连接 GitHub」获取 8 位设备验证码，点「复制验证码并打开 GitHub」前往 `github.com/login/device` 粘贴确认，返回 Cetus 后自动核对完成登录；也可展开底部选项直接填写 Personal Access Token（`ghp_...` / `github_pat_...`）登录。
-2. 登录后 Bot 通过节点侧 `gh` CLI 直接读写仓库、Issue、Pull Request、Actions、Release 与搜索。点「断开 GitHub 连接」可清除当前账号的登录态。
+1. 打开「GitHub」，按引导预览本次开放范围后点击「连接 GitHub」获取 8 位设备验证码，点「复制验证码并打开 GitHub」前往 `github.com/login/device` 粘贴确认，返回 Cetus 后自动核对完成登录；也可展开底部选项填写 Personal Access Token（`ghp_...` / `github_pat_...`）登录。
+2. 登录后默认开放受控只读查询（阻断通用 `api`、`workflow`、`run`、`release`、`gist`、`project`）；主动开启仓库写入动作后，创建/评论 Issue 与 PR 须经私聊确认卡逐次确认。点「断开 GitHub 连接」前会先预览影响，确认后清除当前账号登录态。
 
 #### Google（Gmail / Google Drive / Google Calendar）
 
-1. 连接应用列表中将 **Gmail**、**Google Drive** 和 **Google Calendar** 平铺为三项独立应用。点击任意一项中的「连接 Google」，在浏览器完成一次授权即可同时启用三项读写服务，全部 Bot 自动生效。节点需完成一次 [Google Cloud OAuth 配置](../../deploy/bot-runtime/README.md#节点侧应用连接器与自定义远程-mcp)。
-2. 授权后支持 Gmail 读取/搜索/发送/创建草稿、Calendar 读取/创建/修改/删除主日历日程，以及 Drive 搜索/读取/创建/更新文档。
-3. 可随时在详情页点「断开 Google 账号」清除节点凭据。Google 账号侧授权可在 [Google 账号连接](https://myaccount.google.com/connections) 单独撤销。
+1. 连接应用列表中将 **Google Calendar**、**Gmail** 和 **Google Drive** 拆分为独立服务项。首次连接 Google 默认仅勾选并申请 **Google Calendar 主日历只读**，不同时申请 Gmail、Drive 或日历写入。节点需完成一次 [Google Cloud OAuth 配置](../../deploy/bot-runtime/README.md#节点侧应用连接器与自定义远程-mcp)。
+2. 需要更多服务或写入能力时，可在服务策略页按服务/动作勾选并先查看变更预览（含第三方实际授权与保留的单 Bot 例外），再按需完成增量 OAuth：
+   - **Google Calendar**：支持主日历只读，以及分别开关的创建、修改、删除日程（每次展示目标、时间/时区、参会人与通知影响，删除按钮突出警示）。
+   - **Gmail**：支持检索/阅读、创建草稿、发送邮件拆分控制（支持只发不读）。
+   - **Google Drive**：支持检索/阅读与选定目录/文件下的创建/更新。
+3. 可按 Bot 单独关闭整项 Google 或某项服务，或通过「断开 Google 账号」预览并清除节点凭据。Google 账号侧授权可在 [Google 账号连接](https://myaccount.google.com/connections) 单独撤销。
 
 #### 飞书与企业微信
 
-1. 官方 `bot-runtime` 镜像已预装 `lark-cli` 与 `wecom-cli`。打开「飞书」或「企业微信」，通过授权链接或页面二维码扫码完成绑定（二维码与授权链接只留在设置页，不写入聊天记录）；节点未预配飞书共享应用时，首次连接会自动引导个人完成 `lark-cli` 应用初始化后再授权登录。
-2. 登录态按账号隔离保存并在全部 Bot 间自动共享，支持读写日历、云文档与协同业务命令；可随时断开清除账号登录目录。[节点配置](../../deploy/bot-runtime/README.md#节点侧应用连接器与自定义远程-mcp)
+1. 官方 `bot-runtime` 镜像已预装 `lark-cli` 与 `wecom-cli`。打开「飞书」或「企业微信」，预览本次开放范围后通过授权链接或页面二维码扫码完成绑定（二维码与授权链接只留在设置页，不写入聊天记录）；节点未预配飞书共享应用时，首次连接会自动引导个人完成 `lark-cli` 应用初始化后再授权登录。
+2. 飞书支持用户身份只读查询（禁止切换应用身份）及开启后的逐次确认写入；企业微信当前仅开放受控只读文档检索，所有写入动作保持禁用。支持单 Bot 例外与预览后断开清除账号登录目录。[节点配置](../../deploy/bot-runtime/README.md#节点侧应用连接器与自定义远程-mcp)
 
 #### QQ 邮箱
 
-1. 打开「QQ 邮箱」，填写你的 QQ / Foxmail / VIP QQ 邮箱地址以及在 QQ 邮箱网页版（`mail.qq.com → 设置 → 常规 / 账号与安全 → POP3/IMAP/SMTP 服务`）生成的 16 位授权码（非 QQ 登录密码），点击「验证并连接 QQ 邮箱」即可完成绑定。
-2. 节点验证通过后以 AES-256-GCM 加密保存授权码，账号下全部 Bot 自动可用，支持文件夹浏览、最新/未读列表、中英文检索、邮件正文与附件名读取、发送邮件、保存草稿、标记已读/未读及删除邮件；可随时在详情页测试连接、更新授权码或断开清除。
+1. 打开「QQ 邮箱」，填写你的 QQ / Foxmail / VIP QQ 邮箱地址以及在 QQ 邮箱网页版（`mail.qq.com → 设置 → 常规 / 账号与安全 → POP3/IMAP/SMTP 服务`）生成的 16 位授权码（非 QQ 登录密码），经变更预览确认后点击「验证并连接 QQ 邮箱」完成绑定。
+2. 节点验证通过后以 AES-256-GCM 加密保存授权码，默认仅开放只读检索与正文读取（不改变邮件未读状态）；主动开启写入后，支持草稿、发送与标记已读/未读的逐次确认执行（删除邮件保持禁用）。支持单 Bot 例外、测试连接与断开清除。
 
 #### 精选官方远程 MCP 服务与自定义远程 MCP
 
 1. 「精选服务」内置 **Notion、Atlassian（Jira / Confluence）、Linear、Vercel、Cloudflare、Sentry、Supabase、Context7、DeepWiki** 9 项官方托管远程 MCP 预设：
-   - **OAuth 2.1 服务**（Notion / Atlassian / Linear / Vercel / Cloudflare / Sentry / Supabase）：点「连接」自动创建配置并拉起浏览器完成官方 OAuth 登录，返回即自动同步工具；
+   - **OAuth 2.1 服务**（Notion / Atlassian / Linear / Vercel / Cloudflare / Sentry / Supabase）：点「连接」自动创建配置、预览变更并拉起浏览器完成官方 OAuth 登录，返回即自动同步工具；
    - **免登录公开服务**（Context7 / DeepWiki）：点「一键连接」无需账号即可实时检索开源库最新官方文档或公开 GitHub 仓库架构 Wiki。
-2. 在「自定义 MCP」分区点「添加」或「管理自定义 MCP」，也可手动添加任意公网 HTTPS MCP 服务并选择鉴权方式：
-   - **OAuth 登录**：支持 OAuth 2.1（PKCE + RFC 9728/8414 自动发现 + 动态注册 / CIMD），保存后点「前往授权登录」在浏览器完成登录并返回即可自动同步工具列表。
-   - **Bearer Token / 自定义请求头 / 无需鉴权**：保存后自动连通并发现可用工具。
-3. 服务就绪后自动向当前账号的全部 Bot 挂载该 MCP 暴露的读写工具，可在详情页查看已发现工具清单、刷新测试、编辑或断开配置。
+2. 在「自定义 MCP」分区点「添加」或「管理自定义 MCP」，也可手动添加任意公网 HTTPS MCP 服务并选择鉴权方式（OAuth 2.1、Bearer Token、自定义请求头、无需鉴权）。
+3. 服务就绪后默认按只读策略向当前账号符合条件的 Bot 挂载节点已审核的只读工具；节点已审核的写工具须同时在权限策略中开启写入，并在聊天中每次经确认卡逐次确认后方可执行。配置、地址或凭据修改会立即作废旧授权快照。可在详情页管理单 Bot 例外、刷新测试、编辑或预览后断开。
 
 #### GitLab
 

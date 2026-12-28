@@ -1,6 +1,6 @@
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, sign as cryptoSign, verify as cryptoVerify, } from "node:crypto";
 import { isPersonalQueueActor } from "./personal-queue.js";
-import { BOT_CAP_AGENT_PROFILE, BOT_CAP_BROWSER, BOT_CAP_CHAT_FEATURES, BOT_CAP_CORE, BOT_CAP_COMPUTER, BOT_CAP_MEMORY, BOT_CAP_PERSONAL_SETTINGS, BOT_CAP_PERSONAL, BOT_CAP_GOOGLE_CONNECTION, BOT_CAP_CLI_CONNECTORS, BOT_CAP_MCP_CONNECTIONS, BOT_CAP_MAIL_CONNECTION, BOT_CAP_GITLAB_CONNECTION, BOT_CAP_CTEAM_CONNECTION, BOT_CAP_DSH_DISPATCH, BOT_CAP_TASKS, BOT_CAP_TASKS_VIEW, BOT_CAP_TASK_INTERACTIONS, BOT_CAP_TASK_FILES, BOT_CAP_TASK_QUEUE, BOT_CAP_TASK_REFUSAL, BOT_CAP_TASK_BIND_REFUSAL, BOT_CAP_TASK_ANCHORS, BOT_CAP_TASK_COMMAND_READ, BOT_CAP_TASKS_EXECUTE, BOT_CAP_OBSIDIAN_CONNECTION, BOT_CAP_ROUTE_OPTIONS, BOT_CAP_COORD_PLAN, BOT_CAP_COORD_TOPICS, BOT_CAP_COORD_VIEW, BOT_CAP_PENDING_DISPATCH, BOT_CAP_TASK_PUSH, BOT_CAP_PRIVATE_RECORDS, BOT_CAP_PRIVATE_APPROVAL, BOT_CAP_PRIVATE_LEGACY_LIVE, BOT_CAP_REPLY_ACTIONS, BOT_CAP_AUTO_REVIEW, BOT_CAP_REVIEW_ROUTING, BOT_CAP_DISPATCH_CONFIG, BOT_CAP_DISPATCH_RECEIPTS, BOT_CAP_MODEL_OPTIONS, BOT_CAP_REASONING, BOT_CAP_RECENT_HISTORY, BOT_CAP_SCHEDULES, BOT_CAP_SEARCH, BOT_CAP_SKILLS, BOT_CAP_MANAGED_SKILLS, BOT_CAP_MANAGED_SKILLS_DISPATCH, BOT_CAP_THREADS, BOT_CAP_THREAD_SUGGEST, isBotCoordTopicId, BOT_CAP_TURN_SOURCES, BOT_CAP_TURN_STATUS, BOT_CHAT_ATTACHMENT_MIME_TYPES, BOT_DEFAULT_LIMITS, BOT_CAP_GROUPS, BOT_CAP_GROUP_SENDER_NAME, BOT_CAP_KNOWLEDGE, BOT_CAP_KNOWLEDGE_HUB, BOT_CAP_SPACES, BOT_CAP_MULTI_USER_GROUPS, BOT_SHARED_GROUP_ANCHOR, BOT_SHARED_GROUP_MAX_PER_ACCOUNT, BOT_GROUP_MAX_BOTS, BOT_GROUP_MAX_CHAIN_REPLIES, BOT_GROUP_MAX_GROUPS_PER_ACCOUNT, BOT_PROTOCOL_PATH, BOT_PROTOCOL_VERSION, BotError, PLATFORM_CHALLENGE_LIFETIME_MS, b64urlDecode, b64urlEncode, botAuthEpochsEqual, botMainThreadId, botSigningBytes, checkPlatformTime, computeBotBindingId, sameBotSharedGroupScope, computeBotOfferDigest, isBotChatImageMimeType, parseBotHandshakeFrame, verifyBotAppProof, verifyBotNodeProof, verifyBotSigned, } from "@dsh-mobile/protocol";
+import { BOT_CAP_AGENT_PROFILE, BOT_CAP_BROWSER, BOT_CAP_CHAT_FEATURES, BOT_CAP_CORE, BOT_CAP_COMPUTER, BOT_CAP_MEMORY, BOT_CAP_PERSONAL_SETTINGS, BOT_CAP_PERSONAL, BOT_CAP_CONNECTOR_ACCESS, BOT_CAP_GOOGLE_CONNECTION, BOT_CAP_CLI_CONNECTORS, BOT_CAP_MCP_CONNECTIONS, BOT_CAP_MAIL_CONNECTION, BOT_CAP_GITLAB_CONNECTION, BOT_CAP_CTEAM_CONNECTION, BOT_CAP_DSH_DISPATCH, BOT_CAP_TASKS, BOT_CAP_TASKS_VIEW, BOT_CAP_TASK_INTERACTIONS, BOT_CAP_TASK_FILES, BOT_CAP_TASK_QUEUE, BOT_CAP_TASK_REFUSAL, BOT_CAP_TASK_BIND_REFUSAL, BOT_CAP_TASK_ANCHORS, BOT_CAP_TASK_COMMAND_READ, BOT_CAP_TASKS_EXECUTE, BOT_CAP_OBSIDIAN_CONNECTION, BOT_CAP_ROUTE_OPTIONS, BOT_CAP_COORD_PLAN, BOT_CAP_COORD_TOPICS, BOT_CAP_COORD_VIEW, BOT_CAP_PENDING_DISPATCH, BOT_CAP_TASK_PUSH, BOT_CAP_PRIVATE_RECORDS, BOT_CAP_PRIVATE_APPROVAL, BOT_CAP_PRIVATE_LEGACY_LIVE, BOT_CAP_REPLY_ACTIONS, BOT_CAP_AUTO_REVIEW, BOT_CAP_REVIEW_ROUTING, BOT_CAP_DISPATCH_CONFIG, BOT_CAP_DISPATCH_RECEIPTS, BOT_CAP_MODEL_OPTIONS, BOT_CAP_REASONING, BOT_CAP_RECENT_HISTORY, BOT_CAP_SCHEDULES, BOT_CAP_SEARCH, BOT_CAP_SKILLS, BOT_CAP_MANAGED_SKILLS, BOT_CAP_MANAGED_SKILLS_DISPATCH, BOT_CAP_THREADS, BOT_CAP_THREAD_SUGGEST, isBotCoordTopicId, BOT_CAP_TURN_SOURCES, BOT_CAP_TURN_STATUS, BOT_CHAT_ATTACHMENT_MIME_TYPES, BOT_DEFAULT_LIMITS, BOT_CAP_GROUPS, BOT_CAP_GROUP_SENDER_NAME, BOT_CAP_KNOWLEDGE, BOT_CAP_KNOWLEDGE_HUB, BOT_CAP_SPACES, BOT_CAP_MULTI_USER_GROUPS, BOT_SHARED_GROUP_ANCHOR, BOT_SHARED_GROUP_MAX_PER_ACCOUNT, BOT_GROUP_MAX_BOTS, BOT_GROUP_MAX_CHAIN_REPLIES, BOT_GROUP_MAX_GROUPS_PER_ACCOUNT, BOT_PROTOCOL_PATH, BOT_PROTOCOL_VERSION, BotError, PLATFORM_CHALLENGE_LIFETIME_MS, b64urlDecode, b64urlEncode, botAuthEpochsEqual, botMainThreadId, botSigningBytes, checkPlatformTime, computeBotBindingId, sameBotSharedGroupScope, computeBotOfferDigest, isBotChatImageMimeType, parseBotHandshakeFrame, verifyBotAppProof, verifyBotNodeProof, verifyBotSigned, } from "@dsh-mobile/protocol";
 import { autoReviewRollout, dshTaskQueueEnabled, dshTaskWritesEnabled, getEffectiveBotDefinition, privateChatAccountEnabled, resolveBotMemoryConfig, resolveBotThreadsConfig, resolveEffectiveQuotas, } from "./config.js";
 import { BotModelCatalogManager } from "./model-catalog.js";
 // ---------------------------------------------------------------------------
@@ -981,8 +981,8 @@ export class BotAdmissionController {
     getSkillContextCounts(scope, authEpoch, caps) {
         return this.#getSkillContext ? this.#getSkillContext(scope, authEpoch, caps) : null;
     }
-    createHandshakeSession(googleConnectionEnabled = false, cliConnectors, mcpConnections, mailConnection, getComputerContext) {
-        return new BotNodeHandshakeSession(this, googleConnectionEnabled, cliConnectors, mcpConnections, mailConnection, getComputerContext);
+    createHandshakeSession(googleConnectionEnabled = false, cliConnectors, mcpConnections, mailConnection, getComputerContext, connectorAccessEnabled = false) {
+        return new BotNodeHandshakeSession(this, googleConnectionEnabled, cliConnectors, mcpConnections, mailConnection, getComputerContext, connectorAccessEnabled);
     }
 }
 // ---------------------------------------------------------------------------
@@ -994,18 +994,20 @@ export class BotNodeHandshakeSession {
     mcpConnections;
     mailConnection;
     getComputerContext;
+    connectorAccessEnabled;
     #controller;
     #stage = "offer";
     #expectedAppChallenge = null;
     #verifiedLease = null;
     #offerBinding = null;
     #offeredCaps = [];
-    constructor(controller, googleConnectionEnabled = false, cliConnectors, mcpConnections, mailConnection, getComputerContext) {
+    constructor(controller, googleConnectionEnabled = false, cliConnectors, mcpConnections, mailConnection, getComputerContext, connectorAccessEnabled = false) {
         this.googleConnectionEnabled = googleConnectionEnabled;
         this.cliConnectors = cliConnectors;
         this.mcpConnections = mcpConnections;
         this.mailConnection = mailConnection;
         this.getComputerContext = getComputerContext;
+        this.connectorAccessEnabled = connectorAccessEnabled;
         this.#controller = controller;
     }
     handleOffer(rawFrame) {
@@ -1320,6 +1322,13 @@ export class BotNodeHandshakeSession {
                 return scope.permissions.browser;
             if (cap === BOT_CAP_SCHEDULES)
                 return scope.permissions.schedules;
+            if (cap === BOT_CAP_CONNECTOR_ACCESS) {
+                return this.connectorAccessEnabled
+                    && !lease.groupScope
+                    && lease.botId !== BOT_SHARED_GROUP_ANCHOR
+                    && !scope.threadId.startsWith("group:")
+                    && scope.permissions.connectors;
+            }
             if (cap === BOT_CAP_GOOGLE_CONNECTION)
                 return this.googleConnectionEnabled && scope.permissions.connectors;
             if (cap === BOT_CAP_CLI_CONNECTORS)
@@ -1409,6 +1418,7 @@ export class BotNodeHandshakeSession {
                 } } : {}),
             ...(negotiatedCaps.includes(BOT_CAP_GROUPS) && negotiatedCaps.includes(BOT_CAP_GROUP_SENDER_NAME) ? { groupSenderName: true } : {}),
             ...(admission.kind === "shared" ? { multiUserGroups: true } : {}),
+            ...(negotiatedCaps.includes(BOT_CAP_CONNECTOR_ACCESS) ? { connectorAccess: true } : {}),
             ...(negotiatedCaps.includes(BOT_CAP_GOOGLE_CONNECTION) ? { googleConnection: true } : {}),
             ...(negotiatedCaps.includes(BOT_CAP_CLI_CONNECTORS) && this.cliConnectors ? { cliConnectors: this.cliConnectors } : {}),
             ...(negotiatedCaps.includes(BOT_CAP_MCP_CONNECTIONS) && this.mcpConnections ? { mcpConnections: this.mcpConnections } : {}),

@@ -1,5 +1,18 @@
 # 功能现状与环境依赖
 
+## CET-079 应用权限与写入确认
+
+2026-12-28，开发工作树基线 `54552208fe60b1c15ec21374ea5f6651ce2e0f01`，以下新增内容未提交、未发行、未部署。仅涉及 `packages/mobile-protocol`、`packages/bot-runtime` 与 `apps/mobile`（Gateway 与 Bridge 零改动）。现有 App `0.7.17 (43)`、Gateway `0.2.0`、Bot Runtime `0.1.0` 的发布状态未变。
+
+**未放行（仅完成隔离自动化与模拟服务验证）。** 2026-12-28 在 macOS（外置盘 Node 24.22.3、pnpm 11.7.0、Chromium Headless Shell rev 1255）复跑整仓验证：四包构建与 `typecheck` / `typecheck:app` 全部通过；十组测试零失败（`test:protocol` 466/0/0、`test:bridge` 1572/0/26、`test:bridge:probe` 49/0/0、`test:personal` 31/0/4、`test:app` 2669/0/6、`test:gateway` 538/0/3、`test:bot` 2410/0/3、`test:release` 85/0/1、`test:docs` 5/0/0、`test:deploy` 186/0/1）；`pnpm docs:check`（94 篇 / 3839 链接）与 `git diff --check` 零报错；`export:android` 1502 模块通过。`release:check` 仅提示本机忽略目录 `apps/mobile/android/app/build.gradle` 仍停留在未重新 prebuild 的 `0.7.16 (42)`（本次未改版本或原生工程）。真实第三方 OAuth、真实 CLI/远程 MCP 联调、签名 Release APK 与双手机现场验收待在具备对应凭据与真机环境时执行。
+
+| 验收范围 | 已有隔离与自动化证据 | 待现场验证或阻塞 |
+| --- | --- | --- |
+| A1～A6、G01～G07（统一权限层与 Google 只读） | [协议契约测试](../../packages/mobile-protocol/test/bot-connector-access.test.mjs)、[存储测试](../../packages/bot-runtime/test/connector-access-store.test.mjs)、[M1 隔离回归](../../packages/bot-runtime/test/cet079-m1-access.test.mjs)、[Google OAuth 与适配器回归](../../packages/bot-runtime/test/google-connections.test.mjs)及 [App 连接器界面回归](../../apps/mobile/test/ui.app-connections.test.mjs)覆盖：首次连接仅申请主日历只读；A 连接后 B 与新建 C 自动可读；未授权 Gmail/Drive/其他日历零出站；单 Bot 整应用或单服务关闭在扩权、重连、重启与代次变化后持续保留；双向查询一致；上游刷新缩权仅收窄不扩权；`bot/connector/changed` 单调修订同步 | 真实 Google Cloud OAuth 同意页与增量授权、真实多 Bot 节点容器、签名 APK 与真机交互 |
+| G08～G14（Google Calendar 全链路写入、审批、撤权与场景隔离） | [M2 写入回归](../../packages/bot-runtime/test/cet079-m2-writes.test.mjs)与 [App 私聊审批卡回归](../../apps/mobile/test/private-approval.test.mjs)覆盖：创建/修改/删除拆分、`If-Match`/412 冲突保护、重复系列保护、`sendUpdates` 预览；禁止 Auto Review、`grantScope: "turn"` 与旧版 `bot/confirm/respond` 绕过；最终出站前 `claimLiveOutbound` 原子消费（双端竞争最多 1 次写入）；撤权立即作废在途与待决卡片；重启区分未出站 `not_executed` 与已出站 `unknown`；纯只读查证（删除 404 保持 `unknown`，撤权后零上游调用）；个人群/定时简报/多账号群/历史 `connectorVersion` 隔离 | 真实 Google Calendar API 写入与 ETag 冲突、双真机并发点确认、写后真断网与进程强杀恢复 |
+| G15～G16（性能/资源预算与 CET-078 个人直连隔离） | 协议分页与载荷边界单测、App Android JS 导出（`export:android` 1502 模块通过）及 `pnpm test:personal`（31/31 通过，4 项条件跳过）验证个人直连零回归且不接入托管连接器凭据 | 生产大账号规模压测、真机安装包体积与冷启动对比 |
+| A7、X01～X07（Gmail / Drive / QQ 邮箱 / CLI / 远程 MCP / 存量连接器） | [M3 回归](../../packages/bot-runtime/test/cet079-m3-mail-drive.test.mjs)验证 Gmail 只发不读与草稿/发送拆分、Drive `selected` 资源/父目录及版本查证、QQ 邮箱 `bot_mail` 纯只读与 `bot_mail_write`（禁用 `delete`、`folder+UIDVALIDITY+uid` 绑定）；[M4 回归](../../packages/bot-runtime/test/cet079-m4-cli-mcp.test.mjs)、[CLI 回归](../../packages/bot-runtime/test/cli-connectors.test.mjs)、[MCP 动作回归](../../packages/bot-runtime/test/p2-mcp-actions.test.mjs)及 [Phase 2 连接器回归](../../packages/bot-runtime/test/p2-connectors.test.mjs)验证 `gh`/`lark-cli`/`wecom-cli` 命令分类与审批写拆分、远程 MCP 写审批与配置变更代次轮转，以及 GitLab/CTeam/Obsidian/知识库零权限回归 | 真实 Gmail/Drive/QQ 邮箱账号、真实 `gh` / `lark-cli` / `wecom-cli` 安装版本与企业权限、真实 OAuth 2.1 远程 MCP 服务 |
+
 ## CET-078 个人直连
 
 2026-12-27，开发工作树基线 `a43f9da91d7efe34394ee9cf21b5792efe5f9b82`，以下新增内容未提交、未发行、未部署。Windows、Node 26.15.1、pnpm 11.7.0。隔离测试读取实装 DSH `0.4.0-rc.1` 的宿主服务，加载开发中的 Bridge。现用 Web profile 的 `2.1.0` 独立安装目录抽查与 `9a3b3401dda74a5f87987e5633ddfd70dc4ca6d7` 的发行子目录相符，不能用版本字符串代替来源校验。现有 App `0.7.17 (43)`、Gateway `0.2.0`、Bot Runtime `0.1.0` 的发布状态未变。

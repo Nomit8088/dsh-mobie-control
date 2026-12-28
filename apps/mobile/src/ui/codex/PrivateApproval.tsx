@@ -2,7 +2,7 @@ import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore } from
 import { AccessibilityInfo, AppState, Pressable, StyleSheet, Text, TextInput, View } from "react-native";
 import { isBotChatModelId, type BotConfirmDecision, type BotConfirmGrantScope, type BotPrivateCard } from "@dsh-mobile/protocol";
 import type { BotConfirmationEntry, BotStore } from "../../store/bot-store.ts";
-import { approvalOptions, approvalStatus, approvalThread, BOT_REJECTION_LIMIT, currentApproval, latestApprovals,
+import { approveActionLabel, approvalOptions, approvalStatus, approvalThread, BOT_REJECTION_LIMIT, currentApproval, latestApprovals,
   pendingApprovalIds, reviewBasis, sameApproval } from "../../chat/private-approval.ts";
 import { CardFocus, ChatReveal } from "./ChatEffects.tsx";
 import { CardIconTile } from "./FileTypeBadge.tsx";
@@ -208,6 +208,21 @@ export function PrivateApprovalDetails(props: ApprovalProps & {
     return () => { disposed = true; };
   }, [store, confirmId, context, valid, card?.revision, attempt]);
   useEffect(() => {
+    const unsubConnector = store.subscribeConnectorChanged?.(() => {
+      setDetail(undefined);
+      setAttempt(n => n + 1);
+    });
+    const appSub = typeof AppState.addEventListener === "function"
+      ? AppState.addEventListener("change", next => {
+          if (next !== "active") setDetail(undefined);
+        })
+      : undefined;
+    return () => {
+      unsubConnector?.();
+      appSub?.remove();
+    };
+  }, [store]);
+  useEffect(() => {
     if (closed.current || reported.current) return;
     if (detail === null) {
       reported.current = true;
@@ -260,8 +275,8 @@ export function PrivateApprovalDetails(props: ApprovalProps & {
         <Text selectable style={text(fonts.tiny, { color: colors.textSecondary })}>来源 · {card.source.sourceMessageId}　请求 · {card.confirmId}</Text>
         {checking ? <CheckDecision store={store} /> : card.decision === "pending" && !ttl.expired && card.mode !== "dispatch" && <DecisionControls key={`${confirmId}:${card.revision}`}
           store={store} detail={validCard} initialApproval={initialApproval} rejecting={props.rejecting} onClose={close} />}
-        {!checking && (ttl.expired && card.decision === "pending" || card.execution === "unknown" || card.execution === "running" || card.execution === "waiting")
-          && <ActionButton label="核实原请求" icon={<RefreshIcon size={16} color={colors.text} />} onPress={retry} />}
+        {!checking && card.decision !== "revoked" && (ttl.expired && card.decision === "pending" || card.execution === "unknown" || card.execution === "running" || card.execution === "waiting")
+          && <ActionButton label={card.execution === "unknown" ? "核实原操作" : "核实原请求"} icon={<RefreshIcon size={16} color={colors.text} />} onPress={retry} />}
       </> : <>
         <Text accessibilityLiveRegion="polite" style={text(fonts.body, { color: colors.textSecondary })}>
           {detail === null ? "无法读取原请求，请检查连接或访问权限。" : "正在核对原请求…"}</Text>
@@ -299,11 +314,13 @@ function DecisionControls({ store, detail, initialApproval, rejecting, onClose }
     } catch { setError("决定尚未核实，请重新查看原请求。"); }
     finally { locked.current = false; setGrant(null); setBusy(false); }
   };
+  const primaryApprove = approveActionLabel(card, false);
+  const confirmApprove = approveActionLabel(card, true);
   return <>
     {!busy && detail.complete && !canApprove && <Text style={text(fonts.small, { color: colors.warn })}>当前无法安全确认，请核对原请求。</Text>}
     {grant && canApprove ? <View style={styles.actions}>
       <ActionButton label="取消" disabled={busy} onPress={() => setGrant(null)} />
-      <ActionButton label={grant === "turn" ? "再次确认本回合授权" : "再次确认 · 允许一次"} variant="primary"
+      <ActionButton label={grant === "turn" ? "再次确认本回合授权" : confirmApprove.label} variant={confirmApprove.dangerous ? "danger" : "primary"}
         icon={<CheckIcon size={16} color={colors.invert} />}
         disabled={busy || (grant === "turn" && !canGrantTurn)} onPress={() => submit({ approved: true, grantScope: grant })} />
     </View> : <>
@@ -315,7 +332,7 @@ function DecisionControls({ store, detail, initialApproval, rejecting, onClose }
       <View style={styles.actions}>
         <ActionButton label={rejecting ? "确认拒绝" : "拒绝"} icon={<CloseIcon size={14} color={colors.text} />} style={{ flexGrow: 1 }} disabled={busy || !canReject || reason.length > BOT_REJECTION_LIMIT}
           onPress={() => submit({ approved: false, ...(reason.trim() ? { reason: reason.trim() } : {}) })} />
-        {!rejecting && <ActionButton label="允许一次" icon={<CheckIcon size={16} color={colors.invert} />} variant="primary" style={{ flexGrow: 1 }} disabled={busy || !canApprove} onPress={() => setGrant("once")} />}
+        {!rejecting && <ActionButton label={primaryApprove.label} icon={<CheckIcon size={16} color={colors.invert} />} variant={primaryApprove.dangerous ? "danger" : "primary"} style={{ flexGrow: 1 }} disabled={busy || !canApprove} onPress={() => setGrant("once")} />}
         {!rejecting && canGrantTurn && <ActionButton label="本回合免再问" disabled={busy} onPress={() => setGrant("turn")} />}
       </View>
     </>}

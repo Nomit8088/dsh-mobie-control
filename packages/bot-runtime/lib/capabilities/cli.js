@@ -1,41 +1,30 @@
 import { createTool } from "@mastra/core/tools";
 import { BotError } from "@dsh-mobile/protocol";
 import { z } from "zod";
+import { digestApproval } from "../pending-action.js";
 const DESCRIPTIONS = {
     github: {
         id: "bot_github_cli",
         description: [
-            "Run the authenticated GitHub CLI (`gh`) for the user's connected GitHub account.",
-            "Pass arguments as an array (without the leading `gh`). Supports both read and write operations:",
-            'e.g. ["repo", "list", "--json", "nameWithOwner,description,url"],',
-            '["issue", "list", "--repo", "owner/repo", "--json", "number,title,state,url"],',
-            '["pr", "view", "123", "--repo", "owner/repo", "--json", "title,body,state,url,reviews"],',
-            '["pr", "diff", "123", "--repo", "owner/repo"],',
-            '["search", "code", "query", "--repo", "owner/repo", "--json", "path,repository,url"],',
-            '["issue", "create", "--repo", "owner/repo", "--title", "...", "--body", "..."],',
-            '["pr", "comment", "123", "--repo", "owner/repo", "--body", "..."],',
-            '["api", "repos/owner/repo/contents/README.md"].',
-            "Auth/config/extension commands and local file flags are blocked. Status `unavailable` means GitHub is not connected or disabled for this Bot.",
+            "Read-only GitHub CLI (`gh`) templates for the user's connected GitHub account.",
+            'Allowed templates: ["repo","list"|"view",...], ["issue","list"|"view","--repo","owner/repo",...], ["pr","list"|"view"|"diff"|"checks","--repo","owner/repo",...], ["search","issues"|"prs"|"repos"|"code",...].',
+            "Raw `api`, workflows, auth/config, and writes are blocked here; use `bot_github_write` for confirmed writes.",
         ].join(" "),
     },
     feishu: {
         id: "bot_feishu_cli",
         description: [
-            "Run the authenticated Feishu / Lark CLI (`lark-cli`) for the user's connected Feishu account.",
-            "Pass arguments as an array (without the leading `lark-cli`). Supports read and write business commands",
-            '(e.g. calendar, drive, docx, doc, wiki, im, message, bitable, task, search).',
-            'Example: ["calendar", "+agenda", "--as", "user", "--format", "json"] or ["drive", "+search", "--query", "keyword", "--as", "user", "--format", "json"].',
-            "Auth/config commands are blocked. Status `unavailable` means Feishu is not connected or disabled for this Bot.",
+            "Read-only Feishu / Lark CLI (`lark-cli`) templates for verified user services.",
+            'Allowed templates: ["calendar","+agenda",...], ["drive","+search","--query","...",...], ["im","+messages-search","--query","...",...].',
+            "Identity switching (`--as` other than `user`) and writes are blocked here; use `bot_feishu_write` for confirmed writes.",
         ].join(" "),
     },
     wecom: {
         id: "bot_wecom_cli",
         description: [
-            "Run the authenticated WeCom CLI (`wecom-cli`) for the user's connected WeCom account.",
-            "Pass arguments as an array (without the leading `wecom-cli`). Supports read and write business commands",
-            '(e.g. doc, message, calendar, contact, wedrive, meeting).',
-            'Example: ["doc", "search", "--json", "{\\"keywords\\":[\\"keyword\\"],\\"limit\\":10}"].',
-            "Auth/config commands are blocked. Status `unavailable` means WeCom is not connected or disabled for this Bot.",
+            "Read-only controlled WeCom CLI (`wecom-cli`) document search.",
+            'Allowed template: ["doc", "search", "--json", "{\\"keywords\\":[\\"keyword\\"],\\"limit\\":10}"].',
+            "WeCom write commands remain disabled until scope and impact can be accurately verified.",
         ].join(" "),
     },
 };
@@ -113,4 +102,251 @@ export function createCliConnectorTools(params) {
         });
     }
     return tools;
+}
+const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const ghCreateIssueSchema = z.strictObject({
+    action: z.literal("create_issue"),
+    repo: z.string().trim().regex(REPO_RE),
+    title: z.string().trim().min(1).max(256),
+    body: z.string().max(16_000),
+});
+const ghCommentIssueSchema = z.strictObject({
+    action: z.literal("comment_issue"),
+    repo: z.string().trim().regex(REPO_RE),
+    number: z.number().int().positive(),
+    body: z.string().trim().min(1).max(16_000),
+});
+const ghCreatePrSchema = z.strictObject({
+    action: z.literal("create_pr"),
+    repo: z.string().trim().regex(REPO_RE),
+    title: z.string().trim().min(1).max(256),
+    body: z.string().max(16_000),
+    head: z.string().trim().min(1).max(128),
+    base: z.string().trim().min(1).max(128),
+});
+const ghCommentPrSchema = z.strictObject({
+    action: z.literal("comment_pr"),
+    repo: z.string().trim().regex(REPO_RE),
+    number: z.number().int().positive(),
+    body: z.string().trim().min(1).max(16_000),
+});
+export function createGitHubWriteTool(params) {
+    const { scope, ledger, signal, now, githubWrite } = params;
+    const branches = [];
+    if (githubWrite.allowedActions.includes("create_issue"))
+        branches.push(ghCreateIssueSchema);
+    if (githubWrite.allowedActions.includes("comment_issue"))
+        branches.push(ghCommentIssueSchema);
+    if (githubWrite.allowedActions.includes("create_pr"))
+        branches.push(ghCreatePrSchema);
+    if (githubWrite.allowedActions.includes("comment_pr"))
+        branches.push(ghCommentPrSchema);
+    if (branches.length === 0)
+        return null;
+    const inputSchema = branches.length === 1
+        ? branches[0]
+        : z.discriminatedUnion("action", branches);
+    const preparedByCallId = new Map();
+    const preparedByDigest = new Map();
+    async function prepareApproval(rawArgs, toolCallId) {
+        signal.throwIfAborted();
+        const parsed = inputSchema.safeParse(rawArgs);
+        if (!parsed.success)
+            throw new BotError("protocol/args-invalid", "GitHub 写入参数不完整或超出允许模板");
+        const args = parsed.data;
+        if (!githubWrite.allowedActions.includes(args.action)) {
+            throw new BotError("permission/denied", `当前 GitHub 策略不允许 ${args.action}`);
+        }
+        const snapshot = githubWrite.resolveSnapshot(args.action, args.repo);
+        const argsDigest = digestApproval(args);
+        let cliArgs;
+        let title;
+        let summary;
+        let preview;
+        if (args.action === "create_issue") {
+            cliArgs = ["issue", "create", "--repo", args.repo, "--title", args.title, "--body", args.body];
+            title = "确认创建 GitHub Issue";
+            summary = `在 ${args.repo} 创建 Issue「${args.title}」`;
+            preview = { 动作: "创建 Issue", 仓库: args.repo, 标题: args.title, 正文: args.body };
+        }
+        else if (args.action === "comment_issue") {
+            cliArgs = ["issue", "comment", String(args.number), "--repo", args.repo, "--body", args.body];
+            title = "确认评论 GitHub Issue";
+            summary = `在 ${args.repo} #${args.number} 添加评论`;
+            preview = { 动作: "评论 Issue", 仓库: args.repo, 编号: `#${args.number}`, 评论正文: args.body };
+        }
+        else if (args.action === "create_pr") {
+            cliArgs = ["pr", "create", "--repo", args.repo, "--head", args.head, "--base", args.base, "--title", args.title, "--body", args.body];
+            title = "确认创建 GitHub Pull Request";
+            summary = `在 ${args.repo} 创建 PR「${args.title}」（${args.head} -> ${args.base}）`;
+            preview = { 动作: "创建 PR", 仓库: args.repo, 分支: `${args.head} -> ${args.base}`, 标题: args.title, 正文: args.body };
+        }
+        else {
+            cliArgs = ["pr", "comment", String(args.number), "--repo", args.repo, "--body", args.body];
+            title = "确认评论 GitHub Pull Request";
+            summary = `在 ${args.repo} PR #${args.number} 添加评论`;
+            preview = { 动作: "评论 PR", 仓库: args.repo, 编号: `#${args.number}`, 评论正文: args.body };
+        }
+        const approval = {
+            title,
+            summary,
+            target: `GitHub · ${args.repo}`,
+            impact: "将通过受控 gh 模板向目标仓库提交外部写入。",
+            risk: "仓库成员或公开访客可能立即看到此变更并触发通知。",
+            preview,
+            binding: { app: "github", action: args.action, repo: args.repo },
+            connectorBinding: {
+                kind: "github",
+                app: "github",
+                instance: "default",
+                service: "github",
+                action: args.action,
+                resourceId: args.repo,
+                snapshot,
+                reconcile: { action: args.action, repo: args.repo },
+            },
+        };
+        const entry = { argsDigest, cliArgs, snapshot, approval };
+        if (toolCallId)
+            preparedByCallId.set(toolCallId, entry);
+        preparedByDigest.set(argsDigest, entry);
+        return approval;
+    }
+    const tool = createTool({
+        id: "bot_github_write",
+        requireApproval: true,
+        description: `Approval-gated GitHub write templates (${githubWrite.allowedActions.join(", ")}). Every call requires single-use human confirmation.`,
+        inputSchema,
+        execute: async (rawArgs, ctx) => {
+            signal.throwIfAborted();
+            const parsed = inputSchema.safeParse(rawArgs);
+            if (!parsed.success)
+                throw new BotError("protocol/args-invalid", "GitHub 写入参数无效");
+            const argsDigest = digestApproval(parsed.data);
+            const callId = ctx?.agent?.toolCallId;
+            const prepared = (callId ? preparedByCallId.get(callId) : undefined) ?? preparedByDigest.get(argsDigest);
+            if (!prepared || prepared.argsDigest !== argsDigest)
+                throw new BotError("confirm/mismatch");
+            if (callId)
+                preparedByCallId.delete(callId);
+            preparedByDigest.delete(argsDigest);
+            const claimOutbound = ctx?.claimOutbound;
+            if (!claimOutbound)
+                throw new BotError("permission/denied");
+            const res = await githubWrite.executeWrite(prepared.cliArgs, {
+                signal,
+                approvedSnapshot: prepared.snapshot,
+                beforeOutbound: () => claimOutbound(prepared.approval.connectorBinding.reconcile),
+            });
+            ledger.appendAudit({
+                at: now(), event: "capability.github.write",
+                nodeId: scope.nodeId, botId: scope.botId, accountId: scope.accountId,
+                subject: prepared.approval.connectorBinding.action, outcome: res.exitCode === 0 ? "ok" : "error",
+            });
+            return { ok: res.exitCode === 0, exitCode: res.exitCode, stdout: res.stdout, stderr: res.stderr, urls: [...res.urls] };
+        },
+    });
+    return Object.assign(tool, { prepareConnectorApproval: prepareApproval });
+}
+const feishuCalendarCreateSchema = z.strictObject({
+    action: z.literal("calendar_create"),
+    summary: z.string().trim().min(1).max(256),
+    start: z.string().trim().min(1).max(64),
+    end: z.string().trim().min(1).max(64),
+});
+const feishuImSendSchema = z.strictObject({
+    action: z.literal("im_send"),
+    receiveId: z.string().trim().min(1).max(128),
+    text: z.string().trim().min(1).max(8_000),
+});
+export function createFeishuWriteTool(params) {
+    const { scope, ledger, signal, now, feishuWrite } = params;
+    const branches = [];
+    if (feishuWrite.allowedCalendarActions.includes("create_event"))
+        branches.push(feishuCalendarCreateSchema);
+    if (feishuWrite.allowedImActions.includes("send"))
+        branches.push(feishuImSendSchema);
+    if (branches.length === 0)
+        return null;
+    const inputSchema = branches.length === 1
+        ? branches[0]
+        : z.discriminatedUnion("action", branches);
+    const preparedByCallId = new Map();
+    const preparedByDigest = new Map();
+    async function prepareApproval(rawArgs, toolCallId) {
+        signal.throwIfAborted();
+        const parsed = inputSchema.safeParse(rawArgs);
+        if (!parsed.success)
+            throw new BotError("protocol/args-invalid", "飞书写入参数不完整或超出已核实范围");
+        const args = parsed.data;
+        const argsDigest = digestApproval(args);
+        const service = args.action === "calendar_create" ? "calendar" : "im";
+        const mappedAction = args.action === "calendar_create" ? "create_event" : "send";
+        const snapshot = feishuWrite.resolveSnapshot(service, mappedAction);
+        const cliArgs = args.action === "calendar_create"
+            ? ["calendar", "+create", "--as", "user", "--summary", args.summary, "--start", args.start, "--end", args.end]
+            : ["im", "+send", "--as", "user", "--receive-id", args.receiveId, "--text", args.text];
+        const approval = {
+            title: args.action === "calendar_create" ? "确认创建飞书日程" : "确认发送飞书消息",
+            summary: args.action === "calendar_create"
+                ? `在飞书日历创建「${args.summary}」（${args.start} ~ ${args.end}）`
+                : `向飞书会话 ${args.receiveId} 发送消息`,
+            target: args.action === "calendar_create" ? `飞书日历 · ${args.summary}` : `飞书消息 · ${args.receiveId}`,
+            impact: args.action === "calendar_create" ? "以本人身份（--as user）写入飞书日历。" : "以本人身份（--as user）向目标对象发送飞书消息。",
+            risk: args.action === "calendar_create" ? "写入后将同步至飞书日程。" : "飞书消息发出后可能无法撤回，请核对接收者与正文。",
+            preview: args.action === "calendar_create"
+                ? { 动作: "创建飞书日程", 身份: "本人 (--as user)", 标题: args.summary, 开始时间: args.start, 结束时间: args.end }
+                : { 动作: "发送飞书消息", 身份: "本人 (--as user)", 接收对象: args.receiveId, 消息正文: args.text },
+            binding: { app: "feishu", service, action: mappedAction },
+            connectorBinding: {
+                kind: "feishu",
+                app: "feishu",
+                instance: "default",
+                service,
+                action: mappedAction,
+                snapshot,
+                reconcile: { service, action: mappedAction },
+            },
+        };
+        const entry = { argsDigest, cliArgs, snapshot, approval };
+        if (toolCallId)
+            preparedByCallId.set(toolCallId, entry);
+        preparedByDigest.set(argsDigest, entry);
+        return approval;
+    }
+    const tool = createTool({
+        id: "bot_feishu_write",
+        requireApproval: true,
+        description: "Approval-gated Feishu write templates (strictly `--as user`). Every call requires single-use human confirmation.",
+        inputSchema,
+        execute: async (rawArgs, ctx) => {
+            signal.throwIfAborted();
+            const parsed = inputSchema.safeParse(rawArgs);
+            if (!parsed.success)
+                throw new BotError("protocol/args-invalid", "飞书写入参数无效");
+            const argsDigest = digestApproval(parsed.data);
+            const callId = ctx?.agent?.toolCallId;
+            const prepared = (callId ? preparedByCallId.get(callId) : undefined) ?? preparedByDigest.get(argsDigest);
+            if (!prepared || prepared.argsDigest !== argsDigest)
+                throw new BotError("confirm/mismatch");
+            if (callId)
+                preparedByCallId.delete(callId);
+            preparedByDigest.delete(argsDigest);
+            const claimOutbound = ctx?.claimOutbound;
+            if (!claimOutbound)
+                throw new BotError("permission/denied");
+            const res = await feishuWrite.executeWrite(prepared.cliArgs, {
+                signal,
+                approvedSnapshot: prepared.snapshot,
+                beforeOutbound: () => claimOutbound(prepared.approval.connectorBinding.reconcile),
+            });
+            ledger.appendAudit({
+                at: now(), event: "capability.feishu.write",
+                nodeId: scope.nodeId, botId: scope.botId, accountId: scope.accountId,
+                subject: prepared.approval.connectorBinding.action, outcome: res.exitCode === 0 ? "ok" : "error",
+            });
+            return { ok: res.exitCode === 0, exitCode: res.exitCode, stdout: res.stdout, stderr: res.stderr, urls: [...res.urls] };
+        },
+    });
+    return Object.assign(tool, { prepareConnectorApproval: prepareApproval });
 }

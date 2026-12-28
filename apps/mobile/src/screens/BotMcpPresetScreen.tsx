@@ -8,6 +8,7 @@ import {
   type BotMcpConnectionRequest,
   type BotMcpServer,
 } from "@dsh-mobile/protocol";
+import { previewAndApplyConnectorChange } from "../store/bot-connector-access.ts";
 import type { BotStore } from "../store/bot-store.ts";
 import { ActionButton, Hint, Pill, text } from "../ui/codex/Primitives.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
@@ -223,10 +224,21 @@ function ConnectedPresetScreen({ store, context, scope, oauthEnabled, preset, is
           targetServer = created.server;
           setView({ state: "ready", server: targetServer });
         }
+        const { applied } = await previewAndApplyConnectorChange(
+          store,
+          context,
+          {
+            target: { app: "mcp", instance: targetServer.serverId },
+            expectedRevision: Math.max(1, targetServer.revision),
+            change: { kind: "service", policy: { service: "mcp", actions: ["read"], resource: { kind: "account" }, groupRead: false, scheduleRead: false } },
+          },
+          signal,
+        );
         const startRes = await callMcp({
           action: "oauth_start",
           serverId: targetServer.serverId,
           revision: targetServer.revision,
+          changeOperationId: applied.operationId,
         }, signal);
         if (!stillCurrent() || startRes.action !== "oauth_start") return;
         if (!isBotMcpAuthorizationUrl(startRes.authorizationUrl)) {
@@ -288,7 +300,16 @@ function ConnectedPresetScreen({ store, context, scope, oauthEnabled, preset, is
             setLocalNotice(null);
             run(async signal => {
               try {
-                await callMcp({ action: "delete", serverId: server.serverId, revision: server.revision }, signal);
+                await previewAndApplyConnectorChange(
+                  store,
+                  context,
+                  {
+                    target: { app: "mcp", instance: server.serverId },
+                    expectedRevision: Math.max(1, server.revision),
+                    change: { kind: "disconnect" },
+                  },
+                  signal,
+                );
                 if (!stillCurrent()) return;
                 setAttempt(null);
                 setView({ state: "ready", server: null });

@@ -44,9 +44,13 @@ export function approvalStatus(card: BotPrivateCard) {
     declined: "已拒绝", expired: "已过期", cancelled: "已取消", revoked: "已撤销",
   }[card.decision];
   const execution = {
-    not_started: "尚未开始", waiting: "等待开始", running: "正在执行", succeeded: "执行成功", failed: "执行失败",
+    not_started: "尚未开始", waiting: "等待开始", running: "正在执行", succeeded: "执行成功",
+    failed: card.reasonCode === "connector/conflict" ? "执行失败，目标已被外部修改" : "执行失败",
     not_executed: card.reasonCode === "target_changed" ? "未执行，目标已变化"
-      : card.reasonCode === "revalidation_failed" ? "未执行，权限或目标复核失败" : "未执行", unknown: "执行结果待核实",
+      : card.reasonCode === "revalidation_failed" ? "未执行，权限或目标复核失败"
+      : card.reasonCode === "pre_outbound_aborted" ? "未执行，发送前已中止"
+      : card.reasonCode === "interrupted_before_outbound" ? "未执行，重启前未发出" : "未执行",
+    unknown: "执行结果待核实",
   }[card.execution];
   return { decision: automaticApproval(card) ? "已自动批准" : decision, execution };
 }
@@ -132,6 +136,22 @@ export function sameApproval(card: BotPrivateCard, other: BotPrivateCard | undef
     && card.review?.projectHash === other.review?.projectHash && card.review?.origin === other.review?.origin
     && card.source.requestId === other.source.requestId && card.source.sourceMessageId === other.source.sourceMessageId
     && card.source.sourceRevision === other.source.sourceRevision && card.decision === other.decision;
+}
+
+export function approveActionLabel(card: BotPrivateCard, secondStep = false): { readonly label: string; readonly dangerous: boolean } {
+  if (card.title.includes("删除")) {
+    return { label: secondStep ? "再次确认 · 删除一次" : "确认删除", dangerous: true };
+  }
+  if (card.title.includes("发送")) {
+    return { label: secondStep ? "再次确认 · 发送一次" : "确认发送", dangerous: false };
+  }
+  if (card.title.includes("修改")) {
+    return { label: secondStep ? "再次确认 · 修改一次" : "确认修改一次", dangerous: false };
+  }
+  if (card.title.includes("创建")) {
+    return { label: secondStep ? "再次确认 · 创建一次" : "确认创建一次", dangerous: false };
+  }
+  return { label: secondStep ? "再次确认 · 允许一次" : "允许一次", dangerous: false };
 }
 
 export function approvalOptions(active: Session, detail: Pick<BotPrivateCardResult, "card" | "complete" | "details">, now = Date.now()) {

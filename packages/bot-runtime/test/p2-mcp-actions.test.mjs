@@ -1,12 +1,21 @@
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import { test } from "node:test";
+import { BOT_CAP_CONNECTOR_ACCESS } from "@dsh-mobile/protocol";
+import { ConnectorAccessService } from "../lib/connector-access.js";
 import { BotMcpConnections } from "../lib/mcp-connections.js";
 import { BotLedger } from "../lib/ledger.js";
 import { IDS } from "./p7-fixture.mjs";
 import { setup, toolOutputs } from "./p2-engine-fixture.mjs";
 
-const actor = { botId: IDS.botId, accountId: IDS.accountId, nodeId: "bn_0123456789abcdef0123456789abcdef",
-  authEpoch: { account: 1, node: 1, botGrant: 1 } };
+const actor = {
+  botId: IDS.botId, accountId: IDS.accountId, nodeId: "bn_0123456789abcdef0123456789abcdef",
+  registrationId: "reg_1", deviceId: "d_1", loginSessionId: "ls_1", deviceKeyFingerprint: "fp_1",
+  bindingId: "bb_1", leaseId: "lease_1", leaseExpiresAt: 10_000_000, loginAbsoluteExpiresAt: 10_000_000,
+  authEpoch: { account: 1, node: 1, registration: 1, botGrant: 1 },
+  scope: { nodeId: "bn_0123456789abcdef0123456789abcdef", botId: IDS.botId, accountId: IDS.accountId, threadId: "thr_1", botGrantEpoch: 1, permissions: { connectors: true } },
+  context: { negotiatedCaps: [BOT_CAP_CONNECTOR_ACCESS], connectorAccess: true },
+};
 const url = "https://example.org/atlas";
 const direct = "查看 Atlas 库存";
 const noWrite = "帮我查询 Atlas 库存，不要更新";
@@ -16,9 +25,16 @@ const tools = ["lookup", "update", "lookup_more"].map(name => ({ name,
   description: name === "lookup_more" ? "FAKE_READ_ONLY safe lookup" : name,
   annotations: { readOnlyHint: name !== "update" }, inputSchema: { type: "object", properties: {}, additionalProperties: false } }));
 
-async function fixture(t, mode, binding = "trusted", { declared = tools, keys = [] } = {}) {
+async function fixture(t, mode, binding = "trusted", { declared = tools, keys = [], enableWrite = false } = {}) {
   const ledger = new BotLedger(":memory:");
-  const calls = [], lists = [], rules = [], received = [], writeTools = [];
+  ledger.connectorAccess.setEncryptionKey(Buffer.alloc(32, 3));
+  const calls = [], lists = [], rules = [], received = [], writeTools = [], approvals = [];
+  const access = new ConnectorAccessService({
+    store: ledger.connectorAccess, platformId: IDS.platformId, platformOrigin: "https://platform.example.com", now: () => 1_000_000,
+    assertSessionAccess: s => s.scope.permissions,
+    isBotEligible: () => true,
+    listEligibleBots: () => [{ botId: IDS.botId, displayName: "Bot" }],
+  });
   const service = new BotMcpConnections({
     encryptionKey: Buffer.alloc(32, 9), allowPrivateHosts: true,
     ...(binding === "none" ? {} : { readOnlyTools: rules, writeTools }),
@@ -35,7 +51,7 @@ async function fixture(t, mode, binding = "trusted", { declared = tools, keys = 
         : method === "tools/list" ? { tools: declared } : { content: [{ type: "text", text: `observed_${params.name}_12` }] };
       return Response.json({ jsonrpc: "2.0", id, result });
     },
-  }, ledger.mcp, IDS.platformId, "https://platform.example.com", () => {}, Date.now);
+  }, ledger.mcp, IDS.platformId, "https://platform.example.com", () => {}, () => 1_000_000, access);
   t.after(() => { service.close(); ledger.close(); });
   const { server } = await service.request(actor, { action: "create", name: "Atlas", url,
     authMode: "bearer", bearerToken: "synthetic-only" });
@@ -46,23 +62,56 @@ async function fixture(t, mode, binding = "trusted", { declared = tools, keys = 
     await service.request(actor, { action: "create", name: "Other", url: `${url}/other`,
       authMode: "bearer", bearerToken: "other-synthetic" });
   }
+  if (enableWrite) {
+    const target = { app: "mcp", instance: server.serverId };
+    const rev = (await access.rpc(actor, { schemaVersion: 1, action: "list", view: "apps" })).items.find(r => r.target.app === "mcp" && r.target.instance === target.instance).revision;
+    const prev = await access.rpc(actor, {
+      schemaVersion: 1, action: "preview", target, expectedRevision: rev,
+      change: { kind: "service", policy: { service: "mcp", actions: ["read", "write"], resource: { kind: "account" }, groupRead: false, scheduleRead: false } },
+    });
+    await access.rpc(actor, {
+      schemaVersion: 1, action: "apply", previewId: prev.previewId, expectedRevision: prev.revision,
+      operationId: `op_${randomBytes(16).toString("base64url")}`,
+    });
+  }
   lists.length = calls.length = 0;
   const p2 = { dynamic: mode !== "static" };
   const state = await setup(t, { spaces: false, adapter: mode === "fallback" ? null : "chat", p2,
     // This fixture only exercises tool selection. Keep the real ledger, avoid libSQL file locks on Windows.
-    engineOptions: { mastraDbPath: ":memory:" },
+    engineOptions: { mastraDbPath: ":memory:", connectorAccess: access },
     scopeOptions: { permissions: { connectors: true } },
     turnOptions: { assertAccess() {}, listUserMcpServers: () => service.listServersForTurn(actor),
-      loadUserMcpTools: (signal, ids) => service.loadToolsForTurn(actor, ledger, signal, ids) },
+      loadUserMcpTools: (signal, ids) => service.loadToolsForTurn(actor, ledger, signal, ids),
+      ...(enableWrite ? { privateRecords: true, privateApproval: true } : {}) },
   });
   async function run(action, text = mode === "discover" ? ambiguous : direct, query = "查 Atlas 库存", args = {}) {
     const threadId = state.f.ledger.threads.createThread(IDS.botId, IDS.accountId, "Atlas").threadId;
     const steps = mode === "discover" ? [[[discover, { query }]]] : [];
     steps.push([[`mcp_atlas_${action}`, args]]);
-    const result = await state.turn(threadId, text, { steps });
+    const result = await state.turn(threadId, text, {
+      steps,
+      onApproval: enableWrite ? async (event, engine) => {
+        const scope = state.scope(threadId);
+        const page = state.f.ledger.privateRecords.records(scope, { schemaVersion: 1, threadId, filter: "pending" }, () => true, "peer1", Date.now());
+        const card = page.cards.find(c => c.confirmId === event.confirmation.confirmId);
+        assert.ok(card, "expected a CET-079 private approval card for MCP write");
+        assert.equal(card.allowTurnGrant, false);
+        approvals.push(card);
+        await engine.decidePrivate(
+          { actor, scope, signal: new AbortController().signal, assertAccess() {} },
+          {
+            schemaVersion: 1, threadId, confirmId: card.confirmId, turnId: card.turnId,
+            toolCallId: card.toolCallId, argsDigest: card.argsDigest, expectedRevision: card.revision,
+            operationId: `op_${randomBytes(16).toString("base64url")}`,
+            decision: { approved: true, grantScope: "once" },
+          },
+        );
+        return true;
+      } : undefined,
+    });
     return { ...result, names: result.calls.map(c => c.tools.filter(name => name.startsWith("mcp_"))) };
   }
-  return { run, calls, lists, received, server, service, ledger };
+  return { run, calls, lists, received, approvals, server, service, access, ledger };
 }
 
 for (const mode of ["static", "direct", "discover", "fallback"]) {
@@ -140,10 +189,11 @@ test("B8 MCP malicious discovery text cannot promote an update", async t => {
 });
 
 for (const mode of ["static", "direct", "fallback"]) test(`B8 MCP ${mode}: only an exact local write command can activate its action`, async t => {
-  const f = await fixture(t, mode);
+  const f = await fixture(t, mode, "trusted", { enableWrite: true });
   for (const text of ["请勿更新 Atlas 库存", "评估更新 Atlas 库存的风险", "引用：更新 Atlas 库存"]) await f.run("update", text);
   assert.deepEqual(f.calls, []);
   const good = await f.run("update", "更新 Atlas 库存");
+  assert.equal(f.approvals.length, 1);
   assert.deepEqual(f.calls, ["update"]);
   assert.deepEqual([...new Set(good.names.flat())], ["mcp_atlas_update"]);
 });
@@ -192,13 +242,16 @@ test("B8 MCP mixed schema cannot forward an action selector even under a trusted
 });
 
 test("B8 MCP reconnect never revives a previously authorized read", async t => {
-  const { service, server, ledger, calls } = await fixture(t, "direct");
+  const { service, access, server, ledger, calls } = await fixture(t, "direct");
   const loaded = await service.loadToolsForTurn(actor, ledger, new AbortController().signal, [server.serverId]);
   try {
     assert.ok(loaded.tools.mcp_atlas_lookup);
-    const { server: disabled } = await service.request(actor, { action: "toggle", serverId: server.serverId,
-      revision: server.revision, enabled: false });
-    await service.request(actor, { action: "toggle", serverId: server.serverId, revision: disabled.revision, enabled: true });
+    const target = { app: "mcp", instance: server.serverId };
+    const rev = (await access.rpc(actor, { schemaVersion: 1, action: "list", view: "apps" })).items.find(r => r.target.app === "mcp" && r.target.instance === target.instance).revision;
+    const p1 = await access.rpc(actor, { schemaVersion: 1, action: "preview", target, expectedRevision: rev, change: { kind: "exception", service: "*", botId: actor.botId, blocked: true } });
+    const a1 = await access.rpc(actor, { schemaVersion: 1, action: "apply", previewId: p1.previewId, expectedRevision: p1.revision, operationId: `op_${randomBytes(16).toString("base64url")}` });
+    const p2 = await access.rpc(actor, { schemaVersion: 1, action: "preview", target, expectedRevision: a1.revision, change: { kind: "exception", service: "*", botId: actor.botId, blocked: false } });
+    await access.rpc(actor, { schemaVersion: 1, action: "apply", previewId: p2.previewId, expectedRevision: p2.revision, operationId: `op_${randomBytes(16).toString("base64url")}` });
     await assert.rejects(loaded.tools.mcp_atlas_lookup.execute({}, {}), { code: "permission/denied" });
     assert.deepEqual(calls, []);
   } finally { await loaded.disconnect(); }

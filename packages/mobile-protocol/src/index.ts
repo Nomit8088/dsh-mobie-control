@@ -46,6 +46,7 @@ export * from "./push.ts";
 export * from "./push-webhook.ts";
 export * from "./platform-events.ts";
 export * from "./bot.ts";
+export * from "./bot-connector-access.ts";
 export * from "./bot-google.ts";
 export * from "./bot-cli-connectors.ts";
 export * from "./bot-mcp.ts";

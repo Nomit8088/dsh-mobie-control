@@ -1,4 +1,5 @@
 import { actionOf, connectionState, exact, literal, revision } from "./bot-fields.ts";
+import { isBotPrivateOperationId } from "./bot-private.ts";
 
 export const BOT_CAP_MAIL_CONNECTION = "bot/v1/mail-connection" as const;
 
@@ -24,14 +25,14 @@ export type BotMailConnectionRequest =
       readonly provider: BotMailProvider;
       readonly email: string;
       readonly authCode: string;
+      readonly changeOperationId: string;
     }
-  | { readonly action: "test"; readonly provider: BotMailProvider }
-  | { readonly action: "disconnect"; readonly provider: BotMailProvider; readonly revision: number };
+  | { readonly action: "test"; readonly provider: BotMailProvider };
 
 export type BotMailConnectionResponse =
   | { readonly action: "list"; readonly connections: readonly BotMailConnection[] }
   | {
-      readonly action: "view" | "connect" | "test" | "disconnect";
+      readonly action: "view" | "connect" | "test";
       readonly connection: BotMailConnection | null;
     };
 
@@ -90,12 +91,7 @@ export function parseBotMailConnectionRequest(value: unknown): BotMailConnection
         provider: isBotMailProvider,
         email: isBotMailAddress,
         authCode: isBotMailAuthCode,
-      }) ? value : null;
-    case "disconnect":
-      return exact(value, {
-        action: literal(action),
-        provider: isBotMailProvider,
-        revision,
+        changeOperationId: isBotPrivateOperationId,
       }) ? value : null;
     default:
       return null;
@@ -121,7 +117,6 @@ export function parseBotMailConnectionResponse(value: unknown): BotMailConnectio
     case "view":
     case "connect":
     case "test":
-    case "disconnect":
       return exact(value, { action: literal(action), connection: isNullableConnection }) ? value : null;
     default:
       return null;

@@ -54,31 +54,20 @@ export type BotMcpConnectionRequest = {
     readonly action: "oauth_start";
     readonly serverId: string;
     readonly revision: number;
+    readonly changeOperationId: string;
 } | {
     readonly action: "oauth_status" | "oauth_cancel";
     readonly attemptId: string;
 } | {
     readonly action: "test";
     readonly serverId: string;
-} | {
-    readonly action: "toggle";
-    readonly serverId: string;
-    readonly revision: number;
-    readonly enabled: boolean;
-} | {
-    readonly action: "delete";
-    readonly serverId: string;
-    readonly revision: number;
 };
 export type BotMcpConnectionResponse = {
     readonly action: "list";
     readonly servers: readonly BotMcpServer[];
 } | {
-    readonly action: "create" | "update" | "test" | "toggle";
+    readonly action: "create" | "update" | "test";
     readonly server: BotMcpServer;
-} | {
-    readonly action: "delete";
-    readonly serverId: string;
 } | {
     readonly action: "oauth_start";
     readonly serverId: string;

@@ -34,6 +34,27 @@ export async function connectorGuide(store: BotStore, context: BotContextV1, req
   const current = () => !signal.aborted && canManageConnector(store, context, connector);
   if (!current()) return null;
   try {
+    if (store.isCurrentConnectorAccess?.(context)) {
+      const targetApp = connector === "mail" ? "qq" : connector;
+      const targetService = connector === "google" ? (service ?? "calendar")
+        : connector === "mail" ? "mail"
+        : connector === "feishu" ? "calendar"
+        : connector === "wecom" ? "doc"
+        : connector;
+      const list = await store.connectorAccess(context, {
+        schemaVersion: 1, action: "list", view: "bot", botId: context.botId, limit: 50,
+      }, signal);
+      if (!current() || list.action !== "list") return null;
+      const row = (list.items as readonly import("@dsh-mobile/protocol").BotConnectorAccessRow[])
+        .find(item => item.target.app === targetApp && item.service === targetService);
+      if (!row) return "去连接";
+      if (row.blocked) return "恢复此 Bot";
+      if (row.connection === "reauthorize" || row.reason === "reauthorize") return "重新连接";
+      if (row.connection === "disconnected" || row.policy.actions.length === 0) {
+        return connector === "google" && targetService === "calendar" ? "连接 Google 日历" : "去连接";
+      }
+      return null;
+    }
     const view = connector === "google" ? await store.googleConnection(context, { action: "view" }, signal)
       : connector === "mail" ? await store.mailConnection(context, { action: "view", provider: "qq" }, signal)
       : await store.cliConnection(context, { action: "view", connector }, signal);
@@ -42,10 +63,10 @@ export async function connectorGuide(store: BotStore, context: BotContextV1, req
     if (!connection) return "去连接";
     if ("connector" in connection && connection.connector !== connector) return null;
     if (connection.state === "reauthorize") return "重新连接";
-    if ("enabledForBot" in connection && !connection.enabledForBot) return "为此 Bot 启用";
+    if ("enabledForBot" in connection && !connection.enabledForBot) return "恢复此 Bot";
     if ("services" in connection && service) {
       if (!connection.services.includes(service)) return "去连接";
-      if (!connection.grantedServices.includes(service)) return "为此 Bot 启用";
+      if (!connection.grantedServices.includes(service)) return "恢复此 Bot";
     }
     return null;
   } catch (error) {

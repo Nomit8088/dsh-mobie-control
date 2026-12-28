@@ -40,7 +40,7 @@ test("T19 only this phone's live completed send can supply the guide, regardless
   const guide = () => connectorGuide(h.store, request.context, request, new AbortController().signal);
   assert.equal(await guide(), "去连接");
   connection = { connector: "feishu", label: "test", revision: 1, state: "connected", enabledForBot: false };
-  assert.equal(await guide(), "为此 Bot 启用");
+  assert.equal(await guide(), "恢复此 Bot");
   connection.enabledForBot = true;
   assert.equal(await guide(), null);
   await h.store.reconnectActive();

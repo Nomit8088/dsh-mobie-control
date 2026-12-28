@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- CET-079 落地托管 Bot 统一应用权限层与连接器写入逐次确认：
+  - **统一权限基础设施**：新增 `ConnectorAccessStore`（`connector_slots` / 加密 `connector_service` / 非自动清除 `connector_exception` / 幂等 `connector_change`）与 `ConnectorAccessService`（单点 `resolve`、`matchesSnapshot`、`serviceDependencyVersion`、`bot/connector/access` 双向查询与一次性预览提交、`bot/connector/changed` 推送）；Google / QQ 邮箱 / CLI / 远程 MCP 认证入口强制绑定 `changeOperationId`，移除绕过统一权限层的旧版 `grant`/`toggle`/`disconnect`/`delete`。单 Bot 整应用或单服务关闭在扩权、重连、重启和 `botGrantEpoch` 变化后持久保留；个人群聊读与定时简报读分别默认关闭且开启后仍只读，多账号群与个人直连不接入托管连接器凭据。
+  - **Google 最小权限与全链路写入确认**：Google OAuth 首次连接默认仅申请主日历只读（`calendar.readonly`），严格校验授权 URL scope 白名单并在兑换与刷新时核实实际授权范围；`bot_google_workspace` 严格只读，写入拆分为 `bot_google_calendar_write`（确定性 ID、`If-Match`/412 冲突保护、重复系列保护与 `sendUpdates` 预览）、`bot_google_gmail_write`（草稿/发送拆分、支持只发不读）与 `bot_google_drive_write`（校验选定资源/父目录与版本）。
+  - **QQ 邮箱、CLI 与远程 MCP 适配**：`bot_mail` 强制只读（`EXAMINE` + `BODY.PEEK`），新增 `bot_mail_write`（`create_draft`/`mark_read`/`mark_unread`/`send`，强绑定 `folder + UIDVALIDITY + uid`，`delete` 保持禁用）；CLI 拆分 `bot_github_write` / `bot_feishu_write` 与严格命令分类器（阻断 `gh api`/`workflow`/`run`/`release`/`gist`/`project`、飞书 `--as` 切换身份及企业微信所有写动作）；远程 MCP 非 OAuth 创建默认只读，经审核写工具须同时开启 `mcp:write` 并逐次审批，配置变更轮转代次并作废旧快照。
+  - **原子出站消费与纯只读查证**：所有连接器写入强制通过私聊审批卡逐次确认，禁止 Auto Review、`grantScope: "turn"` 及旧版 `bot/confirm/respond` 绕过；最终出站前经 `claimLiveOutbound` 原子认领（`waiting → running`），重启区分未出站 `not_executed` 与已出站 `unknown`；新增 `private-connectors.ts` 在结果未知时纯只读查证原操作（删除 404 保持 `unknown`，撤权后零上游调用）。仅完成本地自动化与模拟服务验证，真实第三方 OAuth/CLI 与双机现场验收待测。
 - 修复隔离浏览器页面守卫重复注册及同页连续被拒导航（如 `chrome://` 触发错误页后紧接 `data:`）时的异步恢复竞态：按页去重监听并串行执行 `about:blank` 复位，每次复位后复查当前地址，连续失败时 fail-closed 关闭页面并记入审计。
 - 修复 Windows 托管 Bot 读取 PDF 时，字体和字符映射目录的尾部分隔符导致 PDF.js 在解析前拒绝文件的问题。个人直连仍只支持文字。
 - CET-078 新增[个人节点终端向导](../../deploy/bot-runtime/README.md#仅供本人使用的节点)、私网扫码、本人设备管理、独立话题与文本流、模型选择、每日额度和原号查证。托管入口与个人目录互斥。个人模型不装配工具、长期记忆、计划或连接器。仅隔离验证，未部署。

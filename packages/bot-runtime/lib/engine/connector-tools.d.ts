@@ -9,6 +9,8 @@ type ConnectorOptions = Pick<BotSendTurnInput, "google" | "cli" | "mail" | "asse
     readonly connectors?: BotAppConnections;
     readonly consumeApproval?: Parameters<typeof createAppConnectorTools>[0]["consumeApproval"];
     readonly unattended: boolean;
+    readonly isGroup?: boolean;
+    readonly privateApproval?: boolean;
     readonly gate?: SpaceToolGate;
 };
 /** Build only from session-bound grants. Presentation hints never confer access. */

@@ -5,6 +5,7 @@ import { type BotMemoryChangeEvent, type BotMemoryClearArgs, type BotMemoryDelet
 import { type BotThreadClearArgs, type BotThreadCreateArgs, type BotThreadDeleteArgs, type BotThreadListArgs, type BotThreadSuggestion, type BotThreadUpdateArgs } from "./bot-threads.ts";
 import { type BotSkillDeleteArgs, type BotSkillGetArgs, type BotSkillListArgs, type BotSkillUpsertArgs } from "./bot-skills.ts";
 import { type BotManagedSkillListArgs, type BotManagedSkillSetArgs } from "./bot-managed-skills.ts";
+import { type BotConnectorAccessRequest, type BotConnectorChangedFrame } from "./bot-connector-access.ts";
 import { type BotGoogleConnectionRequest } from "./bot-google.ts";
 import { type BotCliConnectionRequest } from "./bot-cli-connectors.ts";
 import { type BotMcpConnectionRequest } from "./bot-mcp.ts";
@@ -207,6 +208,7 @@ export interface BotRpcArgsMap extends BotGroupRpcArgsMap, TaskRpcArgsMap, BotRo
     "bot/skill/get": BotSkillGetArgs;
     "bot/skill/upsert": BotSkillUpsertArgs;
     "bot/skill/delete": BotSkillDeleteArgs;
+    "bot/connector/access": BotConnectorAccessRequest;
     "bot/google/connection": BotGoogleConnectionRequest;
     "bot/cli/connection": BotCliConnectionRequest;
     "bot/mcp/connection": BotMcpConnectionRequest;
@@ -333,7 +335,7 @@ export interface BotAccessRevokedFrame {
     readonly authEpoch?: BotAuthEpoch;
     readonly at: number;
 }
-export type BotPushFrame = BotCoordChanged | BotPrivateChanged | BotDispatchTaskChanged | BotDispatchPreviewChanged | BotTurnStartedFrame | BotTurnDeltaFrame | BotToolProgressFrame | BotConfirmRequestFrame | BotConfirmClosedFrame | BotTurnTerminalFrame | BotAccessRevokedFrame | BotComputerStateFrame | BotGroupPushFrame;
+export type BotPushFrame = BotCoordChanged | BotPrivateChanged | BotConnectorChangedFrame | BotDispatchTaskChanged | BotDispatchPreviewChanged | BotTurnStartedFrame | BotTurnDeltaFrame | BotToolProgressFrame | BotConfirmRequestFrame | BotConfirmClosedFrame | BotTurnTerminalFrame | BotAccessRevokedFrame | BotComputerStateFrame | BotGroupPushFrame;
 export type BotClientFrame = BotOfferFrame | BotHelloFrame | BotReqFrame | BotPingFrame | BotByeFrame;
 export type BotServerFrame = BotChallengeFrame | BotAcceptedFrame | BotRejectedFrame | BotResFrame | BotPushFrame | BotPongFrame | BotByeFrame | BotErrorFrame;
 export declare function computeBotOfferDigest(offer: BotOfferFrame, sha256Hex: BotSha256Hex): string;

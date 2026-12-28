@@ -14,6 +14,7 @@ import { TaskFileStore, type TaskFileStoreOptions } from "./task-files.ts";
 import { TaskCommands } from "./task-command.ts";
 import { type BotAccountUsageItem, type BotComputerSettingsSetArgs, type BotComputerSettings, type BotHistoryItem, type BotGrantStatus, type BotLoginRevocation, type BotPendingConfirmation, type BotPersonaPreset, type BotPersonalCommand, type BotPersonalNodeAck, type BotPersonalSettings, type BotPersonalSettingsSetArgs, type BotReasoningEffort, type BotSigned, type BotTurnTerminalStatus, type BotTurnUsage, type DshTimelineBinding, type TrustKeyset, type TrustState } from "@dsh-mobile/protocol";
 import { BotGoogleStore } from "./google-store.ts";
+import { ConnectorAccessStore } from "./connector-access-store.ts";
 import { BotCliStore } from "./cli-store.ts";
 import { BotMcpStore } from "./mcp-store.ts";
 import { BotMailStore } from "./mail-store.ts";
@@ -188,6 +189,7 @@ export declare class BotLedger {
     readonly coord: CoordLedger;
     readonly personalOpen: PersonalOpen;
     readonly google: BotGoogleStore;
+    readonly connectorAccess: ConnectorAccessStore;
     readonly cli: BotCliStore;
     readonly mcp: BotMcpStore;
     readonly mail: BotMailStore;

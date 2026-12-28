@@ -5,6 +5,7 @@ import { type BotAdmissionController } from "../admission.ts";
 import type { BotBrowserManager } from "../capabilities/browser.ts";
 import { type BotBrowserToolsProvider, type BotToolMap } from "../capabilities/registry.ts";
 import type { BotSandboxFs } from "../capabilities/sandbox-fs.ts";
+import type { ConnectorAccessService } from "../connector-access.ts";
 import type { BotAppConnections } from "../app-connections.ts";
 import { type ReplyIssue } from "../reply-action-read.ts";
 import type { PrivateGitlab } from "../private-gitlab.ts";
@@ -47,6 +48,7 @@ export interface MastraEngineOptions {
     readonly localReview?: LocalReviewAccess;
     readonly skillManager?: BotSkillManager;
     readonly appConnections?: BotAppConnections;
+    readonly connectorAccess?: ConnectorAccessService;
     readonly privateGitlab?: PrivateGitlab;
     readonly dshDispatch?: BotDshDispatch;
     readonly executionTargets?: boolean;

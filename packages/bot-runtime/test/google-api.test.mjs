@@ -15,7 +15,7 @@ const gmailSendScope = "https://www.googleapis.com/auth/gmail.send";
 const calendarScope = "https://www.googleapis.com/auth/calendar.events";
 const driveScope = "https://www.googleapis.com/auth/drive";
 const gmailReadonlyScope = "https://www.googleapis.com/auth/gmail.readonly";
-const calendarReadonlyScope = "https://www.googleapis.com/auth/calendar.events.readonly";
+const calendarReadonlyScope = "https://www.googleapis.com/auth/calendar.events.owned.readonly";
 
 function fakeApi(handler) {
   const calls = [];
@@ -46,15 +46,15 @@ function checkRead({ options }) {
   assert.equal(options.body, undefined);
 }
 
-test("authorization requests offline PKCE consent for just the selected services", () => {
+test("authorization requests offline PKCE consent for just the selected minimal scopes", () => {
   const { api, calls } = fakeApi(() => assert.fail("unexpected network request"));
-  const auth = new URL(api.authorizationUrl("opaque-state", "pkce-challenge", ["drive", "gmail"], "person@example.com"));
+  const auth = new URL(api.authorizationUrl("opaque-state", "pkce-challenge", [calendarReadonlyScope], "person@example.com"));
   assert.equal(`${auth.origin}${auth.pathname}`, "https://accounts.google.com/o/oauth2/v2/auth");
   assert.deepEqual(Object.fromEntries(auth.searchParams), {
     client_id: config.clientId,
     redirect_uri: config.redirectUri,
     response_type: "code",
-    scope: `openid email ${driveScope} ${gmailModifyScope} ${gmailSendScope}`,
+    scope: `openid email ${calendarReadonlyScope}`,
     state: "opaque-state",
     code_challenge: "pkce-challenge",
     code_challenge_method: "S256",
@@ -63,7 +63,7 @@ test("authorization requests offline PKCE consent for just the selected services
     login_hint: "person@example.com",
   });
   assert.equal(JSON.stringify(api), "{}");
-  assert.throws(() => api.authorizationUrl("state", "challenge", ["contacts"]), errorCode("invalid-input"));
+  assert.throws(() => api.authorizationUrl("state", "challenge", ["https://evil.example/scope"]), errorCode("invalid-input"));
   assert.throws(() => api.authorizationUrl("state", "challenge", []), errorCode("invalid-input"));
   assert.equal(calls.length, 0);
 });
@@ -93,7 +93,11 @@ test("exchange and refresh use form posts and report only explicitly returned re
     return Response.json({ access_token: "ya29.new", expires_in: 3599, token_type: "Bearer" });
   });
   assert.deepEqual(await api.exchange("code+value", "specific-verifier"), {
-    accessToken: "ya29.access", refreshToken: "1//refresh", expiresIn: 3600, services: ["gmail", "calendar"],
+    accessToken: "ya29.access",
+    refreshToken: "1//refresh",
+    expiresIn: 3600,
+    scopes: [calendarReadonlyScope, "openid", gmailReadonlyScope],
+    services: ["gmail", "calendar"],
   });
   assert.deepEqual(await api.refresh("1//refresh"), { accessToken: "ya29.new", expiresIn: 3599 });
   const emptyGrant = fakeApi(() => Response.json({ access_token: "ya29.access", expires_in: 3600, scope: "openid email" }));

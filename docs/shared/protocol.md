@@ -2009,6 +2009,24 @@ App 使用现有 `bot/model/set` 写入选择。节点用当前模型目录校�
 
 ## Bot 应用连接器协议
 
+### CET-079 统一应用权限与授权变更
+
+适用于 CET-079 开发树（开发期各端同步升级）。`/bot/v1` 新增可选能力 `bot/v1/connector-access` 与握手字段 `BotContextV1.connectorAccess?: true`。[契约与严格解析器](../../packages/mobile-protocol/src/bot-connector-access.ts) · [帧校验](../../packages/mobile-protocol/src/bot-frames.ts)
+
+| 方法 / 帧 | 方向 | 语义与边界 |
+| --- | --- | --- |
+| `bot/connector/access` (`list`) | App → 节点 | 双向查询：`view: "apps"` 按应用/服务列出账号策略与第三方实际授权摘要；`view: "bot"` 按 `botId` 查询该 Bot 对各应用服务的有效权限与关闭来源；`view: "members"` 按 `target + service` 反查全部符合条件 Bot 的访问资格与有效动作。支持游标分页与单页体积上限。 |
+| `bot/connector/access` (`preview`) | App → 节点 | 变更前只读预览（`change.kind`: `service` / `exception` / `disconnect`），绑定 `expectedRevision`，返回一次性 `previewId`、前后差异、受影响 Bot 数、保留例外数与是否需要第三方授权（`requiresAuth`）。修订不匹配返回 `connector/conflict`。 |
+| `bot/connector/access` (`apply`) | App → 节点 | 消费一次性 `previewId` 并绑定幂等 `operationId` 与 `expectedRevision`。无需第三方授权时原子落库并推进修订；需要第三方授权时返回 `state: "needs_auth"`，由对应认证入口携带 `changeOperationId` 完成后才生效。 |
+| `bot/connector/access` (`status` / `cancel`) | App → 节点 | 按 `operationId` 只读核对变更状态（`applied` / `needs_auth` / `pending` / `failed` / `cancelled` / `expired` / `unknown`）或取消未完成的授权变更。 |
+| `bot/connector/changed` | 节点 → App | 授权策略、单 Bot 例外、断开或上游实际范围变化后推送 `{ target, revision, generation }`。App 按单调修订刷新连接器视图与私聊待办，不自动重放待审批写入。 |
+
+- **认证入口绑定**：`bot/google/connection`（`start`）、`bot/mail/connection`（`connect`）、`bot/cli/connection`（`start` / `token`）与 `bot/mcp/connection`（`oauth_start`）均强制绑定 `changeOperationId`，不再提供绕过统一权限层的旧版 `grant`、`toggle`、`disconnect` 或 `delete` 动作。
+- **单 Bot 例外持久化**：`exception` 支持按整应用（`service: "*"`）或具体服务关闭单只 Bot，写入不可自动清除的例外记录；后续扩权、重连、重启与 `botGrantEpoch` 变化均不得清空。
+- **写入审批与查证**：连接器写入复用 `bot/v1/private-approval` 私聊审批卡，强制 `allowTurnGrant: false` 且拒绝通过 `bot/confirm/respond` 绕过；终态分开表达 `approved` / `running` / `succeeded` / `not_executed` / `failed` / `unknown`，结果未知时经 `bot/private/card` 触发纯只读查证，严禁自动重发。
+
+### Phase 2 应用连接器扩展
+
 Phase 2 在 `/bot/v1` 增加三个可选能力。App 同时检查 `negotiatedCaps` 和 `bot/accepted.context` 中对应的 `true` 字段才调用管理 RPC。节点仅在双方协商成功且配置和账号权限满足时发送这些字段。缺失字段按不可用处理，旧 App 继续收到原上下文形状。
 
 | 可选能力 | `BotContextV1` 字段 | 管理 RPC | `action` |

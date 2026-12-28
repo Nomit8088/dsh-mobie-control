@@ -45,6 +45,7 @@ export interface MailMessageSummary {
 }
 
 export interface MailMessageDetail extends MailMessageSummary {
+  readonly uidValidity?: number;
   readonly cc: string;
   readonly messageId: string;
   readonly body: string;
@@ -947,6 +948,10 @@ export class BotMailClient {
       const folder = await this.#resolveRawFolder(imap, params.folder, deadlineMs);
       const sel = await imap.command(`EXAMINE ${imapQuote(folder.rawName)}`, deadlineMs);
       if (sel.status !== "OK") throw new MailClientError("protocol", `Unable to open folder ${folder.displayName}`);
+      const uidValMatch = sel.untagged
+        .map(u => /\[UIDVALIDITY\s+(\d+)\]/iu.exec(u.line))
+        .find(Boolean);
+      const uidValidity = uidValMatch ? Number.parseInt(uidValMatch[1]!, 10) : undefined;
       const fetchRes = await imap.command(
         `UID FETCH ${params.uid} (UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[]<0.${MAX_FETCH_BODY_BYTES}>)`,
         deadlineMs,
@@ -967,6 +972,7 @@ export class BotMailClient {
 
       return {
         uid: params.uid,
+        ...(uidValidity !== undefined ? { uidValidity } : {}),
         folder: folder.displayName,
         subject: cleanSingleLine(decodeRfc2047(parsed.headers.get("subject") ?? ""), 200) || "(无主题)",
         from: cleanSingleLine(decodeRfc2047(parsed.headers.get("from") ?? ""), 160),
@@ -983,7 +989,12 @@ export class BotMailClient {
     });
   }
 
-  async sendMessage(creds: MailCredentials, input: MailSendInput, signal?: AbortSignal): Promise<{ readonly accepted: number }> {
+  async sendMessage(
+    creds: MailCredentials,
+    input: MailSendInput,
+    signal?: AbortSignal,
+    beforeOutbound?: () => void,
+  ): Promise<{ readonly accepted: number }> {
     const toList = extractEmailAddresses(input.to);
     const ccList = input.cc ? extractEmailAddresses(input.cc) : [];
     const bccList = input.bcc ? extractEmailAddresses(input.bcc) : [];
@@ -1012,6 +1023,7 @@ export class BotMailClient {
       for (const rcpt of allRecipients) {
         await smtp.command(`RCPT TO:<${rcpt}>`, [250, 251], deadlineMs);
       }
+      beforeOutbound?.();
       await smtp.sendData(rfc5322, deadlineMs);
       try {
         await smtp.command("QUIT", [221], Math.min(deadlineMs, Date.now() + 2000));
@@ -1022,7 +1034,12 @@ export class BotMailClient {
     }
   }
 
-  async createDraft(creds: MailCredentials, input: MailSendInput, signal?: AbortSignal): Promise<{ readonly folder: string }> {
+  async createDraft(
+    creds: MailCredentials,
+    input: MailSendInput,
+    signal?: AbortSignal,
+    beforeOutbound?: () => void,
+  ): Promise<{ readonly folder: string }> {
     const rfc5322 = buildRfc5322Message(creds.email, input);
     const rawBuf = Buffer.from(rfc5322.replace(/\r?\n/gu, "\r\n"), "utf8");
     return this.#withImap(creds, signal, async (imap, deadlineMs) => {
@@ -1034,6 +1051,7 @@ export class BotMailClient {
         || f.rawName.toLowerCase() === "drafts");
       const rawFolder = drafts?.rawName ?? "Drafts";
       const displayFolder = drafts?.name ?? "Drafts";
+      beforeOutbound?.();
       const res = await imap.commandWithLiteral(`APPEND ${imapQuote(rawFolder)} (\\Draft \\Seen)`, rawBuf, "", deadlineMs);
       if (res.status !== "OK") throw new MailClientError("protocol", "Failed to save draft email");
       return { folder: displayFolder };
@@ -1042,8 +1060,9 @@ export class BotMailClient {
 
   async setSeenFlag(
     creds: MailCredentials,
-    params: { readonly uid: number; readonly folder?: string; readonly seen: boolean },
+    params: { readonly uid: number; readonly folder?: string; readonly seen: boolean; readonly expectedUidValidity?: number },
     signal?: AbortSignal,
+    beforeOutbound?: () => void,
   ): Promise<void> {
     if (!Number.isSafeInteger(params.uid) || params.uid <= 0) {
       throw new MailClientError("invalid-input", "Invalid email UID");
@@ -1052,7 +1071,17 @@ export class BotMailClient {
       const folder = await this.#resolveRawFolder(imap, params.folder, deadlineMs);
       const sel = await imap.command(`SELECT ${imapQuote(folder.rawName)}`, deadlineMs);
       if (sel.status !== "OK") throw new MailClientError("protocol", `Unable to open folder ${folder.displayName}`);
+      if (params.expectedUidValidity !== undefined) {
+        const uidValMatch = sel.untagged
+          .map(u => /\[UIDVALIDITY\s+(\d+)\]/iu.exec(u.line))
+          .find(Boolean);
+        const actual = uidValMatch ? Number.parseInt(uidValMatch[1]!, 10) : undefined;
+        if (actual !== params.expectedUidValidity) {
+          throw new MailClientError("protocol", "邮箱文件夹 UIDVALIDITY 已变化，已中止修改以避免误操作其他邮件");
+        }
+      }
       const op = params.seen ? "+FLAGS.SILENT" : "-FLAGS.SILENT";
+      beforeOutbound?.();
       const res = await imap.command(`UID STORE ${params.uid} ${op} (\\Seen)`, deadlineMs);
       if (res.status !== "OK") throw new MailClientError("protocol", "Failed to update email read status");
     });

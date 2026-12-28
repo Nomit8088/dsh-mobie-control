@@ -5,6 +5,7 @@ import { registerHooks } from "node:module";
 import ts from "typescript";
 import {
   BOT_CAP_CLI_CONNECTORS,
+  BOT_CAP_CONNECTOR_ACCESS,
   BOT_CAP_CTEAM_CONNECTION,
   BOT_CAP_DSH_DISPATCH,
   BOT_CAP_GITLAB_CONNECTION,
@@ -18,6 +19,7 @@ const source = new URL("../src/", import.meta.url);
 const root = new URL("screens/AppConnectionsScreen.tsx", source).href;
 const modules = new Set([
   root,
+  new URL("store/bot-connector-access.ts", source).href,
   new URL("screens/bot-connector-types.ts", source).href,
   new URL("screens/connector-ui.tsx", source).href,
   new URL("screens/mcp-presets.ts", source).href,
@@ -98,9 +100,13 @@ const sampleQr = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a,
 
 const fullContext = (overrides = {}) => ({
   leaseId: "lease1",
+  nodeId: "node1",
+  botId: "support",
+  accountId: "alice",
   registrationId: "registration",
   authEpoch: { account: 1, node: 1, registration: 1, botGrant: 1 },
-  negotiatedCaps: [BOT_CAP_CLI_CONNECTORS, BOT_CAP_GOOGLE_CONNECTION, BOT_CAP_MAIL_CONNECTION, BOT_CAP_MCP_CONNECTIONS],
+  negotiatedCaps: [BOT_CAP_CONNECTOR_ACCESS, BOT_CAP_CLI_CONNECTORS, BOT_CAP_GOOGLE_CONNECTION, BOT_CAP_MAIL_CONNECTION, BOT_CAP_MCP_CONNECTIONS],
+  connectorAccess: true,
   cliConnectors: { github: true, feishu: true, wecom: true },
   googleConnection: true,
   mailConnection: { providers: ["qq"] },
@@ -124,7 +130,7 @@ function fixture() {
   let active = null;
   let directoryBots = [];
   const listeners = new Set(), fibers = new Map(), effects = [];
-  const cliRequests = [], googleRequests = [], mailRequests = [], mcpRequests = [], openedBots = [], urls = [], copied = [];
+  const cliRequests = [], googleRequests = [], mailRequests = [], mcpRequests = [], accessRequests = [], openedBots = [], urls = [], copied = [];
   const appRequests = [], dshDirectoryRequests = [], dshGrantRequests = [], dshRequests = [];
   let handleDshDirectory = () => ({ ok: false, error: "server", recoverable: false, status: 403 });
   let handleDshGrant = handleDshDirectory;
@@ -136,6 +142,49 @@ function fixture() {
   let handleGoogle = () => Promise.resolve({ action: "view", connection: null });
   let handleMail = ({ action }) => Promise.resolve(action === "list" ? { action, connections: [] } : { action: "view", connection: null });
   let handleMcp = () => Promise.resolve({ action: "list", servers: [] });
+  let previewSeq = 1;
+  const previewTargets = new Map();
+  let handleAccess = input => {
+    if (input.action === "list") {
+      return Promise.resolve({ schemaVersion: 1, action: "list", snapshotRevision: 1, items: [] });
+    }
+    if (input.action === "preview") {
+      const previewId = `prv_test_${previewSeq++}`;
+      previewTargets.set(previewId, input);
+      const requiresAuth = input.change.kind === "service" && input.change.policy.actions.length > 0;
+      return Promise.resolve({
+        schemaVersion: 1,
+        action: "preview",
+        previewId,
+        expiresAt: Date.now() + 60_000,
+        revision: input.expectedRevision,
+        before: { connection: "disconnected", policies: [], blockedBots: [] },
+        after: { connection: "connected", policies: [], blockedBots: [] },
+        affected: { following: 1, excluded: 0, pendingCards: 0, knownSchedules: 0, morePossible: false },
+        upstreamAdded: requiresAuth ? ["scope:minimal"] : [],
+        requiresAuth,
+        preserveExceptions: true,
+      });
+    }
+    if (input.action === "apply") {
+      const req = previewTargets.get(input.previewId);
+      const requiresAuth = req?.change.kind === "service" && req.change.policy.actions.length > 0;
+      return Promise.resolve({
+        schemaVersion: 1,
+        action: "apply",
+        operationId: input.operationId,
+        state: requiresAuth ? "needs_auth" : "applied",
+        revision: input.expectedRevision + (requiresAuth ? 0 : 1),
+      });
+    }
+    return Promise.resolve({
+      schemaVersion: 1,
+      action: input.action,
+      operationId: input.operationId,
+      state: input.action === "cancel" ? "cancelled" : "applied",
+      revision: 2,
+    });
+  };
   let handleApp = (_kind, { action }) => action === "list" ? { action, connections: [] } : { action, connection: null };
   const appConnection = kind => async (context, input, signal) => {
     appRequests.push({ kind, context, input, signal });
@@ -165,6 +214,13 @@ function fixture() {
     }),
     subscribe: noSubscription,
     openBot: async (nodeId, botId) => { openedBots.push({ nodeId, botId }); },
+    isCurrentConnectorAccess: context => context === active?.context && active.connectionState === "connected"
+      && context.connectorAccess === true && context.negotiatedCaps.includes(BOT_CAP_CONNECTOR_ACCESS),
+    connectorAccess: async (context, input, signal) => {
+      accessRequests.push({ context, input, signal });
+      return handleAccess(input);
+    },
+    subscribeConnectorChanged: noSubscription,
     isCurrentCliConnection: context => context === active?.context && active.connectionState === "connected"
       && context.cliConnectors !== undefined && context.negotiatedCaps.includes(BOT_CAP_CLI_CONNECTORS),
     cliConnection: async (context, input, signal) => {
@@ -327,7 +383,7 @@ function fixture() {
   function appState(value) { runtime.appState = value; for (const callback of listeners) callback(value); }
 
   return {
-    cliRequests, googleRequests, mailRequests, mcpRequests, appRequests, openedBots, urls, copied,
+    cliRequests, googleRequests, mailRequests, mcpRequests, accessRequests, appRequests, openedBots, urls, copied,
     dshDirectoryRequests, dshGrantRequests, dshRequests,
     setDshDirectoryHandler: fn => { handleDshDirectory = fn; },
     setDshGrantHandler: fn => { handleDshGrant = fn; },
@@ -345,6 +401,7 @@ function fixture() {
     setGoogleHandler: fn => { handleGoogle = fn; },
     setMailHandler: fn => { handleMail = fn; },
     setMcpHandler: fn => { handleMcp = fn; },
+    setAccessHandler: fn => { handleAccess = fn; },
     setAppHandler: fn => { handleApp = fn; },
     setInitialConnector: id => { props.initialConnectorId = id; },
     setOpen: fn => { open = fn; },
@@ -733,11 +790,21 @@ test("Google and GitHub details distinguish read failures from verified disconne
     const f = fixture();
     try {
       f.setActiveBot(research); f.setInitialConnector(connector);
-      const set = connector === "google" ? f.setGoogleHandler : f.setCliHandler;
-      set(() => { throw Error("transport"); }); await f.flush();
-      assert.match(f.text(), /读取失败/); assert.doesNotMatch(f.text(), /未连接/);
-      set(() => ({ action: "view", connection: null })); await f.press("重试");
-      assert.match(f.text(), /未连接/);
+      if (connector === "google") {
+        f.setAccessHandler(() => { throw Error("transport"); });
+        await f.flush();
+        assert.match(f.text(), /待核实|无法读取/); assert.doesNotMatch(f.text(), /未连接/);
+        f.setAccessHandler(() => ({ schemaVersion: 1, action: "list", snapshotRevision: 1, items: [] }));
+        await f.press("重试");
+        assert.match(f.text(), /未连接/);
+      } else {
+        f.setCliHandler(() => { throw Error("transport"); });
+        await f.flush();
+        assert.match(f.text(), /读取失败/); assert.doesNotMatch(f.text(), /未连接/);
+        f.setCliHandler(() => ({ action: "view", connection: null }));
+        await f.press("重试");
+        assert.match(f.text(), /未连接/);
+      }
     } finally { f.dispose(); }
   }
 });
@@ -1034,29 +1101,70 @@ test("GitHub screen supports device-code login, PAT login, and account-level dis
   } finally { f.dispose(); }
 });
 
-test("T19 opening a Bot's settings only reads, enabling requires another explicit press and preserves other Google grants", async () => {
+test("T19 opening a Bot's settings only reads, restoring an exception requires explicit press and triggers no OAuth", async () => {
   const f = fixture();
   try {
     f.setActiveBot(support);
     f.openSettings(support);
-    const cli = { connector: "feishu", label: "test", revision: 5, state: "connected", enabledForBot: false };
-    const google = { email: "test@example.com", revision: 7, state: "connected", services: ["gmail", "calendar", "drive"], grantedServices: ["drive"] };
-    f.setCliHandler(({ action }) => action === "list" ? { action, connections: [cli] }
-      : { action, connection: { ...cli, enabledForBot: action === "toggle" } });
-    f.setGoogleHandler(({ action, services }) => ({ action, connection: { ...google, grantedServices: services ?? google.grantedServices } }));
+    let cliBlocked = true;
+    const cli = () => ({ connector: "feishu", label: "test", revision: 5, state: "connected", enabledForBot: !cliBlocked });
+    f.setCliHandler(({ action }) => action === "list" ? { action, connections: [cli()] } : { action, connection: cli() });
+    let calBlocked = true;
+    let previewSeq = 1;
+    const previews = new Map();
+    f.setAccessHandler(input => {
+      if (input.action === "list") {
+        if (input.view === "members") {
+          return {
+            schemaVersion: 1, action: "list", snapshotRevision: 7,
+            items: [{
+              botId: support.botId, displayName: support.displayName, following: !calBlocked, blocked: calBlocked,
+              blockedBy: calBlocked ? "service" : null, effectiveActions: calBlocked ? [] : ["search", "read"],
+            }],
+          };
+        }
+        return {
+          schemaVersion: 1, action: "list", snapshotRevision: 7,
+          items: [{
+            target: { app: "google", instance: "default" }, service: "calendar", revision: 7,
+            connection: "connected", accountLabel: "test@example.com",
+            policy: { service: "calendar", actions: ["search", "read"], resource: { kind: "primary" }, groupRead: false, scheduleRead: false },
+            upstream: { state: "verified", labels: ["calendar.events.owned.readonly"] },
+            following: calBlocked ? 0 : 1, excluded: calBlocked ? 1 : 0, blocked: calBlocked,
+          }],
+        };
+      }
+      if (input.action === "preview") {
+        const previewId = `prv_t19_${previewSeq++}`;
+        previews.set(previewId, input);
+        return {
+          schemaVersion: 1, action: "preview", previewId, expiresAt: Date.now() + 60_000, revision: input.expectedRevision,
+          before: { connection: "connected", policies: [], blockedBots: [] },
+          after: { connection: "connected", policies: [], blockedBots: [] },
+          affected: { following: 1, excluded: 0, pendingCards: 0, knownSchedules: 0, morePossible: false },
+          upstreamAdded: [], requiresAuth: false, preserveExceptions: true,
+        };
+      }
+      if (input.action === "apply") {
+        const req = previews.get(input.previewId);
+        if (req?.target.app === "feishu") cliBlocked = false;
+        if (req?.target.app === "google") calBlocked = false;
+        return { schemaVersion: 1, action: "apply", operationId: input.operationId, state: "applied", revision: input.expectedRevision + 1 };
+      }
+      return { schemaVersion: 1, action: input.action, operationId: input.operationId, state: "applied", revision: 8 };
+    });
     await f.flush();
     await f.press("连接应用");
     await f.press("飞书");
     assert.ok(f.cliRequests.every(({ input }) => ["list", "view"].includes(input.action)));
-    await f.press("为 支持 Bot 启用飞书");
-    assert.deepEqual(f.cliRequests.at(-1).input, { action: "toggle", revision: 5, connector: "feishu", enabled: true });
-    assert.equal(f.lookup("为 支持 Bot 启用飞书"), undefined);
+    await f.press("恢复 支持 Bot 访问 飞书");
+    assert.ok(f.accessRequests.some(({ input }) => input.action === "apply"));
     await f.back();
-    await f.press("Gmail");
+    await f.press("Google Calendar");
     assert.ok(f.googleRequests.every(({ input }) => input.action === "view"));
-    await f.press("为 支持 Bot 启用 Gmail");
-    assert.deepEqual(f.googleRequests.at(-1).input, { action: "grant", revision: 7, services: ["drive", "gmail"] });
-    assert.equal(f.lookup("为 支持 Bot 启用 Gmail"), undefined);
+    await f.press("支持 Bot（当前）");
+    await f.press("确认变更");
+    assert.equal(calBlocked, false);
     assert.deepEqual(f.urls, []);
   } finally { f.dispose(); }
 });
@@ -1108,57 +1216,98 @@ test("Feishu (including post-init step) and WeCom CLI screens handle URL and QR 
   } finally { f.dispose(); }
 });
 
-test("Flat Google entry authorizes Gmail, Drive, and Calendar in one OAuth flow with pure account-level disconnect", async () => {
+test("Google entry connects minimal primary Calendar read-only via preview/apply and fences disconnect on unmount", async () => {
   const f = fixture();
   try {
     f.setDirectoryBots([support]);
     f.setActiveBot(support);
-    let connection = null, state = "pending";
+    let connected = false, state = "pending", rev = 1;
+    let previewSeq = 1;
+    const previews = new Map();
     f.setGoogleHandler(input => {
       switch (input.action) {
-        case "view": return { action: "view", connection };
-        case "start": return { action: "start", attemptId: "g_1", authorizationUrl: googleUrl, expiresAt: Date.now() + 60_000 };
+        case "view": return { action: "view", connection: connected ? { email: "alice@example.com", revision: rev, state: "connected", services: ["calendar"], grantedServices: ["calendar"] } : null };
+        case "start":
+          assert.ok(typeof input.changeOperationId === "string" && input.changeOperationId.length >= 16);
+          return { action: "start", attemptId: "g_1", authorizationUrl: googleUrl, expiresAt: Date.now() + 60_000 };
         case "status": return { action: "status", state };
-        case "disconnect":
-          connection = null;
-          return { action: "disconnect", connection: null };
         default: assert.fail(`unexpected google action ${input.action}`);
       }
     });
+    f.setAccessHandler(input => {
+      if (input.action === "list") {
+        if (input.view === "members") {
+          return { schemaVersion: 1, action: "list", snapshotRevision: rev, items: [{ botId: support.botId, displayName: support.displayName, following: true, blocked: false, blockedBy: null, effectiveActions: connected ? ["search", "read"] : [] }] };
+        }
+        return {
+          schemaVersion: 1, action: "list", snapshotRevision: rev,
+          items: [
+            {
+              target: { app: "google", instance: "default" }, service: "calendar", revision: rev,
+              connection: connected ? "connected" : "disconnected", accountLabel: connected ? "alice@example.com" : undefined,
+              policy: { service: "calendar", actions: connected ? ["search", "read"] : [], resource: { kind: "primary" }, groupRead: false, scheduleRead: false },
+              upstream: { state: connected ? "verified" : "unknown", labels: connected ? ["calendar.events.owned.readonly"] : [] },
+              following: 1, excluded: 0,
+            },
+          ],
+        };
+      }
+      if (input.action === "preview") {
+        const previewId = `prv_g_${previewSeq++}`;
+        previews.set(previewId, input);
+        const requiresAuth = input.change.kind === "service";
+        return {
+          schemaVersion: 1, action: "preview", previewId, expiresAt: Date.now() + 60_000, revision: rev,
+          before: { connection: connected ? "connected" : "disconnected", policies: [], blockedBots: [] },
+          after: { connection: input.change.kind === "disconnect" ? "disconnected" : "connected", policies: [], blockedBots: [] },
+          affected: { following: 1, excluded: 0, pendingCards: 0, knownSchedules: 0, morePossible: false },
+          upstreamAdded: requiresAuth ? ["calendar.events.owned.readonly"] : [], requiresAuth, preserveExceptions: true,
+        };
+      }
+      if (input.action === "apply") {
+        const req = previews.get(input.previewId);
+        if (req?.change.kind === "disconnect") {
+          connected = false;
+          rev += 1;
+          return { schemaVersion: 1, action: "apply", operationId: input.operationId, state: "applied", revision: rev };
+        }
+        return { schemaVersion: 1, action: "apply", operationId: input.operationId, state: "needs_auth", revision: rev };
+      }
+      return { schemaVersion: 1, action: input.action, operationId: input.operationId, state: connected ? "applied" : "pending", revision: rev };
+    });
 
     await f.flush();
-    await f.press("Gmail");
-    assert.doesNotMatch(f.text(), /当前 Bot|在此 Bot 中启用/);
+    await f.press("Google Calendar");
+    assert.match(f.text(), /Google Calendar/);
     assert.match(f.text(), /Gmail/);
     assert.match(f.text(), /Google Drive/);
-    assert.match(f.text(), /Google Calendar/);
 
-    // One-click connect requests all 3 Google services together
-    await f.press("连接 Google");
+    // Minimal primary Calendar read-only connect goes through preview -> apply -> start(changeOperationId)
+    await f.press("连接 Google 主日历（仅查看）");
+    assert.match(f.text(), /calendar\.events\.owned\.readonly/);
+    await f.press("继续前往 Google 授权");
     assert.deepEqual(f.urls, [googleUrl]);
-    assert.deepEqual(f.googleRequests.at(-1).input, { action: "start", services: ["gmail", "calendar", "drive"] });
+    const lastPreview = f.accessRequests.find(r => r.input.action === "preview")?.input;
+    assert.equal(lastPreview.change.kind, "service");
+    assert.equal(lastPreview.change.policy.service, "calendar");
+    assert.deepEqual(lastPreview.change.policy.actions, ["search", "read"]);
+    assert.deepEqual(lastPreview.change.policy.resource, { kind: "primary" });
 
     state = "connected";
-    connection = {
-      email: "alice@example.com",
-      revision: 1,
-      state: "connected",
-      services: ["gmail", "calendar", "drive"],
-      grantedServices: ["gmail", "calendar", "drive"],
-    };
+    connected = true;
+    rev = 2;
     f.appState("background");
     f.appState("active");
     await f.flush();
 
     assert.match(f.text(), /alice@example\.com/);
-    assert.match(f.text(), /已授权/);
-    assert.doesNotMatch(f.text(), /在此 Bot 中启用/);
+    assert.match(f.text(), /仅查看/);
 
-    // Disconnect confirmation fenced on unmount
+    // Disconnect preview confirmation fenced on unmount
     await f.press("断开 Google 账号");
     await f.back();
     await f.confirm();
-    assert.notEqual(f.googleRequests.at(-1).input.action, "disconnect");
+    assert.equal(connected, true);
   } finally { f.dispose(); }
 });
 

@@ -300,9 +300,12 @@ function connectorTools(tools: Tools, text: string, discovery: boolean, service 
   for (const [id, tool] of Object.entries(tools)) {
     if (id !== `bot_${service}` && !id.startsWith(`bot_${service}_`)) continue;
     if (id === "bot_google_workspace" || id === "bot_mail") {
-      const projected = projectServiceTool(id, tool, text, write);
+      const projected = projectServiceTool(id, tool, text, false);
       if (projected) out[id] = projected;
-    } else if (write || id.endsWith("_read")) out[id] = tool;
+    } else if (id === "bot_google_calendar_write" || id === "bot_google_gmail_write" || id === "bot_google_drive_write"
+      || id === "bot_mail_write" || id === "bot_github_write" || id === "bot_feishu_write") {
+      if (write) out[id] = tool;
+    } else if (id.endsWith("_read")) out[id] = tool;
     else {
       const readOnly = readOnlyConnectorTool(id, tool);
       if (readOnly) out[id] = readOnly;

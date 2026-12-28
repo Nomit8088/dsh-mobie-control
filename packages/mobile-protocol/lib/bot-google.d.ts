@@ -15,20 +15,13 @@ export type BotGoogleConnectionRequest = {
     readonly action: "view";
 } | {
     readonly action: "start";
-    readonly services: readonly BotGoogleService[];
+    readonly changeOperationId: string;
 } | {
     readonly action: "status" | "cancel";
     readonly attemptId: string;
-} | {
-    readonly action: "grant";
-    readonly revision: number;
-    readonly services: readonly BotGoogleService[];
-} | {
-    readonly action: "disconnect";
-    readonly revision: number;
 };
 export type BotGoogleConnectionResponse = {
-    readonly action: "view" | "grant" | "disconnect";
+    readonly action: "view";
     readonly connection: BotGoogleConnection | null;
 } | {
     readonly action: "start";

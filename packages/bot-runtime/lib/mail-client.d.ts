@@ -29,6 +29,7 @@ export interface MailMessageSummary {
     readonly size: number;
 }
 export interface MailMessageDetail extends MailMessageSummary {
+    readonly uidValidity?: number;
     readonly cc: string;
     readonly messageId: string;
     readonly body: string;
@@ -91,17 +92,18 @@ export declare class BotMailClient {
         readonly uid: number;
         readonly folder?: string;
     }, signal?: AbortSignal): Promise<MailMessageDetail>;
-    sendMessage(creds: MailCredentials, input: MailSendInput, signal?: AbortSignal): Promise<{
+    sendMessage(creds: MailCredentials, input: MailSendInput, signal?: AbortSignal, beforeOutbound?: () => void): Promise<{
         readonly accepted: number;
     }>;
-    createDraft(creds: MailCredentials, input: MailSendInput, signal?: AbortSignal): Promise<{
+    createDraft(creds: MailCredentials, input: MailSendInput, signal?: AbortSignal, beforeOutbound?: () => void): Promise<{
         readonly folder: string;
     }>;
     setSeenFlag(creds: MailCredentials, params: {
         readonly uid: number;
         readonly folder?: string;
         readonly seen: boolean;
-    }, signal?: AbortSignal): Promise<void>;
+        readonly expectedUidValidity?: number;
+    }, signal?: AbortSignal, beforeOutbound?: () => void): Promise<void>;
     deleteMessage(creds: MailCredentials, params: {
         readonly uid: number;
         readonly folder?: string;

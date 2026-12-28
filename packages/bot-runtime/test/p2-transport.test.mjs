@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import {
-  BOT_CAP_CLI_CONNECTORS, BOT_CAP_CORE, BOT_CAP_TURN_SOURCES, DEFAULT_BOT_ACCOUNT_QUOTAS, computeBotBindingId,
+  BOT_CAP_CLI_CONNECTORS, BOT_CAP_CONNECTOR_ACCESS, BOT_CAP_CORE, BOT_CAP_TURN_SOURCES, DEFAULT_BOT_ACCOUNT_QUOTAS, computeBotBindingId,
 } from "@dsh-mobile/protocol";
 import {
   BotAppHandshakeClient, createBotRuntimeServer, generateBotEd25519KeyPair, nodeSha256Hex,
@@ -94,7 +94,7 @@ async function fixture(t) {
     const ws = connectWs(url);
     t.after(() => ws.close());
     await ws.waitOpen();
-    const accepted = await ws.handshake(client, [BOT_CAP_CORE, BOT_CAP_CLI_CONNECTORS, ...(sources ? [BOT_CAP_TURN_SOURCES] : [])]);
+    const accepted = await ws.handshake(client, [BOT_CAP_CORE, BOT_CAP_CONNECTOR_ACCESS, BOT_CAP_CLI_CONNECTORS, ...(sources ? [BOT_CAP_TURN_SOURCES] : [])]);
     assert.equal(accepted.t, "bot/accepted", JSON.stringify(accepted));
     assert.equal(Boolean(accepted.context.turnSources), sources);
     assert.deepEqual(accepted.context.cliConnectors, { feishu: true });
@@ -109,14 +109,31 @@ async function cli(ws, action, fields = {}) {
   return result.value;
 }
 
+async function accessRpc(ws, args) {
+  const result = await ws.rpc("bot/connector/access", { schemaVersion: 1, ...args });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  return result.value;
+}
+
 test("T15 turnSources only controls presentation across two Bots and an unconnected account", async t => {
   const { open, peers, spawns, model } = await fixture(t);
   const a = await open(peers[0], false);
-  const { attemptId } = await cli(a, "start");
+  const prevStart = await accessRpc(a, {
+    action: "preview", target: { app: "feishu", instance: "default" }, expectedRevision: 1,
+    change: { kind: "service", policy: { service: "im", actions: ["search", "read"], resource: { kind: "account" }, groupRead: false, scheduleRead: false } },
+  });
+  const opStart = `op_${Buffer.alloc(16, 7).toString("base64url")}`;
+  await accessRpc(a, { action: "apply", previewId: prevStart.previewId, expectedRevision: prevStart.revision, operationId: opStart });
+  const { attemptId } = await cli(a, "start", { changeOperationId: opStart });
   assert.equal((await cli(a, "status", { attemptId })).state, "connected");
   const b = await open(peers[1], false);
-  const { revision } = (await cli(b, "view")).connection;
-  assert.equal((await cli(b, "toggle", { enabled: false, revision })).connection.enabledForBot, false);
+  const listed = await accessRpc(b, { action: "list", view: "apps" });
+  const fsRev = listed.items.find(i => i.target.app === "feishu")?.revision ?? 1;
+  const prevBlock = await accessRpc(b, {
+    action: "preview", target: { app: "feishu", instance: "default" }, expectedRevision: fsRev,
+    change: { kind: "exception", service: "*", botId: peers[1].botId, blocked: true },
+  });
+  await accessRpc(b, { action: "apply", previewId: prevBlock.previewId, expectedRevision: prevBlock.revision, operationId: `op_${Buffer.alloc(16, 8).toString("base64url")}` });
   a.close();
   b.close();
   spawns.length = 0;

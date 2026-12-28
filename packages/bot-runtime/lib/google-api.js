@@ -1,4 +1,4 @@
-import { BOT_GOOGLE_SERVICES, isBotGoogleAuthorizationUrl, isBotGoogleService } from "@dsh-mobile/protocol";
+import { BOT_GOOGLE_SERVICES, isBotGoogleAuthorizationUrl } from "@dsh-mobile/protocol";
 const GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth";
 const GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token";
 const GOOGLE_USERINFO_URL = "https://openidconnect.googleapis.com/v1/userinfo";
@@ -7,33 +7,147 @@ const GMAIL_DRAFTS = "https://gmail.googleapis.com/gmail/v1/users/me/drafts";
 const CALENDAR_EVENTS = "https://www.googleapis.com/calendar/v3/calendars/primary/events";
 const DRIVE_FILES = "https://www.googleapis.com/drive/v3/files";
 const DRIVE_UPLOAD_FILES = "https://www.googleapis.com/upload/drive/v3/files";
-const REQUEST_SCOPES_BY_SERVICE = {
-    gmail: [
-        "https://www.googleapis.com/auth/gmail.modify",
-        "https://www.googleapis.com/auth/gmail.send",
-    ],
-    calendar: ["https://www.googleapis.com/auth/calendar.events"],
-    drive: ["https://www.googleapis.com/auth/drive"],
-};
-const ACCEPTED_SCOPES_BY_SERVICE = {
-    gmail: [
-        "https://www.googleapis.com/auth/gmail.modify",
-        "https://www.googleapis.com/auth/gmail.send",
-        "https://www.googleapis.com/auth/gmail.readonly",
-        "https://mail.google.com/",
-    ],
-    calendar: [
-        "https://www.googleapis.com/auth/calendar.events",
-        "https://www.googleapis.com/auth/calendar",
-        "https://www.googleapis.com/auth/calendar.events.readonly",
-        "https://www.googleapis.com/auth/calendar.readonly",
-    ],
-    drive: [
-        "https://www.googleapis.com/auth/drive",
-        "https://www.googleapis.com/auth/drive.file",
-        "https://www.googleapis.com/auth/drive.readonly",
-    ],
-};
+export const GOOGLE_SCOPE_CALENDAR_READONLY = "https://www.googleapis.com/auth/calendar.events.owned.readonly";
+export const GOOGLE_SCOPE_CALENDAR_WRITE = "https://www.googleapis.com/auth/calendar.events.owned";
+export const GOOGLE_SCOPE_GMAIL_READONLY = "https://www.googleapis.com/auth/gmail.readonly";
+export const GOOGLE_SCOPE_GMAIL_COMPOSE = "https://www.googleapis.com/auth/gmail.compose";
+export const GOOGLE_SCOPE_GMAIL_SEND = "https://www.googleapis.com/auth/gmail.send";
+export const GOOGLE_SCOPE_DRIVE_READONLY = "https://www.googleapis.com/auth/drive.readonly";
+export const GOOGLE_SCOPE_DRIVE_FILE = "https://www.googleapis.com/auth/drive.file";
+const CALENDAR_READ_SCOPES = new Set([
+    GOOGLE_SCOPE_CALENDAR_READONLY,
+    GOOGLE_SCOPE_CALENDAR_WRITE,
+    "https://www.googleapis.com/auth/calendar.events.readonly",
+    "https://www.googleapis.com/auth/calendar.events",
+    "https://www.googleapis.com/auth/calendar.readonly",
+    "https://www.googleapis.com/auth/calendar",
+]);
+const CALENDAR_WRITE_SCOPES = new Set([
+    GOOGLE_SCOPE_CALENDAR_WRITE,
+    "https://www.googleapis.com/auth/calendar.events",
+    "https://www.googleapis.com/auth/calendar",
+]);
+const GMAIL_READ_SCOPES = new Set([
+    GOOGLE_SCOPE_GMAIL_READONLY,
+    "https://www.googleapis.com/auth/gmail.modify",
+    "https://mail.google.com/",
+]);
+const GMAIL_DRAFT_SCOPES = new Set([
+    GOOGLE_SCOPE_GMAIL_COMPOSE,
+    "https://www.googleapis.com/auth/gmail.modify",
+    "https://mail.google.com/",
+]);
+const GMAIL_SEND_SCOPES = new Set([
+    GOOGLE_SCOPE_GMAIL_SEND,
+    GOOGLE_SCOPE_GMAIL_COMPOSE,
+    "https://www.googleapis.com/auth/gmail.modify",
+    "https://mail.google.com/",
+]);
+const DRIVE_READ_SCOPES = new Set([
+    GOOGLE_SCOPE_DRIVE_READONLY,
+    GOOGLE_SCOPE_DRIVE_FILE,
+    "https://www.googleapis.com/auth/drive",
+]);
+const DRIVE_WRITE_SCOPES = new Set([
+    GOOGLE_SCOPE_DRIVE_FILE,
+    "https://www.googleapis.com/auth/drive",
+]);
+export function googleScopesForPolicy(policy) {
+    const actions = new Set(policy.actions);
+    if (actions.size === 0)
+        return [];
+    if (policy.service === "calendar") {
+        if (actions.has("create_event") || actions.has("update_event") || actions.has("delete_event")) {
+            return [GOOGLE_SCOPE_CALENDAR_WRITE];
+        }
+        if (actions.has("search") || actions.has("read")) {
+            return [GOOGLE_SCOPE_CALENDAR_READONLY];
+        }
+        return [];
+    }
+    if (policy.service === "gmail") {
+        const out = [];
+        if (actions.has("search") || actions.has("read"))
+            out.push(GOOGLE_SCOPE_GMAIL_READONLY);
+        if (actions.has("create_draft"))
+            out.push(GOOGLE_SCOPE_GMAIL_COMPOSE);
+        else if (actions.has("send"))
+            out.push(GOOGLE_SCOPE_GMAIL_SEND);
+        return out;
+    }
+    if (policy.service === "drive") {
+        const out = [];
+        const wantsRead = actions.has("search") || actions.has("read");
+        const wantsWrite = actions.has("create_file") || actions.has("update_file");
+        if (wantsRead && policy.resource.kind === "account")
+            out.push(GOOGLE_SCOPE_DRIVE_READONLY);
+        if (wantsWrite || (wantsRead && policy.resource.kind === "selected"))
+            out.push(GOOGLE_SCOPE_DRIVE_FILE);
+        return out;
+    }
+    return [];
+}
+export function googleGrantedActionsFromScopes(scopes) {
+    const granted = new Set(scopes);
+    const calendar = new Set();
+    const gmail = new Set();
+    const drive = new Set();
+    if ([...CALENDAR_READ_SCOPES].some(s => granted.has(s))) {
+        calendar.add("search");
+        calendar.add("read");
+    }
+    if ([...CALENDAR_WRITE_SCOPES].some(s => granted.has(s))) {
+        calendar.add("create_event");
+        calendar.add("update_event");
+        calendar.add("delete_event");
+    }
+    if ([...GMAIL_READ_SCOPES].some(s => granted.has(s))) {
+        gmail.add("search");
+        gmail.add("read");
+    }
+    if ([...GMAIL_DRAFT_SCOPES].some(s => granted.has(s))) {
+        gmail.add("create_draft");
+    }
+    if ([...GMAIL_SEND_SCOPES].some(s => granted.has(s))) {
+        gmail.add("send");
+    }
+    if ([...DRIVE_READ_SCOPES].some(s => granted.has(s))) {
+        drive.add("search");
+        drive.add("read");
+    }
+    if ([...DRIVE_WRITE_SCOPES].some(s => granted.has(s))) {
+        drive.add("create_file");
+        drive.add("update_file");
+    }
+    return new Map([
+        ["calendar", calendar],
+        ["gmail", gmail],
+        ["drive", drive],
+    ]);
+}
+export function googleScopeShortLabel(scope) {
+    const prefix = "https://www.googleapis.com/auth/";
+    if (scope.startsWith(prefix))
+        return scope.slice(prefix.length);
+    if (scope === "https://mail.google.com/")
+        return "mail.google.com";
+    return scope;
+}
+export function googleScopeLabels(scopes) {
+    const ignored = new Set(["openid", "email", "profile", "https://www.googleapis.com/auth/userinfo.email", "https://www.googleapis.com/auth/userinfo.profile"]);
+    const out = [];
+    const seen = new Set();
+    for (const raw of scopes) {
+        if (ignored.has(raw))
+            continue;
+        const label = googleScopeShortLabel(raw).trim().slice(0, 128);
+        if (label && !seen.has(label)) {
+            seen.add(label);
+            out.push(label);
+        }
+    }
+    return out;
+}
 const REQUEST_TIMEOUT_MS = 10_000;
 const MAX_RESULTS = 10;
 const MAX_JSON_BYTES = 128 * 1024;
@@ -42,11 +156,14 @@ const MAX_OAUTH_BYTES = 16 * 1024;
 const MAX_TEXT_BYTES = 16 * 1024;
 const MAX_TITLE_LENGTH = 240;
 const MAX_EXCERPT_LENGTH = 1_000;
-const EVENT_FIELDS = "id,summary,description,start,htmlLink,status";
-const FILE_FIELDS = "id,name,description,mimeType";
+const EVENT_FIELDS = "id,etag,summary,description,location,start,end,htmlLink,status,updated";
+const EVENT_META_FIELDS = "id,etag,summary,description,location,start,end,organizer,attendees,recurringEventId,recurrence,htmlLink,status,updated";
+const FILE_FIELDS = "id,name,description,mimeType,parents,version,modifiedTime,trashed,shared";
 const ERROR_MESSAGES = {
     unauthorized: "Google authorization is invalid or expired.",
     forbidden: "Google denied access to the requested resource.",
+    "not-found": "Google resource was not found.",
+    "precondition-failed": "Google resource changed before update; re-read and confirm again.",
     "rate-limited": "Google is rate limiting requests.",
     timeout: "Google request timed out.",
     cancelled: "Google request was cancelled.",
@@ -187,8 +304,10 @@ function tokenResult(payload) {
     if (refresh_token !== undefined)
         tokens.refreshToken = refresh_token;
     if (scope !== undefined) {
-        const granted = new Set(scope.split(/\s+/u));
-        tokens.services = BOT_GOOGLE_SERVICES.filter(service => ACCEPTED_SCOPES_BY_SERVICE[service].some(candidate => granted.has(candidate)));
+        const scopes = [...new Set(scope.split(/\s+/u).filter(Boolean))];
+        tokens.scopes = scopes;
+        const actionsMap = googleGrantedActionsFromScopes(scopes);
+        tokens.services = BOT_GOOGLE_SERVICES.filter(service => (actionsMap.get(service)?.size ?? 0) > 0);
     }
     return tokens;
 }
@@ -307,16 +426,27 @@ export class GoogleApi {
         this.#config = { clientId, clientSecret, redirectUri };
         this.#fetch = fetcher;
     }
-    authorizationUrl(state, challenge, services, loginHint) {
-        if (!atom(state, 512) || !atom(challenge, 128) || !Array.isArray(services) || !services.length ||
-            services.length > BOT_GOOGLE_SERVICES.length || !services.every(isBotGoogleService) ||
-            (loginHint !== undefined && !atom(loginHint, 254)))
+    authorizationUrl(state, challenge, scopes, loginHint) {
+        const allowedScopes = new Set([
+            "openid",
+            "email",
+            GOOGLE_SCOPE_CALENDAR_READONLY,
+            GOOGLE_SCOPE_CALENDAR_WRITE,
+            GOOGLE_SCOPE_GMAIL_READONLY,
+            GOOGLE_SCOPE_GMAIL_COMPOSE,
+            GOOGLE_SCOPE_GMAIL_SEND,
+            GOOGLE_SCOPE_DRIVE_READONLY,
+            GOOGLE_SCOPE_DRIVE_FILE,
+        ]);
+        if (!atom(state, 512) || !atom(challenge, 128) || !Array.isArray(scopes) || !scopes.length
+            || scopes.length > 16 || !scopes.every(s => typeof s === "string" && allowedScopes.has(s))
+            || (loginHint !== undefined && !atom(loginHint, 254)))
             throw new GoogleApiError("invalid-input");
         const url = withParams(GOOGLE_AUTH_URL, {
             client_id: this.#config.clientId,
             redirect_uri: this.#config.redirectUri,
             response_type: "code",
-            scope: ["openid", "email", ...new Set(services.flatMap(service => REQUEST_SCOPES_BY_SERVICE[service]))].join(" "),
+            scope: ["openid", "email", ...new Set(scopes.filter(s => s !== "openid" && s !== "email"))].join(" "),
             state,
             code_challenge: challenge,
             code_challenge_method: "S256",
@@ -440,52 +570,152 @@ export class GoogleApi {
             };
         });
     }
+    readCalendarEventMeta(accessToken, id, signal) {
+        return withDeadline(signal, async (deadline) => {
+            if (!itemId(id))
+                throw new GoogleApiError("invalid-input");
+            const url = withParams(`${CALENDAR_EVENTS}/${id}`, { fields: EVENT_META_FIELDS });
+            const response = await this.#get(url, accessToken, deadline, { missing: true });
+            if (!response)
+                return null;
+            const event = await jsonBody(response, MAX_JSON_BYTES);
+            if (event.id !== id)
+                throw new GoogleApiError("invalid-response");
+            if (event.status === "cancelled")
+                return null;
+            const startObj = object(event.start);
+            const endObj = object(event.end);
+            const allDay = typeof startObj?.date === "string";
+            const start = displayText(startObj?.dateTime ?? startObj?.date, 64);
+            const end = displayText(endObj?.dateTime ?? endObj?.date, 64);
+            const organizer = object(event.organizer);
+            const attendees = Array.isArray(event.attendees)
+                ? event.attendees.flatMap(item => {
+                    const entry = object(item);
+                    return typeof entry?.email === "string" ? [displayText(entry.email, 254)] : [];
+                }).slice(0, 50)
+                : [];
+            const etag = typeof event.etag === "string" && event.etag.trim() ? event.etag.trim().slice(0, 256) : "";
+            return {
+                id,
+                etag,
+                summary: displayText(event.summary, MAX_TITLE_LENGTH) || "Calendar event",
+                ...(typeof event.description === "string" ? { description: event.description.slice(0, 4000) } : {}),
+                ...(typeof event.location === "string" ? { location: displayText(event.location, 400) } : {}),
+                start,
+                end,
+                ...(typeof startObj?.timeZone === "string" ? { startTimeZone: displayText(startObj.timeZone, 100) } : {}),
+                ...(typeof endObj?.timeZone === "string" ? { endTimeZone: displayText(endObj.timeZone, 100) } : {}),
+                allDay,
+                ...(typeof organizer?.email === "string" ? { organizerEmail: displayText(organizer.email, 254) } : {}),
+                attendees,
+                ...(typeof event.recurringEventId === "string" ? { recurringEventId: displayText(event.recurringEventId, 512) } : {}),
+                hasRecurrence: Array.isArray(event.recurrence) && event.recurrence.length > 0,
+                ...(typeof event.status === "string" ? { status: displayText(event.status, 64) } : {}),
+                ...(typeof event.updated === "string" ? { updated: displayText(event.updated, 64) } : {}),
+                ...(calendarLink(event.htmlLink) ? { url: calendarLink(event.htmlLink) } : {}),
+            };
+        });
+    }
+    readDriveFileMeta(accessToken, id, signal) {
+        return withDeadline(signal, async (deadline) => {
+            if (!itemId(id))
+                throw new GoogleApiError("invalid-input");
+            const url = withParams(`${DRIVE_FILES}/${id}`, { fields: FILE_FIELDS, supportsAllDrives: "true" });
+            const response = await this.#get(url, accessToken, deadline, { missing: true });
+            if (!response)
+                return null;
+            const file = await jsonBody(response, MAX_JSON_BYTES);
+            if (file.id !== id)
+                throw new GoogleApiError("invalid-response");
+            const parents = Array.isArray(file.parents) ? file.parents.filter(itemId) : [];
+            return {
+                id,
+                name: displayText(file.name, MAX_TITLE_LENGTH) || "Drive file",
+                ...(typeof file.mimeType === "string" ? { mimeType: displayText(file.mimeType, 128) } : {}),
+                parents,
+                ...(typeof file.version === "string" || typeof file.version === "number" ? { version: String(file.version) } : {}),
+                ...(typeof file.modifiedTime === "string" ? { modifiedTime: displayText(file.modifiedTime, 64) } : {}),
+                trashed: file.trashed === true,
+                shared: file.shared === true,
+            };
+        });
+    }
     createCalendarEvent(accessToken, input, signal) {
         return withDeadline(signal, async (deadline) => {
             const summary = displayText(input.summary, MAX_TITLE_LENGTH);
             if (!summary)
                 throw new GoogleApiError("invalid-input");
+            if (input.id !== undefined && !/^[a-v0-9]{5,1024}$/.test(input.id))
+                throw new GoogleApiError("invalid-input");
+            const startObj = calendarTime(input.start);
+            const endObj = calendarTime(input.end);
             const payload = {
+                ...(input.id ? { id: input.id } : {}),
                 summary,
-                start: calendarTime(input.start),
-                end: calendarTime(input.end),
+                start: "dateTime" in startObj && input.timeZone ? { ...startObj, timeZone: input.timeZone } : startObj,
+                end: "dateTime" in endObj && input.timeZone ? { ...endObj, timeZone: input.timeZone } : endObj,
                 ...(input.description !== undefined ? { description: input.description.slice(0, 4000) } : {}),
                 ...(input.location !== undefined ? { location: input.location.slice(0, 400) } : {}),
                 ...(input.attendees?.length ? { attendees: input.attendees.slice(0, 20).map(email => ({ email })) } : {}),
             };
-            const url = withParams(CALENDAR_EVENTS, { fields: EVENT_FIELDS });
+            const url = withParams(CALENDAR_EVENTS, {
+                fields: EVENT_FIELDS,
+                ...(input.sendUpdates ? { sendUpdates: input.sendUpdates } : {}),
+            });
             const response = await this.#sendJson("POST", url, accessToken, payload, deadline);
             const event = await jsonBody(response, MAX_JSON_BYTES);
-            const id = itemId(event.id) ? event.id : "event";
-            return { id, ...calendarItem(event) };
+            const id = itemId(event.id) ? event.id : input.id ?? "event";
+            return {
+                id,
+                ...(typeof event.etag === "string" ? { etag: event.etag } : {}),
+                ...(typeof event.updated === "string" ? { updated: event.updated } : {}),
+                ...calendarItem(event),
+            };
         });
     }
     updateCalendarEvent(accessToken, input, signal) {
         return withDeadline(signal, async (deadline) => {
             if (!itemId(input.id))
                 throw new GoogleApiError("invalid-input");
+            const startObj = input.start !== undefined ? calendarTime(input.start) : undefined;
+            const endObj = input.end !== undefined ? calendarTime(input.end) : undefined;
             const payload = {
                 ...(input.summary !== undefined ? { summary: displayText(input.summary, MAX_TITLE_LENGTH) } : {}),
-                ...(input.start !== undefined ? { start: calendarTime(input.start) } : {}),
-                ...(input.end !== undefined ? { end: calendarTime(input.end) } : {}),
+                ...(startObj ? { start: "dateTime" in startObj && input.timeZone ? { ...startObj, timeZone: input.timeZone } : startObj } : {}),
+                ...(endObj ? { end: "dateTime" in endObj && input.timeZone ? { ...endObj, timeZone: input.timeZone } : endObj } : {}),
                 ...(input.description !== undefined ? { description: input.description.slice(0, 4000) } : {}),
                 ...(input.location !== undefined ? { location: input.location.slice(0, 400) } : {}),
             };
-            const url = withParams(`${CALENDAR_EVENTS}/${input.id}`, { fields: EVENT_FIELDS });
-            const response = await this.#sendJson("PATCH", url, accessToken, payload, deadline);
+            const url = withParams(`${CALENDAR_EVENTS}/${input.id}`, {
+                fields: EVENT_FIELDS,
+                ...(input.sendUpdates ? { sendUpdates: input.sendUpdates } : {}),
+            });
+            const response = await this.#sendJson("PATCH", url, accessToken, payload, deadline, input.ifMatch ? { "if-match": input.ifMatch } : undefined);
             const event = await jsonBody(response, MAX_JSON_BYTES);
-            return { id: input.id, ...calendarItem(event) };
+            return {
+                id: input.id,
+                ...(typeof event.etag === "string" ? { etag: event.etag } : {}),
+                ...(typeof event.updated === "string" ? { updated: event.updated } : {}),
+                ...calendarItem(event),
+            };
         });
     }
-    deleteCalendarEvent(accessToken, id, signal) {
+    deleteCalendarEvent(accessToken, id, signal, options) {
         return withDeadline(signal, async (deadline) => {
             if (!itemId(id))
                 throw new GoogleApiError("invalid-input");
             if (!bearerToken(accessToken))
                 throw new GoogleApiError("invalid-input");
-            const response = await this.#request(`${CALENDAR_EVENTS}/${id}`, {
+            const url = options?.sendUpdates
+                ? withParams(`${CALENDAR_EVENTS}/${id}`, { sendUpdates: options.sendUpdates })
+                : `${CALENDAR_EVENTS}/${id}`;
+            const response = await this.#request(url, {
                 method: "DELETE",
-                headers: { authorization: `Bearer ${accessToken}` },
+                headers: {
+                    authorization: `Bearer ${accessToken}`,
+                    ...(options?.ifMatch ? { "if-match": options.ifMatch } : {}),
+                },
             }, deadline);
             if (response.status !== 204 && response.status !== 200)
                 this.#checkResponse(response);
@@ -561,7 +791,7 @@ export class GoogleApi {
             return { id: input.id, ...driveItem(input.id, file, input.content.slice(0, MAX_EXCERPT_LENGTH)) };
         });
     }
-    async #sendJson(method, url, token, payload, signal) {
+    async #sendJson(method, url, token, payload, signal, extraHeaders) {
         if (!bearerToken(token))
             throw new GoogleApiError("invalid-input");
         const response = await this.#request(url, {
@@ -570,6 +800,7 @@ export class GoogleApi {
                 authorization: `Bearer ${token}`,
                 accept: "application/json",
                 "content-type": "application/json; charset=UTF-8",
+                ...extraHeaders,
             },
             body: JSON.stringify(payload),
         }, signal);
@@ -601,6 +832,10 @@ export class GoogleApi {
                 throw new GoogleApiError("unauthorized");
             if (response.status === 403)
                 throw new GoogleApiError("forbidden");
+            if (response.status === 404 || response.status === 410)
+                throw new GoogleApiError("not-found");
+            if (response.status === 412)
+                throw new GoogleApiError("precondition-failed");
             if (response.status === 429)
                 throw new GoogleApiError("rate-limited");
         }

@@ -1,19 +1,34 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { createServer as createHttpServer } from "node:http";
 import { test } from "node:test";
-import { BotError } from "@dsh-mobile/protocol";
+import { BOT_CAP_CONNECTOR_ACCESS, BotError } from "@dsh-mobile/protocol";
+import { ConnectorAccessService } from "../lib/connector-access.js";
 import { BotLedger } from "../lib/ledger.js";
 import { BotMcpConnections } from "../lib/mcp-connections.js";
 
+const makeOpId = () => `op_${randomBytes(16).toString("base64url")}`;
 const account = {
   nodeId: "node", botId: "first", accountId: "alice", loginSessionId: "login",
   registrationId: "registration", deviceId: "device", deviceKeyFingerprint: "fingerprint",
+  leaseId: "lease_1", bindingId: "bb_1",
   authEpoch: { account: 1, node: 1, registration: 1, botGrant: 1 },
   leaseExpiresAt: 10_000_000, loginAbsoluteExpiresAt: 10_000_000,
+  scope: { nodeId: "node", botId: "first", accountId: "alice", threadId: "thr_1", botGrantEpoch: 1, permissions: { connectors: true } },
+  context: { negotiatedCaps: [BOT_CAP_CONNECTOR_ACCESS], connectorAccess: true },
 };
-const otherBot = { ...account, botId: "second" };
-const otherAccount = { ...account, accountId: "bob" };
+const otherBot = { ...account, botId: "second", scope: { ...account.scope, botId: "second" } };
+const otherAccount = { ...account, accountId: "bob", scope: { ...account.scope, accountId: "bob" } };
+
+function makeAccess(ledger, now = () => 1_000_000) {
+  ledger.connectorAccess.setEncryptionKey(Buffer.alloc(32, 3));
+  return new ConnectorAccessService({
+    store: ledger.connectorAccess, platformId: "platform", platformOrigin: "https://cetus.example", now,
+    assertSessionAccess: s => s.scope.permissions,
+    isBotEligible: (_acc, botId) => botId === "first" || botId === "second",
+    listEligibleBots: () => [{ botId: "first", displayName: "First" }, { botId: "second", displayName: "Second" }],
+  });
+}
 
 function startMockMcpServer() {
   const seenAuth = [];
@@ -101,12 +116,13 @@ test("custom remote MCP supports Bearer/headers auth, mounts read & write tools 
   t.after(() => mcpServer.close());
   const ledger = new BotLedger(":memory:");
   t.after(() => ledger.close());
+  const access = makeAccess(ledger);
 
   const service = new BotMcpConnections({
     encryptionKey: Buffer.alloc(32, 7),
     publicOrigin: "https://bot.cetus.example",
     allowPrivateHosts: true,
-  }, ledger.mcp, "platform", "https://cetus.example", () => {}, () => 1_000_000);
+  }, ledger.mcp, "platform", "https://cetus.example", () => {}, () => 1_000_000, access);
   t.after(() => service.close());
 
   const created = await service.request(account, {
@@ -145,17 +161,28 @@ test("custom remote MCP supports Bearer/headers auth, mounts read & write tools 
     await loaded.disconnect();
   }
 
-  // Per-Bot toggle disables only `account` (first Bot), leaving `otherBot` enabled
-  const toggled = await service.request(account, {
-    action: "toggle", serverId: created.server.serverId, revision: created.server.revision, enabled: false,
+  // Per-Bot exception disables only `account` (first Bot), leaving `otherBot` enabled
+  const target = { app: "mcp", instance: created.server.serverId };
+  const initialRev = (await access.rpc(account, { schemaVersion: 1, action: "list", view: "apps" })).items.find(r => r.target.app === "mcp" && r.target.instance === target.instance).revision;
+  const pBlock = await access.rpc(account, {
+    schemaVersion: 1, action: "preview", target, expectedRevision: initialRev,
+    change: { kind: "exception", service: "*", botId: account.botId, blocked: true },
   });
-  assert.equal(toggled.server.enabledForBot, false);
+  const aBlock = await access.rpc(account, {
+    schemaVersion: 1, action: "apply", previewId: pBlock.previewId, expectedRevision: pBlock.revision, operationId: makeOpId(),
+  });
   const firstLoaded = await service.loadToolsForTurn(account, ledger, new AbortController().signal);
   assert.deepEqual(Object.keys(firstLoaded.tools), []);
   await firstLoaded.disconnect();
 
-  // Delete cleans up server
-  await service.request(account, { action: "delete", serverId: created.server.serverId, revision: toggled.server.revision });
+  // Disconnect cleans up server via unified bot/connector/access
+  const pDisc = await access.rpc(account, {
+    schemaVersion: 1, action: "preview", target, expectedRevision: aBlock.revision,
+    change: { kind: "disconnect" },
+  });
+  await access.rpc(account, {
+    schemaVersion: 1, action: "apply", previewId: pDisc.previewId, expectedRevision: pDisc.revision, operationId: makeOpId(),
+  });
   assert.deepEqual((await service.request(otherBot, { action: "list" })).servers, []);
 });
 
@@ -206,12 +233,13 @@ test("custom remote MCP OAuth 2.1 performs RFC 9728 + RFC 8414 discovery, DCR re
     return new Response("Not Found", { status: 404 });
   };
 
+  const access = makeAccess(ledger, () => now);
   const service = new BotMcpConnections({
     encryptionKey: Buffer.alloc(32, 9),
     publicOrigin: "https://bot.cetus.example",
     resolve: async () => [{ address: "93.184.216.34", family: 4 }],
     fetch: mockFetch,
-  }, ledger.mcp, "platform", "https://cetus.example", () => {}, () => now);
+  }, ledger.mcp, "platform", "https://cetus.example", () => {}, () => now, access);
   t.after(() => service.close());
 
   assert.equal(service.clientMetadataDocument().client_id, "https://bot.cetus.example/oauth/mcp/client-metadata.json");
@@ -234,8 +262,14 @@ test("custom remote MCP OAuth 2.1 performs RFC 9728 + RFC 8414 discovery, DCR re
   });
   assert.equal(created.server.state, "needs_auth");
 
+  const prevOauth = await access.rpc(account, {
+    schemaVersion: 1, action: "preview", target: { app: "mcp", instance: created.server.serverId }, expectedRevision: 1,
+    change: { kind: "service", policy: { service: "mcp", actions: ["read"], resource: { kind: "account" }, groupRead: false, scheduleRead: false } },
+  });
+  const opOauth = makeOpId();
+  await access.rpc(account, { schemaVersion: 1, action: "apply", previewId: prevOauth.previewId, expectedRevision: prevOauth.revision, operationId: opOauth });
   const started = await service.request(account, {
-    action: "oauth_start", serverId: created.server.serverId, revision: created.server.revision,
+    action: "oauth_start", serverId: created.server.serverId, revision: created.server.revision, changeOperationId: opOauth,
   });
   assert.equal(started.action, "oauth_start");
   assert.equal(dcrCalls, 1);
@@ -297,19 +331,26 @@ test("MCP OAuth DCR selects client_secret_post when authorization server does no
     return new Response("Not Found", { status: 404 });
   };
 
+  const access2 = makeAccess(ledger, () => 1_000_000);
   const service = new BotMcpConnections({
     encryptionKey: Buffer.alloc(32, 11),
     publicOrigin: "https://bot.cetus.example",
     resolve: async () => [{ address: "93.184.216.34", family: 4 }],
     fetch: mockFetch,
-  }, ledger.mcp, "platform", "https://cetus.example", () => {}, () => 1_000_000);
+  }, ledger.mcp, "platform", "https://cetus.example", () => {}, () => 1_000_000, access2);
   t.after(() => service.close());
 
   const created = await service.request(account, {
     action: "create", name: "Supabase", url: "https://mcp.supa.example/mcp", authMode: "oauth",
   });
+  const p2 = await access2.rpc(account, {
+    schemaVersion: 1, action: "preview", target: { app: "mcp", instance: created.server.serverId }, expectedRevision: 1,
+    change: { kind: "service", policy: { service: "mcp", actions: ["read"], resource: { kind: "account" }, groupRead: false, scheduleRead: false } },
+  });
+  const op2 = makeOpId();
+  await access2.rpc(account, { schemaVersion: 1, action: "apply", previewId: p2.previewId, expectedRevision: p2.revision, operationId: op2 });
   const started = await service.request(account, {
-    action: "oauth_start", serverId: created.server.serverId, revision: created.server.revision,
+    action: "oauth_start", serverId: created.server.serverId, revision: created.server.revision, changeOperationId: op2,
   });
   assert.equal(dcrMethod, "client_secret_post");
   const authUrl = new URL(started.authorizationUrl);

@@ -14,6 +14,7 @@ export interface PrivateVisibility {
     encrypted?: string;
     instanceId?: string;
     connectorRevision?: number;
+    connectorBinding?: string;
 }
 export interface PrivateNotice {
     id: string;
@@ -46,6 +47,8 @@ type Stored = {
     textDigest?: string;
     sealed?: string;
     receipt?: string;
+    connectorBinding?: string;
+    reconcileData?: string;
 };
 export declare const sameTopic: (a: BotPrivateTopic, b: BotPrivateTopic) => boolean;
 /** The same SQLite connection and write lock as turn_intents, confirmations and quota settlement. */
@@ -102,7 +105,16 @@ export declare class PrivateLedger {
     };
     execution(confirmId: string, next: Exclude<BotPrivateExecution, "not_started" | "waiting">, now: number, reasonCode?: string): BotPrivateCard;
     receipt(confirmId: string, receipt: string): void;
-    liveExecution(turnId: string, call: string, state: "running" | "succeeded" | "failed" | "unknown" | "not_executed", now: number): boolean;
+    liveExecution(turnId: string, call: string, state: "running" | "succeeded" | "failed" | "unknown" | "not_executed", now: number, reasonCode?: string): boolean;
+    /** Atomic outbound send-right claim right before a single external connector write. */
+    claimLiveOutbound(turnId: string, call: string, now: number, reconcileData?: Record<string, unknown>): string;
+    revokePendingByConnector(accountId: string, target: {
+        app: string;
+        instance: string;
+    }, options?: {
+        service?: string;
+        botId?: string;
+    }, now?: number): number;
     private retire;
     revoke(confirmId: string, now: number): void;
     sweep(now: number): void;
