@@ -953,4 +953,103 @@ describe("M2 isolated read-only browser policy, egress controls, isolation, quot
       }
     },
   );
+
+  test(
+    "navigation guard serializes rapid same-page blocked navigations, deduplicates primaryPage guards, handles close races, and fails closed when reset repeatedly fails",
+    { timeout: 60_000 },
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), "cetus-m2-navguard-"));
+      const ledger = new BotLedger(join(dir, "ledger.sqlite"));
+      const sandbox = new BotSandboxFs(dir);
+
+      const manager = new BotBrowserManager({
+        nodeId,
+        config: {
+          enabled: true,
+          maxConcurrentContexts: 2,
+          maxPagesPerContext: 4,
+        },
+        ledger,
+        sandbox,
+        resolve: async () => [{ address: "93.184.216.34", family: 4 }],
+      });
+
+      const alice = makeScope(nodeId, "bot_navguard", "acc_alice");
+
+      try {
+        const entry = await manager.acquireContext(alice.botId, alice.accountId);
+
+        // 1. Primary page guard registration must be deduplicated (only 1 audit entry per blocked data: nav).
+        const beforeAuditCount = ledger
+          .listBrowserEgressAudit(100)
+          .filter(r => r.reason === "blocked_scheme:data:").length;
+        await entry.primaryPage
+          .goto("data:text/html,<h1>primary-dup-check</h1>", { waitUntil: "domcontentloaded", timeout: 5_000 })
+          .catch(() => {});
+        await sleep(100);
+        assert.equal(entry.primaryPage.url(), "about:blank");
+        const afterAuditCount = ledger
+          .listBrowserEgressAudit(100)
+          .filter(r => r.reason === "blocked_scheme:data:").length;
+        assert.equal(afterAuditCount - beforeAuditCount, 1, "primaryPage must not have duplicate framenavigated guards");
+
+        // 2. Same-page rapid sequential chrome:// + data: navigations must neutralize reliably every round.
+        const racePage = await entry.context.newPage();
+        try {
+          for (let round = 0; round < 5; round++) {
+            await assert.rejects(
+              () => racePage.goto("chrome://version", { waitUntil: "domcontentloaded", timeout: 5_000 }),
+              /ERR_INVALID_URL|ERR_BLOCKED_BY_CLIENT/,
+            );
+            await racePage
+              .goto(`data:text/html,<h1>round-${round}</h1>`, { waitUntil: "domcontentloaded", timeout: 5_000 })
+              .catch(() => {});
+            await sleep(100);
+            assert.equal(
+              racePage.url(),
+              "about:blank",
+              `round ${round}: same-page chrome:// followed by data: must settle on about:blank`,
+            );
+          }
+        } finally {
+          await racePage.close().catch(() => {});
+        }
+
+        // 3. Closing a page during disallowed navigation neutralization must not throw or leak errors.
+        const closingPage = await entry.context.newPage();
+        await closingPage
+          .goto("data:text/html,<h1>closing-race</h1>", { waitUntil: "commit", timeout: 5_000 })
+          .catch(() => {});
+        await closingPage.close();
+        await sleep(50);
+        assert.equal(closingPage.isClosed(), true);
+
+        // 4. Fail-closed: if resetting to about:blank fails repeatedly, the guard must close the page and audit it.
+        const failClosedPage = await entry.context.newPage();
+        const originalGoto = failClosedPage.goto.bind(failClosedPage);
+        let resetAttempts = 0;
+        failClosedPage.goto = (url, opts) => {
+          if (url === "about:blank") {
+            resetAttempts++;
+            return Promise.reject(new Error("injected about:blank reset failure"));
+          }
+          return originalGoto(url, opts);
+        };
+        await originalGoto("data:text/html,<h1>stuck-page</h1>", { waitUntil: "domcontentloaded", timeout: 5_000 }).catch(() => {});
+        for (let i = 0; i < 30 && !failClosedPage.isClosed(); i++) {
+          await sleep(25);
+        }
+        assert.equal(failClosedPage.isClosed(), true, "page must be closed fail-closed when neutralization repeatedly fails");
+        assert.ok(resetAttempts >= 3, `expected >= 3 neutralization attempts before fail-closed close, got ${resetAttempts}`);
+        assert.ok(
+          ledger.listAudit(100).some(a => a.event === "browser.navigation_guard_closed_page" && a.outcome === "blocked"),
+          "fail-closed page closure must be audited",
+        );
+      } finally {
+        await manager.closeAll();
+        ledger.close();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
 });

@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { personalInterfaces } from '@dsh-mobile/protocol/personal-network';
 import { PersonalService } from '../src/personal-service.ts';
 
 function fixture(t) {
-  const dataDir = mkdtempSync(join(tmpdir(), 'personal-service-'));
+  const dataDir = realpathSync.native(mkdtempSync(join(tmpdir(), 'personal-service-')));
   const state = { bad: false, scans: 0 };
   const domain = { digest: 'a'.repeat(64), recheck() { if (state.bad) throw Object.assign(Error(), { code: 'permission/denied' }); },
     checkSession: async () => 'b'.repeat(64), recheckSession() { domain.recheck(); } };

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { TaskJournal } from '@dsh-mobile/protocol/task-journal';
@@ -17,7 +18,8 @@ const now = () => 1_700_000_000_000;
 
 // Synthetic controller storage is independent of both journals. Never deduplicate calls in the fixture.
 function controller(dir, cut, history) {
-  const db = new DatabaseSync(join(dir, 'external.sqlite'));
+  const rootDir = realpathSync.native(dir);
+  const db = new DatabaseSync(join(rootDir, 'external.sqlite'));
   db.exec(`CREATE TABLE IF NOT EXISTS calls(kind TEXT, session TEXT, request TEXT);
     CREATE TABLE IF NOT EXISTS writes(kind TEXT, request TEXT);
     CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY);
@@ -62,12 +64,24 @@ function controller(dir, cut, history) {
     async flush() { assert.equal(db.isTransaction, false); },
     async open(id, access) {
       if (!ids().includes(id)) throw new Error('missing session');
-      return { id, access, inheritedEventCount: 0, async read(offset) { return { events: events(id).slice(offset) }; },
+      return { id, access, header: { id, cwd: rootDir }, inheritedEventCount: 0, async read(offset) { return { events: events(id).slice(offset) }; },
         async append(batch) { assert.equal(access, 'write'); append(id, batch); }, async flush() {}, async close() {} };
     },
   });
-  const workspaceRegistry = () => ({ archivedSessionIds: [], get: id => id === target.workspaceId ? { id, path: dir, sessionIds: ids() } : undefined });
-  return { db, ids, events, sessionController, sessionPersistence, workspaceRegistry };
+  const envId = `env_${target.workspaceId}`;
+  const envResources = [{ kind: 'dir', path: rootDir }];
+  const ws = () => ({ id: target.workspaceId, title: target.title, defaultEnvironmentId: envId, resources: envResources, path: rootDir, sessionIds: ids() });
+  const workspaceRegistry = () => ({
+    archivedSessionIds: [],
+    list: () => [ws()],
+    get: id => id === target.workspaceId ? ws() : undefined,
+    resolveBySession: sid => ids().includes(sid) ? ws() : undefined,
+    environments: {
+      get: id => id === envId ? { id, resources: envResources } : undefined,
+      mainDirectory: id => id === envId ? rootDir : undefined,
+    },
+  });
+  return { rootDir, db, ids, events, sessionController, sessionPersistence, workspaceRegistry };
 }
 
 export function openNode(dir, ids) {
@@ -105,24 +119,61 @@ export function openNode(dir, ids) {
 
 export async function openPair(dir, cut = () => {}, history = 'completed') {
   const external = controller(dir, cut, history);
-  const node = openNode(dir, external.ids);
+  const rootDir = external.rootDir;
+  const node = openNode(rootDir, external.ids);
   const idleAgents = new Map();
-  const host = new CordisTaskHost({ dbPath: join(dir, 'host.sqlite'), hostId: target.hostId, now,
-    sessions: () => ({ get: id => external.events(id).length ? undefined : idleAgents.get(id)?.session,
-      async flush(session) { return idleAgents.get(session.id)?.session === session && !external.db.isTransaction; } }),
-    agents: () => ({ get(id) {
-      // Only the pre-prompt session is live. Reopen recorded events through persistence after a crash.
-      if (!external.ids().includes(id) || external.events(id).length) return undefined;
-      if (!idleAgents.has(id)) {
-        const session = { id, inheritedEventCount: 0, get seq() { return external.events(id).length; },
-          snapshotEvents: (offset = 0) => external.events(id).slice(offset) };
-        idleAgents.set(id, { id, session, status: 'idle', inbox: { nextTurn: [], nextStep: [] } });
-      }
-      return idleAgents.get(id);
-    } }),
+  function makeSession(id) {
+    const states = { workingDirectory: rootDir, workingDirectoryHost: null, environment: null };
+    return {
+      id,
+      header: { id, cwd: rootDir },
+      inheritedEventCount: 0,
+      get seq() { return external.events(id).length; },
+      snapshotEvents: (offset = 0) => external.events(id).slice(offset),
+      readonlyView() {
+        return {
+          getState: key => Object.hasOwn(states, key)
+            ? { value: states[key], meta: { registered: true, error: false, seq: this.seq - 1 } } : undefined,
+        };
+      },
+    };
+  }
+  function ensureIdleAgent(id) {
+    // Only a session opened before prompt events existed is live in this process;
+    // after a crash reopen, recorded events are read through persistence and sessionQuery.
+    if (!external.ids().includes(id)) return undefined;
+    if (idleAgents.has(id)) return idleAgents.get(id);
+    if (external.events(id).length) return undefined;
+    const session = makeSession(id);
+    idleAgents.set(id, { id, session, status: 'idle', inbox: { nextTurn: [], nextStep: [] } });
+    return idleAgents.get(id);
+  }
+  const sessionsProvider = () => ({
+    get: id => ensureIdleAgent(id)?.session,
+    async flush(session) { return ensureIdleAgent(session.id)?.session === session && !external.db.isTransaction; },
+  });
+  const hostContext = {
+    get: name => ({
+      sessions: sessionsProvider(),
+      sandboxPolicy: { resolve: ({ session }) => ({ workspaceRoot: session?.header.cwd, sessionId: session?.id }) },
+    })[name],
+  };
+  const sessionQuery = () => ({
+    async observeSession(id) {
+      if (!external.ids().includes(id)) throw new Error('absent');
+      const s = makeSession(id);
+      const count = external.events(id).length;
+      return { source: 'prepared', header: s.header, cursor: count - 1, persistedEventCount: count, data: s.readonlyView(), [Symbol.dispose]() {} };
+    },
+  });
+  const host = new CordisTaskHost({ dbPath: join(rootDir, 'host.sqlite'), hostId: target.hostId, now,
+    host: hostContext,
+    sessionQuery,
+    sessions: sessionsProvider,
+    agents: () => ({ get: ensureIdleAgent }),
     taskEnvironments: async () => new Map([['ws', { projectId: 'demo', versionFamily: '4.x',
       environmentRevision: 3, policyRevision: 7, identity: 'crash-test', actions: ['inspect'],
-      current: path => path === dir, sessionReady: async id => external.ids().includes(id) }]]),
+      current: path => path === rootDir, sessionReady: async id => external.ids().includes(id) }]]),
     sessionController: external.sessionController, sessionPersistence: external.sessionPersistence,
     workspaceRegistry: external.workspaceRegistry, controlPollAgeMs: () => 0,
     grant: (account, id) => account === scope.accountId && id === scope.nodeId ? target.grantEpoch : undefined });

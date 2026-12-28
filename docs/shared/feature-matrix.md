@@ -17,13 +17,13 @@
 | A03 | [工作台回归](../../packages/dsh-mobile-bridge/test/personal-workbench.test.mjs)串接 App 待办、Bridge 和双 SQLite 账本。审批和继续态提问分别丢弃回执后重连，落盘失败仍为已受理，原决定核实后补记完成。各调用一次，查证未重发，重开双库仍为完成。模拟同值 Web 抢答、同名工具、原调用或参数替换、重复结果、事件流换代、过期与撤权均未误判。[实际卡片回归](../../apps/mobile/test/personal-sensitive.test.mjs)验证取消确认、改选、离页和退后台后旧按钮失效。登记时关闭未投递，投递后关闭只查原号 | 组件生命周期、手机存储和宿主事件使用夹具。真实 DSH Web 竞答、实机审批和提问未验。目标重启丢失未结关联时保留待核实 |
 | A04 | [RC1 文件联调](../../tools/bridge-probe/personal-lan/files.mjs)三份合成声明可见两份，跨会话和越界读取遭拒，分片保存 262161 字节一致，冷恢复后换源拒绝。[手机业务测试](../../apps/mobile/test/personal-sensitive.test.mjs)覆盖快速重订阅、模拟句柄下 64 MiB 文件的 256 个窗口、短读、断网、取消、撤权及清理失败 | 宿主真实交付工具、真机临时目录授权和匿名文件、强杀、外部存储和残留副本 |
 | N01、N02 | 临时私网 WSS、第二端口拒绝配对、端点签名、旧修订和网络选择测试。[离线回归](../../apps/mobile/test/personal-cache.test.mjs)覆盖后台、改权、拒绝与授权到期。隔离写入失败时仅该绑定在当前进程中保持不可读。[重连测试](../../apps/mobile/test/personal-bot-connect.test.mjs)验证前台或关闭离线页后恢复原局域网连接，重试最多三次。工作台恢复选中会话或列表，Bot 原话题只查原号。身份拒绝、旧连接未关闭和 VPN 失败均不另开局域网连接。[系统 VPN 设置](../../apps/mobile/test/personal-routes.test.mjs)在菜单退出、签名目录变更或验签中改选后拒绝旧操作。两条路径均实测目录重新签发和撤下地址 | 前后台、传输、VPN 选路与重试时钟使用夹具。无外网、热点隔离、蜂窝与真实 VPN、Android 本地权限、真实密存异常和进程终止待验 |
-| N03、N04 | 个人 Go 目录锁与身份隔离。离线验证锁定依赖，在独立副本生成 arm64-v8a、x86_64 双架构 AAR。每个架构 4 个 ELF LOAD 段均满足 16 KiB 对齐，已核对 Java 接口，旧产物未替换。Windows 符号链接用例跳过 | D3 关闭。未验证授权链接与实际手机的对应、网络权限和两层撤销，未装机 |
+| N03、N04 | 个人 Go 目录锁与身份隔离。Windows 离线验证锁定依赖并在独立副本生成 arm64-v8a、x86_64 双架构 AAR（每架构 4 个 ELF LOAD 段满足 16 KiB 对齐），Windows 符号链接用例跳过；macOS `go test` 25/25 补齐 POSIX 目录符号链接拒绝与跨句柄目录锁/硬链接隔离 | D3 关闭。未验证授权链接与实际手机的对应、网络权限和两层撤销，未装机 |
 | N05 | App 与 JVM 验证本次连接的提醒、后台保持开关、通知令牌与退役。[设置回归](../../apps/mobile/test/personal-alerts.test.mjs)覆盖迟到权限、旧按钮、取消、关闭无回执和重试。工作台与 Bot 重连后均不继承旧提醒。无个人离线推送 | 权限弹窗、系统事件和通知服务由夹具模拟。未测锁屏、回收、送达、24 小时稳定性和耗电 |
 | X01、X02 | 活动指针切换、旧代次拒绝、失效绑定隔离。[八类写入中断](../../packages/mobile-protocol/test/personal-interruptions.test.mjs)使用实际双库和业务桩，覆盖投递前、投递后、结果落盘后及撤权，重启只查原操作。[工作台手机回归](../../apps/mobile/test/personal-workbench.test.mjs)与[待办测试](../../apps/mobile/test/personal-sensitive.test.mjs)模拟发送、新建、审批、提问回执写入失败，均保留原号且各投递一次。七类业务在手机首次登记已写入但确认抛错时，整份复核一致才补记未发送，投递均为零。断连或改权不补记。另验旧订阅不得发送、同文重新编辑保留、账本接近上限时仍可查证 | 手机存储与界面使用夹具。真机强杀、旧通知唤醒、逐项真实操作及两端故障注入 |
 | X03 | [移交演练](../../packages/dsh-mobile-bridge/test/personal-transition.test.mjs)验证首次写入互斥、离线撤权、明确放弃后才准许转托管，恢复两份旧库与保留的独立移交证据不符时拒绝 | 若同机所有证据一起原位回滚，缺少独立外部水位，无法排除旧授权复活。未演练生产迁移 |
 | B01、B02 | [独立节点探针](../../tools/bridge-probe/personal-bot/README.md)从空目录启动，终端出码、WSS、App 话题和 Mastra 文本流。[多绑定测试](../../packages/bot-runtime/test/personal-chat.test.mjs)在目录读取期间和读取后改选，旧请求均未投递，未占用唯一回合额度。覆盖仅聊天设备重连、目录互斥、模型移除、拒绝重定向与凭据分段回显 | 实体终端操作、真实多手机和部署方模型未验 |
 | B03、B04 | 双进程探针受控模型调用 1 次，工具 0 项。截留终帧后新进程按原号查 1 次，恢复历史 2 条，新增推理和写入均为 0。撤权后拒连。App 与编译版节点、Mastra 和双库串测，256 帧回放早于订阅回执时完整恢复。260 帧超窗时查证两次运行中、一次完成，回读原问答。每组写入和推理各 1 次。[手机回归](../../apps/mobile/test/personal-bot.test.mjs)覆盖切话题、未知结果、重复终帧、并发查证与回执写入失败。同进程两个模拟页面共用绑定，并发发送同一话题消息、新建话题、选模各只投递一次。界面按原号核实，只有未投递才恢复未另行编辑的草稿 | 长流测试的传输与手机存储使用夹具。真实多设备、进程强杀、模型与后台工作器检查、换机重装、新旧端交叉回归 |
-| UX01、UX02 | [30 秒离线演示](../app/personal-demo.html)两条路径的计时、键盘及内容测试。[隔离浏览器](../../tools/mobile-e2e/cet078/demo-browser.mjs)核对 320～1440 像素的 8 种视口、两条路径各 9 步，144 个组合无横向溢出或脚本错误。[现场校验器](../../tools/mobile-e2e/cet078/check.mjs)以合成数据核对高风险停止、24 种写入与中断组合、五人计时、P95 和漏报 | 浏览器只验证示意页。5 位参与者全部未测。缓存、复网、提醒均无现场样本 |
+| UX01、UX02 | [30 秒离线演示](../app/personal-demo.html)两条路径的计时、键盘及内容测试。[隔离浏览器](../../tools/mobile-e2e/cet078/demo-browser.mjs)在 Windows 与 macOS 核对 320～1440 像素的 8 种视口、两条路径各 9 步共 144 个组合无横向溢出或脚本错误（已修复 macOS 366px 窄屏 `.controlRow` 换行）。[现场校验器](../../tools/mobile-e2e/cet078/check.mjs)以合成数据核对高风险停止、24 种写入与中断组合、五人计时、P95 和漏报 | 浏览器只验证示意页。5 位参与者全部未测。缓存、复网、提醒均无现场样本 |
 
 **2026-12-28 隔离增量**　沿用上述基线的未提交工作树。[工作台组件](../../apps/mobile/test/personal-workbench.test.mjs)重订阅、同文重编、载入离线草稿、返回列表和已受理后再触发旧操作，均未新增投递。[独立 Bot 设置](../../apps/mobile/test/personal-bot-view.test.mjs)拒绝旧页面和旧模型目录的按钮。[话题创建](../../apps/mobile/test/personal-bot.test.mjs)模拟丢回执，按原号查明完成后触发旧按钮，修复前共投递两次，修复后一次。仅明确未投递才恢复未另行编辑的标题。新增 6 项，[五文件回归](../app/development.md#通用包预设与隔离测试)共 124 项通过。次数来自手机业务层与模拟目标之间的调用，不代表真实目标执行次数。
 
@@ -47,6 +47,23 @@
 **Bot 未通过范围**　整套中有 Windows 临时文件占用、强杀回执、知识库 Git 不可用和历史业务断言差异。随后修正托管账本、空间竞态与端到端传输的夹具，三文件单跑 75/75。先前卡住的 Vault 测试可自然结束，7 项中仍有 5 项失败。Windows 验证了拒绝 Git 调用且不建立 HTTPS 连接，未证明 POSIX 进程组退出行为。[浏览器策略](../../packages/bot-runtime/test/browser-policy.test.mjs)在整套中出现顶层 `data:` 导航在 100 毫秒检查时未回到空白页。同页连续导航三轮复测有一轮失败，分开页面诊断五轮均通过。分开页面不能排除连续导航问题，仓库保留原用例和时限，未作安全放行。
 
 托管 Bridge 探针首轮 49 项中 13 项失败。修正临时数据库及模拟目录拒绝后，受影响的技能组 24/24、任务组 16/16，均未跳过。[固定所有者回环](../../packages/bot-runtime/test/gateway-e2e.test.mjs)补齐模拟工作区映射与会话观察，核对备用主机确认和在途撤权。仅使用回环、临时密钥与合成数据。App、Bot 和托管探针通过 `--expose-gc` 允许 Windows 测试释放 libSQL 句柄，Bot 全套限制为三个并发测试文件。
+
+**macOS 隔离验证（2026-12-28）**　在 `cet-078-personal-direct` 独立工作树（基于 `54cb39192e3032be0a231f9c1d4db075c189b530` 与本轮修复）执行，环境为 macOS 27.3（arm64）、Node 24.22.3、pnpm 11.7.0、OpenSSL 4.1.0、Playwright 1.65.1（Chromium Headless Shell rev 1255），测试使用内盘 APFS `0700` 隔离临时目录且不触碰本机运行中的 DSH 实例。整仓 `pnpm verify` 全量通过（退出码 0，涵盖四包构建、工作区与 App 类型检查、十组测试、91 份文档 3638 条链接、版本元数据与 `git diff --check`）。
+
+| 范围 | 通过 / 失败 / 跳过 | macOS 复测条件与补充验证 |
+| --- | --- | --- |
+| `pnpm test:protocol` | 464 / 0 / 0 | 含 `personal-*` 协议、中断与向量回归 |
+| `pnpm test:bridge` | 1572 / 0 / 26 | 修正 `personal-listener.test.mjs`、`personal-service.test.mjs` 对 `/tmp` 物理路径规范化，保持 `personal-network.ts` 严格防符号链接校验。注入本机只读 DSH `0.4.0-rc.1` 复跑得 **1599 / 0 / 5**；另开 `CETUS_TEST_LAN_INTERFACE=0` 复跑私网监听 6/6 通过 |
+| `pnpm test:bridge:probe` | 49 / 0 / 0 | 固定所有者、技能生命周期与任务端到端全部通过 |
+| `pnpm test:personal` | 31 / 0 / 4 | 仅 RC1 时 **33 / 0 / 2**；同时开启 RC1 与 `CETUS_TEST_LAN_INTERFACE=0` 时 **35 / 0 / 0**（含工作台与独立 Bot 双进程冷恢复及交付文件分片） |
+| `pnpm test:app` | 2669 / 0 / 6 | 6 项条件跳过与 Windows 一致；另验 `CETUS_PLATFORM_PRESET=none` 的 `export:android`（1500 模块、17,721,101 字节 Hermes `.hbc`）通过 `checkPlatformBundle(none)`，不替代签名 APK |
+| `pnpm test:gateway` | 538 / 0 / 3 | 另用 `/Volumes/EXT-1TB/android-toolchain` 的 JDK 17 与 Build Tools 36.0.0 复跑 `platform-release*.test.mjs` 85/85（含 3 项 APK 验签，0 跳过） |
+| `pnpm test:bot` | 2400 / 0 / 3 | 基线首跑 2367 / 33 / 3；修复 `p5-crash-fixture.mjs`（RC1 工作区注册表、`realpathSync.native` 及同进程 live 会话）解决 `p5-crash` 23 项与 `s3-status-snapshot` 9 项，修复 `cet071-tool-history.test.mjs` 空间用例 `:memory:` 夹具解决 1 项。含 POSIX SIGKILL、进程组、Obsidian HTTPS Git 与知识库全过；`personal-cli.test.mjs` 在 `CETUS_TEST_LAN_INTERFACE=0` 下 3/3 通过 |
+| `pnpm test:release` 与 `pnpm test:docs` | 85 / 0 / 1 与 5 / 0 / 0 | 仅跳过 Windows DPAPI 专项 |
+| `pnpm test:deploy` | 186 / 0 / 1 | 补齐 Windows 跳过的 4 项 POSIX 恢复点与权限用例；本机未装 Caddy 2，仅跳过 1 项 TLS 用例 |
+| 独立补充验证 | 全部通过 | `cetus-tailnet-go` `go test` **25/25**（修复 `personal_test.go` `t.TempDir()` 在 macOS `/var` 符号链接，补齐 POSIX 目录符号链接拒绝与目录锁）；`mac-computer-daemon` 类型检查通过、测试 **27 / 0 / 2**；`demo-browser.mjs` **1/1**（144 组合，修复 366px `.controlRow` 换行） |
+
+**浏览器导航守卫竞态结论（macOS 复核与修复）**　在真实 Chromium Headless Shell rev 1255 抓包确认：同页 `chrome://version` 报错后延迟 20ms 提交 `chrome-error://chromewebdata/`，其触发的异步 `about:blank` 复位与随后 `data:text/html` 延迟提交并发竞争，且 `attachPageGuards` 在 `initialPage`、`ensurePrimaryPage`、`downloadFile` 存在重复注册。已在 [browser.ts](../../packages/bot-runtime/src/capabilities/browser.ts) 引入 `WeakSet` 守卫去重与按页串行复位队列（`waitUntil: "commit"`、复位后复查当前 URL、连续失败 fail-closed 关闭页面并记入 `browser.navigation_guard_closed_page` 审计），并重建 `packages/bot-runtime/lib/capabilities/browser.{js,d.ts}`。保留原 100ms 同页用例并新增 4 项回归，macOS 连续 10 轮（含 50 次同页连续 `chrome://`→`data:` 循环）全部通过；Windows 实机复跑待在 Windows 环境补测，原有 Windows 失败证据保留。27 项现场验收仍未测，D3 保持关闭。
 
 **此前标准入口复验**　Windows、Node 26.15.1、pnpm 11.7.0。按[隔离验证条件](../../tools/mobile-e2e/cet078/README.md#隔离验证入口)实跑 `pnpm test:personal`，未设置两项条件时 31 项通过、4 项跳过，仅 RC1 时 33 项通过、2 项跳过，RC1 加本机临时私网时 35/35 通过。`pnpm test:docs` 5/5，`pnpm docs:check` 可直接检查仓库。两组测试各自共享测试驱动进程，宿主冷恢复仍分进程。
 

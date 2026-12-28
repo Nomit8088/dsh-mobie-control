@@ -209,7 +209,7 @@ test("CET-071 old unbound or incomplete tool turns never restore a derived answe
 
 test("CET-071 space changes, temporary contexts and a new space revision exclude the previous answer", async t => {
   const { turn, f, model } = await setup(t, {
-    p2: { budget: true }, memory: { autoExtract: false, hotWindowTokens: 32_000 }, engineOptions: { mastraDbPath: ":memory:" },
+    p2: { budget: true }, memory: { autoExtract: false, hotWindowTokens: 32_000 },
   });
   const thread = f.personalThread.threadId;
   model.reply = "PERSONAL_ANSWER";

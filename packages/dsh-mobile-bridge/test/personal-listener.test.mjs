@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { randomBytes, X509Certificate, createHash } from 'node:crypto';
@@ -13,7 +13,7 @@ import { personalKeys, personalInterfaces, listenPersonal } from '@dsh-mobile/pr
 
 const random = n => randomBytes(n).toString('base64url');
 async function setup(t) {
-  const root = mkdtempSync(join(tmpdir(), 'cetus-network-'));
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'cetus-network-')));
   const dir = join(root, 'personal');
   const cleanup = [];
   t.after(async () => {

@@ -124,6 +124,9 @@ export declare class BotBrowserManager {
     private validateTargetUrlOrThrow;
     private checkTurnBudget;
     private scheduleIdleTimer;
+    private inspectDisallowedNonHttpFrameUrl;
+    private handleDisallowedFrameNavigation;
+    private schedulePageNeutralization;
     private attachPageGuards;
     /**
      * Acquires (or launches) the isolated persistent Chromium context for `(botId, accountId)`.

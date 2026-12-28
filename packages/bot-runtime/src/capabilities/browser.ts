@@ -393,6 +393,8 @@ export class BotBrowserManager {
   readonly #contexts = new Map<string, ManagedBrowserContext>();
   readonly #launching = new Map<string, Promise<ManagedBrowserContext>>();
   readonly #abortedLaunches = new Set<string>();
+  readonly #guardedPages = new WeakSet<Page>();
+  readonly #pageNeutralizations = new WeakMap<Page, { running: boolean; pending: boolean }>();
   #closed = false;
 
   constructor(options: BotBrowserManagerOptions) {
@@ -552,7 +554,118 @@ export class BotBrowserManager {
     entry.idleTimer = timer;
   }
 
+  private inspectDisallowedNonHttpFrameUrl(
+    navUrl: string,
+  ): { readonly host?: string; readonly port?: number; readonly reason: string } | null {
+    if (
+      !navUrl ||
+      navUrl === "about:blank" ||
+      navUrl.startsWith("http://") ||
+      navUrl.startsWith("https://")
+    ) {
+      return null;
+    }
+    const check = validateBrowserNavigationUrl(navUrl, {
+      allowedPorts: this.#allowedPorts,
+      allowedDomains: this.#config.allowedDomains,
+      blockedDomains: this.#config.blockedDomains,
+    });
+    if (check.ok) return null;
+    return { host: check.host, port: check.port, reason: check.reason };
+  }
+
+  private handleDisallowedFrameNavigation(
+    entry: ManagedBrowserContext,
+    page: Page,
+    navUrl: string,
+  ): void {
+    if (entry.closed || page.isClosed()) return;
+    const check = this.inspectDisallowedNonHttpFrameUrl(navUrl);
+    if (!check) return;
+    entry.lastRouteBlockedReason = check.reason;
+    this.#ledger.recordBrowserEgressAudit({
+      at: this.#now(),
+      nodeId: this.#nodeId,
+      botId: entry.botId,
+      accountId: entry.accountId,
+      targetHost: check.host ?? `<${check.reason}>`,
+      targetPort: check.port ?? 0,
+      outcome: "blocked",
+      reason: check.reason,
+    });
+    this.schedulePageNeutralization(entry, page);
+  }
+
+  private schedulePageNeutralization(entry: ManagedBrowserContext, page: Page): void {
+    if (entry.closed || page.isClosed()) return;
+    let state = this.#pageNeutralizations.get(page);
+    if (!state) {
+      state = { running: false, pending: false };
+      this.#pageNeutralizations.set(page, state);
+    }
+    if (state.running) {
+      state.pending = true;
+      return;
+    }
+    state.running = true;
+    void (async () => {
+      let failedClosed = false;
+      try {
+        let attempts = 0;
+        do {
+          state.pending = false;
+          if (entry.closed || page.isClosed()) return;
+          if (!this.inspectDisallowedNonHttpFrameUrl(page.url())) return;
+          attempts++;
+          try {
+            await page.goto("about:blank", {
+              waitUntil: "commit",
+              timeout: Math.min(5_000, this.#config.navigationTimeoutMs),
+            });
+          } catch {
+            // Reset may be interrupted by a concurrent navigation or page close;
+            // re-check the live page URL below to retry or fail closed.
+          }
+          if (entry.closed || page.isClosed()) return;
+          const postCheck = this.inspectDisallowedNonHttpFrameUrl(page.url());
+          if (postCheck) {
+            if (attempts < 3) {
+              state.pending = true;
+            } else {
+              failedClosed = true;
+              entry.lastRouteBlockedReason = postCheck.reason;
+              this.#ledger.appendAudit({
+                at: this.#now(),
+                event: "browser.navigation_guard_closed_page",
+                nodeId: this.#nodeId,
+                botId: entry.botId,
+                accountId: entry.accountId,
+                subject: postCheck.reason,
+                outcome: "blocked",
+              });
+              await page.close().catch(() => {});
+              return;
+            }
+          }
+        } while (state.pending);
+      } finally {
+        state.running = false;
+        if (
+          !failedClosed &&
+          !entry.closed &&
+          !page.isClosed() &&
+          this.inspectDisallowedNonHttpFrameUrl(page.url())
+        ) {
+          this.schedulePageNeutralization(entry, page);
+        }
+      }
+    })();
+  }
+
   private attachPageGuards(entry: ManagedBrowserContext, page: Page): void {
+    if (this.#guardedPages.has(page)) return;
+    this.#guardedPages.add(page);
+
     page.on("dialog", dialog => {
       void dialog.dismiss().catch(() => {});
     });
@@ -561,34 +674,7 @@ export class BotBrowserManager {
     // `context.route` (empirically verified in rev 1255: top-level `data:` and `blob:` bypass `route`).
     page.on("framenavigated", frame => {
       if (frame !== page.mainFrame()) return;
-      const navUrl = frame.url();
-      if (
-        !navUrl ||
-        navUrl === "about:blank" ||
-        navUrl.startsWith("http://") ||
-        navUrl.startsWith("https://")
-      ) {
-        return;
-      }
-      const check = validateBrowserNavigationUrl(navUrl, {
-        allowedPorts: this.#allowedPorts,
-        allowedDomains: this.#config.allowedDomains,
-        blockedDomains: this.#config.blockedDomains,
-      });
-      if (!check.ok) {
-        entry.lastRouteBlockedReason = check.reason;
-        this.#ledger.recordBrowserEgressAudit({
-          at: this.#now(),
-          nodeId: this.#nodeId,
-          botId: entry.botId,
-          accountId: entry.accountId,
-          targetHost: check.host ?? `<${check.reason}>`,
-          targetPort: check.port ?? 0,
-          outcome: "blocked",
-          reason: check.reason,
-        });
-        void page.goto("about:blank").catch(() => {});
-      }
+      this.handleDisallowedFrameNavigation(entry, page, frame.url());
     });
 
     page.on("popup", popup => {
@@ -620,6 +706,9 @@ export class BotBrowserManager {
       void download.cancel().catch(() => {});
       void download.delete().catch(() => {});
     });
+
+    // Guard against a disallowed non-HTTP(S) URL already committed before listeners attached.
+    this.handleDisallowedFrameNavigation(entry, page, page.url());
   }
 
   /**
@@ -809,6 +898,9 @@ export class BotBrowserManager {
         }
       });
 
+      for (const existingPage of context.pages()) {
+        this.attachPageGuards(entry, existingPage);
+      }
       const initialPage = context.pages()[0] ?? (await context.newPage());
       entry.primaryPage = initialPage;
       this.attachPageGuards(entry, initialPage);
@@ -855,6 +947,7 @@ export class BotBrowserManager {
     const existing = entry.context.pages().find(p => !p.isClosed() && p !== entry.internalDownloadPage);
     if (existing) {
       entry.primaryPage = existing;
+      this.attachPageGuards(entry, existing);
       return existing;
     }
     const created = await entry.context.newPage();

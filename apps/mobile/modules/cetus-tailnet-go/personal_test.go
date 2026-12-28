@@ -18,6 +18,15 @@ const (
 	testHost = "cetus-phone-01abcdef"
 )
 
+func realTempDir(t *testing.T) string {
+	t.Helper()
+	real, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return real
+}
+
 func personalFixture(t *testing.T, base, ref string) *Node {
 	t.Helper()
 	n, err := NewPersonalNode(base, ref)
@@ -51,7 +60,7 @@ func marker(t *testing.T, path string) func() {
 }
 
 func TestPersonalNodeIsDormantAndCannotEnroll(t *testing.T) {
-	base := t.TempDir()
+	base := realTempDir(t)
 	for _, ref := range []string{"", "../cetus-tailnet", strings.ToUpper(keyA), keyA + "x", keyA[:31], keyA + "/network"} {
 		if _, err := NewPersonalNode(base, ref); err == nil {
 			t.Fatal("invalid key reference accepted")
@@ -78,7 +87,7 @@ func TestPersonalNodeIsDormantAndCannotEnroll(t *testing.T) {
 }
 
 func TestPersonalNodesKeepManagedAndPeerStateSeparate(t *testing.T) {
-	base := t.TempDir()
+	base := realTempDir(t)
 	managedDir := filepath.Join(base, "cetus-tailnet")
 	managedState := marker(t, filepath.Join(managedDir, "tsnet", "tailscaled.state"))
 	preference := marker(t, filepath.Join(base, "cetus-tailnet-mode.json"))
@@ -168,7 +177,7 @@ func TestPersonalNodesKeepManagedAndPeerStateSeparate(t *testing.T) {
 }
 
 func TestDirectoryLockAndAliasedStateCannotBeCleared(t *testing.T) {
-	base := t.TempDir()
+	base := realTempDir(t)
 	a := personalFixture(t, base, keyA)
 	if err := a.Start(); err != nil {
 		t.Fatal(err)
@@ -200,7 +209,7 @@ func TestDirectoryLockAndAliasedStateCannotBeCleared(t *testing.T) {
 }
 
 func TestPersonalDirectoryRejectsLinkToManagedNode(t *testing.T) {
-	base := t.TempDir()
+	base := realTempDir(t)
 	managed := filepath.Join(base, "cetus-tailnet")
 	keep := marker(t, filepath.Join(managed, "tsnet", "tailscaled.state"))
 	n := personalFixture(t, base, keyA)
@@ -221,7 +230,7 @@ type failedStartBackend struct{ fakeBackend }
 func (*failedStartBackend) start() error { return errors.New("private SDK error") }
 
 func TestPersonalStartFailureReleasesTheLease(t *testing.T) {
-	base := t.TempDir()
+	base := realTempDir(t)
 	a := personalFixture(t, base, keyA)
 	a.factory = func(string, string, string) backend { return &failedStartBackend{} }
 	if err := a.Start(); err == nil || err.Error() != "node_start_failed" || a.Generation() != 0 {
@@ -233,7 +242,7 @@ func TestPersonalStartFailureReleasesTheLease(t *testing.T) {
 }
 
 func TestReplacedSDKDirectoryCannotBeRetiredByEarlierOwner(t *testing.T) {
-	base := t.TempDir()
+	base := realTempDir(t)
 	a := personalFixture(t, base, keyA)
 	if err := a.Start(); err != nil {
 		t.Fatal(err)
@@ -252,7 +261,7 @@ func TestReplacedSDKDirectoryCannotBeRetiredByEarlierOwner(t *testing.T) {
 }
 
 func TestManagedEnrollmentCannotErasePersonalStateAfterDirectoryMove(t *testing.T) {
-	base := t.TempDir()
+	base := realTempDir(t)
 	a := personalFixture(t, base, keyA)
 	if err := a.Start(); err != nil {
 		t.Fatal(err)
