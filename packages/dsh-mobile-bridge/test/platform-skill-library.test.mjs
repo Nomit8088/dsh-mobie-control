@@ -871,7 +871,7 @@ test('cetus-skill-sync skill packs as a user-only personal skill', async () => {
   const files = await readSkillDirectory(dir);
   assert.deepEqual(files.map(file => file.path), ['SKILL.md']);
   const text = files[0].data.toString('utf8');
-  const front = text.split('\n---')[0];
+  const front = text.replaceAll('\r\n', '\n').split('\n---')[0];
   assert.match(front, /^---\nname: cetus-skill-sync\n/);
   assert.match(front, /\ndisable-model-invocation: true(\n|$)/);
   assert.match(text, /cetus_skill_sync/);

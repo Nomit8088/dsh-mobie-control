@@ -8,6 +8,8 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import fs from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -169,13 +171,29 @@ test('missed watch events and restarts are caught by scans; an unavailable root 
   a = host(t, f, 0, root, { watch: noWatch });
   uploads = count(a);
   await a.h.sync();
-  chmodSync(copy(a, 'cw-design', 'templates'), 0);
-  t.after(() => { try { chmodSync(join(root, 'workspace', 'cw-design', 'templates'), 0o755); } catch { /* already restored */ } });
-  await scan(a);
-  assert.deepEqual([edit(a, 'cw-design').status, edit(a, 'cw-design').reason], ['invalid', 'unreadable']);
-  assert.equal(uploads.calls.length, 0);
-  assert.ok(await body(a, 'cw-design'));
-  chmodSync(copy(a, 'cw-design', 'templates'), 0o755);
+  const templates = await fs.realpath(copy(a, 'cw-design', 'templates'));
+  async function checkUnreadableCopy() {
+    await scan(a);
+    assert.deepEqual([edit(a, 'cw-design').status, edit(a, 'cw-design').reason], ['invalid', 'unreadable']);
+    assert.equal(uploads.calls.length, 0);
+    assert.ok(await body(a, 'cw-design'));
+  }
+  if (process.platform === 'win32') {
+    // Windows chmod cannot deny directory reads. Inject EACCES only on the edit copy.
+    const opendir = fs.opendir;
+    let denied = 0;
+    const fault = t.mock.method(fs, 'opendir', async (dir, ...args) => {
+      if (dir !== templates) return opendir(dir, ...args);
+      denied++;
+      throw Object.assign(new Error('unreadable test directory'), { code: 'EACCES' });
+    });
+    syncBuiltinESMExports();
+    try { await checkUnreadableCopy(); } finally { fault.mock.restore(); syncBuiltinESMExports(); }
+    assert.ok(denied > 0);
+  } else {
+    chmodSync(templates, 0);
+    try { await checkUnreadableCopy(); } finally { chmodSync(templates, 0o755); }
+  }
   // Deleting the copy while the root is intact restores it from the installed version, without telling Gateway.
   rmSync(copy(a, 'cw-design'), { recursive: true });
   await a.h.scan();

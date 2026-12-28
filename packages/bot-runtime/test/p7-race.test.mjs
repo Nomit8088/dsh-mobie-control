@@ -2,6 +2,7 @@
 // switches and policy revision changes. Old callbacks write nothing; a later re-grant does not revive them.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { closeEngineFixture } from "./engine-fixture-cleanup.mjs";
 import { DEFAULT_BOT_ACCOUNT_QUOTAS } from "@dsh-mobile/protocol";
 import { MastraEngine, validateBotRuntimeConfig } from "../lib/index.js";
 import { IDS, MARK, createActor, createPolicy, createTwoSpaceFixture } from "./p7-fixture.mjs";
@@ -82,10 +83,8 @@ async function setup(t, { sharedSession = false } = {}) {
     config, ledger, modelResolver: () => model,
     spaces: { router: f.router, actor: (_scope, threadId) => actorFor(threadId).current },
   });
+  t.after(() => closeEngineFixture(engine, ledger, f.dir));
   await engine.start();
-  t.after(async () => {
-    try { await engine.stop(); } finally { f.close(); }
-  });
   const scope = threadId => ({
     nodeId: NODE, botId: IDS.botId, accountId: IDS.accountId, threadId, botGrantEpoch: 1, personalDefinitionRevision: 1,
     allowedModels: [MODEL], defaultModel: MODEL, quotas: DEFAULT_BOT_ACCOUNT_QUOTAS, capabilityPacks: ["core"],

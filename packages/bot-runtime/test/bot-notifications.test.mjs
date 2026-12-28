@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -27,6 +27,7 @@ import {
   validateBotRuntimeConfig,
 } from "../lib/index.js";
 import { connectWs } from "./p7-transport-fixture.mjs";
+import { removeEngineFixtureDir } from "./engine-fixture-cleanup.mjs";
 import { botKid, botTrustState } from "./trust-helper.mjs";
 
 const ALLOWED_PUBLISH_KEYS = [
@@ -87,8 +88,11 @@ function registerUserBot(ledger, { nodeId, platformId, botId, ownerAccountId, di
 }
 
 function createPolicyFixture(t, initialPermissions = {}) {
+  // Dispose clients, runtime and SQLite before removing the data directory, even on failure.
+  const cleanup = new AsyncDisposableStack();
+  t.after(() => cleanup.disposeAsync());
   const dir = mkdtempSync(join(tmpdir(), "cetus-bot-notifications-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  cleanup.defer(() => removeEngineFixtureDir(dir));
 
   const now = 1_780_000_000_000;
   const gatewayKey = generateBotEd25519KeyPair();
@@ -200,6 +204,7 @@ function createPolicyFixture(t, initialPermissions = {}) {
   });
 
   return {
+    cleanup,
     dir,
     now,
     getTime,
@@ -226,7 +231,7 @@ function createPolicyFixture(t, initialPermissions = {}) {
 function createUnitPublisher(t, initialPermissions = {}, publisherOverrides = {}) {
   const fx = createPolicyFixture(t, initialPermissions);
   const ledger = new BotLedger(join(fx.dir, "ledger.sqlite"), { now: () => fx.now });
-  t.after(() => ledger.close());
+  fx.cleanup.defer(() => ledger.close());
   registerUserBot(ledger, {
     nodeId: fx.nodeId,
     platformId: fx.platformId,
@@ -267,7 +272,7 @@ function createUnitPublisher(t, initialPermissions = {}, publisherOverrides = {}
       ? req => publisherOverrides.publishEvent(req, sent)
       : defaultPublish,
   });
-  t.after(() => publisher.stop());
+  fx.cleanup.defer(() => publisher.stop());
 
   return { fx, ledger, admission, publisher, sent };
 }
@@ -692,7 +697,7 @@ test("createBotRuntimeServer forwards active WS connection state as online for c
       notificationRetryDelayMs: 10,
     },
   });
-  t.after(async () => {
+  fx.cleanup.defer(async () => {
     releaseOfflineTurnEnd.resolve();
     releaseOfflineConfirm.resolve();
     await runtime.stop();
@@ -765,7 +770,7 @@ test("createBotRuntimeServer forwards active WS connection state as online for c
       loginAbsoluteExpiresAt: fx.now + 86_400_000,
     });
     const client = connectWs(url);
-    t.after(() => client.close());
+    fx.cleanup.defer(() => client.close());
     await client.waitOpen();
     const reply = await client.handshake(
       new BotAppHandshakeClient({

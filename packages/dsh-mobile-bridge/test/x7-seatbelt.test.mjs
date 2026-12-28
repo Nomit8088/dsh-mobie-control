@@ -3,7 +3,7 @@ import cp from 'node:child_process';
 import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { test } from 'node:test';
 import { evaluateWrite, probeDarwinSeatbelt } from './fixtures/x7-seatbelt.mjs';
 
@@ -69,7 +69,7 @@ test('synthetic explicit policy event must match the exact operation and control
 test('unwritable outside control prevents either wrapped launch', t => {
   const open = fs.openSync;
   t.mock.method(fs, 'openSync', (path, ...args) => {
-    if (path.endsWith('/outside.txt')) throw new Error('EACCES');
+    if (basename(path) === 'outside.txt') throw new Error('EACCES');
     return open(path, ...args);
   });
   const result = simulate(t, () => denied);

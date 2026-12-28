@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { inputFixture } from './fixtures/task-input.mjs';
+import { assertAbruptExit } from './fixtures/abrupt-exit.mjs';
 
 function root(t) {
   const path = fs.mkdtempSync(join(tmpdir(), 'i6-'));
@@ -15,10 +16,11 @@ function root(t) {
   return path;
 }
 const parts = dir => fs.readdirSync(dir).filter(name => name.endsWith('.part'));
-const stop = () => process.kill(process.pid, 'SIGKILL');
 
 if (process.argv[2] === 'crash') {
   const [, , , directory, point] = process.argv;
+  const writeMarker = fs.writeSync;
+  const stop = () => { writeMarker(1, point); process.kill(process.pid, 'SIGKILL'); };
   const f = inputFixture(directory);
   const { store, authority } = f;
   if (point === 'write') {
@@ -62,7 +64,7 @@ if (process.argv[2] === 'crash') {
     test(`I6 SIGKILL at ${point} leaves only committed evidence`, t => {
       const directory = root(t);
       const result = spawnSync(process.execPath, [import.meta.filename, 'crash', directory, point], { timeout: 10000 });
-      assert.equal(result.signal, 'SIGKILL', result.stderr.toString());
+      assertAbruptExit(result, point);
       assert.equal(parts(directory).length, point === 'cleanup' ? 0 : 1);
       const { store, authority, query, chunk } = inputFixture(directory);
       assert.deepEqual(parts(directory), []);

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, randomBytes, sign } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { removeEngineFixtureDir } from "./engine-fixture-cleanup.mjs";
 import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -316,7 +317,7 @@ test("Real loopback Gateway <-> bot-runtime E2E: full lifecycle, revocation clos
     try { await runtime?.stop(); }
     finally {
       try { await gateway?.close(); }
-      finally { rmSync(root, { recursive: true, force: true, maxRetries: 5 }); }
+      finally { await removeEngineFixtureDir(root); }
     }
   });
 
@@ -1198,7 +1199,9 @@ test("Real loopback Gateway <-> bot-runtime E2E: full lifecycle, revocation clos
 
 test("Gateway, Bot and Bridge enforce fixed-owner grants, exact fallback approval and live revocation", { timeout: 40_000 }, async t => {
   const root = mkdtempSync(join(tmpdir(), "cetus-dsh-dispatch-e2e-"));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const cleanup = new AsyncDisposableStack();
+  t.after(() => cleanup.disposeAsync());
+  cleanup.defer(() => removeEngineFixtureDir(root));
   const signingKey = pemPrivate(generateKeyPairSync("ed25519"));
   const dbPath = join(root, "gateway", "platform.sqlite");
   const witnessPath = join(root, "witness", "platform.sqlite");
@@ -1209,7 +1212,7 @@ test("Gateway, Bot and Bridge enforce fixed-owner grants, exact fallback approva
   store.close();
   const gw = await startPlatform({ dbPath, witnessPath, origin: ORIGIN, port: 0, signingKey });
   const port = gw.port;
-  t.after(() => gw.close());
+  cleanup.defer(() => gw.close());
   const password = "fixture test password 123";
   const activate = async token => {
     const pre = await httpJson(port, "GET", "/api/v1/auth/web-csrf");
@@ -1232,7 +1235,6 @@ test("Gateway, Bot and Bridge enforce fixed-owner grants, exact fallback approva
   const promptEntered = new Promise(resolve => { promptStarted = resolve; });
   let releasePrompt;
   const heldPrompt = new Promise(resolve => { releasePrompt = resolve; });
-  t.after(() => releasePrompt());
   const bridgeOptions = { origin: ORIGIN, gatewayPort: port, platformId: platformIdForTest };
   const intended = await startDshBridgeFixture(t, { ...bridgeOptions, title: "Office", startOffline: true });
   const personal = 'bot_dsh_personal';
@@ -1311,7 +1313,7 @@ test("Gateway, Bot and Bridge enforce fixed-owner grants, exact fallback approva
     platformSync: { enabled: true, gatewayLoopbackUrl: `http://127.0.0.1:${port}`, pollWaitMs: 250, initialRetryMs: 50, maxRetryMs: 200 },
   });
   const listening = await runtime.start();
-  t.after(() => runtime.stop());
+  cleanup.defer(() => { releasePrompt(); return runtime.stop(); });
   const nodeRecord = async () => (await httpJson(port, "GET", "/api/v1/admin/bot-nodes", undefined, admin.headers)).json.find(n => n.nodeId === nodeId);
   await waitUntil(async () => (await nodeRecord())?.approval === "pending");
   const approvedNode = await httpJson(port, "POST", "/api/v1/admin/bot-operations", {
@@ -1352,7 +1354,7 @@ test("Gateway, Bot and Bridge enforce fixed-owner grants, exact fallback approva
     const result = await appCall(port, "POST", PLATFORM_BOT_CONNECT_PATH, { ...account, body: { nodeId, botId, registrationId: account.registrationId } });
     assert.equal(result.status, 200, result.text);
     const client = createWsClient(listening.url);
-    t.after(() => client.close());
+    cleanup.defer(() => client.close());
     await client.waitOpen();
     const accepted = await client.handshake(new BotAppHandshakeClient({ binding: result.json.binding, lease: result.json.lease,
       deviceKeyPair: account.deviceKeyPair, time: () => ({ now: Date.now(), lastTrustedNow: 0, trusted: true }) }), caps);
@@ -1482,7 +1484,7 @@ test("two independent Gateway accounts share chat without sharing private data, 
     for (const socket of sockets) socket.close();
     await runtime?.stop();
     await gw.close();
-    rmSync(root, { recursive: true, force: true });
+    await removeEngineFixtureDir(root);
   });
   const port = gw.port;
   const password = "shared group fixture password 123";

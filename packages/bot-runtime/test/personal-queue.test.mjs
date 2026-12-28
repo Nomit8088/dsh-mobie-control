@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
-import { tmpdir } from 'node:os';
+import { defer, fixtureDir } from './fixture-cleanup.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { BOT_CAP_CORE, BOT_CAP_DSH_DISPATCH, BOT_CAP_PERSONAL } from '@dsh-mobile/protocol';
@@ -44,7 +44,8 @@ function fixture(t, path=':memory:') {
   const db = new DatabaseSync(path);
   const queue = new PersonalQueue(db);
   queue.attach(host);
-  t.after(async () => { await queue.close(); db.close(); });
+  defer(t, () => db.close());
+  defer(t, () => queue.close());
   const rpc = (r, s=actor) => queue.request(s, {...target, ...r});
   return {host, db, queue, rpc};
 }
@@ -72,8 +73,7 @@ test('drain waits for queued receipt inspection and does not start the next send
 });
 
 test('P4 personal records the original item across restart, not the later thread or desktop turn',async t=>{
-  const dir = mkdtempSync(join(tmpdir(),'p4-queue-'));
-  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const dir = fixtureDir(t, 'p4-queue-');
   const path = join(dir,'queue.sqlite');
   const owner = {...actor,authEpoch:{botGrant:3},scope:{...actor.scope,botGrantEpoch:3,threadId:'topic'}};
   const item = turn=>({...target,action:'enqueue',id:taskHash(['personal',actor.accountId,actor.botId,turn]),text:'private'});
@@ -363,8 +363,7 @@ test('personal: Web commands require exact target, revision and supported operat
 });
 
 test('personal: restart while sending and concurrent consumer use original ID, never repeat host write', async t => {
-  const dir = mkdtempSync(join(tmpdir(), 'personal-'));
-  t.after(() => rmSync(dir,{recursive:true,force:true}));
+  const dir = fixtureDir(t, 'personal-');
   const path = join(dir,'ledger.sqlite');
   const a = fixture(t,path);
   await a.rpc(enqueue(1)); await a.rpc(enqueue(2));
@@ -392,13 +391,14 @@ test('personal: restart while sending and concurrent consumer use original ID, n
 });
 
 for (const point of ['sending','accepted','unknown']) test(`personal: SIGKILL at ${point} preserves the original and fences the suffix`, async t => {
-  const dir = mkdtempSync(join(tmpdir(),'personal-crash-'));
-  t.after(() => rmSync(dir,{recursive:true,force:true}));
+  const dir = fixtureDir(t, 'personal-crash-');
   const requests = [enqueue(1,'original'),enqueue(2,'suffix')].map(r=>({...target,...r}));
   const child = fileURLToPath(new URL('./personal-queue-crash-child.mjs',import.meta.url));
   const result = spawnSync(process.execPath,[child],{timeout:15000,encoding:'utf8',input:JSON.stringify({dir,point,actor,requests})});
   assert.ifError(result.error);
-  assert.equal(result.signal,'SIGKILL',result.stderr);
+  assert.equal(result.stdout, point, result.stderr);
+  if (process.platform === 'win32') assert.deepEqual([result.status, result.signal], [1, null], result.stderr);
+  else assert.equal(result.signal,'SIGKILL',result.stderr);
   const original = JSON.parse(readFileSync(join(dir,'host.jsonl'),'utf8'));
   assert.equal(original.action,'send');
   assert.equal(original.text,'original');

@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { defer, fixtureDir } from "./fixture-cleanup.mjs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { WebSocket } from "ws";
@@ -102,8 +101,7 @@ function connectWs(url) {
 }
 
 async function createTaskServerFixture(t, { taskWrites = false, callHandler, lookupHandler, discoveredItems } = {}) {
-  const dir = mkdtempSync(join(tmpdir(), "bot-u5-rpc-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const dir = fixtureDir(t, "bot-u5-rpc-");
   const now = Date.now();
   const gatewayKey = generateBotEd25519KeyPair();
   const nodeKey = generateBotEd25519KeyPair();
@@ -186,7 +184,7 @@ async function createTaskServerFixture(t, { taskWrites = false, callHandler, loo
   });
 
   const ledger = new BotLedger(join(dir, "ledger.sqlite"));
-  t.after(() => ledger.close());
+  defer(t, () => ledger.close());
   const seedCmd = {
     schemaVersion: 1, platformId, nodeId, botId, ownerAccountId: accountId,
     operationId: `op_${b64urlEncode(randomBytes(16))}`, revision: 1,
@@ -258,7 +256,7 @@ async function createTaskServerFixture(t, { taskWrites = false, callHandler, loo
     } : {}),
   });
   const { url } = await server.listen();
-  t.after(async () => { dshDispatch.close(); await server.close(); });
+  defer(t, async () => { dshDispatch.close(); await server.close(); });
   const scope = {
     platformId, nodeId, accountId, botId, threadId, spaceId, deviceId,
     deviceEpoch: 1, accountEpoch: 1, nodeEpoch: 1, botGrantEpoch: 1,
@@ -324,7 +322,7 @@ test("U5 protocol & config: BOT_CAP_TASKS_EXECUTE, checkTaskArgs and dshDispatch
 test("U5 default-off gate: with taskWrites=false, BOT_CAP_TASKS_EXECUTE is withheld and bot/task/send|status return capability/unavailable", async t => {
   const f = await createTaskServerFixture(t, { taskWrites: false });
   const ws = connectWs(f.url);
-  t.after(() => ws.close());
+  defer(t, () => ws.close());
   await ws.waitOpen();
   const acc = await ws.handshake(appClientFor(f), [
     BOT_CAP_CORE, BOT_CAP_THREADS, BOT_CAP_SKILLS, BOT_CAP_MANAGED_SKILLS,
@@ -353,7 +351,7 @@ test("U5 capability gate: even with taskWrites=true, client omitting BOT_CAP_TAS
     lookupHandler: async () => assert.fail("should not lookup host"),
   });
   const ws = connectWs(f.url);
-  t.after(() => ws.close());
+  defer(t, () => ws.close());
   await ws.waitOpen();
   const acc = await ws.handshake(appClientFor(f), [
     BOT_CAP_CORE, BOT_CAP_THREADS, BOT_CAP_SKILLS, BOT_CAP_MANAGED_SKILLS,
@@ -420,7 +418,7 @@ test("U5 production send caller: full WebSocket RPC flow resolve -> build -> pre
   f.rememberMessage("m1", "Fix the build and run bash tests");
 
   const ws = connectWs(f.url);
-  t.after(() => ws.close());
+  defer(t, () => ws.close());
   await ws.waitOpen();
   const acc = await ws.handshake(appClientFor(f), [
     BOT_CAP_CORE, BOT_CAP_THREADS, BOT_CAP_SKILLS, BOT_CAP_MANAGED_SKILLS,
@@ -485,7 +483,7 @@ test("U5 production send caller: full WebSocket RPC flow resolve -> build -> pre
     f.setCandidates([{ ...resv.value.routes[0].target, sessionId: boundSessionId, running: false,
       catalogRevision: round, title: `Updated title ${round}` }]);
     const next = connectWs(f.url);
-    t.after(() => next.close());
+    defer(t, () => next.close());
     await next.waitOpen();
     const handshake = await next.handshake(appClientFor(f), acc.context.negotiatedCaps);
     assert.equal(handshake.t, 'bot/accepted', JSON.stringify(handshake));
@@ -523,7 +521,7 @@ test("U5 mid-flight revocation aborts active bot/task/send via enforcePolicy() a
   f.rememberMessage("m1", "Run long build");
 
   const ws = connectWs(f.url);
-  t.after(() => ws.close());
+  defer(t, () => ws.close());
   await ws.waitOpen();
   const acc = await ws.handshake(appClientFor(f), [
     BOT_CAP_CORE, BOT_CAP_THREADS, BOT_CAP_SKILLS, BOT_CAP_MANAGED_SKILLS,
@@ -555,8 +553,7 @@ test("U5 mid-flight revocation aborts active bot/task/send via enforcePolicy() a
 });
 
 test("R1 regression P1-5: multi-host single-host revocation & grantEpoch rotation abort in-flight bot/task/send, bot/task/status and discoverTasks while Host B remains granted", async t => {
-  const dir = mkdtempSync(join(tmpdir(), "bot-p1-5-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const dir = fixtureDir(t, "bot-p1-5-");
   const now = Date.now();
   const gatewayKey = generateBotEd25519KeyPair();
   const nodeKey = generateBotEd25519KeyPair();
@@ -641,7 +638,7 @@ test("R1 regression P1-5: multi-host single-host revocation & grantEpoch rotatio
     skills: { managedSpaces: [{ spaceId, accountId, botId, resources: [] }] },
   });
   const ledger = new BotLedger(join(dir, "ledger.sqlite"), { now: () => now });
-  t.after(() => ledger.close());
+  defer(t, () => ledger.close());
   const seedCmd = {
     schemaVersion: 1, platformId, nodeId, botId, ownerAccountId: accountId,
     operationId: `op_${b64urlEncode(randomBytes(16))}`, revision: 1, issuedAt: now, expiresAt: now + 60_000,
@@ -731,10 +728,10 @@ test("R1 regression P1-5: multi-host single-host revocation & grantEpoch rotatio
     }),
   });
   const { url } = await server.listen();
-  t.after(async () => { dshDispatch.close(); await server.close(); });
+  defer(t, async () => { dshDispatch.close(); await server.close(); });
 
   const ws = connectWs(url);
-  t.after(() => ws.close());
+  defer(t, () => ws.close());
   await ws.waitOpen();
   const appClient = new BotAppHandshakeClient({ binding, lease: signedLease, deviceKeyPair: deviceKey, time: () => ({ now, trusted: true, lastTrustedNow: now }) });
   const acc = await ws.handshake(appClient, [
@@ -800,11 +797,10 @@ test("R1 regression P1-5: multi-host single-host revocation & grantEpoch rotatio
 
 test("R1 regression P1-6 & P2-2: managed task RPC errors sanitize raw Error/TimeoutError on wire and BotLedger forwards trusted clock to TaskService", async t => {
   // P2-2: Verify BotLedger forwards custom trusted clock into TaskService (not local Date.now).
-  const dir = mkdtempSync(join(tmpdir(), "bot-p2-2-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const dir = fixtureDir(t, "bot-p2-2-");
   const customClock = 1_850_000_000_000;
   const customLedger = new BotLedger(join(dir, "clock.sqlite"), { now: () => customClock });
-  t.after(() => customLedger.close());
+  defer(t, () => customLedger.close());
   const testScope = {
     platformId: "p", nodeId: "n", accountId: "a", botId: "b", threadId: "t", spaceId: "s",
     deviceId: "d", deviceEpoch: 1, accountEpoch: 1, nodeEpoch: 1, botGrantEpoch: 1,
@@ -837,7 +833,7 @@ test("R1 regression P1-6 & P2-2: managed task RPC errors sanitize raw Error/Time
   });
   f.rememberMessage("m1", "Trigger sanitized error");
   const ws = connectWs(f.url);
-  t.after(() => ws.close());
+  defer(t, () => ws.close());
   await ws.waitOpen();
   const acc = await ws.handshake(appClientFor(f), [
     BOT_CAP_CORE, BOT_CAP_THREADS, BOT_CAP_SKILLS, BOT_CAP_MANAGED_SKILLS,

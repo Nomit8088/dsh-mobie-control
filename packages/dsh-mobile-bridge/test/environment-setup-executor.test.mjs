@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
-import { chmod, mkdir, readdir, readFile, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import fs, { chmod, mkdir, readdir, readFile, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import test from 'node:test';
 import { isSetupJournalReport, SETUP_RISKS, setupPreviewBlocked, setupPreviewDigest } from '@dsh-mobile/protocol';
@@ -31,6 +32,9 @@ async function names(dir, base = '') {
 test('Mac uv recipe runs every step once in order, from a staged tool copy, with isolated processes', async t => {
   const f = await setupFixture(t, { staged: 'uv' });
   const r = f.run();
+  const opens = t.mock.method(fs, 'open'), dirs = t.mock.method(fs, 'mkdir');
+  syncBuiltinESMExports();
+  t.after(() => { opens.mock.restore(); dirs.mock.restore(); syncBuiltinESMExports(); });
   process.env.CETUS_FAKE_TOKEN = 'secret-token-xyz';
   t.after(() => { delete process.env.CETUS_FAKE_TOKEN; });
   const result = await runSetup(r.delivery, f.deps(r));
@@ -52,12 +56,14 @@ test('Mac uv recipe runs every step once in order, from a staged tool copy, with
   assert.ok(uv.every(c => c.file === join(f.toolsPath, 'uv-0.5.0', 'uv')), 'staged copy executes, not the staging source');
   const home = join(f.journalDir, `${r.runId}.home`);
   assert.ok(!existsSync(home), 'run-private HOME removed when the run finishes');
+  // libuv adds these Windows process variables even with an explicit env.
+  const windows = process.platform === 'win32' ? ['HOMEDRIVE', 'HOMEPATH', 'LOGONSERVER', 'SYSTEMDRIVE', 'USERDOMAIN', 'USERNAME'] : [];
   for (const c of calls) {
     assert.equal(c.home, home, 'tools see the run-private HOME, never the owner home');
     assert.ok(!c.env.includes('SSH_AUTH_SOCK'), 'no ssh agent');
     assert.ok(!c.env.includes('CETUS_FAKE_TOKEN'), 'no inherited secrets');
     assert.ok(c.env.every(k => ['HOME', 'PATH', 'TMPDIR', 'LANG', 'LC_ALL', 'SSH_AUTH_SOCK', 'USERPROFILE', 'TEMP', 'TMP', 'SystemRoot', 'windir', '__CF_USER_TEXT_ENCODING'].includes(k)
-      || /^(?:GIT_|UV_|POETRY_|VIRTUAL_ENV)/.test(k)), c.env.join(','));
+      || windows.includes(k) || /^(?:GIT_|UV_|POETRY_|VIRTUAL_ENV)/.test(k)), c.env.join(','));
   }
   const git = calls.find(c => c.tool === 'git');
   for (const flag of ['protocol.allow=never', 'protocol.https.allow=always', 'protocol.ssh.allow=always', 'credential.helper=', '--template=']) assert.ok(git.argv.includes(flag), flag);
@@ -68,8 +74,14 @@ test('Mac uv recipe runs every step once in order, from a staged tool copy, with
   assert.deepEqual(sync.argv, ['sync', '--frozen', '--no-install-project', '--no-config', '--no-python-downloads']);
   assert.equal(sync.cwd, f.targetPath);
   // Journal permissions.
-  assert.equal((await stat(setupJournalPath(f.journalDir, r.runId))).mode & 0o777, 0o600);
-  assert.equal((await stat(f.journalDir)).mode & 0o777, 0o700);
+  const journal = setupJournalPath(f.journalDir, r.runId);
+  const writes = opens.mock.calls.filter(({ arguments: [file] }) => file.startsWith(`${journal}.`) && file.endsWith('.tmp'));
+  assert.ok(writes.length && writes.every(({ arguments: [, flags, mode] }) => flags === 'wx' && mode === 0o600));
+  assert.ok(dirs.mock.calls.some(({ arguments: [path, options] }) => path === f.journalDir && options.mode === 0o700));
+  if (process.platform !== 'win32') {
+    assert.equal((await stat(journal)).mode & 0o777, 0o600);
+    assert.equal((await stat(f.journalDir)).mode & 0o777, 0o700);
+  }
   assert.deepEqual((await readdir(f.journalDir)).sort(), [`${r.runId}.json`]);
   assert.ok(calls.find(c => c.verb === 'venv').argv.includes('--allow-existing'), 'uv writes into the directory this run created');
 });
@@ -513,7 +525,7 @@ test('reports carry protocol fields only, without local paths', async t => {
   const r = f.run();
   const result = await runSetup(r.delivery, f.deps(r));
   const j = await journalOf(f, r);
-  assert.ok(JSON.stringify(j).includes(f.home), 'the local journal keeps paths');
+  assert.ok(JSON.stringify(j).includes(JSON.stringify(f.home).slice(1, -1)), 'the local journal keeps paths');
   for (const report of [result.report, toJournalReport(j), ...f.checkpoints]) {
     assert.ok(isSetupJournalReport(report));
     const text = JSON.stringify(report);

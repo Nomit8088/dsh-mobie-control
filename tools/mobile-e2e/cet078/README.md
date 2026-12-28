@@ -32,6 +32,8 @@ node --test --test-isolation=none tools/mobile-e2e/cet078/check.test.mjs
 
 只验证独立 Bot、没有 RC1 时，使用上面的独立 Bot 探针命令。组合入口明确启用私网后，缺少 RC1 会使工作台私网用例失败。未授权监听时保持开关未设置。检查 `pass`、`fail` 和 `skipped` 三项，退出码为零也可能存在跳过。
 
+单独检查演示整页布局时，使用 Bot Runtime 锁定的 Playwright 和对应的 Chromium Headless Shell，运行 `node --test tools/mobile-e2e/cet078/demo-browser.mjs`。可以用 `PLAYWRIGHT_BROWSERS_PATH` 指定隔离浏览器目录。测试打开本地演示文件，禁用页面联网，逐步核对工作台和独立 Bot 的窄屏切换、画面边界、横向溢出和脚本异常。浏览器未就绪时该命令失败。此项独立于默认的个人测试，不计入五人操作计时。
+
 为兼容受限 Windows 环境，Node 在一个测试进程内加载这些测试文件。工作台和 Bot 的首次运行、恢复仍分别启动独立进程，使用临时目录和测试身份。测试不能替代真机、跨网、耗电和独立计时记录。
 
 在已安装锁定依赖、已编译相关包的开发工作区，可另跑以下命令核对 App 类型、个人功能与托管兼容。它们不会安装 APK。按[App 开发指南](../../../docs/app/development.md)补跑受影响的专项测试，最后检查文档、版本和差异。

@@ -13,7 +13,7 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
 import { mkdtempSync } from "node:fs";
-import { rm } from "node:fs/promises";
+import { removeEngineFixtureDir } from "../../packages/bot-runtime/test/engine-fixture-cleanup.mjs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -444,7 +444,7 @@ export async function createP4aIsolatedStack({ taskWrites = false, seedHosts = t
       await managed?.stop();
       ledger.close();
       try { await managed?.afterClose?.(); }
-      finally { await rm(dir, { recursive: true, force: true, maxRetries: 5 }); }
+      finally { await removeEngineFixtureDir(dir); }
     },
   };
 }

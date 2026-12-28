@@ -19,9 +19,33 @@ import {
   LEGACY_RESTORE_LOCK, REQUIRED_COMPONENTS, RESTORE_JOURNAL, RESTORE_LOCK, assertNoPendingRestore, holdRestoreGuard, createBotRestorePoint, restoreBotRestorePoint, verifyBotRestorePoint,
 } from "./restore-point.mjs";
 
-const TOOL = fileURLToPath(new URL("./restore-point.mjs", import.meta.url));
+const TOOL = new URL("./restore-point.mjs", import.meta.url).href;
 const VERSION = "0.0.0-fixture";
 const code = c => ({ code: c });
+
+// Windows stat reports writable files as 0666. Check the restored objects' actual
+// DACL and reject any other principal with access, including inherited grants.
+function assertPrivate(path, mode) {
+  const info = lstatSync(path);
+  assert.ok(mode === 0o700 ? info.isDirectory() : info.isFile());
+  if (process.platform !== 'win32') return assert.equal(info.mode & 0o777, mode);
+  const check = `
+    $ErrorActionPreference = 'Stop'
+    $self = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $acl = [System.IO.${info.isDirectory() ? 'Directory' : 'File'}]::GetAccessControl($env:CETUS_TEST_OBJECT)
+    $rules = $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])
+    $allowed = $false
+    foreach ($rule in $rules) {
+      if ($rule.AccessControlType -ne 'Allow') { continue }
+      if ($rule.IdentityReference.Value -notin @($self, 'S-1-5-18', 'S-1-5-32-544')) { exit 2 }
+      if ($rule.IdentityReference.Value -eq $self) { $allowed = $true }
+    }
+    if (-not $allowed) { exit 3 }`;
+  const result = spawnSync(join(process.env.SystemRoot, 'System32/WindowsPowerShell/v1.0/powershell.exe'),
+    ['-NoProfile', '-NonInteractive', '-Command', check], { env: { ...process.env, CETUS_TEST_OBJECT: path }, timeout: 10000 });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, 'Windows restore test requires a private NTFS temporary directory');
+}
 const NODE_ID = `bn_${"f".repeat(32)}`;
 const CONFIG = { nodeId: NODE_ID, platformId: "platform-fixture", platformOrigin: "https://gateway.fixture.example.com",
   publicEndpoint: "wss://bots.fixture.example.com/bot/v1", dataDir: "/unused", models: [] };
@@ -87,12 +111,22 @@ async function startWriter(t, path, { wal = true, graceful = false } = {}) {
 /** Runs one tool call in a child process and SIGKILLs it at the named step. */
 function killAt(fn, args, step, nth = 1) {
   const script = `
+    import { writeSync } from 'node:fs';
     const m = await import(${JSON.stringify(TOOL)});
     const args = JSON.parse(process.argv[1]); let n = 0;
-    args.onStep = name => { if (name === ${JSON.stringify(step)} && ++n === ${nth}) process.kill(process.pid, 'SIGKILL'); };
+    args.onStep = name => {
+      if (name === ${JSON.stringify(step)} && ++n === ${nth}) {
+        writeSync(1, name + '#' + n);
+        process.kill(process.pid, 'SIGKILL');
+      }
+    };
     await m.${fn}(args); process.exit(3);`;
   const r = spawnSync(process.execPath, ["--input-type=module", "-e", script, JSON.stringify(args)], { encoding: "utf8", timeout: 20_000 });
-  assert.equal(r.signal, "SIGKILL", r.stderr);
+  assert.ifError(r.error);
+  assert.equal(r.stdout, `${step}#${nth}`, r.stderr);
+  // On Windows TerminateProcess returns 1 with no signal. Require the exact checkpoint above.
+  if (process.platform === 'win32') assert.deepEqual([r.status, r.signal], [1, null], r.stderr);
+  else assert.equal(r.signal, "SIGKILL", r.stderr);
 }
 
 function snapshotDir(dir) {
@@ -139,8 +173,8 @@ test("restore point covers every component, config and versions, and restores th
   for (const [p, body] of Object.entries(point)) assert.equal(live[p], body, p);
   assert.equal(existsSync(join(f.data, "late.txt")), false);
   assert.deepEqual(readFileSync(join(f.data, "connector-master.key")), key, "the key stays in place");
-  assert.equal(statSync(join(f.data, "task-files/blobs/snap_a.bin")).mode & 0o777, 0o600);
-  assert.equal(statSync(join(f.data, "task-files/blobs")).mode & 0o777, 0o700);
+  assertPrivate(join(f.data, "task-files/blobs/snap_a.bin"), 0o600);
+  assertPrivate(join(f.data, "task-files/blobs"), 0o700);
   // The pre-restore state is moved aside, not deleted.
   const pre = snapshotDir(result.preRestore);
   assert.equal(pre["late.txt"], "created after the restore point");
@@ -467,8 +501,8 @@ test("config replacement is permissioned per invocation and resumes around every
       assert.doesNotThrow(() => assertNoPendingRestore(f.data));
       assert.equal(readFileSync(f.config, "utf8"), original);
       assert.equal(readFileSync(`${f.config}.${done.journal.preRestore.slice(1)}`, "utf8"), changed);
-      assert.equal(statSync(f.config).mode & 0o777, 0o600, "the restored config is not world-readable");
-      assert.equal(statSync(`${f.config}.${done.journal.preRestore.slice(1)}`).mode & 0o777, 0o600);
+      assertPrivate(f.config, 0o600);
+      assertPrivate(`${f.config}.${done.journal.preRestore.slice(1)}`, 0o600);
       assert.equal(existsSync(`${f.config}.${done.journal.preRestore.slice(1)}.tmp`), false, "no config temporary file is left behind");
     });
   }
@@ -889,6 +923,7 @@ function barrier(t, dataDir) {
 function spawnContender(t, b, fn, args, { pause = [], label = fn } = {}) {
   const script = `
     import fs from "node:fs";
+    import { sep } from "node:path";
     import { syncBuiltinESMExports } from "node:module";
     const [argsText, barrierDir, dataDir, label, pauseText] = process.argv.slice(1);
     const log = barrierDir + "/events.log", active = barrierDir + "/active";
@@ -897,7 +932,7 @@ function spawnContender(t, b, fn, args, { pause = [], label = fn } = {}) {
       fs.appendFileSync(log, JSON.stringify({ event, pid: process.pid, label, seq: Number(seq), ...extra }) + "\\n");
     };
     const realRename = fs.renameSync;
-    const inData = p => String(p) === dataDir || String(p).startsWith(dataDir + "/");
+    const inData = p => String(p) === dataDir || String(p).startsWith(dataDir + sep);
     fs.renameSync = (from, to) => {
       // Journal temp files are bookkeeping; every other rename in the data directory moves data.
       if ((inData(from) || inData(to)) && !String(from).includes(".restore-journal.json.")) record("rename", { from: String(from).slice(dataDir.length), to: String(to).slice(dataDir.length) });
@@ -930,7 +965,11 @@ function spawnContender(t, b, fn, args, { pause = [], label = fn } = {}) {
     } catch (error) { record("failed", { code: error?.code ?? null }); process.stderr.write(String(error?.message ?? error) + "\\n"); process.exit(1); }`;
   const child = spawn(process.execPath, ["--input-type=module", "-e", script, JSON.stringify(args), b.dir, b.dataDir, label, JSON.stringify(pause)],
     { stdio: ["ignore", "pipe", "pipe"] });
-  t.after(() => { try { child.kill("SIGCONT"); child.kill("SIGKILL"); } catch { /* gone */ } });
+  t.after(() => {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    if (process.platform !== 'win32') child.kill('SIGCONT');
+    child.kill('SIGKILL');
+  });
   let stderr = "";
   child.stderr.on("data", chunk => { stderr += chunk; });
   const done = new Promise(resolve => child.once("close", (exit, signal) => resolve({ exit, signal, stderr })));
@@ -989,12 +1028,13 @@ test("contenders released together at the lock: at most one is ever inside, data
   }
 });
 
-test("a holder stopped by SIGSTOP keeps the lock: restore, create and the guard are refused without any change", async t => {
+const pauseKind = process.platform === 'win32' ? 'the process barrier' : 'SIGSTOP';
+test(`a holder stopped by ${pauseKind} keeps the lock: restore, create and the guard are refused without any change`, async t => {
   const { f, point, pointTree, args } = await preparedRestore(t);
   const b = barrier(t, f.data);
   const holder = spawnContender(t, b, "restoreBotRestorePoint", args, { pause: [{ step: "moved-aside", nth: 2 }], label: "holder" });
   await holder.paused("moved-aside");
-  holder.child.kill("SIGSTOP");
+  if (process.platform !== 'win32') holder.child.kill("SIGSTOP");
   const snapshot = inspectTree(f.data);
   const others = [
     spawnContender(t, b, "restoreBotRestorePoint", args, { label: "second" }),
@@ -1005,7 +1045,7 @@ test("a holder stopped by SIGSTOP keeps the lock: restore, create and the guard 
   assert.deepEqual(others.map(o => failedWith(b, o.pid)), ["restore/in-progress", "restore/in-progress", "restore/in-progress"]);
   assert.equal(existsSync(f.out("during")), false);
   assert.deepEqual(inspectTree(f.data), snapshot, "contenders moved, wrote or removed nothing");
-  holder.child.kill("SIGCONT");
+  if (process.platform !== 'win32') holder.child.kill("SIGCONT");
   holder.release("moved-aside");
   assert.equal((await holder.done).exit, 0);
   assert.deepEqual(b.violations(), []);
@@ -1039,13 +1079,35 @@ test("a SIGKILLed holder frees the lock without any PID judgment; the interrupte
   assert.equal(pre["late.txt"], "late");
 });
 
-test("a lock file removed while held is never re-created beside the paused holder, and the holder stops before moving", async t => {
+// Windows may prevent the mutation itself while SQLite holds the lock. In that
+// case prove the same holder still excludes a real contender and finishes alone.
+async function mutationDenied(t, b, holder, step, args, change) {
+  const before = inspectTree(b.dataDir);
+  try { change(); return false; } catch (error) {
+    if (process.platform !== 'win32' || error.code !== 'EPERM') throw error;
+    t.diagnostic(`Windows refused ${error.syscall} on the live lock tree; no replacement occurred`);
+  }
+  assert.deepEqual(inspectTree(b.dataDir), before);
+  const other = spawnContender(t, b, 'restoreBotRestorePoint', args, { label: 'second' });
+  assert.equal((await other.done).exit, 1);
+  assert.equal(failedWith(b, other.pid), 'restore/in-progress');
+  assert.deepEqual(inspectTree(b.dataDir), before);
+  holder.release(step);
+  assert.equal((await holder.done).exit, 0);
+  assert.deepEqual(b.violations(), []);
+  assert.deepEqual(b.moverRuns(), [holder.pid]);
+  return true;
+}
+
+test("removing the held lock cannot admit another writer or allow moves under a lost lock", async t => {
   const { f, point, pointTree, args } = await preparedRestore(t);
   const original = originalView(f.data);
   const b = barrier(t, f.data);
   const holder = spawnContender(t, b, "restoreBotRestorePoint", args, { pause: [{ step: "stage-ready" }], label: "holder" });
   await holder.paused("stage-ready");
-  rmSync(join(f.data, RESTORE_LOCK));
+  if (await mutationDenied(t, b, holder, 'stage-ready', args, () => rmSync(join(f.data, RESTORE_LOCK)))) {
+    return assertRestored(f, point, pointTree);
+  }
   const pausedAt = holder.pausedSeq("stage-ready");
   for (const [fn, a, label, expected] of [["restoreBotRestorePoint", args, "second", "restore/lock-missing"],
     ["holdRestoreGuard", { dataDir: f.data }, "guard", "restore/in-progress"],
@@ -1066,14 +1128,17 @@ test("a lock file removed while held is never re-created beside the paused holde
   assertRestored(f, point, pointTree);
 });
 
-test("a data directory replaced under a paused holder stops the holder; the old and new directories stay checkable", async t => {
+test("attempting to replace the directory under a paused holder cannot redirect its writes", async t => {
   const { f, point, pointTree, args } = await preparedRestore(t);
   const b = barrier(t, f.data);
   const holder = spawnContender(t, b, "restoreBotRestorePoint", args, { pause: [{ step: "moved-aside", nth: 1 }], label: "holder" });
   await holder.paused("moved-aside");
   const pausedAt = holder.pausedSeq("moved-aside");
   const moved = `${f.data}.replaced`;
-  renameSync(f.data, moved);
+  if (await mutationDenied(t, b, holder, 'moved-aside', args, () => renameSync(f.data, moved))) {
+    assert.equal(existsSync(moved), false);
+    return assertRestored(f, point, pointTree);
+  }
   cpSync(moved, f.data, { recursive: true, preserveTimestamps: true });
   const movedTree = inspectTree(moved);
   holder.release("moved-aside");

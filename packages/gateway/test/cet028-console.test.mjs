@@ -222,12 +222,11 @@ test('A01–15 L14–20 M01–03 filter, deep links, clipboard fallback, no scri
     const page = await browser.newPage({ viewport: { width: 390, height: 844 }, hasTouch: true, offline: true, timezoneId: 'Europe/London', ...options });
     page.setDefaultTimeout(8000);
     page.on('pageerror', e => errors.push(e.message));
-    await page.route('**/*', async route => {
-      const req = route.request(), url = new URL(req.url());
-      if (url.origin !== origin || req.resourceType() !== 'document') return route.abort();
-      const form = req.method() === 'POST' ? Object.fromEntries(new URLSearchParams(req.postData())) : undefined;
-      const { status, headers, body } = await call(url.pathname, form, login);
-      await route.fulfill({ status, headers, body });
+    const { offlineConsole } = await import('./offline-console.mjs');
+    await offlineConsole(page, origin, errors, (req, url, type) => {
+      if (type !== 'Document') return;
+      const form = req.method === 'POST' ? Object.fromEntries(new URLSearchParams(req.postData)) : undefined;
+      return call(url.pathname, form, login);
     });
     return page;
   }

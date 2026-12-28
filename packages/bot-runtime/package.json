@@ -23,7 +23,7 @@
   "scripts": {
     "build": "pnpm --filter @dsh-mobile/protocol build && tsc -p tsconfig.build.json",
     "typecheck": "tsc -p tsconfig.build.json --noEmit",
-    "test": "node --test test/*.test.mjs"
+    "test": "node --expose-gc --test --test-concurrency=3 test/*.test.mjs"
   },
   "dependencies": {
     "@dsh-mobile/protocol": "workspace:*",

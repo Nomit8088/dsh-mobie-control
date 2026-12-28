@@ -265,8 +265,12 @@ export function botNode(t, f, overrides = {}) {
     available: (_target, manifest) => lib.botManifestAllowed(manifest),
     validate: skill => { try { lib.projectBotSkill(skill); return true; } catch { return false; } },
     ...overrides.consumer });
-  const ledger = new lib.BotLedger(join(root, '..', `ledger-${Math.random()}.sqlite`));
-  t.after(() => ledger.close());
+  // Gateway's earlier after hook removes f.root before this node closes its SQLite files.
+  const ledgerDir = mkdtempSync(join(tmpdir(), 'cetus-skill-bot-ledger-'));
+  let ledger;
+  t.after(() => ledger?.close());
+  t.after(() => rmSync(ledgerDir, { recursive: true, force: true }));
+  ledger = new lib.BotLedger(join(ledgerDir, 'ledger.sqlite'));
   const managed = new lib.BotManagedSkills(admission, ledger.skills, () => consumer.active(), () => consumer.removed());
   const skills = new lib.BotSkillManager({ store: ledger.skills, managed, publicDir: overrides.publicDir });
   const ctx = { accountId: space.accountId, botId: space.botId, managedSkillSpaceId: space.spaceId, permissions: { connectors: true },

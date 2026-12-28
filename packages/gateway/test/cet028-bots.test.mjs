@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { test } from 'node:test';
+import { offlineConsole } from './offline-console.mjs';
 import { BOT_MIN_APP_VERSION, BOT_QUOTA_BOUNDS, DEFAULT_BOT_ACCOUNT_PERMISSIONS, DEFAULT_BOT_ACCOUNT_QUOTAS } from '@dsh-mobile/protocol';
 import { platformId } from '../lib/platform-common.js';
 import { handleConsoleBrandAsset } from '../lib/platform-console-brand.js';
@@ -118,25 +119,18 @@ async function browserFixture(t, f) {
   page.setDefaultTimeout(5000);
   page.on('pageerror', error => errors.push(error.message));
   await page.context().addCookies([{ name: '__Host-cetus-platform', value: f.session.accessToken, url: origin, secure: true, httpOnly: true }]);
-  await page.route('**/*', async route => {
-    const request = route.request(), url = new URL(request.url());
-    try {
-      assert.equal(url.origin, origin);
-      const body = request.postDataBuffer();
-      if (body) writes.push(new URLSearchParams(body.toString()));
-      const req = Readable.from(body ? [body] : []);
-      req.method = request.method();
-      req.headersDistinct = Object.fromEntries(Object.entries(await request.allHeaders()).map(([k, v]) => [k, [v]]));
-      const headers = {};
-      const res = { hasHeader: k => k in headers, getHeader: k => headers[k], setHeader: (k, v) => { headers[k] = v; },
-        writeHead(status, extra) { this.status = status; Object.assign(headers, extra); }, end(data) { this.body = data; } };
-      safeHeaders(res);
-      assert.ok(await handleConsoleBrandAsset(req, res, url.pathname) || await web.handle(req, res, url.pathname));
-      await route.fulfill({ status: res.status, headers, body: res.body });
-    } catch (error) {
-      errors.push(error.message);
-      await route.abort();
-    }
+  await offlineConsole(page, origin, errors, async (request, url) => {
+    const body = request.postData && Buffer.from(request.postData);
+    if (body) writes.push(new URLSearchParams(body.toString()));
+    const req = Readable.from(body ? [body] : []);
+    req.method = request.method;
+    req.headersDistinct = Object.fromEntries(Object.entries(request.headers).map(([k, v]) => [k.toLowerCase(), [v]]));
+    const headers = {};
+    const res = { hasHeader: k => k in headers, getHeader: k => headers[k], setHeader: (k, v) => { headers[k] = v; },
+      writeHead(status, extra) { this.status = status; Object.assign(headers, extra); }, end(data) { this.body = data; } };
+    safeHeaders(res);
+    assert.ok(await handleConsoleBrandAsset(req, res, url.pathname) || await web.handle(req, res, url.pathname));
+    return { status: res.status, headers, body: res.body };
   });
   return { page, writes };
 }

@@ -12,6 +12,10 @@ CET-078 的[独立启动入口](../../deploy/bot-runtime/README.md#仅供本人�
 
 个人节点同一时刻只运行一个回合。上下文最多取当前话题最近 20 条已核实的消息，只有成功回合中成对落盘的用户消息和回复可进入历史。每次请求的输出预算最多 4096 token，受 UTC 当日剩余额度约束，120 秒截止。每秒及每批回传前复核授权，撤权后停止后续回传。没有可信用量时本地估算，未知回合保留预留额度，不向手机虚报精确用量。详见[协议](../shared/protocol.md#个人直连-v1)与[验证范围](../shared/feature-matrix.md#cet-078-个人直连)。以下平台功能仍适用于原托管节点。
 
+## 托管聊天的 PDF 文字提取
+
+[附件处理](../../packages/bot-runtime/src/engine/attachment-content.ts)在独立进程内提取 PDF 文字。[解析器](../../packages/bot-runtime/src/engine/attachment-pdf-worker.ts)从随包资源读取字符映射和标准字体，Windows 本机路径末尾也要保留 PDF.js 要求的 `/`。没有文字层时提示需要 OCR。可在编译后运行 `node --test packages/bot-runtime/test/attachment-content.test.mjs`，确认可读文件和无文字层文件的不同结果。个人直连不装配附件处理。
+
 ## 节点升级观测
 
 电脑控制的忙闲依据见[流会话核对](mac-computer.md#31-典型交互生命周期)。[定时任务](../../packages/bot-runtime/src/engine/schedules.ts)由账本管理归属、暂停和配额，由 Mastra 管理计时与提示内容。恢复前先预留账号配额，停用时先禁止触发，再向调度器请求暂停或删除。后端未确认时保留停用状态并记录异常，排查时对照任务列表、账本与调度器，勿根据旧计时记录判断任务已经恢复。

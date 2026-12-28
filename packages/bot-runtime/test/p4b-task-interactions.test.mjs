@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { randomBytes, sign, verify } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { defer, fixtureDir } from "./fixture-cleanup.mjs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
@@ -214,7 +213,7 @@ function createDirectServiceFixture(t) {
   };
 
   const db = new DatabaseSync(":memory:");
-  t.after(() => db.close());
+  defer(t, () => db.close());
   const service = new TaskService({ db, now: () => clock.time });
   const journal = new TaskJournal(db);
   const rawCommands = new TaskCommands(journal, service);
@@ -263,8 +262,7 @@ function createDirectServiceFixture(t) {
 }
 
 async function createWssFixture(t, { taskWrites = false, includeSharedGroup = false, pendingReader } = {}) {
-  const dir = mkdtempSync(join(tmpdir(), "bot-p4b-interactions-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const dir = fixtureDir(t, "bot-p4b-interactions-");
   const ledgerPath = join(dir, "ledger.sqlite");
   const clock = { now: Date.now() };
   const gatewayKey = generateBotEd25519KeyPair();
@@ -386,7 +384,7 @@ async function createWssFixture(t, { taskWrites = false, includeSharedGroup = fa
   });
 
   const ledger = new BotLedger(ledgerPath, { now: () => clock.now });
-  t.after(() => ledger.close());
+  defer(t, () => ledger.close());
   const seedCmd = {
     schemaVersion: 1, platformId, nodeId, botId, ownerAccountId: accountId,
     operationId: `op_${b64urlEncode(randomBytes(16))}`, revision: 1,
@@ -427,6 +425,7 @@ async function createWssFixture(t, { taskWrites = false, includeSharedGroup = fa
     taskWrites,
     taskActions: dshTaskActions(config),
   });
+  defer(t, () => dshDispatch.close());
 
   const pendingReaderCalls = [];
   let activePendingReader = pendingReader ?? null;
@@ -441,7 +440,7 @@ async function createWssFixture(t, { taskWrites = false, includeSharedGroup = fa
     },
   });
   const { url } = await server.listen();
-  t.after(async () => { dshDispatch.close(); await server.close(); });
+  defer(t, () => server.close());
 
   const scope = {
     platformId, nodeId, accountId, botId, threadId, spaceId, deviceId,
@@ -518,7 +517,7 @@ test("P4-B handshake: negotiates BOT_CAP_TASK_INTERACTIONS + taskInteractions=tr
 
   // 1) Modern client with BOT_CAP_TASK_INTERACTIONS while taskWrites=false
   const ws = connectWs(f.url);
-  t.after(() => ws.close());
+  defer(t, () => ws.close());
   await ws.waitOpen();
   const acc = await ws.handshake(f.clientFor(f.primary), ALL_CAPS_WITH_INTERACTIONS);
   assert.equal(acc.t, "bot/accepted", JSON.stringify(acc));
@@ -538,7 +537,7 @@ test("P4-B handshake: negotiates BOT_CAP_TASK_INTERACTIONS + taskInteractions=tr
     "bot/task/question/respond",
   ]) {
     const wsBad = connectWs(f.url);
-    t.after(() => wsBad.close());
+    defer(t, () => wsBad.close());
     await wsBad.waitOpen();
     const a = await wsBad.handshake(f.clientFor(f.primary), INTERACTION_VIEW_CAPS);
     assert.equal(a.t, "bot/accepted");
@@ -550,7 +549,7 @@ test("P4-B handshake: negotiates BOT_CAP_TASK_INTERACTIONS + taskInteractions=tr
 
   // 2) Client offering BOT_CAP_TASK_INTERACTIONS WITHOUT BOT_CAP_TASKS_VIEW must NOT receive taskInteractions
   const wsNoView = connectWs(f.url);
-  t.after(() => wsNoView.close());
+  defer(t, () => wsNoView.close());
   await wsNoView.waitOpen();
   const noViewAcc = await wsNoView.handshake(f.clientFor(f.primary), [
     BOT_CAP_CORE, BOT_CAP_THREADS, BOT_CAP_SKILLS, BOT_CAP_MANAGED_SKILLS,
@@ -565,7 +564,7 @@ test("P4-B handshake: negotiates BOT_CAP_TASK_INTERACTIONS + taskInteractions=tr
 
   // 3) Shared group session cannot negotiate BOT_CAP_TASK_INTERACTIONS
   const wsGroup = connectWs(f.url);
-  t.after(() => wsGroup.close());
+  defer(t, () => wsGroup.close());
   await wsGroup.waitOpen();
   const grpAcc = await wsGroup.handshake(f.clientFor(f.groupSession), [
     BOT_CAP_CORE, BOT_CAP_GROUPS, BOT_CAP_MULTI_USER_GROUPS,
@@ -578,7 +577,7 @@ test("P4-B handshake: negotiates BOT_CAP_TASK_INTERACTIONS + taskInteractions=tr
 
   // 4) Backward compatibility: P4-A client omitting BOT_CAP_TASK_INTERACTIONS receives pendingHints: [] and never invokes reader
   const wsLegacy = connectWs(f.url);
-  t.after(() => wsLegacy.close());
+  defer(t, () => wsLegacy.close());
   await wsLegacy.waitOpen();
   const legacyAcc = await wsLegacy.handshake(f.clientFor(f.primary), VIEW_ONLY_CAPS);
   assert.equal(legacyAcc.t, "bot/accepted");
@@ -924,7 +923,7 @@ test("P4-B WSS bot/task/get integration: live polling with taskWrites=false, off
   const seeded = await f.seedAuthorizedTask("sess_a1");
 
   const ws = connectWs(f.url);
-  t.after(() => ws.close());
+  defer(t, () => ws.close());
   await ws.waitOpen();
   const acc = await ws.handshake(f.clientFor(f.primary), INTERACTION_VIEW_CAPS);
   assert.equal(acc.t, "bot/accepted");
@@ -1405,8 +1404,7 @@ test("P4-B P0-1 production wire & createBotRuntimeServer wiring: requestDshTask 
   }
 
   // 2) Full createBotRuntimeServer() assembly with taskWrites: false wires createTaskPendingReader automatically!
-  const dir = mkdtempSync(join(tmpdir(), "bot-p4b-runtime-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const dir = fixtureDir(t, "bot-p4b-runtime-");
   const authEpoch = { account: 1, node: 1, registration: 1, botGrant: 1 };
   const signedPolicy = signBotEnvelope({
     schemaVersion: 1, purpose: "bot-policy", issuer, audience: { kind: "bot-node", nodeId },
@@ -1470,7 +1468,7 @@ test("P4-B P0-1 production wire & createBotRuntimeServer wiring: requestDshTask 
     dshDialer: runtimeDial,
     platformSync: { enabled: true, autoStart: false },
   });
-  t.after(async () => { await runtime.stop(); });
+  defer(t, () => runtime.stop());
 
   // Stub Gateway HTTP on runtime.platformSync so directory + task/pending lease sign cleanly
   runtime.ledger.getKeyset = () => keyset;
@@ -1560,7 +1558,7 @@ test("P4-B P0-1 production wire & createBotRuntimeServer wiring: requestDshTask 
   });
 
   const ws = connectWs(url);
-  t.after(() => ws.close());
+  defer(t, () => ws.close());
   await ws.waitOpen();
   const acc = await ws.handshake(appClient, ALL_CAPS_WITH_INTERACTIONS);
   assert.equal(acc.t, "bot/accepted", JSON.stringify(acc));

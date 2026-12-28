@@ -6,15 +6,17 @@ import { join } from "node:path";
 import test from "node:test";
 import { inputFixture } from "./fixtures/task-input.mjs";
 
-function workspace(t) {
+function workspace(t, options) {
   const directory = fs.mkdtempSync(join(tmpdir(), "input-recovery-"));
+  let fixture;
+  t.after(() => fixture?.store.dispose());
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
-  return directory;
+  const reopen = () => fixture = inputFixture(directory, options);
+  return { dir: directory, fixture: reopen(), reopen };
 }
 
 test("lost association response survives a host restart without another upload or dispatch", t => {
-  const dir = workspace(t);
-  const f = inputFixture(dir);
+  const { fixture: f, reopen } = workspace(t);
   const uploads = t.mock.method(f.store, "chunk");
   const dispatch = t.mock.fn(() => true);
   const input = f.stage();
@@ -22,8 +24,7 @@ test("lost association response survives a host restart without another upload o
   assert.ok(dispatch());
   f.store.associateCommand(f.authority, input);
   f.store.dispose();
-  const g = inputFixture(dir);
-  t.after(() => g.store.dispose());
+  const g = reopen();
   const lookup = t.mock.method(g.store, "receiptEvidence");
   for (let i = 0; i < 2; i++) {
     const rows = g.store.receiptEvidence(g.authority, g.query);
@@ -38,9 +39,7 @@ test("lost association response survives a host restart without another upload o
 });
 
 test("revoked bytes with a failed unlink remain charged without blocking another account's reads", t => {
-  const dir = workspace(t);
-  const f = inputFixture(dir, { maxActiveGroups: 2 });
-  t.after(() => f.store.dispose());
+  const { dir, fixture: f } = workspace(t, { maxActiveGroups: 2 });
   f.stage();
   const peer = { ...f.authority, recheck: () => ({ ...f.binding, accountId: "peer" }) };
   const upload = t.mock.method(f.store, "chunk");

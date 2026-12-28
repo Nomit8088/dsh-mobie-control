@@ -1,6 +1,7 @@
 import { DEFAULT_BOT_ACCOUNT_QUOTAS } from "@dsh-mobile/protocol";
 import { BotSpaceRouter, MastraEngine, validateBotRuntimeConfig } from "../lib/index.js";
 import { IDS, createActor, createPolicy, createTwoSpaceFixture } from "./p7-fixture.mjs";
+import { closeEngineFixture } from "./engine-fixture-cleanup.mjs";
 
 const NODE = "bn_0123456789abcdef0123456789abcdef";
 const MODEL = "mock/p7-engine";
@@ -85,10 +86,8 @@ export async function setup(t, { spaces = true, memory, p2, engineOptions, turnO
     config, ledger, p2, ...engineOptions, modelResolver: () => model, schedulerTickIntervalMs: 50,
     ...(spaces ? { spaces: { router: f.router, actor: (_scope, threadId) => actorFor(threadId).current } } : {}),
   });
+  t.after(() => closeEngineFixture(engine, ledger, f.dir));
   await engine.start();
-  t.after(async () => {
-    try { await engine.stop(); } finally { f.close(); }
-  });
   const scope = threadId => ({
     nodeId: NODE, botId: IDS.botId, accountId: IDS.accountId, threadId, botGrantEpoch: 1, personalDefinitionRevision: 1,
     allowedModels: [modelId], defaultModel: modelId, quotas: DEFAULT_BOT_ACCOUNT_QUOTAS, capabilityPacks: ["core"],

@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { defer, fixtureDir } from "./fixture-cleanup.mjs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
@@ -207,7 +206,7 @@ function createDirectServiceFixture(t, { maxEventsPerTask = 500 } = {}) {
   };
 
   const db = new DatabaseSync(":memory:");
-  t.after(() => db.close());
+  defer(t, () => db.close());
   const service = new TaskService({ db, now: () => clock.time, maxEventsPerTask });
   const journal = new TaskJournal(db);
   const rawCommands = new TaskCommands(journal, service);
@@ -265,8 +264,7 @@ function createDirectServiceFixture(t, { maxEventsPerTask = 500 } = {}) {
 }
 
 async function createWssFixture(t, { taskWrites = false, maxEventsPerTask } = {}) {
-  const dir = mkdtempSync(join(tmpdir(), "bot-p4c-offline-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const dir = fixtureDir(t, "bot-p4c-offline-");
   const ledgerPath = join(dir, "ledger.sqlite");
   const clock = { now: Date.now() };
   const gatewayKey = generateBotEd25519KeyPair();
@@ -359,7 +357,7 @@ async function createWssFixture(t, { taskWrites = false, maxEventsPerTask } = {}
   });
 
   const ledger = new BotLedger(ledgerPath, { now: () => clock.now });
-  t.after(() => ledger.close());
+  defer(t, () => ledger.close());
   if (maxEventsPerTask !== undefined) {
     ledger.tasks.maxEventsPerTask = maxEventsPerTask;
   }
@@ -404,6 +402,7 @@ async function createWssFixture(t, { taskWrites = false, maxEventsPerTask } = {}
     taskWrites,
     taskActions: dshTaskActions(config),
   });
+  defer(t, () => dshDispatch.close());
   dshDispatch.discoverTasks = async () => {
     counters.discover++;
     throw new Error("read/recovery RPC must never call discoverTasks");
@@ -440,7 +439,7 @@ async function createWssFixture(t, { taskWrites = false, maxEventsPerTask } = {}
     } : {}),
   });
   const { url } = await server.listen();
-  t.after(async () => { dshDispatch.close(); await server.close(); });
+  defer(t, () => server.close());
 
   const scope = {
     platformId, nodeId, accountId, botId, threadId, spaceId, deviceId,
@@ -535,7 +534,7 @@ test("P4-C host-offline vs node-offline over WSS: Host A offline marks hostOnlin
   f.ledger.tasks.syncPendingHints(f.scope, taskB.taskId, [hintB]);
 
   const ws = connectWs(f.url);
-  t.after(() => ws.close());
+  defer(t, () => ws.close());
   await ws.waitOpen();
   const acc = await ws.handshake(f.client(), ALL_TASK_CAPS);
   assert.equal(acc.t, "bot/accepted", JSON.stringify(acc));
@@ -651,8 +650,7 @@ test("P4-C host-offline vs node-offline over WSS: Host A offline marks hostOnlin
 });
 
 test("P4-C createBotRuntimeServer pass-through: wires optional isHostOnline cleanly with default taskWrites=false and zero background dials", async t => {
-  const dir = mkdtempSync(join(tmpdir(), "bot-p4c-runtime-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const dir = fixtureDir(t, "bot-p4c-runtime-");
   const now = Date.now();
   const gatewayKey = generateBotEd25519KeyPair();
   const nodeKey = generateBotEd25519KeyPair();
@@ -719,7 +717,7 @@ test("P4-C createBotRuntimeServer pass-through: wires optional isHostOnline clea
     isHostOnline: id => (id === hostA ? hostAOnline : undefined),
     platformSync: { enabled: true, autoStart: false },
   });
-  t.after(async () => { await runtime.stop(); });
+  defer(t, () => runtime.stop());
 
   const seedDefCmd = {
     schemaVersion: 1, platformId, nodeId, botId, ownerAccountId: accountId,
@@ -786,7 +784,7 @@ test("P4-C createBotRuntimeServer pass-through: wires optional isHostOnline clea
   });
 
   const ws = connectWs(url);
-  t.after(() => ws.close());
+  defer(t, () => ws.close());
   await ws.waitOpen();
   const acc = await ws.handshake(appClient, ALL_TASK_CAPS);
   assert.equal(acc.t, "bot/accepted", JSON.stringify(acc));
@@ -1008,7 +1006,7 @@ test("P4-C reconnect event catchup after disconnect/pruning: incremental afterSe
 
   // Connect WS #1 and read initial events (prepare=1, confirm=2, command_recorded=3, command_receipt=4)
   const ws1 = connectWs(f.url);
-  t.after(() => ws1.close());
+  defer(t, () => ws1.close());
   await ws1.waitOpen();
   const acc1 = await ws1.handshake(f.client(), INTERACTION_VIEW_CAPS);
   assert.equal(acc1.t, "bot/accepted");
@@ -1045,7 +1043,7 @@ test("P4-C reconnect event catchup after disconnect/pruning: incremental afterSe
 
   // Reconnect WS #2: incremental catchup from cursorBeforeDisconnect=4 succeeds (retained window is [3, 4, 5, 6], firstRetainedSeq-1 = 2 <= 4).
   const ws2 = connectWs(f.url);
-  t.after(() => ws2.close());
+  defer(t, () => ws2.close());
   await ws2.waitOpen();
   assert.equal((await ws2.handshake(f.client(), INTERACTION_VIEW_CAPS)).t, "bot/accepted");
 
@@ -1084,7 +1082,7 @@ test("P4-C reconnect event catchup after disconnect/pruning: incremental afterSe
   f.hostOnline.set(f.hostA, false);
 
   const ws3 = connectWs(f.url);
-  t.after(() => ws3.close());
+  defer(t, () => ws3.close());
   await ws3.waitOpen();
   assert.equal((await ws3.handshake(f.client(), INTERACTION_VIEW_CAPS)).t, "bot/accepted");
 

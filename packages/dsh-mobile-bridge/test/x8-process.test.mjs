@@ -99,7 +99,12 @@ test('X8 own private child survives parent failure, pipe closure and exit never 
   for (const dir of dirs) writeFileSync(join(dir, 'marker'), claim.claimId, { flag: 'wx', mode: 0o600 });
   const env = { TMPDIR: temp, TEMP: temp, TMP: temp, HOME: temp };
   if (process.platform === 'darwin') env.__CF_USER_TEXT_ENCODING = '0x0:0x0:0x0';
-  if (process.platform === 'win32') env.SystemRoot = process.env.SystemRoot;
+  if (process.platform === 'win32') {
+    // Supply the keys that libuv would otherwise copy from the parent environment.
+    Object.assign(env, { SystemRoot: process.env.SystemRoot, WINDIR: process.env.SystemRoot, PATH: process.env.SystemRoot,
+      SYSTEMDRIVE: process.env.SystemDrive, HOMEDRIVE: temp.slice(0, 2), HOMEPATH: temp.slice(2), USERPROFILE: temp,
+      USERDOMAIN: 'fixture', USERNAME: 'fixture', LOGONSERVER: 'fixture' });
+  }
   const child = spawn(process.execPath, [fileURLToPath(new URL('./fixtures/x8-child.mjs', import.meta.url)), 'parent', claim.claimId],
     { cwd, env, stdio: ['pipe', 'pipe', 'ignore'] });
   const exit = once(child, 'exit');

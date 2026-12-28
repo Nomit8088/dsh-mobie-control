@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { TaskJournal, taskHash } from '@dsh-mobile/protocol/task-journal';
 import { HostCommands, TaskOrigin } from '../lib/task-host.js';
+import { assertAbruptExit } from './fixtures/abrupt-exit.mjs';
 
 const payload = {text:'  第一个\r\n禁止推送  '};
 const key = {platformId:'p',nodeId:'n',accountId:'a',botId:'b',spaceId:'sp',hostId:'h',taskId:'t',revision:1,payloadDigest:taskHash(payload)};
@@ -109,7 +110,8 @@ for (const point of ['create','send','ack']) test(`abrupt child exit at ${point}
     const db = new DatabaseSync('host.db');
     const command = ${JSON.stringify(command)};
     node.begin(command);
-    const crash = () => process.kill(process.pid,'SIGKILL');
+    import {writeSync} from 'node:fs';
+    const crash = () => { writeSync(1,'${point}'); process.kill(process.pid,'SIGKILL'); };
     const effect = () => {
       db.exec('CREATE TABLE effects(n); INSERT INTO effects VALUES (1)');
       if ('${point}' !== 'ack') crash();
@@ -117,7 +119,7 @@ for (const point of ['create','send','ack']) test(`abrupt child exit at ${point}
     };
     await new HostCommands(new TaskJournal(db),{authorize(){},bind:effect,submit:effect}).run(command,${JSON.stringify(payload)});
     crash();`],{cwd:dir,timeout:10000});
-  assert.equal(result.signal,'SIGKILL',result.stderr.toString());
+  assertAbruptExit(result,point);
   const node = new DatabaseSync(join(dir,'node.db')), host = new DatabaseSync(join(dir,'host.db'));
   try {
     assert.equal(new TaskJournal(node).begin(command).fresh,false);

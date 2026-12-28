@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes, sign, verify } from "node:crypto";
-import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, readdirSync } from "node:fs";
+import { defer, fixtureDir } from "./fixture-cleanup.mjs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
@@ -108,14 +108,13 @@ function createFakeExportHost() {
 // Direct store fixture (TaskService + TaskFileStore on one in-memory DB).
 // ---------------------------------------------------------------------------
 async function createStoreFixture(t, { quotaBytes, retentionMs, responseWaitMs, hostId: hostIdOpt, accountId = "acc_owner1" } = {}) {
-  const dir = mkdtempSync(join(tmpdir(), "bot-p4d-store-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const dir = fixtureDir(t, "bot-p4d-store-");
   const db = new DatabaseSync(":memory:");
-  t.after(() => db.close());
+  defer(t, () => db.close());
   const clock = { time: 1_000_000 };
   const tasks = new TaskService({ db, now: () => clock.time });
   const store = new TaskFileStore({ db, tasks, dataDir: dir, now: () => clock.time, quotaBytes, retentionMs, responseWaitMs });
-  t.after(() => store.close());
+  defer(t, () => store.close());
   const hostId = hostIdOpt ?? "h_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
   const mkScope = (over = {}) => ({
     platformId: "plat_p4d", nodeId: "bn_0123456789abcdef0123456789abcdef", accountId, botId: "bot_p4d",
@@ -733,7 +732,7 @@ test("P4-D restart: pending/copying rows become failed(copy_failed); a late copy
   const snap = await f.snapshotOf(taskId, "slow.md");
   assert.equal(snap.file.state, "copying");
   const restarted = new TaskFileStore({ db: f.db, tasks: f.tasks, dataDir: f.dir, now: () => f.clock.time });
-  t.after(() => restarted.close());
+  defer(t, () => restarted.close());
   const row = restarted.list(f.ctx(), { taskId }).items.find(i => i.snapshotId === snap.file.snapshotId);
   assert.equal(row.state, "failed");
   assert.equal(row.reason, "copy_failed");
@@ -798,8 +797,7 @@ function connectWs(url) {
 }
 
 async function createWssFixture(t, { withStore = true, cachedOnline = false } = {}) {
-  const dir = mkdtempSync(join(tmpdir(), "bot-p4d-wss-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const dir = fixtureDir(t, "bot-p4d-wss-");
   const clock = { now: Date.now() };
   const gatewayKey = generateBotEd25519KeyPair();
   const nodeKey = generateBotEd25519KeyPair();
@@ -853,7 +851,7 @@ async function createWssFixture(t, { withStore = true, cachedOnline = false } = 
     dshDispatch: { enabled: true, taskFiles: withStore }, skills: { managedSpaces: [{ spaceId, accountId, botId, resources: [] }] },
   });
   const ledger = new BotLedger(join(dir, "ledger.sqlite"), { now: () => clock.now });
-  t.after(() => ledger.close());
+  defer(t, () => ledger.close());
   const seedCmd = { schemaVersion: 1, platformId, nodeId, botId, ownerAccountId: accountId, operationId: `op_${b64urlEncode(randomBytes(16))}`,
     revision: 1, issuedAt: clock.now, expiresAt: clock.now + 60_000, change: { type: "upsert", displayName: "P4D Bot", avatar: null } };
   const botDef = ledger.beginPersonalOperation(seedCmd, "fixture");
@@ -868,12 +866,13 @@ async function createWssFixture(t, { withStore = true, cachedOnline = false } = 
     getSkillContext: () => ({ maxPrivateSkills: 5, publicCount: 0, privateCount: 0 }),
   });
   const store = withStore ? ledger.enableTaskFiles({ dataDir: dir, now: () => clock.now, authority: createTaskFileAuthorityCheck({ admission, ledger }) }) : undefined;
-  if (store) t.after(() => store.close());
+  if (store) defer(t, () => store.close());
   const fakeSync = { getTrustedTime: () => ({ now: clock.now, trusted: true, lastTrustedNow: clock.now }) };
   const dshDispatch = new BotDshDispatch({ admission, ledger, nodeKeyPair: nodeKey,
     dial: async () => { throw new Error("unexpected raw dial"); }, issueLease: async () => { throw new Error("unexpected v1 lease"); },
     taskSync: () => fakeSync, taskWrites: false, taskActions: dshTaskActions(config),
     ...(store ? { onEnforcePolicy: () => { store.enforce(); } } : {}) });
+  defer(t, () => dshDispatch.close());
   const fake = createFakeExportHost();
   const hostOnline = { value: true };
   const readerCalls = [];
@@ -884,7 +883,7 @@ async function createWssFixture(t, { withStore = true, cachedOnline = false } = 
     ...(store ? { taskFiles: store, createTaskExportReader: params => { readerCalls.push(params.scope.threadId); return fake.reader(); } } : {}),
   });
   const { url } = await server.listen();
-  t.after(async () => { dshDispatch.close(); await server.close(); });
+  defer(t, () => server.close());
   const scope = { platformId, nodeId, accountId, botId, threadId, spaceId, deviceId, deviceEpoch: 1, accountEpoch: 1, nodeEpoch: 1, botGrantEpoch: 1 };
   const seedTask = async () => {
     const msgId = `m_${randomBytes(4).toString("hex")}`;
@@ -925,7 +924,7 @@ test("P4-D WSS: capability gating, full file flow over the wire, bot/task/get fi
 
   // Old client: no BOT_CAP_TASK_FILES -> no marker; file RPCs unavailable; get returns files: [].
   const legacy = connectWs(f.url);
-  t.after(() => legacy.close());
+  defer(t, () => legacy.close());
   await legacy.waitOpen();
   const legacyAcc = await legacy.handshake(f.client(), VIEW_CAPS);
   assert.equal(legacyAcc.t, "bot/accepted");
@@ -935,7 +934,7 @@ test("P4-D WSS: capability gating, full file flow over the wire, bot/task/get fi
   assert.equal(denied.error.code, "capability/unavailable");
 
   const ws = connectWs(f.url);
-  t.after(() => ws.close());
+  defer(t, () => ws.close());
   await ws.waitOpen();
   const acc = await ws.handshake(f.client(), FILE_CAPS);
   assert.equal(acc.t, "bot/accepted", JSON.stringify(acc));
@@ -1008,7 +1007,7 @@ test("P4-D WSS: capability gating, full file flow over the wire, bot/task/get fi
 test("P4-D WSS: node without a snapshot store never advertises task files", async t => {
   const f = await createWssFixture(t, { withStore: false });
   const ws = connectWs(f.url);
-  t.after(() => ws.close());
+  defer(t, () => ws.close());
   await ws.waitOpen();
   const acc = await ws.handshake(f.client(), FILE_CAPS);
   assert.equal(acc.t, "bot/accepted");
@@ -1039,8 +1038,7 @@ test("P4-D DSH toggle-off revokes the bot's snapshots; config defaults keep task
 
 test("P4-D createBotRuntimeServer: taskFiles default off; opt-in advertises the cap; listing never dials", async t => {
   for (const taskFiles of [undefined, true]) {
-    const dir = mkdtempSync(join(tmpdir(), "bot-p4d-rt-"));
-    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const dir = fixtureDir(t, "bot-p4d-rt-");
     const now = Date.now();
     const gatewayKey = generateBotEd25519KeyPair();
     const nodeKey = generateBotEd25519KeyPair();
@@ -1078,7 +1076,7 @@ test("P4-D createBotRuntimeServer: taskFiles default off; opt-in advertises the 
       nodeKeyPair: nodeKey, getTime: () => ({ now, trusted: true, lastTrustedNow: now }), getKeyset: () => keyset, getSignedPolicy: () => signedPolicy,
       dshDialer: async () => { dials++; throw new Error("no dial"); }, platformSync: { enabled: true, autoStart: false },
     });
-    t.after(async () => { await runtime.stop(); });
+    defer(t, () => runtime.stop());
     assert.equal(Boolean(runtime.ledger.taskFiles), taskFiles === true);
     const operationId = `op_${b64urlEncode(randomBytes(16))}`;
     const def = runtime.ledger.beginPersonalOperation({ schemaVersion: 1, platformId, nodeId, botId, ownerAccountId: accountId,
@@ -1099,7 +1097,7 @@ test("P4-D createBotRuntimeServer: taskFiles default off; opt-in advertises the 
       deviceKeyPair: deviceKey, time: () => ({ now, trusted: true, lastTrustedNow: now }),
     });
     const ws = connectWs(url);
-    t.after(() => ws.close());
+    defer(t, () => ws.close());
     await ws.waitOpen();
     const acc = await ws.handshake(client, FILE_CAPS);
     assert.equal(acc.t, "bot/accepted", JSON.stringify(acc));
@@ -1121,7 +1119,7 @@ test("P4-D cachedHostOnline: undefined until a list_hosts probe, then the probe 
   const f = await createWssFixture(t, { cachedOnline: true });
   const taskId = await f.seedTask();
   const ws = connectWs(f.url);
-  t.after(() => ws.close());
+  defer(t, () => ws.close());
   await ws.waitOpen();
   const acc = await ws.handshake(f.client(), FILE_CAPS);
   assert.equal(acc.t, "bot/accepted");

@@ -21,9 +21,8 @@ export async function startDshBridgeFixture(t, {
   onPrompt, onCreate, onList,
 }) {
   const root = mkdtempSync(join(realpathSync(tmpdir()), "bot-dsh-bridge-fixture-"));
-  const history = mkdirSync(join(root, "history"), { recursive: true });
-  const dataDir = mkdirSync(join(root, "authority"), { recursive: true });
-  const cwd = mkdirSync(join(root, "workspace"), { recursive: true });
+  const history = join(root, "history"), dataDir = join(root, "authority"), cwd = join(root, "workspace");
+  for (const dir of [history, dataDir, cwd]) mkdirSync(dir);
   const hostIdentity = await generateEd25519Identity();
   const hostId = await deriveHostId(hostIdentity.publicKey);
   const identity = { hostId, bootId: "fixture-boot", canonicalRoot: history, physicalDomain: "fixture",
@@ -37,7 +36,8 @@ export async function startDshBridgeFixture(t, {
   });
   const workspaceId = "workspace-fixture";
   const sessionId = "session-fixture";
-  const workspace = { id: workspaceId, path: cwd, title: `${title} workspace`, createdAt: "2026-12-08", updatedAt: "2026-12-08", sessionIds: [sessionId] };
+  const environment = { id: 'local-fixture', resources: [{ kind: 'dir', path: cwd }] };
+  const workspace = { id: workspaceId, defaultEnvironmentId: environment.id, title: `${title} workspace`, createdAt: "2026-12-08", updatedAt: "2026-12-08", sessionIds: [sessionId] };
   const rows = new Map([[sessionId, { sessionId, cwd, running: true, blank: false, projections: { values: { title: `${title} session` } } }]]);
   const calls = { create: [], prompt: [], cancel: [], rename: [] };
   const controller = {
@@ -72,18 +72,33 @@ export async function startDshBridgeFixture(t, {
       return { accepted: true };
     },
   };
-  const ctx = { sessionController: controller, get: () => undefined };
+  const registry = { list: () => [workspace], get: id => id === workspaceId ? workspace : undefined,
+    resolveBySession: id => workspace.sessionIds.includes(id) ? workspace : undefined, archivedSessionIds: [],
+    environments: { mainDirectory: id => id === environment.id ? cwd : undefined, get: id => id === environment.id ? environment : undefined } };
+  const services = { workspaceRegistry: registry, sessions: { get: () => undefined }, sandboxPolicy: {
+    resolve: ({ session }) => ({ sessionId: session?.id, workspaceRoot: cwd, additionalWritableRoots: [] }),
+  }, sessionQuery: { observeSession(id) {
+    assert.ok(rows.has(id));
+    const live = services.sessions.get(id);
+    return { source: live ? 'live' : 'prepared', header: { id, cwd }, cursor: live ? live.seq - 1 : -1,
+      data: live?.readonlyView() ?? view(-1), [Symbol.dispose]() {} };
+  } } };
+  function view(seq) {
+    const states = { workingDirectory: cwd, workingDirectoryHost: null, environment: { id: environment.id } };
+    return { getState: key => Object.hasOwn(states, key) ? { meta: { registered: true, error: false, seq }, value: states[key] } : undefined };
+  }
+  const ctx = { sessionController: controller, get: name => services[name] };
   const bridge = new Bridge(ctx, { dataDir });
   bridge.hostId = hostId;
   function enablePersonal(grant) {
     bridge.config.personalBot = { ...grant, hostId, hostApprovalRequired: true, projectRoot: root, worktreeRoot: cwd };
     const events = [];
-    const session = { id: sessionId, header: { cwd }, get seq() { return events.length; }, snapshotEvents: () => [...events] };
+    const data = { getState: key => view(events.length - 1).getState(key) };
+    const session = { id: sessionId, header: { id: sessionId, cwd }, get seq() { return events.length; }, readonlyView: () => data, snapshotEvents: () => [...events] };
     const agent = { id: sessionId, session, status: 'idle', inbox: { nextStep: [], nextTurn: [] } };
-    const services = { jobs: { list: () => [] }, agents: { list: () => [agent], get: id => id === sessionId ? agent : undefined }, sessions: { flush: async () => true },
+    Object.assign(services, { jobs: { list: () => [] }, agents: { list: () => [agent], get: id => id === sessionId ? agent : undefined }, sessions: { get: id => id === sessionId ? session : undefined, flush: async () => true },
       permissionPresets: { current: () => 'workspace-write', resolve: sandbox => ({ sandbox, approval: 'ask' }) },
-      approval: { request() { assert.fail('Unexpected owner approval'); } } };
-    ctx.get = name => services[name];
+      approval: { request() { assert.fail('Unexpected owner approval'); } } });
     const resolveAgent = controller.resolveAgent;
     controller.resolveAgent = async id => id === sessionId ? { agent } : resolveAgent(id);
     controller.state = async () => ({ active: true, cursor: session.seq - 1, running: false, queue: [], pendingInput: [] });
@@ -122,7 +137,7 @@ export async function startDshBridgeFixture(t, {
   }
   bridge.platformPlane = plane;
   bridge.store = { current: {} };
-  bridge.workspaces = new WorkspaceService({ list: () => [workspace], get: id => id === workspaceId ? workspace : undefined, archivedSessionIds: [] }, undefined);
+  bridge.workspaces = new WorkspaceService(registry, undefined, { host: ctx });
   bridge.sessions = new SessionService(controller, { workspaceOwnership: () => bridge.workspaces.ownershipIndex() });
   bridge.pending = new PendingManager({ sessions: bridge.sessions });
   bridge.controls = new ControlSettingsService(ctx, controller);

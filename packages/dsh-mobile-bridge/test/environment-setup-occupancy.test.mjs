@@ -12,9 +12,10 @@ import { idle } from './task-resource-claims.fixture.mjs';
 
 async function ledgerFor(t, probe = idle) {
   const dir = await realpath(await mkdtemp(join(tmpdir(), 'p8-occupancy-')));
+  let ledger;
+  t.after(() => ledger?.close());
   t.after(() => rm(dir, { recursive: true, force: true }));
-  const ledger = new TaskResourceClaims(join(dir, 'claims.sqlite'), 'host-p8', probe);
-  t.after(() => ledger.close());
+  ledger = new TaskResourceClaims(join(dir, 'claims.sqlite'), 'host-p8', probe);
   return { dir, ledger };
 }
 
@@ -81,9 +82,8 @@ test('a probe verdict that is not a claim conflict maps to busy or unknown, and 
     inventory: 'complete', directDsh: verdict, externalWriters: 'idle', worktree: 'clean', residual: 'idle',
     ownerRun: 'notStarted', resources: keys.map(() => 'idle'),
   });
-  const busyLedger = new TaskResourceClaims(join(f.home, 'busy.sqlite'), 'host-p8', probe('busy'));
-  const unknownLedger = new TaskResourceClaims(join(f.home, 'unknown.sqlite'), 'host-p8', probe('unknown'));
-  t.after(() => { busyLedger.close(); unknownLedger.close(); });
+  const { ledger: busyLedger } = await ledgerFor(t, probe('busy'));
+  const { ledger: unknownLedger } = await ledgerFor(t, probe('unknown'));
   assert.equal((await createTaskResourceClaimsOccupancy({ ledger: busyLedger, owner: 'acct_owner' }).acquire({ runId: 'es_' + 'c'.repeat(32), resources: keys })).state, 'busy');
   assert.equal((await createTaskResourceClaimsOccupancy({ ledger: unknownLedger, owner: 'acct_owner' }).acquire({ runId: 'es_' + 'c'.repeat(32), resources: keys })).state, 'unknown');
   // No directory TaskResource (root path was not supplied) cannot be normalized → the adapter refuses as unknown.

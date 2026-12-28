@@ -260,7 +260,8 @@ test('indirect paths, replaced or missing volume, host mismatch and tool pins fa
   f.ctx.platform = 'win32'; assert.equal((await f.steps()).precheck, 'platform-mismatch');
   f.ctx.platform = 'darwin'; f.ctx.arch = 'x64'; assert.equal((await f.steps()).precheck, 'arch-mismatch');
   f.ctx.arch = 'arm64';
-  f.config.host.roots = [{ ref: 'ext', path: elsewhere }];
+  // The signed host is macOS even when its local mapping lives on Windows.
+  f.config.host.roots = [{ ref: 'ext', path: '/Volumes/unmapped' }];
   r = await f.preview();
   assert.equal(r.preview.steps[0].reason, 'path-denied'); assert.equal(r.preview.steps[2].reason, 'not-observed');
   f.config.host.roots = [{ ref: 'ext' }];

@@ -3,7 +3,8 @@
 // records every request, and a structural knowledge-port double. Loopback, temp dirs and synthetic
 // identities only.
 import { randomBytes } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
+import { removeEngineFixtureDir } from "./engine-fixture-cleanup.mjs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createTool } from "@mastra/core/tools";
@@ -302,7 +303,7 @@ export async function createSpaceTransportFixture(t, { knowledge = true, spacesC
   t.after(async () => {
     for (const client of clients) client.close();
     await runtime.stop();
-    rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+    await removeEngineFixtureDir(dir);
   });
 
   let seq = 0;

@@ -6,7 +6,7 @@
  */
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import {
+import fs, {
   existsSync,
   lstatSync,
   mkdtempSync,
@@ -15,6 +15,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -77,8 +78,12 @@ function authorityFor(binding, references = [], state = {}) {
 
 function newStore(t, options = {}) {
   const dir = mkdtempSync(join(tmpdir(), "cetus-b3-input-"));
+  let store;
+  t.after(() => store?.dispose());
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  return { dir, store: new TaskInputStagingStore({ directory: dir, ...options }) };
+  const reopen = () => store = new TaskInputStagingStore({ directory: dir });
+  store = new TaskInputStagingStore({ directory: dir, ...options });
+  return { dir, store, reopen };
 }
 
 function reqOf(content, overrides = {}) {
@@ -329,7 +334,12 @@ test("revocation: revokeAccount clears only that account and later chunks are de
 
 test("isolation: staging names are hashed, permissions private, symlink root refused, unknown files kept", (t) => {
   const content = Buffer.from("isolation-bytes");
-  const { dir, store } = newStore(t);
+  // Windows stat exposes the read-only attribute, not the requested POSIX mode.
+  const open = t.mock.method(fs, "openSync");
+  const chmod = t.mock.method(fs, "chmodSync");
+  syncBuiltinESMExports();
+  t.after(() => { open.mock.restore(); chmod.mock.restore(); syncBuiltinESMExports(); });
+  const { dir, store, reopen } = newStore(t);
   const auth = authorityFor(bindingOf(), [referenceOf(content)]);
   store.chunk(auth.obj, partReq(content, 0, 2));
   const names = readdirSync(dir);
@@ -337,14 +347,18 @@ test("isolation: staging names are hashed, permissions private, symlink root ref
   assert.match(names[0], /^ti_[0-9a-f]{64}\.part$/);
   assert.equal(names[0].includes("ref_1"), false);
   assert.equal(names[0].includes("design"), false);
-  const fileMode = lstatSync(join(dir, names[0])).mode & 0o777;
-  assert.equal(fileMode, 0o600);
-  assert.equal(lstatSync(dir).mode & 0o777, 0o700);
+  const part = join(dir, names[0]);
+  assert.ok(open.mock.calls.some(({ arguments: [file, flags, mode] }) => file === part && flags === "wx" && mode === 0o600));
+  assert.ok(chmod.mock.calls.some(({ arguments: [path, mode] }) => path === dir && mode === 0o700));
+  if (process.platform !== "win32") {
+    assert.equal(lstatSync(part).mode & 0o777, 0o600);
+    assert.equal(lstatSync(dir).mode & 0o777, 0o700);
+  }
   assert.equal(JSON.stringify(store.inspect(auth.obj, "ref_1")).includes(dir), false);
 
   writeFileSync(join(dir, "keep.txt"), "not ours");
   store.dispose();
-  const fresh = new TaskInputStagingStore({ directory: dir });
+  const fresh = reopen();
   assert.equal(existsSync(join(dir, "keep.txt")), true);
   assert.deepEqual(readdirSync(dir).filter(n => n !== "keep.txt"), []);
   fresh.dispose();
@@ -352,23 +366,21 @@ test("isolation: staging names are hashed, permissions private, symlink root ref
   const target = mkdtempSync(join(tmpdir(), "cetus-b3-input-target-"));
   t.after(() => rmSync(target, { recursive: true, force: true }));
   const link = join(target, "link");
-  symlinkSync(target, link);
+  symlinkSync(target, link, "junction");
   assert.throws(() => new TaskInputStagingStore({ directory: link }), /real directory/);
 });
 
 test("crash cleanup: a reopened store removes leftover parts and restarts offsets at zero", (t) => {
   const content = Buffer.from("crash-cleanup-bytes");
-  const dir = mkdtempSync(join(tmpdir(), "cetus-b3-input-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const { dir, store: first, reopen } = newStore(t);
   const auth = authorityFor(bindingOf(), [referenceOf(content)]);
-  const first = new TaskInputStagingStore({ directory: dir });
   first.chunk(auth.obj, partReq(content, 0, 5));
   assert.equal(readdirSync(dir).length, 1);
   assertBridgeCode(() => new TaskInputStagingStore({ directory: dir }), "operation/conflict");
   const orphan = join(dir, readdirSync(dir)[0]);
   first.dispose();
   writeFileSync(orphan, content.subarray(0, 5));
-  const second = new TaskInputStagingStore({ directory: dir });
+  const second = reopen();
   assert.deepEqual(readdirSync(dir), []);
   assert.equal(second.inspect(auth.obj, "ref_1"), null);
   const redo = second.chunk(auth.obj, reqOf(content, { bytes: content.length }));
@@ -573,10 +585,8 @@ test("I4 partial expiry refuses the whole association atomically and leaves no c
 
 test("I4 host reopen loses staging state: no receipt, no fake consumption, no reused attachmentRef", (t) => {
   const content = Buffer.from("host-reopen-bytes");
-  const dir = mkdtempSync(join(tmpdir(), "cetus-b3-input-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
   let n = 0;
-  const first = new TaskInputStagingStore({ directory: dir, newAttachmentRef: () => `ia_reopen_${++n}` });
+  const { dir, store: first, reopen } = newStore(t, { newAttachmentRef: () => `ia_reopen_${++n}` });
   const auth = authorityFor(bindingOf(), [referenceOf(content)]);
   assert.equal(first.chunk(auth.obj, reqOf(content)).verified, true);
   const wire = [{
@@ -588,7 +598,7 @@ test("I4 host reopen loses staging state: no receipt, no fake consumption, no re
   assert.equal(first.commandReceipts(auth.obj, query).length, 1);
 
   first.dispose();
-  const reopened = new TaskInputStagingStore({ directory: dir });
+  const reopened = reopen();
   assert.deepEqual(reopened.commandReceipts(auth.obj, query), []);
   assert.equal(reopened.inspect(auth.obj, "ref_1"), null);
   assertBridgeCode(() => reopened.associateCommand(auth.obj, {

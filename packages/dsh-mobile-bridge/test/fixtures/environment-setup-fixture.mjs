@@ -1,6 +1,8 @@
 // P8 setup executor fixture. Everything lives in one mkdtemp directory; every tool is a fake node script
 // that writes only below that directory and appends its invocation to calls.jsonl.
 import { createHash } from 'node:crypto';
+import childProcess from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
 import { chmod, copyFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -25,6 +27,29 @@ export async function localLogin(f, delivery, resume = 1, options = {}, deps = f
 export const remote = 'https://example.invalid/team/demo.git';
 const sha = b => createHash('sha256').update(b).digest('hex');
 const id = (prefix, n) => prefix + createHash('md5').update(String(n)).digest('hex');
+
+// Windows cannot launch extensionless shebang scripts. Only interpret this fixture's
+// known fake tools, after the real toolbox has validated the pin, argv and environment.
+const scripts = new Set();
+const execFile = childProcess.execFile;
+function runFixtureTool(file, ...args) {
+  if (!scripts.has(file)) return execFile(file, ...args);
+  return execFile(process.execPath, [file, ...args[0]], ...args.slice(1));
+}
+function registerScripts(t, paths) {
+  if (!scripts.size) {
+    childProcess.execFile = runFixtureTool;
+    syncBuiltinESMExports();
+  }
+  for (const path of paths) scripts.add(path);
+  t.after(() => {
+    for (const path of paths) scripts.delete(path);
+    if (!scripts.size) {
+      childProcess.execFile = execFile;
+      syncBuiltinESMExports();
+    }
+  });
+}
 
 const fake = dir => `#!${process.execPath}
 'use strict';
@@ -120,6 +145,10 @@ export async function setupFixture(t, opts = {}) {
   if (v4) await writeFile(join(controlDir, 'layout'), 'win32');
   const digest = async path => sha(await readFile(path));
   const targetPath = join(volume, 'projects', 'demo'), venvPath = join(targetPath, '.venv'), toolsPath = join(volume, '.cetus-setup', 'tools');
+  if (process.platform === 'win32') {
+    await writeFile(join(home, 'package.json'), '{"type":"commonjs"}');
+    registerScripts(t, ['git', manager, 'task', 'python'].flatMap(name => [join(bin, name), join(toolsPath, `${name}-0.5.0`, name)]));
+  }
   const targetState = opts.target ?? 'absent';
   if (targetState === 'empty') await mkdir(targetPath, { recursive: true });
   if (targetState === 'existing-repo') await fakeRepo(targetPath, remote, v4 ? 'release/4.5.x' : 'develop/5.3.0');

@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { defer, fixtureDir } from "./fixture-cleanup.mjs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
@@ -210,7 +209,7 @@ function createDirectServiceFixture(t, { maxEventsPerTask = 500 } = {}) {
   };
 
   const db = new DatabaseSync(":memory:");
-  t.after(() => db.close());
+  defer(t, () => db.close());
   const service = new TaskService({ db, now: () => clock.time, maxEventsPerTask });
   const journal = new TaskJournal(db);
   const rawCommands = new TaskCommands(journal, service);
@@ -256,8 +255,7 @@ function createDirectServiceFixture(t, { maxEventsPerTask = 500 } = {}) {
 }
 
 async function createWssFixture(t, { taskWrites = false, dbPath, includeSharedGroup = false, callHandler, lookupHandler } = {}) {
-  const dir = mkdtempSync(join(tmpdir(), "bot-p4a-views-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const dir = fixtureDir(t, "bot-p4a-views-");
   const ledgerPath = dbPath ?? join(dir, "ledger.sqlite");
   const clock = { now: Date.now() };
   const gatewayKey = generateBotEd25519KeyPair();
@@ -425,7 +423,7 @@ async function createWssFixture(t, { taskWrites = false, dbPath, includeSharedGr
   });
 
   const ledger = new BotLedger(ledgerPath, { now: () => clock.now });
-  t.after(() => ledger.close());
+  defer(t, () => ledger.close());
   for (const [bId, ownerAcc, name] of [[botId, accountId, "P4A Bot"], [otherBotId, otherAccountId, "Other Bot"]]) {
     if (!ledger.getPersonalBotDefinition(bId)) {
       const seedCmd = {
@@ -486,6 +484,7 @@ async function createWssFixture(t, { taskWrites = false, dbPath, includeSharedGr
     taskWrites,
     taskActions: dshTaskActions(config),
   });
+  defer(t, () => dshDispatch.close());
   dshDispatch.discoverTasks = async (session, _scope, filter, authorize) => {
     counters.discover++;
     authorize();
@@ -531,7 +530,7 @@ async function createWssFixture(t, { taskWrites = false, dbPath, includeSharedGr
     } : {}),
   });
   const { url } = await server.listen();
-  t.after(async () => { dshDispatch.close(); await server.close(); });
+  defer(t, () => server.close());
 
   const scopeFor = ({ accId = accountId, thId = threadId, spId = spaceId, devId = deviceId } = {}) => ({
     platformId, nodeId, accountId: accId, botId, threadId: thId, spaceId: spId, deviceId: devId,
@@ -575,7 +574,7 @@ async function createWssFixture(t, { taskWrites = false, dbPath, includeSharedGr
 test("P4-A handshake: BOT_CAP_TASKS_VIEW and tasksView=true negotiate when taskWrites=false while BOT_CAP_TASKS_EXECUTE stays withheld", async t => {
   const f = await createWssFixture(t, { taskWrites: false });
   const ws = connectWs(f.url);
-  t.after(() => ws.close());
+  defer(t, () => ws.close());
   await ws.waitOpen();
 
   const acc = await ws.handshake(f.clientFor(f.primary), ALL_TASK_CAPS);
@@ -614,7 +613,7 @@ test("P4-A capability gate: client omitting BOT_CAP_TASKS_VIEW gets capability/u
   f.rememberMessage("m1", "Inspect the repo");
 
   const ws = connectWs(f.url);
-  t.after(() => ws.close());
+  defer(t, () => ws.close());
   await ws.waitOpen();
 
   // Omit BOT_CAP_TASKS_VIEW (P3 client offer).
@@ -1083,8 +1082,7 @@ test("P4-A list filtering, deterministic ordering, cursor invalidation on revisi
 
 test("P4-A task-scoped bot/task/context/read: works with taskWrites=false, host offline/discover throwing, expired route, preserves exact UTF-8 & restrictions, paginates >224 KiB, and fails closed on modified/missing/secret/revoked", async t => {
   // 1) First run with taskWrites=true to create a recorded task with exact UTF-8 multi-page evidence (>224 KiB) + restrictions.
-  const dir = mkdtempSync(join(tmpdir(), "bot-p4a-ctx-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const dir = fixtureDir(t, "bot-p4a-ctx-");
   const dbPath = join(dir, "shared-ledger.sqlite");
 
   const exactSpecial = " \t> e\u0301\r\n```\nconst x = 1;\n```\n  保留首尾空格与换行。 \t\n";
@@ -1103,7 +1101,7 @@ test("P4-A task-scoped bot/task/context/read: works with taskWrites=false, host 
     fWrite = await createWssFixture(t, { taskWrites: true, dbPath });
     for (const id of ids) fWrite.rememberMessage(id, expectedTexts.get(id));
     const ws = connectWs(fWrite.url);
-    t.after(() => ws.close());
+    defer(t, () => ws.close());
     await ws.waitOpen();
     const acc = await ws.handshake(fWrite.clientFor(fWrite.primary), ALL_TASK_CAPS);
     assert.equal(acc.t, "bot/accepted");
@@ -1189,7 +1187,7 @@ test("P4-A task-scoped bot/task/context/read: works with taskWrites=false, host 
   fReadOnly.clock.now += 600_000;
 
   const ws = connectWs(fReadOnly.url);
-  t.after(() => ws.close());
+  defer(t, () => ws.close());
   await ws.waitOpen();
   const acc = await ws.handshake(fReadOnly.clientFor(fReadOnly.primary), ALL_TASK_CAPS);
   assert.equal(acc.t, "bot/accepted");
@@ -1293,7 +1291,7 @@ test("P4-A multi-host isolation & security: single-host revocation and grantEpoc
   f.rememberMessage("mB", "Task on Host B");
 
   const ws = connectWs(f.url);
-  t.after(() => ws.close());
+  defer(t, () => ws.close());
   await ws.waitOpen();
   const acc = await ws.handshake(f.clientFor(f.primary), ALL_TASK_CAPS);
   assert.equal(acc.t, "bot/accepted", JSON.stringify(acc));
@@ -1343,7 +1341,7 @@ test("P4-A multi-host isolation & security: single-host revocation and grantEpoc
 
   // 2) Cross-account / cross-space isolation
   const wsOther = connectWs(f.url);
-  t.after(() => wsOther.close());
+  defer(t, () => wsOther.close());
   await wsOther.waitOpen();
   const accOther = await wsOther.handshake(f.clientFor(f.otherAccount), ALL_TASK_CAPS);
   assert.equal(accOther.t, "bot/accepted", JSON.stringify(accOther));
@@ -1369,7 +1367,7 @@ test("P4-A multi-host isolation & security: single-host revocation and grantEpoc
     ["bot/task/context/read", { threadId: "group:g1", contextId: taskA.contextId, taskId: taskA.taskId }],
   ]) {
     const wsBad = connectWs(f.url);
-    t.after(() => wsBad.close());
+    defer(t, () => wsBad.close());
     await wsBad.waitOpen();
     const accBad = await wsBad.handshake(f.clientFor(f.primary), ALL_TASK_CAPS);
     assert.equal(accBad.t, "bot/accepted");
@@ -1381,7 +1379,7 @@ test("P4-A multi-host isolation & security: single-host revocation and grantEpoc
 
   // 4) Shared group session cannot negotiate BOT_CAP_TASKS_VIEW or call task view RPCs
   const wsGroup = connectWs(f.url);
-  t.after(() => wsGroup.close());
+  defer(t, () => wsGroup.close());
   await wsGroup.waitOpen();
   const accGroup = await wsGroup.handshake(f.clientFor(f.groupSession), [
     BOT_CAP_CORE, BOT_CAP_GROUPS, BOT_CAP_MULTI_USER_GROUPS, BOT_CAP_TASKS, BOT_CAP_TASKS_VIEW,
@@ -1560,7 +1558,7 @@ test("P4-A edge projections: pre-turn cancelled, expired vs terminal-after-expir
   fWss.rememberMessage("m1", "Run full P4-A lifecycle");
 
   const ws = connectWs(fWss.url);
-  t.after(() => ws.close());
+  defer(t, () => ws.close());
   await ws.waitOpen();
   const acc = await ws.handshake(fWss.clientFor(fWss.primary), ALL_TASK_CAPS);
   assert.equal(acc.t, "bot/accepted");
@@ -1667,7 +1665,7 @@ test("P4-A regression: superseded accepted command does not trap completed task 
 test("P4-A regression: Bot-level DSH dispatch toggle off/on (switchRevision rotation) revokes pre-toggle tasks from view RPCs", async t => {
   const fWss = await createWssFixture(t, { taskWrites: false });
   const ws = connectWs(fWss.url);
-  t.after(() => ws.close());
+  defer(t, () => ws.close());
   await ws.waitOpen();
   const acc = await ws.handshake(fWss.clientFor(fWss.primary), [
     BOT_CAP_CORE, BOT_CAP_THREADS, BOT_CAP_SKILLS, BOT_CAP_MANAGED_SKILLS,

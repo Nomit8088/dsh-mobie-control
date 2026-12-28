@@ -191,15 +191,27 @@ test("revocation during sync blocks subsequent fetch and publication", async t =
   }
 });
 
-test("Git worker keeps diagnostics private and reports only recognized failures", async t => {
-  const { runObsidianGitProcess } = await import("../lib/obsidian-git.js");
+test(process.platform === 'win32' ? 'Windows rejects vault Git before starting a POSIX process group and classifies synthetic diagnostics'
+  : 'Git worker keeps diagnostics private and reports only recognized failures', async t => {
+  const { ObsidianGit, classifyGitFailure, runObsidianGitProcess } = await import("../lib/obsidian-git.js");
   const f = await knowledgeGitFixture(t);
+  const args = ["fetch", "--", f.remote.url, "refs/heads/main"];
+  const auth = `fatal: Authentication failed for '${f.remote.url}'`;
+  const offline = `fatal: unable to access '${f.remote.url}/': Failed to connect to fixture.invalid port 443: Connection refused`;
+  if (process.platform === 'win32') {
+    const runner = t.mock.fn(assert.fail);
+    await assert.rejects(new ObsidianGit('git', runner).run(f.dataDir, args), { code: 'git-unavailable' });
+    assert.equal(runner.mock.callCount(), 0);
+    assert.equal(classifyGitFailure(args, auth), 'authentication-failed');
+    assert.equal(classifyGitFailure(args, offline), 'offline');
+    assert.equal(classifyGitFailure(args, 'remote: synthetic-secret'), undefined);
+    return;
+  }
   const bin = join(f.dataDir, "mock-git");
   await writeFile(bin, '#!/bin/sh\nprintf "%s\\n" "$DIAGNOSTIC" >&2\nexit 128\n', { mode: 0o700 });
-  const run = DIAGNOSTIC => runObsidianGitProcess({ bin, cwd: f.dataDir, env: { DIAGNOSTIC },
-    args: ["fetch", "--", f.remote.url, "refs/heads/main"] });
-  await assert.rejects(run(`fatal: Authentication failed for '${f.remote.url}'`), { code: "authentication-failed" });
-  await assert.rejects(run(`fatal: unable to access '${f.remote.url}/': Failed to connect to fixture.invalid port 443: Connection refused`), { code: "offline" });
+  const run = DIAGNOSTIC => runObsidianGitProcess({ bin, cwd: f.dataDir, env: { DIAGNOSTIC }, args });
+  await assert.rejects(run(auth), { code: "authentication-failed" });
+  await assert.rejects(run(offline), { code: "offline" });
   const result = await run("remote: synthetic-secret");
   assert.deepEqual(result, { code: 128, stdout: Buffer.alloc(0) });
 });

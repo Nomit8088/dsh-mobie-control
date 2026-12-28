@@ -6,6 +6,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { defer, fixtureDir } from "./fixture-cleanup.mjs";
 import { promisify } from "node:util";
 import { BotAppConnections } from "../lib/app-connections.js";
 import { BotLedger } from "../lib/ledger.js";
@@ -87,8 +88,7 @@ function serveGit(request, response, root) {
 }
 
 async function fixture(t, { pinnedIp = "127.0.0.1" } = {}) {
-  const root = await realpath(await mkdtemp(join(tmpdir(), "cetus-obsidian-test-")));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await realpath(fixtureDir(t, "cetus-obsidian-test-"));
   const workspace = join(root, "seed");
   const bare = join(root, "vault.git");
   const cert = join(root, "ca.pem");
@@ -131,7 +131,7 @@ async function fixture(t, { pinnedIp = "127.0.0.1" } = {}) {
     }
   });
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
-  t.after(() => {
+  defer(t, () => {
     server.closeAllConnections();
     return new Promise(resolve => server.close(resolve));
   });
@@ -414,6 +414,7 @@ test("the Obsidian connection imports, refreshes, gates and removes synced Skill
   await git(f.workspace, "push");
   await mkdir(f.dataDir, { recursive: true });
   const ledger = new BotLedger(join(f.dataDir, "ledger.sqlite"));
+  defer(t, () => ledger.close());
   const service = new BotAppConnections(config, ledger.appConnections, ledger.skills, 10, Buffer.alloc(32, 17), {
     resolve: async host => {
       assert.equal(host, HOST);
@@ -421,10 +422,7 @@ test("the Obsidian connection imports, refreshes, gates and removes synced Skill
     },
     obsidianVault: f.createVault(),
   });
-  t.after(async () => {
-    await service.close();
-    ledger.close();
-  });
+  defer(t, () => service.close());
   const manager = new BotSkillManager({ store: ledger.skills });
   const context = {
     accountId: ACCOUNT, botId: actor.botId, permissions,
@@ -467,14 +465,21 @@ test("the Obsidian connection imports, refreshes, gates and removes synced Skill
   assert.ok(f.incoming.every(request => request.sni === HOST && request.auth === AUTH));
 });
 
-test("aborting an in-flight Git operation closes the HTTPS helper connection", async t => {
+test(process.platform === 'win32' ? 'unsupported Windows vault Git opens no HTTPS helper connection'
+  : 'aborting an in-flight Git operation closes the HTTPS helper connection', { timeout: 30000 }, async t => {
   const f = await fixture(t);
   const vault = f.createVault();
   const controller = new AbortController();
   const requested = f.waitForSlowRequest();
   const testing = vault.test(ACCOUNT, { ...f.remote, url: f.remote.url.replace("vault.git", "slow.git") }, controller.signal);
+  if (process.platform === 'win32') {
+    await assert.rejects(testing, errorCode('git-unavailable'));
+    assert.deepEqual(f.checkedCommands, []);
+    assert.deepEqual(f.incoming, []);
+    return;
+  }
+  const socket = await Promise.race([requested, testing.then(() => assert.fail('expected a pending Git request'))]);
   const rejection = assert.rejects(testing, errorCode("aborted"));
-  const socket = await requested;
   const closed = new Promise(resolve => socket.once("close", resolve));
   controller.abort(new Error("private caller information"));
   await Promise.all([rejection, closed]);

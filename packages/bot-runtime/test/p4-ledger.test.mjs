@@ -2,8 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { writeSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
+import { defer, fixtureDir } from './fixture-cleanup.mjs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { BotLedger } from '../lib/ledger.js';
@@ -47,16 +47,22 @@ if (process.argv[2] === 'p4-crash-child') {
       }
     }
   }
+  writeSync(1, phase);
   process.kill(process.pid,'SIGKILL');
 } else {
-  for (const phase of ['erasing','cleared']) test(`A 清空已认领项 ${phase} 时强杀，仅保留不可见原请求并只读结算`, t => {
-    const dir = mkdtempSync(join(tmpdir(),'p4-cleared-'));
-    t.after(()=>rmSync(dir,{recursive:true,force:true}));
-    const path = join(dir,'test.db');
-    const child = spawnSync(process.execPath,[fileURLToPath(import.meta.url),'p4-crash-child',path,phase],{encoding:'utf8'});
-    assert.equal(child.signal,'SIGKILL',child.stderr);
+  function crashLedger(t, phase) {
+    const path = join(fixtureDir(t, 'p4-power-'), 'test.db');
+    const child = spawnSync(process.execPath,[fileURLToPath(import.meta.url),'p4-crash-child',path,phase],{encoding:'utf8',timeout:15000});
+    assert.ifError(child.error);
+    assert.equal(child.stdout, phase, child.stderr);
+    if (process.platform === 'win32') assert.deepEqual([child.status, child.signal], [1, null], child.stderr);
+    else assert.equal(child.signal,'SIGKILL',child.stderr);
     const ledger = new BotLedger(path);
-    t.after(()=>ledger.close());
+    defer(t, () => ledger.close());
+    return { ledger, path };
+  }
+  for (const phase of ['erasing','cleared']) test(`A 清空已认领项 ${phase} 时强杀，仅保留不可见原请求并只读结算`, t => {
+    const { ledger, path } = crashLedger(t, phase);
     ledger.reconcileCrashedTurns(105);
     const c=ledger.coord;
     assert.deepEqual(c.list(view,{},106).goals,[]);
@@ -94,10 +100,10 @@ if (process.argv[2] === 'p4-crash-child') {
     assert.equal(c.claimed(card.confirmId,row.requestId),false);
   });
   for(const mode of ['unsent','sent','uncertain','denied','disabled','account']) test(`A 撤销不依赖公开事项 ${mode}`, t=>{
-    const dir=mkdtempSync(join(tmpdir(),'p4-revoke-'));
-    t.after(()=>rmSync(dir,{recursive:true,force:true}));
+    const dir=fixtureDir(t,'p4-revoke-');
     const path=join(dir,'test.db');
     let ledger=new BotLedger(path,{now:()=>102});
+    defer(t, () => ledger.close());
     save(ledger);
     const [r]=ledger.coord.due(101);
     if(mode!=='unsent') ledger.coord.report(r,'pending',3000);
@@ -106,7 +112,7 @@ if (process.argv[2] === 'p4-crash-child') {
     else if(mode==='disabled') ledger.setDshDispatchEnabled(scope.botId,scope.accountId,false);
     else if(mode==='account') ledger.purgeAccountRecords(scope.accountId,102);
     else ledger.coord.purge(scope.botId,scope.accountId,scope.threadId);
-    ledger.close(); ledger=new BotLedger(path); t.after(()=>ledger.close());
+    ledger.close(); ledger=new BotLedger(path);
     const c=ledger.coord;
     assert.deepEqual(c.list(view,{},103,true).items,[]);
     const due=c.due(3100);
@@ -118,13 +124,7 @@ if (process.argv[2] === 'p4-crash-child') {
     assert.deepEqual(c.due(4100),[]);
   });
   for (const phase of ['pending','claimed','sent','sync']) test(`T30 SQLite WAL SIGKILL ${phase}`, t => {
-    const dir = mkdtempSync(join(tmpdir(),'p4-power-'));
-    t.after(()=>rmSync(dir,{recursive:true,force:true}));
-    const path = join(dir,'test.db');
-    const child = spawnSync(process.execPath,[fileURLToPath(import.meta.url),'p4-crash-child',path,phase],{encoding:'utf8'});
-    assert.equal(child.signal,'SIGKILL',child.stderr);
-    const ledger = new BotLedger(path);
-    t.after(()=>ledger.close());
+    const { ledger, path } = crashLedger(t, phase);
     ledger.reconcileCrashedTurns(105);
     const db = ledger.coord;
     assert.equal(ledger.getActiveTurn(scope.botId,'a'),null);

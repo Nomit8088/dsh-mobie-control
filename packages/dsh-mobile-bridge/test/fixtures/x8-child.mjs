@@ -19,8 +19,9 @@ send({ role, claimId, cwd: realpathSync('.'), temp: realpathSync(tmpdir()), keys
 if (role === 'parent') {
   process.stdin.once('data', message => {
     if (message.toString() !== birth) process.exit(71);
+    // The Windows negative control must survive its parent's default job cleanup.
     const child = spawn(process.execPath, [fileURLToPath(import.meta.url), 'child', claimId], {
-      env: process.env, stdio: ['pipe', 'inherit', 'ignore'],
+      env: process.env, detached: process.platform === 'win32', windowsHide: true, stdio: ['pipe', 'inherit', 'ignore'],
     });
     child.once('spawn', () => process.exit(42));
   });

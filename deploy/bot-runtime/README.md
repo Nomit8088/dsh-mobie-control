@@ -474,6 +474,8 @@ node deploy/bot-runtime/backup-sqlite.mjs \
 3. 中断时保留 `.restore-journal.json`、暂存目录和原恢复点，核实没有其他恢复进程后用同一恢复点继续。新容器入口阻止未完成恢复时启动，旧入口或直接启动不能假定有此保护。文件系统需支持可靠的 SQLite 锁、重命名和同步落盘。
 4. 保持写入关闭，核对 Gateway 当前授权、原主机回执及资源占用。不得联退 Bot 和宿主命令日志，不能从快照缺项推断从未发送。冲突或无法证明时保留未知，禁止重发。参见[兼容规则](../../docs/shared/compatibility.md)。
 
+从仓库根运行 `node --test deploy/bot-runtime/restore-point.test.mjs` 只使用临时节点和合成数据。Windows 请为测试进程的 `TEMP` 和 `TMP` 选择新建的私有 NTFS 目录，勿改现用节点或系统临时目录权限。[权限断言](restore-point.test.mjs)读取恢复后文件和目录的访问控制列表，要求当前用户有显式或继承的允许规则，拒绝当前用户、SYSTEM 和 Administrators 之外的允许规则。此检查不能证明恢复工具会自动收紧上级目录的权限。POSIX 继续核对目录 `0700` 和文件 `0600`。Windows 使用进程屏障验证锁竞争，系统直接拒绝替换时只认定原锁仍有效，不计作已成功替换后的恢复。
+
 ## 宿主机升级代理
 
 适用于 Linux 单节点、单写者部署。先将节点人工迁移到可回退的固定镜像，再启动[代理](upgrade-agent.mjs)并审批。缺少可信基线、专用 Docker 或可靠本地持久盘时，保留只读观测。下列 Bash 示例使用 `/opt/cetus` 检出、Node.js 24、Docker Compose v2 和 systemd。按实际环境更换专用 Docker 地址、项目名和覆盖文件，先在隔离副本核验。任一步失败即停下查证。

@@ -12,7 +12,7 @@
     "test:preview:browser": "node tools/preview-smoke.mjs",
     "export:android": "pnpm build:preview && expo export --platform android",
     "build": "pnpm build:preview && pnpm --filter @dsh-mobile/protocol build && pwsh -NoProfile -File ../../tools/android-env/build-android.ps1 -Release",
-    "test": "node --test test/*.test.mjs"
+    "test": "node --expose-gc --test test/*.test.mjs"
   },
   "dependencies": {
     "@dsh-mobile/protocol": "workspace:*",

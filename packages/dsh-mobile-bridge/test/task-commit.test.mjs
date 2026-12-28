@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { TaskJournal, taskHash } from '@dsh-mobile/protocol/task-journal';
 import { IsolatedHostCommands } from './task-commit.fixture.ts';
+import { assertAbruptExit } from './fixtures/abrupt-exit.mjs';
 
 const denied = {code:'permission/denied'};
 const hostModule = new URL('./task-commit.fixture.ts',import.meta.url).href;
@@ -113,7 +114,11 @@ for (const kind of ['bind','message']) {
     const code=childCode(f,`
       const node=new TaskJournal(new DatabaseSync('node.db'));
       node.begin(command);
-      const crash=()=>process.kill(process.pid,'SIGKILL');
+      import {writeSync} from 'node:fs';
+      const crash=()=>{
+        writeSync(1,'${point}');
+        process.kill(process.pid,'SIGKILL');
+      };
       if('${point}'==='intent') authority.prepare=crash;
       db.function('crash',crash);
       if('${point}'==='before commit') db.exec('CREATE TEMP TRIGGER stop BEFORE INSERT ON host_commits BEGIN SELECT crash(); END');
@@ -121,7 +126,7 @@ for (const kind of ['bind','message']) {
       await host.run(command,body);
       if('${point}'==='lost reply') crash();`);
     const child=spawnSync(process.execPath,['--input-type=module','-e',code],{cwd:f.dir,timeout:10000});
-    assert.equal(child.signal,'SIGKILL',child.stderr.toString());
+    assertAbruptExit(child,point);
     const db=new DatabaseSync(f.path,{readOnly:true}), node=new DatabaseSync(join(f.dir,'node.db'));
     try {
       const reader=new IsolatedHostCommands(db,'h',f.authority);

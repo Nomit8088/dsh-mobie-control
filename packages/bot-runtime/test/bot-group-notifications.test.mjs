@@ -88,8 +88,10 @@ function assertStrictGroupPublish(req, expectedKind, secrets = []) {
 }
 
 function createGroupFixture(t, publisherOverrides = {}) {
+  const cleanup = new AsyncDisposableStack();
+  t.after(() => cleanup.disposeAsync());
   const dir = mkdtempSync(join(tmpdir(), "cetus-bot-group-notify-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  cleanup.defer(() => rmSync(dir, { recursive: true, force: true }));
 
   const now = 1_780_000_000_000;
   const gatewayKey = generateBotEd25519KeyPair();
@@ -119,7 +121,7 @@ function createGroupFixture(t, publisherOverrides = {}) {
   });
 
   const ledger = new BotLedger(join(dir, "ledger.sqlite"), { now: () => now });
-  t.after(() => ledger.close());
+  cleanup.defer(() => ledger.close());
   registerBot(ledger, { nodeId, platformId, botId, ownerAccountId, now });
   registerBot(ledger, { nodeId, platformId, botId: botId2, ownerAccountId, now });
   ledger.advanceTrustedClock(now, now);
@@ -245,7 +247,7 @@ function createGroupFixture(t, publisherOverrides = {}) {
     retryDelayMs: 5,
     ...publisherOverrides,
   });
-  t.after(() => publisher.stop());
+  cleanup.defer(() => publisher.stop());
 
   return {
     now,

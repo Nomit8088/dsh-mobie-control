@@ -10,8 +10,9 @@ async function extractPdfText(data: Uint8Array, maxTextBytes: number): Promise<P
   const task = getDocument({
     data: new Uint8Array(data),
     verbosity: VerbosityLevel.ERRORS,
-    cMapUrl: fileURLToPath(new URL("./cmaps/", PDFJS_PACKAGE)),
-    standardFontDataUrl: fileURLToPath(new URL("./standard_fonts/", PDFJS_PACKAGE)),
+    // PDF.js requires a literal trailing slash even for native Windows paths.
+    cMapUrl: fileURLToPath(new URL("./cmaps", PDFJS_PACKAGE)) + "/",
+    standardFontDataUrl: fileURLToPath(new URL("./standard_fonts", PDFJS_PACKAGE)) + "/",
     disableFontFace: true,
     useSystemFonts: false,
     useWorkerFetch: false,

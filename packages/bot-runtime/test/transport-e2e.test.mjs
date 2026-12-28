@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, unlinkSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, unlinkSync } from "node:fs";
+import { removeEngineFixtureDir } from "./engine-fixture-cleanup.mjs";
 import { createServer as createHttpServer, request as httpRequest } from "node:http";
 import { connect as netConnect } from "node:net";
 import { tmpdir } from "node:os";
@@ -469,7 +470,7 @@ function createE2eHarness(modelHandler, {
     },
     async cleanup() {
       await runtime.stop();
-      rmSync(dir, { recursive: true, force: true });
+      await removeEngineFixtureDir(dir);
     },
   };
 }
@@ -3222,7 +3223,7 @@ describe("M2 /bot/v1 WebSocket E2E: isolated browser deliverables, approval tria
         await runtime.stop();
         await publicServer.close();
         await secretServer.close();
-        rmSync(dir, { recursive: true, force: true });
+        await removeEngineFixtureDir(dir);
       }
     },
   );
