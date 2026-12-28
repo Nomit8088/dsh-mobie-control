@@ -54,6 +54,7 @@ export class PendingFreshness {
     } catch { this.recovery = undefined; }
   }
 
+  get available(): boolean { return this.ready; }
   onReady(): void { this.ready = this.recovery !== undefined; }
   disconnect(): void { this.ready = false; this.recovery = undefined; this.opening.clear(); }
 

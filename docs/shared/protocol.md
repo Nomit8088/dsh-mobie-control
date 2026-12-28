@@ -1,5 +1,29 @@
 # Bridge 业务与 APK 更新协议
 
+## 个人直连 v1
+
+适用于 CET-078 开发树。定义见[二维码与授权](../../packages/mobile-protocol/src/personal-access.ts)、[握手](../../packages/mobile-protocol/src/personal-handshake.ts)、[业务白名单](../../packages/mobile-protocol/src/personal-rpc.ts)和[签名路径](../../packages/mobile-protocol/src/personal-routes.ts)。Node 侧的[目标](../../packages/mobile-protocol/src/personal-target.ts)、[监听](../../packages/mobile-protocol/src/personal-network.ts)与[账本](../../packages/mobile-protocol/src/personal-store.ts)从独立子路径加载。托管 `/mobile/v3`、`/bot/v1` 和平台更新验签保持原契约。
+
+| 阶段 | 两端必须核对的内容 |
+| --- | --- |
+| 首配 | `cetus-pair:v1:` 后接规范 JSON 的 UTF-8 无填充 base64url。全码最多 2 KiB，120 秒有效。目标类型为 `workbench` 或 `bot`。仅接受数字私网 IPv4、明确端口与 `/personal/pair/v1`。二维码含秘密，只在签发时显示 |
+| 双方确认 | `pair/open → pair/challenge → pair/confirm → pair/accepted`。同一时间一份邀请、一名申请者。目标先签名，双方核对六位短码和授权摘要，手机签入决定。双方任一方可先确认，提交前复查本机所有者及资源见证。取消、超时或重启作废 |
+| 业务重连 | `/personal/workbench/v1` 或 `/personal/bot/v1`，依次 `connect/open → connect/challenge → connect/prove → connect/accepted`。每次使用新挑战和连接号。签名包含目标身份、设备公钥、所请求及协商的方法、授权修订和当前路径。终帧覆盖此前双方证明与实际上下文。新连接取代同绑定旧连接 |
+| 永久撤权 | 目标持久提交撤权后，可在原连接或收到下次 `connect/open` 时发 `connect/rejected`，带 `code=auth/binding-revoked` 和 `revokedProof`。Ed25519 输入为 `cetus/personal/v1/revoked` 加 LF 和六字段规范 JSON，字段为 `bindingId,kind,phoneNonce,pin,signKey,targetId`。随机挑战取本连接实际发出的 `connect/open`。单独的关闭码、未登记设备和改权不能提供永久撤权证明。主动解绑只发送一次对应 RPC 回执，然后关闭连接 |
+| 签名与路由 | Ed25519 输入为 `cetus/personal/v1/<flow>/<role>` 加 LF 和规范 JSON，角色为 `target`、`device`、`accepted`。`personal/routes/get` 另用 `routes` 域，覆盖目标类型和身份、签名公钥、SPKI 摘要、绑定号、授权修订、连接号及路径修订。每行只有路径 ID、类型、地址和端口。系统 VPN 另允许数字 `100.64.0.0/10`。不通过此方法换钥或接收任意拨号地址 |
+| 工作台 | 授权内分页、历史、订阅与取消订阅。`session/send` 仅 `queue` 和一个文本块。`session/create` 只收工作区 ID。`pending/list`、审批、提问与交付文件分别检查能力和资源。文件按会话及 `seq/index` 声明坐标分片，带版本和读取目的 |
+| 独立 Bot | 限本人话题列表、新建、历史、回合发送、订阅、状态、模型选项与切换。复用严格 Bot 参数解析。没有电脑、群、附件、连接器、记忆、计划或手机控制方法 |
+
+请求为 `t=req`、`id`、`method`、`args`。写操作另有外层 32 位小写十六进制 `operationId`，文字发送的 `requestId` 必须与之相同。调用前在对应设备和授权代次下登记意图及摘要。相同操作号和内容只读原结果，不同内容返回 `operation/conflict`。断线后使用 `personal/operation/get` 查原号。`not_dispatched` 要求确定未投递，`accepted` 只证明受理，`running` 尚未结束。创建会话只有结果和物理见证同时落盘才可 `completed`。待办需与原决定精确相符的持久证据。`unknown`、`incomplete`、`cancelled`、`failed` 分别保留。解绑使用 `personal/device/unbind` 和当前 `expectedRev`，回执遗失时只能提示目标端撤销未确认。
+
+审批和提问可能先收到 `submitted` 或 `queued`，稍后才产生宿主结果。仅 `personal/operation/get` 可在查询原回执时把这两类已受理操作从 `accepted` 补记为 `completed`。Bridge 复核原手机绑定和授权修订、操作号、待办、原 Agent 与会话、调用编号、工具参数、问题批次和决定。会话落盘前后必须存在同一原调用及唯一匹配结果，写入双库前再次核对授权与原请求摘要。查询不会重新答复。重复发送原写帧只读现有状态，无法推进结算。`session/send` 的 `accepted` 保持消息入队语义。
+
+个人交付文件的 `file/read` 必须返回请求偏移对应的完整窗口，长度为请求长度与剩余字节数中的较小值，且 `eof` 必须和总长一致。每片核对 `expectedVersion`。切换、断网、意外短读和源版本变化时停止，不跨连接续拼。保存到公共目录之前和写出结束后均按原声明坐标调用 `file/stat`。不向电脑发送手机目录或写入路径。
+
+独立 Bot 的 `bot/turn/send` 不接受模型覆盖。与原连接核对的模型不一致时，节点在回合预检返回 `turn/model-not-allowed`。手机按原话题与请求号调用 `bot/turn/status`，只按明确证据显示未投递。模型目录与选模仍需 `bot.model`。本次修复不改变托管 `/bot/v1` 或个人请求字段。
+
+独立 Bot 每个在内存中的回合最多保留最近 256 帧。`bot/turn/subscribe` 返回 `gap=true` 时回读历史。若 `active=true` 且 `replayed=0`，后续同连接、同话题、同回合和同请求号且序号超过 `lastSeq` 的终帧仅触发原号查证。丢弃残段，不能直接采纳该终帧的正文或完成状态。`active=false` 同样不能证明成功。切换话题或断开后不保留旧订阅的查证触发条件。
+
 ## 私聊记录与审批
 
 `/bot/v1` 保持现有协议版本。[契约与边界校验](../../packages/mobile-protocol/src/bot-private.ts)要求 `schemaVersion: 1`。`bot/v1/private-records` 依赖线程协商、`threadsSummary` 和 `privateRecords: true`。`bot/v1/private-approval` 还需要前者与 `privateApproval: true`。按当前连接实际发出的 offer、accepted、节点试用名单和权限交集判断。群聊、共享群锚点、任务话题及未协商端不使用这些方法。
@@ -2325,7 +2349,9 @@ Phase 4a 在现有已认证的 `/bot/v1` 上提供可选能力 `bot/v1/groups`�
 
 ## APK 更新分发
 
-托管 Android App 使用构建时配置的 `EXPO_PUBLIC_PLATFORM_ORIGIN`，从同一 Gateway 匿名读取当前发布的签名清单和 APK。发布目录每次公开一个 App 制品，发布时要求递增 `versionCode`。当前没有公开版本，或有效清单的构建号小于等于设备已安装构建号时，无可用更新。
+托管 Android App 从同一 Gateway 匿名读取当前发布的签名清单和 APK。现有托管包使用构建时配置的 `EXPO_PUBLIC_PLATFORM_ORIGIN`。通用包使用启动时核实的托管来源，不能通过扫码改变更新源。发布目录每次公开一个 App 制品，发布时要求递增 `versionCode`。当前没有公开版本，或有效清单的构建号小于等于设备已安装构建号时，无可用更新。
+
+个人方式默认不调用此协议。用户可[手动打开固定发行页](../app/usage.md#个人方式手动更新-app)，此操作不接受目标提供的 URL，也不会让应用自动信任或安装页面上的制品。
 
 ### 1 信任模型
 

@@ -20,6 +20,7 @@ export declare class PendingFreshness {
     constructor(source: PendingSource, observe: Observe);
     /** Snapshot before opening the stream, so closed-before-ready backlog is also suppressed. */
     beforeOpen(): void;
+    get available(): boolean;
     onReady(): void;
     disconnect(): void;
     claim(frame: WaterfallFrame): (() => boolean) | undefined;

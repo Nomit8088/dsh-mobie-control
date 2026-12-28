@@ -3,10 +3,12 @@
  * SHA-256 fingerprint pins the business connection (docs/shared/security.md).
  */
 import { createHash, createPublicKey, X509Certificate } from "node:crypto";
+import { realpathSync } from 'node:fs';
 import { networkInterfaces } from "node:os";
 import { createRequire } from "node:module";
 const require = createRequire(import.meta.url);
-const selfsignedModule = require("selfsigned");
+// Windows can preserve a sandbox junction in require.resolve. Resolve the package at its own dependency tree.
+const selfsignedModule = require(realpathSync.native(require.resolve('selfsigned')));
 const generate = selfsignedModule.generate ?? selfsignedModule.default?.generate ?? selfsignedModule;
 import { b64urlEncode, sha256, isTailnetHost } from "@dsh-mobile/protocol";
 import type { TlsMaterial } from "./types.ts";

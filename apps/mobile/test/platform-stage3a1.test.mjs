@@ -69,6 +69,7 @@ async function createAccountFixture(t, { supportConnect = true, connectStatus = 
     expiresAt: now + day,
   };
   const trustBundle = trustBundleFor(platformId, trustLeaf(platformKey.b64, { notBefore: now - 1000 }), { now });
+  let connectFault = null;
   const makeLease = () => {
     const leasePayload = {
       schemaVersion: 1,
@@ -85,10 +86,13 @@ async function createAccountFixture(t, { supportConnect = true, connectStatus = 
       expiresAt: now + day,
       loginAbsoluteExpiresAt: now + 30 * day,
     };
-    return signEnv(
+    if (connectFault === "expired") Object.assign(leasePayload, { issuedAt: now - 1000, expiresAt: now });
+    const signed = signEnv(
       { schemaVersion: 1, purpose: "business-lease", issuer: platformId, audience: { kind: "host", hostId }, kid: platformKey.fp, payload: leasePayload },
       platformKey.pair.privateKey,
     );
+    if (connectFault === "signature") signed.signature = Buffer.alloc(64).toString("base64url");
+    return signed;
   };
 
   const requests = [];
@@ -184,6 +188,9 @@ async function createAccountFixture(t, { supportConnect = true, connectStatus = 
         });
       }
       if (req.path === PLATFORM_BUSINESS_CONNECT_PATH) {
+        if (connectFault === "offline") throw Error("unreachable");
+        if (connectFault === 503) return respond(503, { error: "authority/unavailable" });
+        if (connectFault === 404) return respond(404, { error: "resource/not-found" });
         return respond(200, {
           schemaVersion: 1,
           binding,
@@ -222,7 +229,7 @@ async function createAccountFixture(t, { supportConnect = true, connectStatus = 
   const loginRes = await client.login({ username: "alice", password: "password123" });
   assert.equal(loginRes.ok, true, JSON.stringify(loginRes));
   requests.length = 0;
-  return { client, hostId, registrationId, requests };
+  return { client, hostId, registrationId, requests, fault(value) { connectFault = value; } };
 }
 
 test("prepareBusinessConnect uses single batched endpoint when supported and falls back seamlessly on legacy gateway", async (t) => {
@@ -284,6 +291,41 @@ test("business preparation never downgrades on denial and preserves a legacy lea
   assert.equal(failure.detail, "missing-phone-grant");
   assert.equal(legacy.requests.filter(r => r.path === "/api/v1/business-leases").length, 1);
 });
+
+test("U04 only a missing combined route falls back to the two original platform APIs", async t => {
+  const f = await createAccountFixture(t);
+  f.fault(404);
+  const result = await f.client.prepareBusinessConnect({ hostId: f.hostId, registrationId: f.registrationId });
+  assert.equal(result.ok, true);
+  assert.equal(result.value.presence, null);
+  assert.equal(result.value.binding.socketUrl, "wss://100.64.0.10:3780/mobile/v3");
+  assert.deepEqual(f.requests.filter(r => r.path !== "/api/v1/auth/challenges").map(r => r.path).sort(),
+    [PLATFORM_BUSINESS_CONNECT_PATH, PLATFORM_BUSINESS_BINDINGS_PATH, "/api/v1/business-leases"].sort());
+});
+
+for (const fault of [503, "offline", "signature", "expired"]) {
+  test(`U04 platform failure ${fault} never opens a personal route or caches a legacy fallback`, async t => {
+    const f = await createAccountFixture(t);
+    const input = { hostId: f.hostId, registrationId: f.registrationId };
+    const login = f.client.getAuthorizedSession();
+    assert.ok(login);
+    f.fault(fault);
+    const failed = await f.client.prepareBusinessConnect(input);
+    assert.equal(failed.ok, false);
+    if (fault === 503) assert.equal(failed.status, 503);
+    if (fault === "signature" || fault === "expired") assert.equal(failed.error, "lease-invalid");
+    assert.deepEqual(f.requests.filter(r => r.path !== "/api/v1/trust/keys").map(r => r.path),
+      ["/api/v1/auth/challenges", PLATFORM_BUSINESS_CONNECT_PATH]);
+    assert.equal(f.client.getScope(), null);
+    assert.equal(f.client.getAuthorizedSession(), login);
+    f.requests.length = 0;
+    f.fault(null);
+    const recovered = await f.client.prepareBusinessConnect(input);
+    assert.equal(recovered.ok, true);
+    assert.deepEqual(f.requests.map(r => r.path), ["/api/v1/auth/challenges", PLATFORM_BUSINESS_CONNECT_PATH]);
+    assert.equal(recovered.value.binding.socketUrl, "wss://100.64.0.10:3780/mobile/v3");
+  });
+}
 
 test("Global Inbox aggregates rich pending cards & running sessions across hosts and openHostSession switches and focuses pending", async (t) => {
   const primary = fixture({ shared: false });

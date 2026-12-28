@@ -46,9 +46,10 @@
       [
         "expo-secure-store",
         {
-          "configureAndroidBackup": true
+          "configureAndroidBackup": false
         }
       ],
+      "./plugins/withPrivateBackup.js",
       [
         "expo-splash-screen",
         {

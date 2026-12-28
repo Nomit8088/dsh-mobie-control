@@ -174,7 +174,7 @@ export class SessionService {
      */
     mapVisible(row, mode, archivedSet, pinnedSet, ownership, scope) {
         const summary = mapSessionSummary(row, ownership?.get(String(row.sessionId)));
-        if (summary.origin === "subagent" || summary.blank === true)
+        if (summary.origin === "subagent" || (summary.blank === true && !scope?.includeBlank))
             return undefined;
         if (scope && summary.parentSessionId !== undefined && !scope.canRead(summary.parentSessionId))
             delete summary.parentSessionId;
@@ -628,7 +628,7 @@ export class SessionService {
         }
     }
     /** Open a follow stream; resolves with the opening snapshot and then pumps frames. */
-    async subscribe(conn, args, authorize) {
+    async subscribe(conn, args, authorize, project) {
         authorize?.();
         if (this.lifetime.signal.aborted)
             throw new BridgeError("interaction/unavailable", "bridge is stopping");
@@ -685,7 +685,8 @@ export class SessionService {
             // A window DSH sizes in *messages* can carry megabytes of durable events;
             // an unfittable `res` frame would abort the connection (4006) instead of
             // failing one call, so degrade the window here (see fitSnapshotToBudget).
-            const snapshot = fitSnapshotToBudget(subId, rawSnapshot, this.snapshotBudgetBytes, this.options.log);
+            // A restricted recipient's budget and resume digest must both cover its own projection.
+            const snapshot = fitSnapshotToBudget(subId, project ? project(rawSnapshot) : rawSnapshot, this.snapshotBudgetBytes, this.options.log);
             const value = this.subscriptionValue(subId, snapshot, args);
             authorize?.();
             if (signal.aborted)
@@ -792,6 +793,8 @@ export class SessionService {
         }
         finally {
             this.subscriptions.delete(subscription.subId);
+            // A sequence gap can end this pump while its upstream follow is still open.
+            subscription.abort.abort();
         }
     }
     sendSubEnd(subscription, reason) {

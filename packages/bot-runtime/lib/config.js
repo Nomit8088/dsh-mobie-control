@@ -509,6 +509,9 @@ export function validateBotRuntimeConfig(config) {
     if (!config || typeof config !== "object") {
         throw new BotError("protocol/args-invalid", "BotRuntimeConfig must be an object");
     }
+    if ("mode" in config && config.mode !== "managed") {
+        throw new BotError("protocol/args-invalid", "A managed runtime requires managed configuration");
+    }
     const privateChat = resolvePrivateChat(config);
     const rollout = config.p2;
     if (rollout?.mcp !== undefined) {

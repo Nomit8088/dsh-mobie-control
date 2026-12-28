@@ -4,6 +4,14 @@
 
 [App 开发指南](../../../../docs/app/development.md)维护 Android 构建、应用内 Tailnet 和当前验收入口。[原生 API 类型](index.ts)、[JS 适配](../../src/native/index.ts)和 [Gradle 配置](android/build.gradle)维护具体签名、依赖和版本。原生更改后重建并安装 APK，使用 `expo-modules-autolinking resolve -p android` 检查注册。
 
+## 个人入口与托管切换
+
+开发中的个人接入使用[只读探测和活动环境](../../src/access/startup.ts)、[独立身份及套接字](../../src/personal/socket.ts)与[本次连接提醒](../../src/personal/alerts.ts)。`onPersonalSocketEvent` 同时检查套接字号与连接代次。首次扫码前不创建目标密钥，恢复时使用原密钥重新认证。局域网和本人选择的已有系统 VPN 使用独立连接，个人内嵌网络授权仍关闭。
+
+`listPersonalBindings` 返回待核实的本机引用。读取某一项失败时保留引用，上层逐项核实，不能把失败解释为首次安装。只有 `getPersonalIdentity` 从本机已验证的加密记录读出 `revoked=true` 时才显示永久撤权。单独的关闭码或权限修改不会触发清除。具体边界见[个人设备与本机管理](../../../../docs/shared/security.md#个人设备与本机管理)。
+
+个人工作台保存文件使用[临时目录选择器](android/src/main/java/dev/dshmobile/nativemod/PersonalExportPicker.kt)。`pickPersonalExportDirectory` 在前台解锁状态打开系统选择页，返回前复核原工作台连接。取消、过期、错误请求号和失效连接不得交付目录。此入口不取得持久授权，不登记手机控制资源。JS 侧[分片保存](../../src/personal/sensitive/files.ts)在选择返回后重新核对会话、文件和版本。旧 APK 缺少此接口时不能保存。
+
 ## 控制面、Tailnet 与固定 SPKI
 
 - `platformRequest` 使用系统网络、系统 CA 和主机名验证，禁止重定向；平台 origin、凭据用途和 boot/连接/任务代次按 [公网平台契约](../../../../docs/shared/platform.md)校验。取消或代次变化时中止旧请求，在响应返回前复核绑定。
@@ -22,7 +30,7 @@
 
 `ensureIdentity` 加载或生成 Ed25519 身份，`getIdentity` 只读，`deleteIdentity` 清除记录及原生 Keystore 条目。`signText` 原生签署调用方传入的 UTF-8 文本，`verifyText` 对畸形输入返回 false。公钥和签名使用无填充 base64url，`deviceId` 为 `d_` 加 raw 公钥 SHA-256 的前 32 位小写 hex。
 
-模块优先尝试经签名自检的 Android Keystore Ed25519。否则使用软件 Ed25519，以不可导出的 Android Keystore AES-256-GCM key 包装 32 字节 seed，明文 seed 用完即清理，JS 仅拿公钥与签名。身份自检失败后清理并生成新 `deviceId`；新设备身份须重新登录和登记。
+模块优先尝试经签名自检的 Android Keystore Ed25519。否则使用软件 Ed25519，以不可导出的 Android Keystore AES-256-GCM key 包装 32 字节 seed，明文 seed 用完即清理，JS 仅拿公钥与签名。读取已有设备身份时核对元数据、密钥与公钥。缺失、损坏或无法核实时保留原记录并停止，禁止自动生成替代身份。
 
 `platformSecureGet/Set/Delete/Keys` 用于平台私有存储。通知作用域和代次由 `platformNotifications*` 衔接。当前 App 设置和后台使用本进程认证过的平台绑定；旧通知和到期动作只按当前作用域处理。
 
@@ -53,6 +61,7 @@
 
 ## 验证入口
 
+- Windows 上可在[隔离原生验证](../../../../tools/android-env/personal-debug/README.md#在-windows-单独核验原生模块)中显式指定本次 AAR，编译 Kotlin 并运行个人身份、授权切换、通知及原有传输策略测试。不会覆盖此模块的构建目录。
 - 更新 Go 接口后，先从仓库根目录运行 `pwsh -File tools/android-env/build-tailnet.ps1` 重新生成 AAR，再编译原生模块。
 - 在生成的 Android 工程执行 `:dsh-mobile-native:testDebugUnitTest` 运行 Tailnet TLS 回归。测试使用 JDK `keytool` 生成临时证书，在本机回环验证 OkHttp HTTPS/WSS 的固定 SPKI、SOCKS 认证、工作台与 Bot 探测目标隔离及取消行为。Windows 离线入口 [test-tailnet-tls.ps1](scripts/test-tailnet-tls.ps1) 使用缓存的依赖运行同一套用例。默认网络更换通知由 [test-control.ps1](scripts/test-control.ps1) 覆盖。
 - [平台 HTTPS、存储及入网回归](scripts/test-platform.ps1)、[平台通知作用域](scripts/test-platform-notification.ps1)、[手机控制与通知](scripts/test-control.ps1)、[语音权限与会话](scripts/test-speech.ps1)和 [APK 更新](scripts/test-updater.ps1)分别运行独立 JVM 回归。

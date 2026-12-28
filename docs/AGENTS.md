@@ -13,3 +13,7 @@
 ## 检查
 
 从仓库根目录运行 `pnpm docs:check` 和 `git diff --check`。检查标题锚点及新增文件。修改文档检查器时加跑 `pnpm test:docs`，源码和产物验证按根指南执行。
+
+个人直连的交互演示与[现场记录校验器](../tools/mobile-e2e/cet078/README.md)随 `pnpm test:personal` 验证。只改演示或记录模板时可单跑 `node --test --experimental-test-isolation=none tools/mobile-e2e/cet078/*.test.mjs`。文档测试和个人验证各自在同一 Node 进程中加载测试文件，临时环境和进程级改动应在各用例结束时恢复。示意界面及合成数据不计入现场验收。
+
+维护个人直连现状表时，每个验收编号只列一次，同时填写隔离证据和现场缺口。用[只读摘要](../tools/mobile-e2e/cet078/README.md#接续核对)核对已有记录，保留未测与条件跳过的区别。

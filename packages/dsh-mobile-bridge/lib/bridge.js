@@ -4,7 +4,8 @@
  * plugin entry (index.ts) only adapts the host context into this class.
  */
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { lstatSync, realpathSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { parsePublicPlatformOrigin, BRIDGE_CAPABILITIES, CAP_ATTACHMENT, CAP_DEVICE, CAP_FILE, CAP_FILE_PREVIEW, CAP_FILE_RESOURCE, CAP_PENDING_INTERACTION_KEY, CAP_SESSION_QUEUE, DEFAULT_LIMITS, DEFAULT_SNAPSHOT_MAX_BYTES } from "@dsh-mobile/protocol";
 import { BOT_DSH_KNOWLEDGE_METHOD, BridgeError, parsePersonalHostRequest, toWireError } from "@dsh-mobile/protocol";
@@ -36,7 +37,9 @@ import { ScheduleService } from "./schedules.js";
 import { PluginActionRegistry } from "./plugin-interactions.js";
 import { CAP_PLUGIN_INTERACTIONS, SCHEDULE_CAPABILITIES } from "@dsh-mobile/protocol";
 import { ActivityService } from "./activity.js";
-import { AdminServer } from "./admin.js";
+import { AdminServer, isLoopback } from "./admin.js";
+import { createPersonalAdmin } from "./personal-admin.js";
+import { PersonalService } from "./personal-service.js";
 import { loadOrCreateAdminToken } from "./admin-token.js";
 import { AttachmentService } from "./attachments.js";
 import { DeviceToolChannel } from "./device-tools.js";
@@ -79,7 +82,9 @@ import { disabledSkillLibraryStatus, resolveSkillLibraryConfigDetailed, startHos
 import { PlatformNasFiles } from "./platform-nas.js";
 import { PlatformSessionError, platformSessionHostRequestId } from "./platform-session-service.js";
 import { CAP_PLATFORM_SESSION_ACCESS, SESSION_ACCESS_REVOKED_EVENT, isPlatformBusinessOperationId, parseSessionAccessSetArgs } from "@dsh-mobile/protocol";
-import { bindPlatformProvider, serviceName } from "./platform-provider.js";
+import { bindPlatformProvider, currentSessionController, serviceName } from "./platform-provider.js";
+import { bindPersonalDomain } from "./personal-domain.js";
+import { withManagedAdmission } from "./personal-transition.js";
 import { dispatchExtensionRpc } from "./bridge-rpc-extensions.js";
 import { ORGANIZATION_CAPS, PLATFORM_COLLECTION_METHODS, PLATFORM_SESSION_METHODS, PLATFORM_SHARED_METHODS, optionalBoolean, optionalNumber, optionalString, parseArchivedFilter, parsePendingResponse, parseQueueAction, parseSendArgs, parseSettingsPatch, platformBusinessEndpointReport, platformBusinessError, preExecuteAdapter, requireString, } from "./bridge-rpc-helpers.js";
 export { preExecuteAdapter, platformBusinessEndpointReport };
@@ -198,6 +203,35 @@ function botDshHistory(records) {
                 ...(truncated === undefined ? {} : { truncated }), ...(originalBytes === undefined ? {} : { originalBytes }) }];
     });
 }
+/** Resolve existing ancestors before the first mkdir, including junctions pointing into the history root. */
+function storagePath(path) {
+    let existing = resolve(path);
+    const tail = [];
+    while (!lstatSync(existing, { throwIfNoEntry: false })) {
+        if (dirname(existing) === existing)
+            throw new BridgeError('permission/denied');
+        tail.unshift(basename(existing));
+        existing = dirname(existing);
+    }
+    return join(realpathSync.native(existing), ...tail);
+}
+function checkStorageRoot(home, dataDir) {
+    const history = join(home, 'sessions');
+    for (const path of [relative(history, dataDir), relative(storagePath(history), storagePath(dataDir))]) {
+        if (!isAbsolute(path) && path !== '..' && !path.startsWith('..' + sep))
+            throw new BridgeError('permission/denied');
+    }
+}
+function localWebOrigin(ctx) {
+    try {
+        const value = ctx.webServer.getOrigin();
+        const url = new URL(value);
+        if (url.origin === value && ['http:', 'https:'].includes(url.protocol) && ['127.0.0.1', '[::1]'].includes(url.hostname))
+            return value;
+    }
+    catch { /* No local owner channel on this host. */ }
+    return undefined;
+}
 /** Use the same scoped contribution as dsh web. Never log an entry or forward it to another origin. */
 export function ownerEntry(ctx, server, origin) {
     const entries = [];
@@ -219,6 +253,7 @@ export class Bridge {
     pluginInteractionsProvided = false;
     pluginSessionAgents = new WeakMap();
     ctx;
+    controller;
     config;
     dataDir;
     store;
@@ -248,6 +283,10 @@ export class Bridge {
     nas;
     knowledgeHost;
     admin;
+    direct;
+    unregisterDirect;
+    directPending = new Set();
+    localOrigin;
     /** Bearer token guarding every /admin/* route (docs/shared/security.md). */
     adminToken = "";
     hostIdentity;
@@ -279,6 +318,7 @@ export class Bridge {
         this.taskInventory = inventory;
         this.platformTest = platformTest;
         this.ctx = ctx;
+        this.controller = ctx.sessionController;
         this.goals = new GoalService(ctx, ctx.sessionController);
         this.sessionReferences = new SessionReferenceService(ctx.sessionController, name => this.optionalService(name));
         this.schedules = new ScheduleService();
@@ -305,34 +345,86 @@ export class Bridge {
             bridgeVersion: BRIDGE_VERSION,
         };
     }
+    /** Host-local dependencies only. Admission and every publication still require a live domain and device grant. */
+    personalDependencies() {
+        if (!this.started || this.stopped || !this.sessions || !this.workspaces)
+            throw new BridgeError("permission/denied");
+        const ctx = this.ctx, sessions = this.sessions, workspaces = this.workspaces;
+        const controller = this.controller, dataDir = this.dataDir, bridge = this;
+        return Object.freeze({ ctx, controller, sessions, workspaces, dataDir,
+            get files() { return bridge.direct ? bridge.files : undefined; },
+            get pending() { return bridge.direct && bridge.localOrigin ? bridge.pending : undefined; },
+            get ownerReady() {
+                return !!bridge.direct && !!bridge.localOrigin && bridge.localOrigin === localWebOrigin(ctx)
+                    && bridge.pendingFreshness?.available === true && bridge.owner?.ready === true && !bridge.stopped;
+            },
+            onPending(listener) {
+                bridge.directPending.add(listener);
+                return () => { bridge.directPending.delete(listener); };
+            },
+            enableLocal: () => {
+                const origin = localWebOrigin(ctx);
+                if (!origin || !this.direct || this.stopped || this.localOrigin || typeof ctx.emit !== 'function'
+                    || typeof ctx.userQuestions?.answer !== 'function')
+                    return;
+                const source = this.optionalService('typertGateway');
+                if (typeof source?.getPendingRemoteEvents !== 'function' || typeof ctx.on !== 'function')
+                    return;
+                this.localOrigin = origin;
+                this.initPending(sessions, workspaces, origin);
+                this.startOwnerWithRetry();
+            },
+            disableLocal: async () => {
+                if (!this.localOrigin)
+                    return;
+                this.localOrigin = undefined;
+                this.directPending.clear();
+                this.pendingFreshness?.disconnect();
+                const owner = this.owner, pending = this.pending;
+                this.owner = this.pending = undefined;
+                pending?.onOwnerDisconnect('personal-disabled');
+                pending?.dispose();
+                await owner?.stop();
+            },
+            domain: () => bindPersonalDomain({ reader: ctx, dataDir, config: this.config,
+                active: () => this.started && !this.stopped && !this.platformPlane && !this.hostIdentity
+                    && sessions === this.sessions && workspaces === this.workspaces && currentSessionController(ctx, controller) }), });
+    }
     async start() {
         if (this.started)
             return;
+        const home = this.optionalService('profileContext')?.home ?? process.env.DSH_HOME ?? join(homedir(), '.dsh');
+        checkStorageRoot(home, this.dataDir);
         this.started = true;
-        const store = await this.initializeStore();
-        this.store = store;
-        const data = store.current;
-        this.hostIdentity = identityFromStored(data.host);
-        this.hostId = data.host.hostId;
-        this.hostName = data.host.hostName;
-        this.hostBootId = newHostBootId();
+        let bindHost;
+        try {
+            bindHost = pickTailnetAddress(this.config.host);
+        }
+        catch {
+            this.log("warn", this.config.host ? "bridge host must be a local Tailscale IP address" : "no local Tailscale IP address; Tailnet listener disabled");
+        }
+        const store = bindHost && this.config.platformOrigin !== undefined && this.config.platformId !== undefined
+            ? await withManagedAdmission(this.ctx, this.dataDir, () => this.initializeStore()) : undefined;
+        if (store) {
+            this.store = store;
+            const data = store.current;
+            this.hostIdentity = identityFromStored(data.host);
+            this.hostId = data.host.hostId;
+            this.hostName = data.host.hostName;
+            this.hostBootId = newHostBootId();
+        }
         const adminToken = await loadOrCreateAdminToken(this.dataDir);
         this.adminToken = adminToken.token;
-        const tls = data.tls;
-        const bindHost = pickTailnetAddress(this.config.host);
         const port = this.config.port ?? 3780;
-        const adminHost = this.config.adminHost ?? "127.0.0.1";
-        const adminPort = this.config.adminPort ?? 3781;
         this.boundBridgePort = port;
-        this.boundAdminPort = adminPort;
-        let pending;
+        this.boundAdminPort = this.config.adminPort ?? 3781;
         /**
          * Bridge-owned manual session order (protocol §5.8.4). DSH's registry array
          * carries membership, not display order — its own list sorts by `updatedAt`
          * and its manual-order mode is browser-local — so the order the user drags on
          * the phone has no host-side home and is persisted here instead.
          */
-        const manualOrder = {
+        const manualOrder = store ? {
             get: (key) => store.current.manualOrders?.[key],
             set: async (key, sessionIds, authorize) => {
                 await store.mutate((state) => {
@@ -342,7 +434,7 @@ export class Bridge {
                     state.manualOrders = orders;
                 });
             },
-        };
+        } : undefined;
         const workspaces = new WorkspaceService(this.optionalService("workspaceRegistry"), this.optionalService("workspaceController"), {
             host: this.ctx,
             ...(this.config.defaultWorkspacePath === undefined ? {} : { defaultWorkspacePath: this.config.defaultWorkspacePath }),
@@ -351,8 +443,9 @@ export class Bridge {
             log: (level, message) => this.log(level, message),
         });
         this.workspaces = workspaces;
-        if (typeof this.ctx.on === "function") {
+        if (typeof this.ctx.on === "function")
             this.registerWorkspaceLifecycle();
+        if (store && typeof this.ctx.on === "function") {
             const notifications = new NotificationService({
                 hostBootId: this.hostBootId,
                 hostId: this.hostId,
@@ -389,7 +482,8 @@ export class Bridge {
                 this.dispatchWatch?.onSessionEvent(session, event);
             }));
         }
-        this.initializePluginInteractions();
+        if (store)
+            this.initializePluginInteractions();
         this.controls = new ControlSettingsService(this.ctx, this.ctx.sessionController);
         this.commandCatalog = new CommandCatalogService(this.ctx, this.ctx.sessionController);
         if (workspaces.available) {
@@ -398,7 +492,7 @@ export class Bridge {
             // reports it without side effects, so without this eager resolve a fresh
             // host would advertise a default it cannot yet name, and the phone's first
             // "new session" would have to discover it (protocol §5.9.2).
-            if (workspaces.configured) {
+            if (store && workspaces.configured) {
                 void workspaces
                     .resolveDefault()
                     .then(() => this.log("info", "default workspace resolved"))
@@ -412,13 +506,13 @@ export class Bridge {
         // unnamed session. The recovery service reads the stored log read-only and
         // only for the rows the phone actually asked for; a host without session
         // persistence simply keeps the unnamed rows.
-        const titleSummaries = new TitleSummaryService({
+        const titleSummaries = store ? new TitleSummaryService({
             dataDir: this.dataDir,
             persistence: this.optionalService("sessionPersistence"),
             log: (level, message) => this.log(level, message),
-        });
+        }) : undefined;
         this.titleSummaries = titleSummaries;
-        const sessions = new SessionService(this.ctx.sessionController, {
+        const sessions = new SessionService(this.controller, {
             scopedSearch: () => this.optionalService("sessionSearch"),
             maxMessages: this.config.maxMessages ?? 50,
             // Keep the subscribe snapshot under the same ceiling the transport
@@ -429,11 +523,11 @@ export class Bridge {
             // what makes a tap on the session list feel like a hang on cellular.
             snapshotMaxBytes: this.config.snapshotMaxBytes ?? DEFAULT_SNAPSHOT_MAX_BYTES,
             log: (level, message) => this.log(level, message),
-            onSessionEvent: (sessionId, event) => pending?.onSessionEvent(sessionId, event),
-            summaryEnricher: {
+            onSessionEvent: (sessionId, event) => this.pending?.onSessionEvent(sessionId, event),
+            summaryEnricher: titleSummaries ? {
                 enrich: (items) => titleSummaries.enrich(items),
                 invalidate: (sessionId) => titleSummaries.invalidate(sessionId),
-            },
+            } : undefined,
             ...(workspaces.available
                 ? {
                     workspaceOwnership: () => workspaces.ownershipIndex(),
@@ -445,6 +539,26 @@ export class Bridge {
         });
         this.sessions = sessions;
         const workspaceRoot = async (id) => (await workspaces.captureSessionEnvironment(id)).path;
+        const fs = this.initFiles(sessions, workspaceRoot);
+        if (!store || !bindHost) {
+            if (this.config.platformOrigin === undefined && this.config.platformId === undefined && !this.config.platformProviderEnabled) {
+                const direct = this.direct = new PersonalService(this.personalDependencies(), this.config.hostName ?? 'DSH');
+                this.unregisterDirect = createPersonalAdmin(this.ctx, direct);
+                await direct.restore();
+            }
+            await this.startAdmin();
+            if (bindHost) {
+                // Keep the old, unconfigured Tailnet 404 without minting a platform identity or mounting business routes.
+                const { material: tls } = await generateTlsMaterial(this.config.hostName ?? "DSH Host", [bindHost]);
+                this.transport = new MobileTransport({ tls, bindHost, port, platformRequired: false, isPlatformAvailable: () => false }, {
+                    onRequest: () => { throw new BridgeError("permission/denied"); }, onClose: () => { },
+                }, () => { });
+                this.boundBridgePort = (await this.transport.start()).port;
+                this.log("info", "unconfigured Tailnet bridge listening with business routes disabled");
+            }
+            return;
+        }
+        const tls = store.current.tls;
         this.workspaceReview = new WorkspaceReviewService({ resolveSessionCwd: workspaceRoot });
         this.devPreview = new DevPreviewService({
             enabled: this.config.devPreviewEnabled !== false,
@@ -496,39 +610,6 @@ export class Bridge {
         if (!this.attachments.available) {
             this.log("warn", "no fileUploads service on this host: file attachments unavailable and the attachment capability is withheld");
         }
-        // The Host `fs` service backs deliverable file reads (protocol §5.11).
-        // Optional for the same reason as `fileUploads`: a partial profile still
-        // loads, the `file` capability is simply withheld instead of promising a
-        // dead method.
-        const fsCandidate = this.optionalService("fs");
-        const fs = fsCandidate !== undefined &&
-            typeof fsCandidate.resolve === "function" &&
-            typeof fsCandidate.lstat === "function" &&
-            typeof fsCandidate.readByteRange === "function" &&
-            typeof fsCandidate.stat === "function" &&
-            typeof fsCandidate.contains === "function" &&
-            typeof fsCandidate.processPath === "function"
-            ? fsCandidate
-            : undefined;
-        if (fsCandidate !== undefined && fs === undefined) {
-            this.log("warn", "fs service lacks resolve/readByteRange/lstat/stat/contains/processPath: deliverable file reads withheld");
-        }
-        this.files =
-            fs === undefined
-                ? undefined
-                : new FileService({
-                    fs,
-                    sessions,
-                    workspaceRoot,
-                    limits: {
-                        chunkBytes: DEFAULT_LIMITS.fileReadChunkBytes,
-                        maxBytes: DEFAULT_LIMITS.fileMaxBytes,
-                        previewMaxBytes: DEFAULT_LIMITS.filePreviewMaxBytes,
-                        maxInFlight: DEFAULT_LIMITS.fileReadMaxInFlight,
-                        listMaxItems: DEFAULT_LIMITS.fileListMaxItems,
-                    },
-                    log: (level, message) => this.log(level, message),
-                });
         this.filePreviews = fs && this.files ? new FilePreviewService(this.files, fs, () => this.optionalService('officeKit')) : undefined;
         // Device tool channel (protocol §5.12): optional `tools` runtime by the
         // same lazy-lookup rule — a profile without it loads fine and the `device`
@@ -592,66 +673,7 @@ export class Bridge {
                 this.log("error", "device tool channel disabled");
             }
         }
-        // Capture the injected services while this plugin activation owns them.
-        // Asynchronous owner callbacks must not resolve an inactive context.
-        const webServer = this.ctx.webServer;
-        const pendingSource = this.optionalService("typertGateway");
-        const freshness = typeof pendingSource?.getPendingRemoteEvents === "function" && typeof this.ctx.on === "function"
-            ? new PendingFreshness(pendingSource, (event, handler, options) => this.ctx.on(event, handler, options)) : undefined;
-        this.pendingFreshness = freshness;
-        const owner = new OwnerEventClient({
-            getOrigin: () => webServer.getOrigin(),
-            authenticatedUrl: (baseUrl) => ownerEntry(this.ctx, webServer, baseUrl),
-            log: (level, message) => this.log(level, message),
-        }, {
-            beforeStreamOpen: () => freshness?.beforeOpen(),
-            onReady: (info) => {
-                this.log("info", "owner $events ready (generation " + info.generation + ")");
-                freshness?.onReady();
-                pending?.onOwnerReady({ clientId: info.clientId, generation: info.generation });
-            },
-            onWaterfall: (frame) => pending?.onWaterfall(frame),
-            onCancel: (eventId) => pending?.onCancel(eventId),
-            onDisconnect: (reason) => {
-                freshness?.disconnect();
-                pending?.onOwnerDisconnect(reason);
-            },
-        });
-        this.owner = owner;
-        pending = new PendingManager({
-            owner,
-            userQuestions: this.ctx.userQuestions,
-            activeAgent: id => this.optionalService("agents")?.get(id),
-            sessions,
-            broadcast: (frame, sessionId) => {
-                for (const connection of this.transport?.readyConnections() ?? []) {
-                    if (connection.platformAuthorization?.mode === "shared") {
-                        if (sessionId !== undefined)
-                            pending?.sendScoped(connection, frame, sessionId, (id) => this.platformCanRead(connection, id));
-                    }
-                    else {
-                        connection.send(frame);
-                    }
-                }
-            },
-            strictApprovalEvidence: this.config.platformOrigin !== undefined && this.config.platformId !== undefined,
-            ...(freshness ? {
-                claimFreshRequest: (frame) => freshness.claim(frame),
-                onReminder: (record, state, expiresAt) => this.publishPendingReminder(record, state, expiresAt),
-            } : {}),
-            onSessionPendingChange: (sessionId, state) => this.dispatchWatch?.onPendingChange(sessionId, state),
-            sendTo: (connection, frame) => {
-                connection.send(frame);
-            },
-            log: (level, message) => this.log(level, message),
-            ...(workspaces.available ? { workspaceIdForSession: (sessionId) => workspaces.workspaceIdFor(sessionId) } : {}),
-            watchSession: (sessionId) => {
-                void sessions.watchInternal(sessionId).catch(() => {
-                    this.log("warn", "cannot watch session for settlement evidence");
-                });
-            },
-        });
-        this.pending = pending;
+        const { owner, pending } = this.initPending(sessions, workspaces);
         const platformPlane = await this.startPlatformPlane();
         this.platformPlane = platformPlane;
         let environments;
@@ -934,20 +956,7 @@ export class Bridge {
                 this.log("warn", "platform business endpoint report failed");
             }
         }
-        const admin = new AdminServer({
-            info: async () => this.adminInfo(),
-            debug: () => this.adminDebug(),
-            token: () => this.adminToken,
-            log: (level, message) => this.log(level, message),
-        });
-        this.admin = admin;
-        try {
-            await admin.start(adminHost, adminPort);
-            this.log("info", "loopback admin ready on port " + adminPort);
-        }
-        catch (error) {
-            this.log("error", "loopback admin unavailable on port " + adminPort + ". Check adminPort in the plugin configuration.");
-        }
+        await this.startAdmin();
         if (this.config.platformControlEnabled !== false) {
             platformPlane?.startObservations(health => bridgeObservation({
                 health, capabilities: this.capabilities(), ownerReady: owner.ready,
@@ -969,6 +978,107 @@ export class Bridge {
         this.maintenanceTimer.unref?.();
         this.startOwnerWithRetry();
         this.log("info", "tailnet bridge ready on port " + this.boundBridgePort);
+    }
+    initFiles(sessions, workspaceRoot) {
+        const fs = this.optionalService('fs');
+        if (!fs)
+            return;
+        if (typeof fs.resolve !== 'function' || typeof fs.lstat !== 'function' || typeof fs.readByteRange !== 'function'
+            || typeof fs.stat !== 'function' || typeof fs.contains !== 'function' || typeof fs.processPath !== 'function') {
+            this.log('warn', 'fs service lacks resolve/readByteRange/lstat/stat/contains/processPath: deliverable file reads withheld');
+            return;
+        }
+        this.files = new FileService({ fs, sessions, workspaceRoot, limits: {
+                chunkBytes: DEFAULT_LIMITS.fileReadChunkBytes, maxBytes: DEFAULT_LIMITS.fileMaxBytes,
+                previewMaxBytes: DEFAULT_LIMITS.filePreviewMaxBytes, maxInFlight: DEFAULT_LIMITS.fileReadMaxInFlight,
+                listMaxItems: DEFAULT_LIMITS.fileListMaxItems,
+            }, log: (level, message) => this.log(level, message) });
+        return fs;
+    }
+    initPending(sessions, workspaces, localOrigin) {
+        const webServer = this.ctx.webServer;
+        const personal = localOrigin !== undefined;
+        const source = this.optionalService('typertGateway');
+        if (!this.pendingFreshness && typeof source?.getPendingRemoteEvents === 'function' && typeof this.ctx.on === 'function') {
+            this.pendingFreshness = new PendingFreshness(source, (event, handler, options) => this.ctx.on(event, handler, options));
+        }
+        const freshness = this.pendingFreshness;
+        const owner = new OwnerEventClient({
+            getOrigin: () => {
+                if (!personal)
+                    return webServer.getOrigin();
+                if (localWebOrigin(this.ctx) !== localOrigin || this.localOrigin !== localOrigin || this.stopped)
+                    throw new BridgeError('interaction/unavailable');
+                return localOrigin;
+            },
+            authenticatedUrl: baseUrl => ownerEntry(this.ctx, webServer, baseUrl),
+            log: (level, message) => this.log(level, message),
+        }, {
+            beforeStreamOpen: () => freshness?.beforeOpen(),
+            onReady: info => {
+                this.log('info', 'owner $events ready (generation ' + info.generation + ')');
+                freshness?.onReady();
+                pending.onOwnerReady({ clientId: info.clientId, generation: info.generation });
+            },
+            onWaterfall: frame => pending.onWaterfall(frame), onCancel: eventId => pending.onCancel(eventId),
+            onDisconnect: reason => { freshness?.disconnect(); pending.onOwnerDisconnect(reason); },
+        });
+        const pending = new PendingManager({
+            owner, userQuestions: this.ctx.userQuestions, sessions,
+            activeAgent: id => this.optionalService('agents')?.get(id),
+            broadcast: (frame, sessionId) => {
+                if (personal) {
+                    if (this.pending === pending)
+                        for (const listener of this.directPending)
+                            listener(frame, sessionId);
+                    return;
+                }
+                for (const connection of this.transport?.readyConnections() ?? []) {
+                    if (connection.platformAuthorization?.mode === 'shared') {
+                        if (sessionId !== undefined)
+                            pending.sendScoped(connection, frame, sessionId, id => this.platformCanRead(connection, id));
+                    }
+                    else
+                        connection.send(frame);
+                }
+            },
+            strictApprovalEvidence: personal || (this.config.platformOrigin !== undefined && this.config.platformId !== undefined),
+            ...(freshness ? { claimFreshRequest: frame => freshness.claim(frame) } : {}),
+            ...(personal ? { personal: true } : {
+                ...(freshness ? { onReminder: (record, state, expiresAt) => this.publishPendingReminder(record, state, expiresAt) } : {}),
+                onSessionPendingChange: (sessionId, state) => this.dispatchWatch?.onPendingChange(sessionId, state),
+                watchSession: sessionId => {
+                    void sessions.watchInternal(sessionId).catch(() => this.log('warn', 'cannot watch session for settlement evidence'));
+                },
+            }),
+            sendTo: (connection, frame) => { connection.send(frame); },
+            log: (level, message) => this.log(level, message),
+            ...(workspaces.available ? { workspaceIdForSession: (sessionId) => workspaces.workspaceIdFor(sessionId) } : {}),
+        });
+        this.owner = owner;
+        this.pending = pending;
+        return { owner, pending };
+    }
+    async startAdmin() {
+        const adminHost = this.config.adminHost ?? "127.0.0.1";
+        if (!isLoopback(adminHost)) {
+            this.log("error", "adminHost must be a loopback address; local admin disabled");
+            return;
+        }
+        const admin = new AdminServer({
+            info: async () => this.adminInfo(),
+            debug: () => this.adminDebug(),
+            token: () => this.adminToken,
+            log: (level, message) => this.log(level, message),
+        });
+        this.admin = admin;
+        try {
+            await admin.start(adminHost, this.boundAdminPort);
+            this.log("info", "loopback admin ready on port " + this.boundAdminPort);
+        }
+        catch {
+            this.log("error", "loopback admin unavailable on port " + this.boundAdminPort + ". Check adminPort in the plugin configuration.");
+        }
     }
     async initializeStore() {
         await mkdir(this.dataDir, { recursive: true });
@@ -3361,12 +3471,12 @@ export class Bridge {
     }
     adminInfo() {
         return {
-            host: this.hostDescriptor,
-            hostPubKey: b64urlEncode(this.hostIdentity?.publicKey ?? new Uint8Array(32)),
+            host: this.hostIdentity ? this.hostDescriptor : undefined,
+            hostPubKey: this.hostIdentity ? b64urlEncode(this.hostIdentity.publicKey) : undefined,
             tlsFp: this.store?.current.tls.spkiFingerprint ?? "",
             wsUrl: this.wsUrl,
             adminUrl: this.admin?.url ?? "",
-            caps: this.capabilities(),
+            caps: this.hostIdentity ? this.capabilities() : [],
             pending: this.pending?.debugState() ?? null,
             startedAt: this.store?.current.hostBootCount ?? 0,
         };
@@ -3391,6 +3501,8 @@ export class Bridge {
         if (this.stopped)
             return;
         this.stopped = true;
+        this.unregisterDirect?.();
+        await this.direct?.stop();
         this.personalHost?.close();
         this.dispatchWatch?.clear();
         this.dispatchConfig?.close();

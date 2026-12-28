@@ -1,5 +1,17 @@
 # 独立 Bot 运行时与双轨权限模型架构设计
 
+## 免平台个人节点
+
+CET-078 的[独立启动入口](../../deploy/bot-runtime/README.md#仅供本人使用的节点)只组装[本机节点](../../packages/bot-runtime/src/personal-node.ts)、[个人监听与配对](../../packages/bot-runtime/src/personal-server.ts)、[聊天](../../packages/bot-runtime/src/personal-chat.ts)、[回合账本](../../packages/bot-runtime/src/personal-ledger.ts)及[文本引擎](../../packages/bot-runtime/src/engine/personal-text.ts)。托管 `entrypoint` 不接收个人目录。个人路径没有账号登录、租约、平台同步、工具、长期记忆、派发、群聊或后台计划。模型调用使用 Mastra 单步文本流，凭据只送往明确配置的服务，拒绝重定向，不自动重试。历史仅按本地主体、Bot 和话题取出有账本见证的消息。
+
+设备密钥对应独立绑定，授权修订、定义和模型策略一并复核。新手机须另获本人授权才能读历史，不能接管旧手机的待查操作。按原绑定、话题和操作号查证，回合启动不等于完成。存储恢复区分尚未投递和已可能发出的调用，后者缺证据时保留未知。
+
+所有者的模型选择跨设备共享。连接建立时记录当时的模型，获 `bot.model` 的连接查目录或明确选模后更新自己的记录。准备回合时，读取目录和历史前后都要核对本连接与账本中的选择。另一台手机改选后，旧请求不能转投新模型。只有聊天权限时，重连后按当时的选择发起新回合。已开始的推理仍使用原回合记录的模型。
+
+从仓库根编译共享协议和 Bot 后，运行 `node --expose-gc --test --test-isolation=none packages/bot-runtime/test/personal-chat.test.mjs apps/mobile/test/personal-bot.test.mjs`。测试覆盖多绑定改选、仅聊天设备重连和回放窗口边界。第 256 个增量后重连，测试延迟交付订阅答复，验证手机可先收齐回放再显示。第 260 个增量后从头订阅，节点报告缺口，手机在收到匹配的结束通知后按原号核对并读取已提交的问答。两组均使用回环模型及临时数据库，App 与节点之间使用进程内传输，私网验证另见[双进程探针](../../tools/bridge-probe/personal-bot/README.md)。
+
+个人节点同一时刻只运行一个回合。上下文最多取当前话题最近 20 条已核实的消息，只有成功回合中成对落盘的用户消息和回复可进入历史。每次请求的输出预算最多 4096 token，受 UTC 当日剩余额度约束，120 秒截止。每秒及每批回传前复核授权，撤权后停止后续回传。没有可信用量时本地估算，未知回合保留预留额度，不向手机虚报精确用量。详见[协议](../shared/protocol.md#个人直连-v1)与[验证范围](../shared/feature-matrix.md#cet-078-个人直连)。以下平台功能仍适用于原托管节点。
+
 ## 节点升级观测
 
 电脑控制的忙闲依据见[流会话核对](mac-computer.md#31-典型交互生命周期)。[定时任务](../../packages/bot-runtime/src/engine/schedules.ts)由账本管理归属、暂停和配额，由 Mastra 管理计时与提示内容。恢复前先预留账号配额，停用时先禁止触发，再向调度器请求暂停或删除。后端未确认时保留停用状态并记录异常，排查时对照任务列表、账本与调度器，勿根据旧计时记录判断任务已经恢复。

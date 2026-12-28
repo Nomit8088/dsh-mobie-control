@@ -1,8 +1,10 @@
 #!/usr/bin/env node
 /** Check local Markdown destinations in repository documents. */
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
-import { dirname, resolve, relative } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { closeSync, existsSync, openSync, readFileSync, unlinkSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export function markdownLinks(text) {
@@ -51,8 +53,21 @@ export function checkDocuments(root, files) {
   return { documents: files.filter(existsSync).length, checkedLinks, errors };
 }
 
+function listMarkdown(root) {
+  const args = ['ls-files', '--cached', '--others', '--exclude-standard', '-z', '--', '*.md'];
+  if (process.platform !== 'win32') return execFileSync('git', args, { cwd: root, encoding: 'utf8' });
+  // Restricted Windows processes may inherit a file descriptor but cannot open a stdio pipe.
+  const path = join(tmpdir(), `cetus-docs-${randomUUID()}.list`);
+  const fd = openSync(path, 'wx', 0o600);
+  try {
+    try { execFileSync('git', args, { cwd: root, stdio: ['ignore', fd, 'inherit'] }); }
+    finally { closeSync(fd); }
+    return readFileSync(path, 'utf8');
+  } finally { unlinkSync(path); }
+}
+
 export function main(root = process.cwd()) {
-  const listed = execFileSync('git', ['ls-files', '--cached', '--others', '--exclude-standard', '-z', '--', '*.md'], { cwd: root, encoding: 'utf8' });
+  const listed = listMarkdown(root);
   const files = [...new Set(listed.split('\0').filter(Boolean))]
     .filter(file => !file.startsWith('.verify-smoke/') && !file.startsWith('.tmp/'))
     .map(file => resolve(root, file));

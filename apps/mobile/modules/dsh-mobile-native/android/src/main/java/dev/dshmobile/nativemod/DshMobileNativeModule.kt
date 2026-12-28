@@ -20,6 +20,7 @@ import expo.modules.kotlin.functions.Queues
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 import expo.modules.kotlin.modules.ModuleDefinitionBuilder
+import java.io.File
 import java.util.concurrent.CompletableFuture
 import com.facebook.react.bridge.Arguments
 import com.facebook.react.bridge.ReactContext
@@ -45,8 +46,16 @@ class DshMobileNativeModule : Module() {
   private val networkWorkers = java.util.concurrent.Executors.newFixedThreadPool(4) { task ->
     Thread(task, "cetus-native-network").apply { isDaemon = true }
   }
-  private val tailnet by lazy { CetusTailnet.get(appContext.applicationContext) }
-  private val pinnedClients by lazy { PinnedClientCache(tailnet::route) }
+  private val accessLock = Any()
+  private val access = AccessOwner { platformSecureStore }
+  private var alertRequest = 0L
+  private val personal = lazy { PersonalTransport(appContext.applicationContext) { if (access.live()) sendEvent("onPersonalSocketEvent", it) } }
+  private val managedNetwork = lazy { CetusTailnet.get(appContext.applicationContext).also { it.addRetirementListener(tailnetRetirement) } }
+  private val tailnet: CetusTailnet get() {
+    check(access.managed())
+    return managedNetwork.value
+  }
+  private val pinnedClients by lazy { PinnedClientCache(managedNetwork.value::route) }
   private val devPreviewProxy by lazy { DevPreviewLocalProxy(pinnedClients) }
   private val botComputerProxy by lazy { BotComputerLocalProxy(pinnedClients) }
   private val tailnetRetirement: () -> Unit = {
@@ -59,7 +68,7 @@ class DshMobileNativeModule : Module() {
     PinnedTransport(pinnedClients, runtime::stopRemote) { event ->
       if (event["event"] == "close" || event["event"] == "error")
         (event["socketId"] as? Number)?.toInt()?.let(runtime::stopRemote)
-      sendEvent("onSocketEvent", event)
+      if (access.managed()) sendEvent("onSocketEvent", event)
     }
   }
 
@@ -71,10 +80,12 @@ class DshMobileNativeModule : Module() {
       networkWorkers = networkWorkers,
       notificationsProvider = ::notifications,
       onGenerationFenceChanged = { closeAll ->
-        if (closeAll) botComputerProxy.stopAll() else botComputerProxy.enforceGeneration()
+        if (managedNetwork.isInitialized()) {
+          if (closeAll) botComputerProxy.stopAll() else botComputerProxy.enforceGeneration()
+        }
       },
     ) { event ->
-      sendEvent("onPublicWssEvent", event)
+      if (access.managed()) sendEvent("onPublicWssEvent", event)
     }
   }
   private val deviceFsHandlers by lazy {
@@ -90,6 +101,7 @@ class DshMobileNativeModule : Module() {
   private val platformSecureStore by lazy { PlatformSecureStore.get(appContext.applicationContext) }
 
   private val documentPicker by lazy { DeviceDocumentPicker(appContext.applicationContext) }
+  private val personalPicker = PersonalExportPicker()
   private val diagnosticExporter by lazy { DiagnosticExporter(appContext.applicationContext) }
   private val networkStatus by lazy {
     CetusNetworkStatus(appContext.applicationContext) { sendEvent("onDefaultNetworkChanged", emptyMap<String, Boolean>()) }
@@ -250,7 +262,8 @@ class DshMobileNativeModule : Module() {
   override fun definition() = ModuleDefinition {
     Name("DshMobileNative")
 
-    Events("onSocketEvent", "onPublicWssEvent", "onUpdateDownloadEvent", "onNotificationAction", "onSpeechEvent", "onBackgroundState", "onDefaultNetworkChanged")
+    Events("onSocketEvent", "onPublicWssEvent", "onPersonalSocketEvent", "onUpdateDownloadEvent", "onNotificationAction", "onSpeechEvent", "onBackgroundState", "onDefaultNetworkChanged")
+    registerPersonalFunctions()
     Function("getDefaultNetworkStatus") { networkStatus.facts() }
 
     // Synchronous JSI setter retires a queued MAIN effect before it touches the clipboard.
@@ -284,6 +297,7 @@ class DshMobileNativeModule : Module() {
     }.runOnQueue(Queues.MAIN)
     AsyncFunction("syncBackgroundState") { state: Map<String, Any?>, promise: Promise ->
       try {
+        check(access.managed())
         val enabled = state["enabled"] as? Boolean ?: throw IllegalArgumentException("enabled is required")
         CetusBackgroundService.sync(
           appContext.applicationContext,
@@ -327,11 +341,11 @@ class DshMobileNativeModule : Module() {
       diagnosticExporter.export(appContext.currentActivity, json, promise)
     }.runOnQueue(Queues.MAIN)
     AsyncFunction("showNotification") { value: Map<String, Any?>, promise: Promise ->
-      try { notifications().show(value); promise.resolve(null) }
+      try { check(access.managed()); notifications().show(value); promise.resolve(null) }
       catch (error: Throwable) { promise.reject("ERR_NOTIFICATION_SHOW", error.message, error) }
     }.runOnQueue(Queues.MAIN)
     AsyncFunction("showEventNotification") { value: Map<String, Any?>, promise: Promise ->
-      try { promise.resolve(notifications().showEventNotification(value)) }
+      try { check(access.managed()); promise.resolve(notifications().showEventNotification(value)) }
       catch (error: Throwable) { promise.reject("ERR_NOTIFICATION_SHOW", error.message, error) }
     }.runOnQueue(Queues.MAIN)
     AsyncFunction("cancelEventNotification") { value: Map<String, Any?> ->
@@ -395,7 +409,6 @@ class DshMobileNativeModule : Module() {
       // A lazily created module may miss the Activity's earlier resume event.
       speechRecognizer.setForeground((appContext.reactContext as? com.facebook.react.bridge.ReactContext)?.lifecycleState == com.facebook.react.common.LifecycleState.RESUMED)
       networkStatus.start()
-      tailnet.addRetirementListener(tailnetRetirement)
       notifications().addListener(notificationListener)
       updater.addListener(updateListenerOwner) { snapshot ->
         sendEvent("onUpdateDownloadEvent", snapshot)
@@ -411,14 +424,18 @@ class DshMobileNativeModule : Module() {
       CetusBackgroundService.detach(appContext.applicationContext, backgroundClient)
       controlRuntime().stopAll()
       documentPicker.cancel()
+      personalPicker.cancel()
       diagnosticExporter.destroy()
       cancelPendingAccountLogin()
       updater.removeListener(updateListenerOwner)
       // Download service and its own pinned client survive JS/module recreation.
-      tailnet.removeRetirementListener(tailnetRetirement)
-      devPreviewProxy.dispose()
-      botComputerProxy.dispose()
-      transport.dispose()
+      if (personal.isInitialized()) personal.value.dispose()
+      if (managedNetwork.isInitialized()) {
+        managedNetwork.value.removeRetirementListener(tailnetRetirement)
+        devPreviewProxy.dispose()
+        botComputerProxy.dispose()
+        transport.dispose()
+      }
       platformHandlers.dispose()
       networkWorkers.shutdownNow()
       DeviceControlRuntime.release(controlRuntime())
@@ -429,6 +446,7 @@ class DshMobileNativeModule : Module() {
      * results keep flowing to their own handlers.
      */
     OnActivityResult { _, payload ->
+      personalPicker.result(payload.requestCode, payload.resultCode, payload.data)
       documentPicker.result(payload.requestCode, payload.resultCode, payload.data)
       diagnosticExporter.onActivityResult(payload.requestCode, payload.resultCode, payload.data)
       if (payload.requestCode == SAF_TREE_REQUEST_CODE) {
@@ -572,8 +590,13 @@ class DshMobileNativeModule : Module() {
     }
 
     AsyncFunction("openSocket") { url: String, expectedSpkiB64: String, socketId: Int, promise: Promise ->
+      val path = runCatching { java.net.URI(url).rawPath }.getOrNull()
+      if (path != "/mobile/v3" && path != "/bot/v1") {
+        promise.reject("ERR_INVALID_ARGUMENT", "Invalid managed socket path", null)
+        return@AsyncFunction
+      }
       val operationIsCurrent = tailnet.operationFence(url)
-      val isBotPath = url.trim().endsWith("/bot/v1")
+      val isBotPath = path == "/bot/v1"
       networkWorkers.execute {
         try {
           if (!isBotPath) controlRuntime().setRemoteSocket(socketId)
@@ -588,6 +611,7 @@ class DshMobileNativeModule : Module() {
 
     AsyncFunction("sendSocket") { socketId: Int, text: String, promise: Promise ->
       try {
+        check(access.managed())
         transport.sendSocket(socketId, text)
         promise.resolve(null)
       } catch (error: Throwable) {
@@ -651,8 +675,58 @@ class DshMobileNativeModule : Module() {
       promise.resolve(null)
     }
 
+    AsyncFunction("inspectInstall") { retirementKey: String ->
+      InstallInspection.snapshot(retirementKey, {
+        check(appContext.applicationContext.getSystemService(android.os.UserManager::class.java).isUserUnlocked)
+        identityStore.getIdentity()
+      }, { platformSecureStore.inspect(it) }) {
+        val context = appContext.applicationContext
+        val marker = PlatformNotificationInbox.get(context).profileMarker()
+        check(marker == PlatformNotificationInbox.ProfileMarker.CONFIGURED || marker == PlatformNotificationInbox.ProfileMarker.UNCONFIGURED)
+        marker == PlatformNotificationInbox.ProfileMarker.CONFIGURED ||
+          File(context.noBackupFilesDir, "cetus-tailnet").exists() ||
+          listOf("cetus-tailnet-mode.json", "cetus-background-service-v1.json").any {
+            readInspectionFile(File(context.noBackupFilesDir, it)) != null
+          }
+      }
+    }
+
+    AsyncFunction("compareAndSetActive") { expected: String?, next: String ->
+      synchronized(accessLock) {
+        try { access.commit(expected, next) }
+        finally { if (!access.live() && personal.isInitialized()) personal.value.retire() }
+      }
+    }
+
+    AsyncFunction("retireAccess") { raw: String ->
+      synchronized(accessLock) { access.retire(raw, ::stopAccess) }
+    }
+
+    AsyncFunction("readPlatformPreset") {
+      val assets = appContext.applicationContext.assets
+      val name = "cetus-platform.json"
+      if (name !in checkNotNull(assets.list(""))) null else assets.open(name).use(::readPresetText)
+    }
+
+    AsyncFunction("probePlatformTrust") { origin: String, promise: Promise ->
+      check(access.canPair())
+      networkWorkers.execute {
+        try {
+          val probe = PlatformApiTransport(origin, "trust-probe")
+          try {
+            val response = probe.request(PlatformTransportPolicy.TRUST_KEYS_PATH, "GET")
+            check(response.status == 200 && access.canPair())
+            promise.resolve(response.body)
+          } finally { probe.dispose() }
+        } catch (_: Exception) {
+          promise.reject("ERR_PLATFORM_TRUST", "Platform trust probe failed", null)
+        }
+      }
+    }
+
     AsyncFunction("ensureIdentity") { promise: Promise ->
       try {
+        check(access.managed())
         promise.resolve(identityStore.ensureIdentity().toNativeMap())
       } catch (error: Throwable) {
         promise.rejectNative(error)
@@ -669,6 +743,7 @@ class DshMobileNativeModule : Module() {
 
     AsyncFunction("deleteIdentity") { promise: Promise ->
       try {
+        check(access.managed())
         identityStore.deleteIdentity()
         promise.resolve(null)
       } catch (error: Throwable) {
@@ -678,6 +753,7 @@ class DshMobileNativeModule : Module() {
 
     AsyncFunction("signText") { context: String, promise: Promise ->
       try {
+        check(access.managed())
         promise.resolve(identityStore.signText(context))
       } catch (error: Throwable) {
         promise.rejectNative(error)
@@ -1212,10 +1288,150 @@ class DshMobileNativeModule : Module() {
     }
   }
 
+  private fun stopAccess(from: String?) {
+    personalPicker.cancel()
+    if (personal.isInitialized()) personal.value.retire()
+    val context = appContext.applicationContext
+    if (from == "managed") {
+      platformHandlers.dispose()
+      DeviceControlRuntime.existing()?.stopAll()
+      CetusTailnet.existing()?.pauseForAccessSwitch()
+    }
+    val stopped = CompletableFuture<Unit>()
+    val release = Runnable {
+      try {
+        PersonalAlerts.stopForSwitch()
+        if (from == "managed") {
+          CetusBackgroundService.pauseForAccessSwitch(context)
+          stopBackgroundTimers()
+        }
+        stopped.complete(Unit)
+      } catch (error: Exception) { stopped.completeExceptionally(error) }
+    }
+    val main = android.os.Looper.getMainLooper()
+    if (android.os.Looper.myLooper() == main) release.run() else check(android.os.Handler(main).post(release))
+    stopped.get(10, java.util.concurrent.TimeUnit.SECONDS)
+    if (from == "managed") {
+      check(notifications().setPlatformLogin(null))
+      CetusPushNotifications.get(context).pauseForAccessSwitch()
+    }
+  }
+
+  private fun ModuleDefinitionBuilder.registerPersonalFunctions() {
+    fun Promise.runPersonal(block: PersonalTransport.() -> Any?) {
+      try {
+        val result = synchronized(accessLock) {
+          check(access.live())
+          personal.value.block()
+        }
+        resolve(if (result === Unit) null else result)
+      } catch (failure: PersonalTransportFailure) {
+        reject(failure.code, "Personal connection unavailable", null)
+      } catch (_: Exception) {
+        // Never forward an input-bearing JSON, network or Keystore exception to JS logs.
+        reject("ERR_PERSONAL_ACCESS", "Personal access unavailable", null)
+      }
+    }
+    AsyncFunction("createPersonalIdentity") { kind: String, targetId: String, signKey: String, pin: String, promise: Promise ->
+      promise.runPersonal {
+        check(access.canPair() && platformHandlers.generationGateOrNull() == null)
+        profiles.create(PersonalTarget(kind, targetId, signKey, pin))
+      }
+    }
+    AsyncFunction("getPersonalIdentity") { ref: String, promise: Promise -> promise.runPersonal { profiles.get(ref) } }
+    AsyncFunction("signPersonalText") { ref: String, text: String, promise: Promise -> promise.runPersonal { sign(ref, text) } }
+    AsyncFunction("deletePersonalIdentity") { ref: String, promise: Promise ->
+      promise.runPersonal { check(access.canPair() || access.owns(ref)); delete(ref) }
+    }
+    AsyncFunction("listPersonalBindings") { promise: Promise -> promise.runPersonal { profiles.list() } }
+    AsyncFunction("getPersonalBinding") { ref: String, promise: Promise -> promise.runPersonal { profiles.binding(ref) } }
+    AsyncFunction("savePersonalBinding") { ref: String, json: String, promise: Promise ->
+      promise.runPersonal { check(access.canPair() || access.owns(ref)); save(ref, json) }
+    }
+    AsyncFunction("personalStorageGet") { ref: String, key: String, promise: Promise ->
+      promise.runPersonal { check(access.owns(ref)); profiles.getItem(ref, key) }
+    }
+    AsyncFunction("personalStorageSet") { ref: String, key: String, value: String, promise: Promise ->
+      promise.runPersonal { check(access.owns(ref)); profiles.setItem(ref, key, value) }
+    }
+    AsyncFunction("personalStorageDelete") { ref: String, key: String, promise: Promise ->
+      promise.runPersonal { check(access.owns(ref)); profiles.setItem(ref, key, null) }
+    }
+    fun Promise.prepareRoute(select: PersonalProfiles.() -> PersonalRoute) {
+      runPersonal {
+        check(platformHandlers.generationGateOrNull() == null)
+        prepare(profiles.select(), access)
+      }
+    }
+    AsyncFunction("preparePersonalRoute") { ref: String, endpoint: String?, promise: Promise ->
+      promise.prepareRoute { route(ref, endpoint) }
+    }
+    AsyncFunction("savePersonalRoute") { ref: String, text: String, proof: String, routeId: String, promise: Promise ->
+      promise.runPersonal { saveRoute(ref, text, proof, routeId) }
+    }
+    AsyncFunction("getPersonalRoute") { ref: String, promise: Promise -> promise.runPersonal { profiles.getRoute(ref) } }
+    AsyncFunction("preparePersonalVpnRoute") { ref: String, routeId: String, revision: Long, promise: Promise ->
+      promise.prepareRoute { vpn(ref, routeId, revision) }
+    }
+    AsyncFunction("preparePersonalAddressChange") { ref: String, kind: String, targetId: String, signKey: String, pin: String, endpoint: String, promise: Promise ->
+      promise.prepareRoute { proposeAddress(ref, PersonalTarget(kind, targetId, signKey, pin), endpoint) }
+    }
+    AsyncFunction("openPersonalSocket") { route: String, generation: Long, id: Int, promise: Promise ->
+      promise.runPersonal { open(route, generation, id) }
+    }
+    AsyncFunction("sendPersonalSocket") { id: Int, generation: Long, text: String, promise: Promise ->
+      promise.runPersonal { send(id, generation, text) }
+    }
+    AsyncFunction("confirmPersonalSocket") { id: Int, generation: Long, limit: Int, promise: Promise ->
+      promise.runPersonal { confirm(id, generation, limit) }
+    }
+    AsyncFunction("closePersonalSocket") { id: Int, generation: Long ->
+      if (personal.isInitialized()) personal.value.close(id, generation)
+    }
+    AsyncFunction("pickPersonalExportDirectory") { ref: String, connection: String, promise: Promise ->
+      try {
+        check(backgroundActionIsForeground() && access.canConnect("workbench:$ref"))
+        val ticket = personal.value.exportTicket(ref, connection)
+        personalPicker.launch(checkNotNull(appContext.currentActivity), promise) {
+          access.canConnect("workbench:$ref") && personal.value.exportTicket(ref, connection) === ticket
+        }
+      } catch (_: Exception) { promise.resolve(null) }
+    }.runOnQueue(Queues.MAIN)
+    AsyncFunction("configurePersonalAlerts") { ref: String, connection: String, mode: String, promise: Promise ->
+      try {
+        val holder = personal.value.alerts(ref, connection)
+        val ticket = ++alertRequest
+        fun configure() {
+          try {
+            if (alertRequest != ticket || personal.value.alerts(ref, connection) !== holder) promise.resolve("unavailable")
+            else holder.configure(mode) { promise.resolve(it) }
+          } catch (_: Exception) { promise.resolve("unavailable") }
+        }
+        val permission = android.Manifest.permission.POST_NOTIFICATIONS
+        if (mode == "off") configure()
+        else if (!backgroundActionIsForeground()) promise.resolve("unavailable")
+        else if (android.os.Build.VERSION.SDK_INT >= 33 && !hasPermission(permission)) {
+          checkNotNull(appContext.permissions).askForPermissions({ _ ->
+            if (hasPermission(permission)) configure()
+            else promise.resolve("denied")
+          }, permission)
+        } else configure()
+      } catch (_: Exception) { promise.resolve("unavailable") }
+    }.runOnQueue(Queues.MAIN)
+    AsyncFunction("publishPersonalAlert") { ref: String, connection: String, digest: String, action: String ->
+      personal.value.alerts(ref, connection).publish(digest, action, backgroundActionIsForeground())
+    }.runOnQueue(Queues.MAIN)
+  }
+
   private fun ModuleDefinitionBuilder.registerPlatformTransportAndNotificationFunctions() {
     // Platform transport + secure store (phase C, items 16-18; contracts/platform-transport.ts)
     AsyncFunction("platformTransportConfigure") { origin: String, bootId: String, promise: Promise ->
-      platformHandlers.transportConfigure(origin, bootId, promise)
+      synchronized(accessLock) {
+        check(access.managed())
+        if (personal.isInitialized()) personal.value.retire()
+        CetusTailnet.existing()?.resumeAfterAccessSwitch()
+        platformHandlers.transportConfigure(origin, bootId, promise)
+      }
     }
 
     AsyncFunction("platformTransportGeneration") { promise: Promise ->
@@ -1251,14 +1467,17 @@ class DshMobileNativeModule : Module() {
     }
 
     AsyncFunction("platformRequest") { path: String, method: String, body: String?, credentialToken: String?, headers: Map<String, String>?, options: Map<String, Any?>, promise: Promise ->
+      check(access.managed())
       platformHandlers.request(path, method, body, credentialToken, headers, options, promise)
     }
 
     AsyncFunction("publicWssOpen") { url: String, socketId: Int, generation: Map<String, Any?>, headers: Map<String, String>?, promise: Promise ->
+      check(access.managed())
       platformHandlers.publicWssOpen(url, socketId, generation, headers, promise)
     }
 
     AsyncFunction("publicWssSend") { socketId: Int, text: String, promise: Promise ->
+      check(access.managed())
       platformHandlers.publicWssSend(socketId, text, promise)
     }
 
@@ -1272,6 +1491,7 @@ class DshMobileNativeModule : Module() {
 
     AsyncFunction("platformSecureGet") { key: String, promise: Promise ->
       try {
+        check(access.managed() || (key == InstallInspection.ACCESS && access.canPair()))
         promise.resolve(platformSecureStore.get(key))
       } catch (error: Throwable) {
         promise.rejectNative(error)
@@ -1280,7 +1500,10 @@ class DshMobileNativeModule : Module() {
 
     AsyncFunction("commitDispatchLocks") { oldRaw: String?, oldGuard: String?, raw: String, digest: String, promise: Promise ->
       try {
-        platformSecureStore.commitDispatchLocks(oldRaw, oldGuard, raw, digest)
+        synchronized(accessLock) {
+          check(access.managed())
+          platformSecureStore.commitDispatchLocks(oldRaw, oldGuard, raw, digest)
+        }
         promise.resolve(null)
       } catch (error: Throwable) {
         promise.rejectNative(error)
@@ -1289,7 +1512,10 @@ class DshMobileNativeModule : Module() {
 
     AsyncFunction("platformSecureSet") { key: String, value: String, promise: Promise ->
       try {
-        platformSecureStore.set(key, value)
+        synchronized(accessLock) {
+          check(access.managed() || (key == InstallInspection.ACCESS && access.canPair()))
+          platformSecureStore.set(key, value)
+        }
         promise.resolve(null)
       } catch (error: Throwable) {
         promise.rejectNative(error)
@@ -1298,7 +1524,10 @@ class DshMobileNativeModule : Module() {
 
     AsyncFunction("platformSecureDelete") { key: String, promise: Promise ->
       try {
-        platformSecureStore.delete(key)
+        synchronized(accessLock) {
+          check(access.managed())
+          platformSecureStore.delete(key)
+        }
         promise.resolve(null)
       } catch (error: Throwable) {
         promise.rejectNative(error)
@@ -1307,6 +1536,7 @@ class DshMobileNativeModule : Module() {
 
     AsyncFunction("platformSecureKeys") { prefix: String, promise: Promise ->
       try {
+        check(access.managed())
         promise.resolve(platformSecureStore.keys(prefix))
       } catch (error: Throwable) {
         promise.rejectNative(error)
@@ -1315,14 +1545,16 @@ class DshMobileNativeModule : Module() {
 
     // Platform notification scope lifecycle and inbox.
     Function<Boolean, String?>("platformNotificationsSetLogin") { loginKey ->
-      platformHandlers.notificationsSetLogin(loginKey)
+      access.managed() && platformHandlers.notificationsSetLogin(loginKey)
     }
 
     AsyncFunction("platformNotificationsBindScopeForLogin") { scopeJson: Map<String, Any?>, fenceJson: Map<String, Any?>, loginKey: String, promise: Promise ->
+      check(access.managed())
       platformHandlers.notificationsBindScopeForLogin(scopeJson, fenceJson, loginKey, promise)
     }
 
     AsyncFunction("platformNotificationsRebindScopeForLogin") { scopeJson: Map<String, Any?>, fenceJson: Map<String, Any?>, loginKey: String, promise: Promise ->
+      check(access.managed())
       platformHandlers.notificationsRebindScopeForLogin(scopeJson, fenceJson, loginKey, promise)
     }
 
@@ -1331,6 +1563,7 @@ class DshMobileNativeModule : Module() {
     }
 
     AsyncFunction("platformNotificationsBindScope") { scopeJson: Map<String, Any?>, fenceJson: Map<String, Any?>, promise: Promise ->
+      check(access.managed())
       platformHandlers.notificationsBindScope(scopeJson, fenceJson, promise)
     }
 
@@ -1388,12 +1621,6 @@ class DshMobileNativeModule : Module() {
     return context.checkSelfPermission(name) == android.content.pm.PackageManager.PERMISSION_GRANTED
   }
 }
-
-private fun DeviceIdentity.toNativeMap(): Map<String, Any?> = mapOf(
-  "deviceId" to deviceId,
-  "publicKeyB64url" to publicKeyB64url,
-  "storageMode" to storageMode
-)
 
 internal fun PlatformGeneration.toNativeMap(): Map<String, Any?> = mapOf(
   "bootId" to bootId,

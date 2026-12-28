@@ -53,6 +53,8 @@ pnpm install --frozen-lockfile
 
 - protocol 或其他跨模块改动优先运行 `pnpm verify`，依序编译共享协议、Bridge、Gateway、Bot Runtime，检查工作区和 App 类型，并执行各模块、工具、文档及发布元数据检查。固定所有者探针可单独运行 `pnpm test:bridge:probe`。Bot 浏览器测试使用 Chromium，部署 TLS 测试使用 Caddy 2。Android 原生测试、APK 与真机验证走 [App 的独立入口](docs/app/development.md)。
 - 单独运行根 `pnpm typecheck` 时另用 `pnpm typecheck:app` 覆盖 App。模块 build 会先构建 protocol。
+- 个人直连跨端回归使用 `pnpm test:personal`。先编译共享协议、Bridge 和 Bot Runtime。按[工作台](tools/bridge-probe/personal-rc1/README.md)和[独立 Bot](tools/bridge-probe/personal-bot/README.md)探针说明选择隔离宿主与临时私网监听。[验证入口](tools/mobile-e2e/cet078/README.md#隔离验证入口)在同一 Node 进程中加载测试文件，探针的首次运行和恢复仍分进程。条件跳过、合成样本和实机结果分开记录。
+- 复核个人直连现场进度时，按[接续核对](tools/mobile-e2e/cet078/README.md#接续核对)对指定脱敏记录运行 `node tools/mobile-e2e/cet078/check.mjs --summary <记录路径>`。省略路径只检查空表。
 - `build:app` 调用 Windows Android 脚本，生成 Release APK，需要 JDK/SDK 与签名配置。仅验证 TS/JS 时使用 App 类型/测试与 `pnpm --filter @dsh-mobile/mobile export:android`；JS 导出不等于 APK 或设备验证。原生改动另做相应 JVM/Gradle 与设备检查。
 - 当前仓库跟踪 protocol / bridge / Gateway 的 `lib`。更改这些源码后重建并审阅相应产物；不手改 lib 代替源码。App 的 Android 工程由 prebuild 生成，版本或原生配置修改走生成流程。
 - 发布工具改动运行 `pnpm test:release`；文档检查器改动运行 `pnpm test:docs`。行为修复优先选择能复现问题的回归测试，纯文档修改执行链接和格式检查。

@@ -18,9 +18,12 @@ interface ListedSession {
         kind?: string;
         path?: string;
     };
+    formatStatus?: string;
 }
 interface Backend {
     identity: symbol;
+    persistenceId?: string;
+    stat(id: string): Promise<ListedSession | undefined>;
     list(): Promise<readonly ListedSession[]>;
     capabilities(): {
         delete: boolean;
@@ -61,8 +64,22 @@ interface PluginContext {
 export type ProviderReader = {
     get: Lookup;
     reflect?: PluginContext["reflect"];
+    registry?: {
+        values(): Iterable<{
+            name?: string;
+            callback: unknown;
+        }>;
+    };
 };
 export declare function implementationOwner(impl: ServiceImpl | undefined): Fiber | undefined;
+/** RC1 can issue a distinct trace proxy for every Context lookup. */
+export declare function currentSessionController(reader: ProviderReader, controller: object): boolean;
+/** Inspect only an already mounted stock service. Never call provider apply(), mount storage or issue platform credentials. */
+export declare function inspectNativeHistory(reader: ProviderReader, rootPath: string, anchor: string): Promise<{
+    recheck: () => void;
+    list: () => Promise<readonly ListedSession[]>;
+    stat: (id: string) => Promise<ListedSession | undefined>;
+}>;
 export declare function apply(ctx: PluginContext, config: {
     runtimeRoot: string;
     root: string;

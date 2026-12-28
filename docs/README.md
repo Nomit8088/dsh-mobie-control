@@ -36,6 +36,7 @@
 
 ## 设计规划
 
+- [CET-078 单用户免 Gateway 扫码直连](开发设计/CET-078单用户免Gateway扫码直连/00-总体架构与产品设计.md)覆盖通用 APK、个人工作台、独立 Bot 和托管零配置升级。开发中的[使用步骤](app/usage.md#扫码连接自己的电脑)、[30 秒离线演示](app/personal-demo.html)和[验证范围](shared/feature-matrix.md#cet-078-个人直连)与已发行产品分开记录，放行条件见[实施计划与验收](开发设计/CET-078单用户免Gateway扫码直连/07-实施计划与验收.md)。
 - [CET-076 DSH 0.4.0 RC1 单版本适配与原生能力复用](开发设计/CET-076%20【Bridge】DSH%200.4.0%20RC1%20单版本适配与原生能力复用.md)保留设计依据与验收清单。结果见[原生能力对照与正式切换记录](shared/implementation-facts.md#rc1-实装与原生能力对照)和[Bridge 2.1.0 发行记录](releases.md#bridge-原生市场发行)。
 - [CET-075 独立本地审核模型与增量部署](开发设计/CET-075%20【Bot】独立本地审核模型与增量部署.md)保留已确认方案与验收清单。当前实现见[宿主加装](../deploy/bot-runtime/README.md#独立本地审核模型)、[节点授权](gateway/operations.md#独立本地审核)、[手机设置](app/usage.md#在私聊中处理连续审批)与[验证范围](shared/feature-matrix.md#独立本地审核模型)。
 - Cetus Bot 专属会话体验升级（CET-054、056、060、055）见[私聊记录与审批](shared/protocol.md#私聊记录与审批)、[快捷操作](shared/protocol.md#私聊快捷操作)和[派发前配置](gateway/operations.md#派发前配置与旧版兼容)。
@@ -45,7 +46,7 @@
  - [Cetus Bot 聊天体验升级与个人总协调者开发设计](开发设计/Cetus-Bot-聊天体验升级与个人总协调者.md)覆盖私聊排版、分层调度、任务跟进和话题生命周期，按 P1～P6 分期验收。本文描述目标设计。
  - [Cetus Bot–DSH A2A 闭环设计](开发设计/Cetus-Bot-DSH-A2A闭环设计.md)覆盖个人 Bot、DSH 调度、Timeline 观察、人工介入、证据结算和内部 A2A 闭环。本文不修改 DSH 源码，标准 A2A facade 作为后续阶段。
  - [Cetus 多端智能调度与资源管理体系](开发设计/Cetus多端智能调度与资源管理/00-总体架构与产品设计.md)涵盖 Gateway 技能与环境管理、Bot 调度 DSH、离线恢复、交付物和知识隔离。参阅[当前进度](开发设计/Cetus多端智能调度与资源管理/10-实施计划与验收方案.md#当前进度)和[现场验收清单](开发设计/Cetus多端智能调度与资源管理/10-实施计划与验收方案.md#验收check_list)。已实现范围见[现状表](shared/feature-matrix.md)。
-- [独立 Bot 架构与权限设计](bot/architecture.md)记录独立 Bot 运行时（`packages/bot-runtime`）、三轨正交权限模型、P0 架构决策（ADR-1 至 ADR-8）、M0–M4 落地记录、M4.5 个人 Bot 自建和应用连接器设计。
+- [独立 Bot 架构与权限设计](bot/architecture.md)记录独立 Bot 运行时（`packages/bot-runtime`）、三轨正交权限模型、P0 架构决策（ADR-1 至 ADR-8）、M0–M4 落地记录、M4.5 个人 Bot 自建和应用连接器设计。CET-078 开发中的[本机个人节点](../deploy/bot-runtime/README.md#仅供本人使用的节点)与托管容器分开启动。
 - [Mac mini Admin 专属 Bot 电脑控制设计](bot/mac-computer.md)记录 M0 实测结论，以及面向 Admin 独占的 Mac mini 本机配置感知、审批制本机命令、虚拟副屏 Computer Use 与 Tailnet P2P 实时观看/接管架构（ADR-C1 至 ADR-C7 与 M1–M4 实施计划）。
 
 ## 仓库维护

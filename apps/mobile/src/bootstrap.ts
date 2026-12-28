@@ -61,7 +61,9 @@ import { createPlatformAccountClient } from "./agent/platform-account.ts";
 import { PlatformOverlay } from "./agent/platform-overlay.ts";
 import { platformSha256 } from "./agent/platform-verify.ts";
 import { createPlatformNotificationRuntime } from "./native/platform-notification-runtime.ts";
-import { resolvePlatformOrigin } from "./contracts/platform-transport.ts";
+import { commitAccess, DEVICE_UNAVAILABLE, prepareAccess, readAccess, stageProfile, type ManagedSelection } from "./access/startup.ts";
+import { initializeManaged, moveActive, recoverActive } from "./access/active.ts";
+import { checkPersonalTarget, createAccessManager, pauseManaged, type AccessLaunch } from "./access/manager.ts";
 import { PlatformBusinessStore } from "./store/platform-business.ts";
 import { PendingNotificationDeduplicator } from "./store/pending-correlation.ts";
 import { PlatformRecentSessions } from "./store/platform-recent.ts";
@@ -103,29 +105,6 @@ export const APP_PLATFORM = "android";
 /** Shared zero-content pending notification deduplicator across workbench and Bot task channels. */
 export const pendingNotificationDedup = new PendingNotificationDeduplicator();
 
-// Expo/Metro inlines EXPO_PUBLIC_* ONLY on direct dotted member references (`process.env.NAME`);
-// a dynamic `globalThis.process.env[name]` lookup is left untouched and would leave configured
-// builds unwired. Declare the minimal `process` shape the bundler-provided shim exposes.
-declare const process: { env: Record<string, string | undefined> };
-
-/**
- * The App pins one public HTTPS origin and its keyset issuer at build time.
- * Both settings are required to enable the platform account.
- */
-const PLATFORM_ORIGIN = process.env.EXPO_PUBLIC_PLATFORM_ORIGIN ?? "";
-const PLATFORM_AUTHORITY_ID = (process.env.EXPO_PUBLIC_PLATFORM_ID ?? "").trim();
-
-function managedPlatformOrigin(): string {
-  if (!PLATFORM_ORIGIN.trim() || !PLATFORM_AUTHORITY_ID) {
-    throw new Error("安装包缺少平台地址或平台标识，请核对安装包配置");
-  }
-  try {
-    return resolvePlatformOrigin(PLATFORM_ORIGIN, false).origin;
-  } catch {
-    throw new Error("安装包的平台地址无效，请核对安装包配置");
-  }
-}
-
 async function readInstalledAppBuild(): Promise<AppBuildInfo | undefined> {
   try {
     return await getNativeModule().getAppBuildInfo();
@@ -134,23 +113,52 @@ async function readInstalledAppBuild(): Promise<AppBuildInfo | undefined> {
   }
 }
 
-/**
- * Build the runtime dependency container. Async because the device identity is
- * created/loaded from Android secure storage on first launch.
- */
-export async function createAppDependencies(): Promise<AppDependencies> {
-  const platformOrigin = managedPlatformOrigin();
+/** A fresh install stops here without configuring a transport, creating keys, or starting a service. */
+export async function createAppDependencies(selection?: ManagedSelection): Promise<AppDependencies | AccessLaunch> {
+  let nativeModule: ReturnType<typeof getNativeModule>;
+  try {
+    nativeModule = getNativeModule();
+  } catch {
+    throw new Error(DEVICE_UNAVAILABLE);
+  }
+  const plan = await readAccess(nativeModule, selection);
+  if (plan.kind === "recover") {
+    try { await recoverActive(nativeModule, plan.active); }
+    catch { return { kind: "reload", failed: true }; }
+    return { kind: "reload" };
+  }
+  if (plan.kind === "choose") return {
+    kind: "choose", hasPreset: plan.hasPreset, hasManaged: !!plan.hasManaged,
+    access: createAccessManager(nativeModule, plan.active ?? null, !!plan.hasManaged),
+  };
+  if (plan.kind === "personal") {
+    const access = createAccessManager(nativeModule, plan.active, plan.hasManaged);
+    const unavailable = await checkPersonalTarget(nativeModule, plan.keyRef, plan.personalKind).then(() => false, () => true);
+    return { kind: "personal", personalKind: plan.personalKind, keyRef: plan.keyRef, access, unavailable };
+  }
+  const { origin: platformOrigin, issuer: platformId } = plan.source;
+  const platformStorage = createNativePlatformStore();
+  if (plan.active?.activeId === null) {
+    // A parked runtime may stage a verified source, but only the next runtime can open it.
+    try {
+      await stageProfile(plan, platformStorage);
+      await moveActive(nativeModule, plan.active, "managed", () => {});
+    } catch { return { kind: "reload", failed: true }; }
+    return { kind: "reload" };
+  }
   pendingNotificationDedup.clearAll();
-  const transport = createNativeTransport();
   const crypto = createNativeCrypto();
-  const deviceIdentity = await crypto.ensureIdentity();
+  let paused = false;
+  const deviceIdentity = await prepareAccess(plan, crypto, platformStorage).catch(() => {
+    throw new Error(DEVICE_UNAVAILABLE);
+  });
+  const transport = createNativeTransport();
 
   const installedBuild = await readInstalledAppBuild();
   const appVersion = resolveAppVersion(installedBuild?.versionName);
 
   const settingsStore: KeyValueStore = createSecureStore("dsh-mobile/settings/v1/");
   await initPrivateChatSettings(createSecureStore("dsh-mobile/private-chat/v1/", { strict: true }));
-  const nativeModule = getNativeModule();
   const controlStorage = createSecureStore("dsh-mobile/control-authority/v2/");
   const logger = (line: string): void => {
     // Never log tokens, frames or key material.
@@ -177,9 +185,9 @@ export async function createAppDependencies(): Promise<AppDependencies> {
       await notifications.init();
       const platformTransport = await createNativePlatformTransport({ origin: platformOrigin, bootId: platformBootId });
       const update = createNativeUpdateBridge(platformOrigin);
-      const platformStorage = createNativePlatformStore();
       const localNotificationPrefs = createNotificationPrefsStore(platformStorage);
       const canAlertInBackground = () => {
+        if (paused) return false;
         const prefs = localNotificationPrefs.getSnapshot();
         return prefs.loaded && prefs.backgroundEventsEnabled && platformBackground?.getSnapshot().service?.running === true;
       };
@@ -238,12 +246,13 @@ export async function createAppDependencies(): Promise<AppDependencies> {
         crypto,
         store: platformStorage,
         origin: platformOrigin,
-        platformId: PLATFORM_AUTHORITY_ID,
+        platformId,
         bootId: platformBootId,
         // Hermes has no `crypto.subtle` for computing the device-key fingerprint.
         sha256: platformSha256,
         installedVersion: installedBuild && { versionName: installedBuild.versionName, versionCode: installedBuild.versionCode },
         onInvalidated: event => {
+          if (paused) return;
           if (!event.bindingOnly) {
             pendingNotificationDedup.clearAll();
             localNotificationPrefs.clearScope();
@@ -265,6 +274,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
           platformBusiness?.disconnect();
         },
         onLoginRetired: async () => {
+          if (paused) throw new Error("inactive platform");
           pendingNotificationDedup.clearAll();
           localNotificationPrefs.clearScope();
           localNotificationCenter.clearAll();
@@ -278,12 +288,13 @@ export async function createAppDependencies(): Promise<AppDependencies> {
         },
         onRegistrationChanged: () => platformOverlay?.refresh(),
         onScopeRetired: async (scope) => {
+          if (paused) throw new Error("inactive platform");
           outbox.retireScope(scope);
           const retired = await notifications.retire(scope);
           if (!retired.completed) throw new Error("Platform notification retirement did not complete");
         },
       });
-      const initialized = await platformClient.init();
+      const initialized = await platformClient.init(deviceIdentity);
       if (!initialized.ok) throw new Error("Platform account state could not be recovered");
       await recent.init(platformClient.getAuthorizedSession());
       await outbox.init(platformClient.getAuthorizedSession());
@@ -483,6 +494,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
         await platformStorage.set(migrationKey, legacyNotificationAccount || "none").catch(() => {});
       }
       const syncNativeLogin = () => {
+        if (paused) return;
         const session = platformClient.getAuthorizedSession();
         const registration = computers.getRegistration();
         const next = session && registration ? bytesToHex(sha256(utf8(JSON.stringify([
@@ -497,6 +509,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
         platformPush?.schedule();
       };
       platformClient.subscribeSession(() => {
+        if (paused) return;
         computers.syncSession();
         localBotStore.syncSession();
         recent.setSession(platformClient.getAuthorizedSession());
@@ -512,7 +525,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
       platformBusiness = new PlatformBusinessStore({
         defaultNetwork,
         account: platformClient,
-        platformId: PLATFORM_AUTHORITY_ID,
+        platformId,
         platformOrigin,
         crypto,
         transport,
@@ -613,6 +626,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
             durationMs: sample.path === "unknown" ? 0 : sample.latencyMs }, platformClient.currentGeneration());
         },
         onRegistrationChecked: registration => {
+          if (paused) return;
           if (!registration) {
             appEventStream?.invalidate();
             platformPush?.invalidate();
@@ -649,11 +663,11 @@ export async function createAppDependencies(): Promise<AppDependencies> {
       workbench.subscribe(() => overlay.setOverlayRequired(workbench.getSnapshot()));
       platformBackground = new PlatformBackground({
         admission: () => {
+          if (paused) return null;
           const session = platformClient.getAuthorizedSession();
           const registration = computers.getRegistration();
           if (!session || !registration) return null;
           const { accountId, loginSessionId } = session;
-          const platformId = PLATFORM_AUTHORITY_ID;
           const { registrationId, epoch } = registration;
           const directory = computers.getSnapshot();
           return { identity: { platformId, platformOrigin, accountId, registrationId }, loginSessionId, registrationEpoch: epoch,
@@ -674,6 +688,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
       computers.subscribe(() => background.schedule());
       overlay.subscribe(() => background.schedule());
       background.subscribe(() => {
+        if (paused) return;
         const snap = background.getSnapshot();
         const retainOverlay = snap.service?.running === true && snap.enabledCount > 0;
         overlay.setBackgroundRetention(retainOverlay);
@@ -688,6 +703,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
             return active?.connectionState === "connected" && !active.offlineReadOnly ? active.context : null;
           },
           admission: () => {
+            if (paused) return null;
             const session = platformClient.getAuthorizedSession();
             const registration = computers.getRegistration();
             if (!session || !registration || !nativeLoginKey) return null;
@@ -701,7 +717,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
               } else if (host) hosts?.set(row.hostId, host.preferences);
               else hosts?.set(row.hostId, undefined);
             }
-            return { scope: { scopeKey: nativeLoginKey, platformId: PLATFORM_AUTHORITY_ID, platformOrigin, deviceId: session.deviceId,
+            return { scope: { scopeKey: nativeLoginKey, platformId, platformOrigin, deviceId: session.deviceId,
               accountId: session.accountId, loginSessionId: session.loginSessionId, registrationId: registration.registrationId,
               registrationEpoch: registration.epoch, absoluteExpiresAt: session.absoluteExpiresAt },
               hosts, routeReady: overlay.getReadyRegistrationId() === registration.registrationId };
@@ -749,6 +765,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
           push.syncDisplayPreferences(prefsSnap.privacyMode, labels);
         };
         push.observeForegroundEvents((evt) => {
+          if (paused) return;
           const nowMs = Date.now();
           if (evt.targetKind === "host") {
             const kind = evt.kind === "approval/request" ? "approval"
@@ -873,10 +890,17 @@ export async function createAppDependencies(): Promise<AppDependencies> {
         notificationPrefs: localNotificationPrefs, notificationCenter: localNotificationCenter,
         appEventStream: localAppEventStream, botCache: localBotCache, botStore: localBotStore,
         botAccountLibrary: accountLibrary,
-        observePlatformNotificationTaps: createPlatformNotificationTaps(nativeModule, () => nativeLoginKey),
+        observePlatformNotificationTaps: createPlatformNotificationTaps(nativeModule, () => paused ? null : nativeLoginKey),
+        freezeNotifications() {
+          nativeLoginKey = null;
+          notifications.dispose();
+          localNotificationCenter.clearAll();
+          pendingNotificationDedup.clearAll();
+        },
         ...(update === undefined ? {} : { update, verifyUpdateSignature: createNativeUpdateVerifier() }),
         startNetwork() {
           const syncNetwork = () => {
+            if (paused) return;
             const network = defaultNetwork.getSnapshot();
             localBotStore.setNetworkState(network);
             if (network !== "unknown") overlay.networkChanged(network === "online");
@@ -885,13 +909,14 @@ export async function createAppDependencies(): Promise<AppDependencies> {
             localAppEventStream.setNetworkState(network);
           };
           let unsubscribe: (() => void) | undefined;
+          const stop = () => { unsubscribe?.(); localAppEventStream.stop(); };
           try {
             unsubscribe = defaultNetwork.subscribe(syncNetwork);
             if (defaultNetwork.getSnapshot() !== initialNetwork) syncNetwork();
             localAppEventStream.start();
+            return stop;
           } catch {
-            unsubscribe?.();
-            localAppEventStream.stop();
+            stop();
             throw new Error("平台网络监听启动失败，请重试");
           }
         },
@@ -901,7 +926,7 @@ export async function createAppDependencies(): Promise<AppDependencies> {
       throw new Error("平台服务初始化失败，请检查设备安全存储后重试");
     }
   }
-  const { startNetwork, ...managed } = await initializeManagedPlatform();
+  const { startNetwork, freezeNotifications, ...managed } = await initializeManagedPlatform();
 
   // Phone-local file policy: survives as the read/write gate of the on-device
   // assistant and as the source for the legacy-grant migration report.
@@ -1149,6 +1174,21 @@ export async function createAppDependencies(): Promise<AppDependencies> {
     appVersion,
     platform: APP_PLATFORM,
   };
-  startNetwork();
+  const stopNetwork = startNetwork();
+  try {
+    await commitAccess(plan, deviceIdentity, platformStorage);
+    const active = plan.active ?? await initializeManaged(nativeModule);
+    dependencies.access = createAccessManager(nativeModule, active, true, {
+      deps: dependencies,
+      async close() {
+        paused = true;
+        pauseManaged(dependencies, stopNetwork);
+        freezeNotifications();
+      },
+    });
+  } catch {
+    stopNetwork();
+    throw new Error("无法保存接入方式，请解锁设备后重试。");
+  }
   return dependencies;
 }

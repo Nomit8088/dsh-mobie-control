@@ -42,6 +42,7 @@ export class PendingFreshness {
             this.recovery = undefined;
         }
     }
+    get available() { return this.ready; }
     onReady() { this.ready = this.recovery !== undefined; }
     disconnect() { this.ready = false; this.recovery = undefined; this.opening.clear(); }
     claim(frame) {

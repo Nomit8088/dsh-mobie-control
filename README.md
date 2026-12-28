@@ -1,5 +1,9 @@
 # Cetus / DSH Mobile
 
+开发树正在实施 [CET-078 个人扫码直连](docs/app/usage.md#扫码连接自己的电脑)。[隔离验证范围](docs/shared/feature-matrix.md#cet-078-个人直连)与下文已发行的托管版分开记录。现用安装不随源码变更。
+
+打开[30 秒离线演示](docs/app/personal-demo.html)，选择「工作台」或「独立 Bot」，逐步查看两端如何授权、核对短码和确认第一条消息。演示使用虚构数据，二维码不可扫描。30 秒是播放时长，实际首次接入仍待计时。
+
 支持[异步跟进](docs/app/usage.md#在原话题跟进电脑任务)的节点可在普通派发等待确认时继续聊天。电脑受理和任务完成分开显示。各项扩展能力的默认值、启用条件和回退步骤见[兼容指南](docs/shared/compatibility.md#异步跟进的启用与回退)。
 
 个人 Bot 可选用[长期任务话题](docs/app/usage.md#长期任务话题)。节点在原委托登记后建立入口，手机可在不同聊天中查询进度。工作台审批和派发权限保持独立。
@@ -143,6 +147,7 @@ pnpm install --frozen-lockfile
 
 - **跨模块改动**运行 `pnpm verify`，按顺序编译协议和 Node 侧产物，运行工作区与 App 类型检查、根测试套件、文档和版本检查。Bot 浏览器用例使用锁定版本的 Chromium，部署 TLS 用例使用 Caddy 2。
 - **宿主与 Android 原生改动**分别走独立验证入口。`pnpm test:bridge:probe` 运行固定所有者探针。`pnpm --filter @dsh-mobile/mobile export:android` 检查 Android JS 导出。原生测试、签名 APK 和真机验收按 App 开发指南执行。
+- **个人直连**使用 `pnpm test:personal` 运行[工作台](tools/bridge-probe/personal-rc1/README.md)与[独立 Bot](tools/bridge-probe/personal-bot/README.md)探针、[现场记录校验](tools/mobile-e2e/cet078/README.md)和离线演示测试。完整验证需要本机 RC1 安装目录和明确允许的临时私网监听。核对输出中的跳过项，详见[验证条件](tools/mobile-e2e/cet078/README.md#隔离验证入口)。实机结果单独记录。
 - **纯文档改动**运行 `pnpm docs:check` 和 `git diff --check`，并核对新增的标题锚点。
 
 [Bridge 探针](tools/bridge-probe/README.md) · [Android 验证](docs/app/development.md) · [文档维护约定](docs/documentation.md)

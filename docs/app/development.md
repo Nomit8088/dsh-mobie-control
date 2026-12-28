@@ -1,5 +1,66 @@
 # App 开发、构建与交付
 
+## 通用包预设与隔离测试
+
+[工作台输入框](../../apps/mobile/src/personal/WorkbenchView.tsx)按订阅和草稿逐次核对，重新编辑同样的文字也使旧发送和替换确认失效。新建会话只接受当前列表快照。[独立 Bot](../../apps/mobile/src/personal/bot/PersonalBotView.tsx)切页后旧操作失效，切换模型另核对当前模型目录。话题标题仅在组件内关联原操作号，查证未投递且未另行编辑时才恢复。用 `node --test --test-isolation=none apps/mobile/test/personal-workbench.test.mjs apps/mobile/test/personal-bot-view.test.mjs apps/mobile/test/personal-bot.test.mjs apps/mobile/test/personal-sensitive.test.mjs apps/mobile/test/personal-bot-connect.test.mjs` 验证。
+
+Windows 和 macOS/Linux 的 Android 构建入口共用[预设校验](../../tools/android-env/check-platform-bundle.mjs)。默认 `CETUS_PLATFORM_PRESET=managed`，保留 `EXPO_PUBLIC_PLATFORM_ORIGIN` 和 `EXPO_PUBLIC_PLATFORM_ID` 或原配置文件。只有显式 `CETUS_PLATFORM_PRESET=none` 才生成空预设，此时两个变量及 `CETUS_PLATFORM_ENV_FILE` 必须完全不存在，空字符串也拒绝。两种包都应能选择个人或已有平台入口。预设不覆盖合法的旧来源。
+
+原生启动读取 `assets/cetus-platform.json` 的 `schema=1` 记录。`managed` 持有 `origin` 和 `issuer`，`none` 只保留版本和类型。组装后逐字节比对资源，同时检查 JS 读取器和旧变量残留。可从仓库根单独运行以下检查。
+
+```powershell
+node --test --test-isolation=none tools/release/android-platform.test.mjs tools/release/personal-debug.test.mjs
+node tools/android-env/personal-debug/prepare.mjs --autolink
+node tools/android-env/personal-debug/prepare.mjs --link .tmp/cet078-aar-local/cetus-tailnet.aar
+node --test --test-isolation=none apps/mobile/test/access*.test.mjs apps/mobile/test/personal-*.test.mjs apps/mobile/test/private-backup.test.mjs apps/mobile/test/ui.codex-text-color.test.mjs apps/mobile/test/platform-bootstrap.test.mjs apps/mobile/test/private-notifications.test.mjs
+node --test --test-isolation=none apps/mobile/test/platform-account.test.mjs apps/mobile/test/update.*.test.mjs
+node --test --test-isolation=none apps/mobile/test/platform-connection-recovery.test.mjs apps/mobile/test/platform-stage3a1.test.mjs
+```
+
+[旧安装探测](../../apps/mobile/src/agent/install-inspection.ts)只接受可还原的紧凑记录，拒绝重复字段。只有旧登录能证明来源时，[启动流程](../../apps/mobile/src/access/startup.ts)先用原设备公钥复核，再把来源与设备标识写入未激活的索引。初始化成功后才激活。登录自然过期前先登记退出，重启从原退役标记继续。用[故障注入](../../apps/mobile/test/access.test.mjs)检查标记写入、作用域删除、登录删除与标记清除后的中断。
+
+[个人更新入口](../../apps/mobile/src/access/PersonalReleaseButton.tsx)在用户点击后向 Android 查询本机包名、版本和构建号。用户确认后仅打开固定页面，不能从二维码、目标或平台参数拼接地址。[界面测试](../../apps/mobile/test/access-release.test.mjs)使用模拟原生模块和浏览器。现场仍需核对跳转、同签名覆盖、拒绝降级及旧身份连续性。
+
+[扫码入口](../../apps/mobile/src/personal/PersonalScreen.tsx)每次切页都使旧回调失效。配对和局域网换址分别核对当前页面、连接尝试和相机请求。离开前台后，已经返回的扫码结果和仍在等待的相机请求都不能用于下一次申请。运行 `node --test --test-isolation=none apps/mobile/test/personal-access.test.mjs apps/mobile/test/personal-bot-connect.test.mjs`，复核两次邀请间的旧确认、权限结果交错、过期与换址取消。[双路径回归](../../apps/mobile/test/personal-bot-connect.test.mjs)使用实际目标协议和临时双库。系统相机、前后台事件、原生传输与手机存储由夹具模拟。
+
+从仓库根运行 `node --test --test-isolation=none apps/mobile/test/personal-workbench.test.mjs apps/mobile/test/personal-sensitive.test.mjs apps/mobile/test/personal-cache.test.mjs apps/mobile/test/personal-access.test.mjs`，复核回执与离线草稿。[工作台操作账本](../../apps/mobile/src/personal/operations.ts)在串行区内核对未决记录，写入并读回成功后才向界面公布操作号并允许投递。单份账本上限 1 MiB，新登记预留 4 KiB 供回执增长，容量不足拒绝新增，保留原记录。消息按会话限制，新建按绑定限制，审批与提问按原待办与交互标识核验。界面用原订阅和本次编辑区分草稿，不能按文字相同推断消息已送达。
+
+工作台和独立 Bot 在各自的串行区调用[账本写入与确认](../../apps/mobile/src/personal/journal-write.ts)。原生写入或读回抛错时，在原连接内再读一次，核对完整序列化记录。若当次新登记尚未交给投递层且复核一致，保留操作号，写入并读回 `not_dispatched` 后返回，不发送业务请求。若正在保存投递后的回执，只在复核一致时采用该回执，不改写结果。读回内容不符、断连、改权或持续存储故障时中止，重启后不得据此推断未发送。
+
+[个人待办面板](../../apps/mobile/src/personal/sensitive/SessionActions.tsx)在关闭、离开前台或卡片到期时立即使当前决定失效。[待办列表](../../apps/mobile/src/personal/sensitive/pending.ts)在交给界面前再次检查读取期间是否失效。[共享提问卡](../../apps/mobile/src/ui/codex/QuestionRequestCard.tsx)按可答状态和当次草稿核对提交，保留有效回答的首尾空白。运行 `node --test --test-isolation=none apps/mobile/test/approval-risk.test.mjs apps/mobile/test/personal-sensitive.test.mjs apps/mobile/test/personal-workbench.test.mjs apps/mobile/test/cet029-queue.test.mjs apps/mobile/test/p4b-pending-settlement.test.mjs` 验证个人与托管路径。测试使用真实卡片代码，模拟组件生命周期、系统事件、存储和宿主答复。
+
+从仓库根运行 `node --test --test-isolation=none apps/mobile/test/personal-access.test.mjs apps/mobile/test/personal-workbench.test.mjs apps/mobile/test/personal-sensitive.test.mjs apps/mobile/test/personal-bot.test.mjs apps/mobile/test/personal-bot-view.test.mjs`。存储故障由测试替身注入。移除设备使用独立的撤权记录，不经过上述七类业务操作的登记流程。
+
+[离线存储](../../apps/mobile/src/personal/cache.ts)按绑定分别维护本次读写资格。每次完整授权同步、隔离或关闭离线文字都会使旧编辑对象失效。重新开启时，即使会话和修订号与旧副本相同，也必须重新读取。离线文字与草稿共用单独的 1 MiB 上限，优先淘汰较早的消息，不淘汰草稿。每个会话只取最近至多 200 条、合计至多 256 KiB 的已记录消息文字。[界面测试](../../apps/mobile/test/personal-cache.test.mjs)控制前后台事件、时间和原生存储，覆盖授权到期、迟到读取、迟到确认和重复编辑。测试时长不能作为实际手机的首次文字可读时间。
+
+[个人入口](../../apps/mobile/src/personal/PersonalScreen.tsx)只对局域网的 `ERR_PERSONAL_NETWORK` 安排自动重连。每次等待 1、3、8 秒中的对应间隔。离开前台或打开离线页会停止计时，恢复后从该间隔开头计时。成功加载授权内容后重置次数。更换目标、移除设备或扫码更新地址会取消旧重试。原生关闭完成前不能接续拨号。[个人套接字](../../apps/mobile/src/personal/socket.ts)在准备路径前后都检查自动重试是否仍在前台。系统 VPN 失败、路径失效、身份、协议和权限错误均不触发自动换路。
+
+从仓库根运行 `node --test --test-isolation=none apps/mobile/test/personal-access.test.mjs apps/mobile/test/personal-bot-connect.test.mjs apps/mobile/test/personal-cache.test.mjs apps/mobile/test/personal-routes.test.mjs apps/mobile/test/personal-removal.test.mjs`。[重连测试](../../apps/mobile/test/personal-bot-connect.test.mjs)使用实际握手、临时双库及 App 业务代码，模拟系统事件、原生传输、服务答复和重试时钟。真实网络恢复到重新可交互的时间仍按现场记录统计。
+
+N02 的[已有系统 VPN 设置](../../apps/mobile/src/personal/RouteSettings.tsx)只接受当前前台页面的一次操作。打开菜单、保存和在线切换时分别调用 `personal/routes/get`。[地址核验](../../apps/mobile/src/personal/routes.ts)检查原连接下的签名内容及修订，再读手机选择，避免使用验签前的旧值。保存后读回一致才显示已保存。若结果不明，重新打开页面核实。离线页无法先获取签名清单，仍在拨号前核对本地选择并在握手中核实原绑定。[页面测试](../../apps/mobile/test/personal-routes.test.mjs)模拟权限环境和本机存储。工作台和独立 Bot 的协议测试使用临时签名身份和模拟 VPN 网络，未验证真实路由或内嵌入网。
+
+[提醒设置](../../apps/mobile/src/personal/AlertSettings.tsx)只接受当前前台页面及当前状态下的操作。[个人提醒](../../apps/mobile/src/personal/alerts.ts)按连接核对配置次序。取消或退役会结束本地等待。关闭沿用 `DEFAULT_LIMITS.reqTimeoutMs`，当前为 15 秒。只有收到原生 `off` 才确认关闭，超时不自动重试。系统服务可能仍在运行，手机权限弹窗也可能继续显示。
+
+运行 `node --test --test-isolation=none apps/mobile/test/personal-alerts.test.mjs apps/mobile/test/personal-sensitive.test.mjs apps/mobile/test/personal-bot.test.mjs apps/mobile/test/personal-bot-connect.test.mjs`。覆盖旧按钮、权限与关闭回执迟到、发布故障、当前订阅和切换连接。测试替身模拟原生通知、权限与前后台，不计入锁屏、送达及耗电验收。
+
+[移除确认](../../apps/mobile/src/personal/RemovalView.tsx)只接受当前前台页面的一次确认。离线页取消重试并等待原连接关闭，等待前后都核对连接尝试。[移除流程](../../apps/mobile/src/personal/removal.ts)按绑定使正在读取的旧标记和未完成的握手失效。连接时总要读取 `unbind`，与原生存储删除接口是否可用无关。隔离探针也读取独立的测试标记。双路径测试分别覆盖正常回执后立即断开、回执丢失后本机删除失败和再次清理。系统弹窗、前后台切换与手机存储使用测试替身。
+
+从仓库根运行 `node --test --test-isolation=none apps/mobile/test/personal-bot*.test.mjs`。[独立 Bot 账本](../../apps/mobile/src/personal/bot/journal.ts)在同一 JS 进程内串行读取、核对冲突和登记。消息按话题限制，新建话题和选模各按当前绑定与授权范围限制。未决选模同时阻止发送。发现冲突后重新读取原记录。[话题页面](../../apps/mobile/src/personal/bot/PersonalBotView.tsx)每次打开话题都使用新的订阅标识。登记写入并读回后、投递前，把原操作号与当前这次编辑关联，正文只在页面内存中暂存。查明确未投递且没有另行编辑时才恢复原草稿。回归用原生控件、存储和节点答复的测试替身，不能证明多个进程之间互斥。
+
+[独立 Bot 回合](../../apps/mobile/src/personal/bot/bot.ts)在保存开始回执和等待订阅答复时最多暂存 257 帧，可容纳节点完整的 256 帧回放和紧随其后的终帧。已有流与暂存文字合计上限为 1,048,576 个 UTF-16 码元，单帧仍按协商的字节上限验证。显示前核对原话题、回合、序号及终帧请求号。超量或序号有缺口时丢弃暂存内容，直接查询原回合并回读历史。正在核对其他操作时，实时缺口会触发一次延后的原号查询。切换话题时旧缓存失效。
+
+[隔离构建工具](../../tools/android-env/personal-debug/README.md)区分测试资源包、真正的调试构建和正式签名验收。执行 `node tools/android-env/personal-debug/prepare.mjs --bundle`，在同一临时工程内依次生成带预设和空预设的资源，比较 Metro JS 与 Hermes 字节码并检查旧值残留。预构建、JVM 用例或单独导出 JS 均不等于安装成功。验收前核对 AAR、包名、同签名覆盖条件和版本来源。用[记录工具](../../tools/mobile-e2e/cet078/README.md)分开跟踪断外网、切换、手机密存、权限、锁屏和恢复。
+
+Windows 的 `--link` 示例需将最后一个参数换成已在仓库临时目录独立构建的 AAR。它核对调试版链接后的清单、应用及库 DEX，再复用同一份 Gradle 缓存验证空预设、托管测试预设、再次清空的合并结果。该检查不生成 APK。调试模板允许开发用明文流量，正式包仍需单独核对网络安全配置。
+
+Windows 上 Ninja 在编译器探测时停滞，可将 `--link` 换为 `--assemble-make`，用 NDK 内置 Make 调度 CMake，再交给 Gradle 打包。核对方式和工具链见[隔离构建说明](../../tools/android-env/personal-debug/README.md)。该调试包依赖 Metro，使用本轮一次性证书，不安装到持有正式身份的设备。
+
+[备份规则插件](../../apps/mobile/plugins/withPrivateBackup.js)统一生成 `allowBackup=false` 和旧备份、云备份、设备迁移的排除规则。为避免身份和节点副本随换机恢复，九个数据域均排除，普通偏好也不随系统备份迁移。原地升级保留原存储路径。仍须检查正式包清单、同签名覆盖和设备厂商的实际迁移行为。
+
+使用工作区的 TypeScript 解析器从账号模块提取退役记录的固定键名。预构建只把键名的 SHA-256 写入应用清单的 `dev.dshmobile.nativemod.RETIREMENT_INDEX`，不读取任何设备数据。每次改动都须重新预构建。[冷推送准入](../../apps/mobile/modules/dsh-mobile-native/android/src/main/java/dev/dshmobile/nativemod/InstallInspection.kt)从同一份快照检查该键是否存在并核对原登录。缺少清单项或有待处理的退役记录时，通知不放行。
+
+[个人交付文件](../../apps/mobile/src/personal/sensitive/files.ts)限定单次保存，选目录和写入期间均计入当前连接的待处理数量。个人方式单独使用临时目录授权。通过 [Expo 句柄](../../apps/mobile/src/personal/sensitive/android-save.ts)打开私有空文件，先移除目录项，再逐片暂存。预览仍只在内存中处理。保存前核对全部窗口、总长度和源版本，保存后再次向原工作台核实。单次输出最多 256 KiB。覆盖[最大 64 MiB 合成文件和中断](../../apps/mobile/test/personal-sensitive.test.mjs)及[目录与句柄失败](../../apps/mobile/test/personal-android-save.test.mjs)。真机还需检查系统选择器返回、匿名句柄、低空间、云盘提供方、强杀和原托管目录权限是否保持。
+
 ## 知识库与私聊
 
 [知识库页面](../../apps/mobile/src/screens/BotKnowledgeScreen.tsx)按账号、节点、Bot 和空间修订装配。[状态管理](../../apps/mobile/src/store/bot-knowledge.ts)负责能力判断、响应校验、清理过期引用和核对操作回执。[回复操作](../../apps/mobile/src/screens/KnowledgeChat.tsx)只允许明确归属主空间的消息进入预览，正文不会写入回执存储。回到前台重新核对 OAuth 和节点状态。
@@ -110,7 +171,7 @@ macOS 默认还会读取 `$CETUS_TOOLCHAIN/platform.env`。`platformId` 是 Gate
 
 ## 平台登录、手机接入与托管连接
 
-构建时同时设置 `EXPO_PUBLIC_PLATFORM_ORIGIN` 和 `EXPO_PUBLIC_PLATFORM_ID`，分别指定公网 HTTPS origin 和 Gateway 平台标识。配置或安全存储不可用时显示初始化错误。平台 HTTPS 走 Android 系统网络，执行系统 CA 与主机名校验并拒绝重定向。业务使用绑定中的地址与 SPKI 经内嵌 Tailnet 连接精确的 `/mobile/v3`。
+带平台预设时，构建参数 `EXPO_PUBLIC_PLATFORM_ORIGIN` 和 `EXPO_PUBLIC_PLATFORM_ID` 分别指定公网 HTTPS origin 和 Gateway 平台标识。显式空预设允许主动设置平台。已有安装优先恢复经核实的原来源。配置损坏或安全存储不可用时显示初始化错误。平台 HTTPS 走 Android 系统网络，执行系统 CA 与主机名校验并拒绝重定向。业务使用绑定中的地址与 SPKI 经内嵌 Tailnet 连接精确的 `/mobile/v3`。
 
 [启动装配](../../apps/mobile/src/bootstrap.ts)区分安装包缺参数、平台地址非法和平台服务初始化失败。前两种需核对安装包，后一种先检查设备安全存储并重试。[托管连接](../../apps/mobile/src/store/platform-business/host-connector.ts)负责校时、握手与 503 退避，[账号客户端](../../apps/mobile/src/agent/platform-account.ts)负责合并请求及旧网关回退。仅在尚未发送握手且主体、代次和期限均有效时复用租约。连接池仍按电脑和登记隔离。
 
@@ -252,7 +313,7 @@ App 版本源为包版本、Expo 版本及 `APP_VERSION_FALLBACK`。每次发布
 3. 使用[离线发布工具](../../tools/release/publish.mjs)为实际 APK 生成签名清单与发布目录。APK 安装签名和清单签名各有独立信任边界。
 4. 默认使用会话自动发布命令将原 APK 和签名清单提交到 Gateway，校验后发布并记录操作 ID。命令为 `pnpm release:app --origin <https origin> --apk <release.apk> --secrets <密钥目录>`。没有自动发布密钥时，仍可在 Gateway `/console/releases` 手动上传原 APK 与签名清单并发布。通过实际更新地址复核 APK 与清单，再用真机验证查询、下载校验与覆盖安装。[网关运维](../gateway/operations.md)
 
-[原生更新接线](../../apps/mobile/src/native/index.ts)使用构建时的平台 HTTPS origin 获取 Gateway 已发布的签名清单和 APK。网络层核对系统 CA 与主机名，拒绝重定向。App 检查清单签名、有效期、构建号和 APK 字节。源码与当前更新产物的版本关系见[模块说明](../../apps/mobile/README.md)。
+托管方式的[原生更新接线](../../apps/mobile/src/native/index.ts)使用启动时已核实的平台 HTTPS origin 获取 Gateway 已发布的签名清单和 APK。网络层核对系统 CA 与主机名，拒绝重定向。App 检查清单签名、有效期、构建号和 APK 字节。源码与当前更新产物的版本关系见[模块说明](../../apps/mobile/README.md)。
 
 ## 本地诊断
 

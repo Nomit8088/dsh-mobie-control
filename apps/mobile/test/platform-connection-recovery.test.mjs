@@ -9,12 +9,13 @@ function setup(t, options = {}) {
   const f = fixture();
   const transport = fakeTransport(f);
   const open = transport.openSocket;
-  const stats = { issued: 0, dialed: 0, sent: 0, diagnostics: [] };
+  const stats = { issued: 0, dialed: 0, sent: 0, diagnostics: [], routes: [] };
   let now = 0;
   t.mock.method(performance, "now", () => now);
   transport.openSocket = (url, pin, callbacks) => {
+    stats.routes.push({ url, pin });
     if (++stats.dialed > (options.failures ?? 1)) return open(url, pin, callbacks);
-    const reject = () => callbacks.onError("private-data", "ERR_BRIDGE_UNAVAILABLE", {
+    const reject = () => callbacks.onError("private-data", options.code ?? "ERR_BRIDGE_UNAVAILABLE", {
       httpStatus: options.httpStatus ?? 503, retryAfterMs: options.delay ?? 7000, authorityRefreshing: true,
     });
     queueMicrotask(() => options.afterOffer ? callbacks.onOpen() : reject());
@@ -59,6 +60,8 @@ test("only an explicit pre-offer 503 can reuse a lease and suppress duplicate fo
 
 for (const [name, options, change] of [
   ["error after sending offer", { afterOffer: true }],
+  ["U04 an HTTP 404 at the original Bridge", { httpStatus: 404, code: "ERR_BRIDGE_ENDPOINT_NOT_FOUND" }],
+  ["U04 a pin mismatch even with a 503 hint", { code: "ERR_TLS_PIN_MISMATCH" }],
   ["missing upgrade evidence", { httpStatus: 0 }],
   ["expired retry window", {}, h => h.advance(30_000)],
   ["expired local lease", {}, h => { h.account.canRetryBusinessLease = () => false; }],
@@ -74,6 +77,8 @@ for (const [name, options, change] of [
   change?.(h);
   assert.deepEqual(await h.connect(), { ok: true });
   assert.equal(h.stats.issued, 2);
+  const expected = { url: h.f.verifiedBinding.socketUrl, pin: h.f.pinBytes.toString("base64url") };
+  assert.deepEqual(h.stats.routes, [expected, expected]);
 });
 
 test("a changed registration never inherits the previous registration's backoff", async t => {

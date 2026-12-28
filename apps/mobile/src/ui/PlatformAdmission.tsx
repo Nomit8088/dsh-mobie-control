@@ -19,11 +19,12 @@ export { canResumePlatformHome, platformStartupProgress };
 
 const noSubscription = () => () => {};
 
-export function PlatformAdmission({ client, overlay, recent, botCache, children }: {
+export function PlatformAdmission({ client, overlay, recent, botCache, openConnections, children }: {
   client: PlatformAccountClient;
   overlay: PlatformOverlay;
   recent?: PlatformRecentSessions | undefined;
   botCache?: BotCache | undefined;
+  openConnections?: () => void;
   children: ReactNode;
 }) {
   const phase = useSyncExternalStore(overlay.subscribe, overlay.getSnapshot);
@@ -87,6 +88,7 @@ export function PlatformAdmission({ client, overlay, recent, botCache, children 
         ) : (
           <ActionButton label="刷新状态" disabled={busy} onPress={() => overlay.refresh()} />
         )}
+        {openConnections && <ActionButton label="连接与设备" disabled={busy} onPress={openConnections} />}
         <ActionButton label={pendingAction === "logout" ? "正在退出…" : "退出平台账号"}
           disabled={busy} onPress={() => void action(false)} style={{ backgroundColor: "transparent" }} />
       </View>

@@ -1,6 +1,10 @@
+import { type OutboundFrame } from "@dsh-mobile/protocol";
 import { type DshTimelineBinding, type HostPolicySnapshot } from "@dsh-mobile/protocol";
 import { type MobileInteractionsService } from "./plugin-interactions.ts";
-import { type SessionControllerLike } from "./sessions.ts";
+import { FileService } from "./files.ts";
+import { PendingManager } from "./pending.ts";
+import { SessionService, type SessionControllerLike } from "./sessions.ts";
+import { WorkspaceService } from "./workspaces.ts";
 import { type BridgeConfig, type HostDescriptor } from "./types.ts";
 import { type BindChannel, type BindProof, type TaskCommand, type TaskReceipt } from "@dsh-mobile/protocol/task-journal";
 import { CordisTaskHost } from "./task-cordis-host.ts";
@@ -76,6 +80,7 @@ export declare class Bridge {
     private pluginInteractionsProvided;
     private readonly pluginSessionAgents;
     private readonly ctx;
+    private readonly controller;
     private readonly config;
     private readonly dataDir;
     private store;
@@ -105,6 +110,10 @@ export declare class Bridge {
     private readonly nas;
     private readonly knowledgeHost;
     private admin;
+    private direct?;
+    private unregisterDirect?;
+    private readonly directPending;
+    private localOrigin?;
     /** Bearer token guarding every /admin/* route (docs/shared/security.md). */
     private adminToken;
     private hostIdentity;
@@ -133,7 +142,25 @@ export declare class Bridge {
     private taskResourceAdapter;
     constructor(ctx: BridgeContext, config: BridgeConfig, platformTest?: BridgeTestOptions, inventory?: Bridge["taskInventory"], taskCommands?: BridgeTaskCommands);
     get hostDescriptor(): HostDescriptor;
+    /** Host-local dependencies only. Admission and every publication still require a live domain and device grant. */
+    personalDependencies(): Readonly<{
+        ctx: BridgeContext;
+        controller: SessionControllerLike;
+        sessions: SessionService;
+        workspaces: WorkspaceService;
+        dataDir: string;
+        readonly files: FileService | undefined;
+        readonly pending: PendingManager | undefined;
+        readonly ownerReady: boolean;
+        onPending(listener: (frame: OutboundFrame, sessionId: string) => void): () => void;
+        enableLocal: () => void;
+        disableLocal: () => Promise<void>;
+        domain: () => Promise<import("./personal-domain.ts").PersonalDomain>;
+    }>;
     start(): Promise<void>;
+    private initFiles;
+    private initPending;
+    private startAdmin;
     private initializeStore;
     private startOwnerWithRetry;
     private bindProviderOnce;

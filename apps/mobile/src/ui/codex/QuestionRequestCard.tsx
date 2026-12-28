@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Pressable, Text, TextInput, View } from "react-native";
 import type { QuestionAnswerItem, QuestionItem, QuestionPhase } from "@dsh-mobile/protocol";
 
@@ -40,7 +40,7 @@ export function QuestionRequestCard({
   const fonts = useCodexFonts();
   const [drafts, setDrafts] = useState<QuestionDrafts>(() => emptyQuestionDrafts(questions));
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     setDrafts(emptyQuestionDrafts(questions));
     // Reset local answers when the underlying pending identity/phase changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -48,6 +48,18 @@ export function QuestionRequestCard({
 
   const ready = useMemo(() => allQuestionsAnswerable(questions, drafts), [questions, drafts]);
   const respondable = answerable && !busy;
+  // An edit invalidates the old submit before React commits. A busy interval retires the old controls too.
+  const controls = useMemo(() => ({}), [pendingId, phase, questions, respondable]);
+  const displayed = useRef<{ controls: object; drafts: QuestionDrafts | null } | null>(null);
+  useLayoutEffect(() => {
+    displayed.current = respondable ? { controls, drafts: ready ? drafts : null } : null;
+    return () => { displayed.current = null; };
+  }, [controls, drafts, respondable, ready]);
+  function edit(update: (current: QuestionDrafts) => QuestionDrafts) {
+    if (displayed.current?.controls !== controls) return;
+    displayed.current.drafts = null;
+    setDrafts(update);
+  }
   const phaseLabel = phase === "continued" ? "后续回答" : "当前回合";
   const phaseHint = phase === "continued"
     ? "该问题已转入后续回答路径：答复会进入电脑端队列，可在之后的新回合中生效。"
@@ -109,7 +121,7 @@ export function QuestionRequestCard({
                     accessibilityState={{ checked: selected, disabled: !respondable }}
                     disabled={!respondable}
                     onPress={() =>
-                      setDrafts((current) => ({
+                      edit((current) => ({
                         ...current,
                         [question.id]: toggleQuestionOption(question, current[question.id] ?? draft, option.label),
                       }))
@@ -152,7 +164,7 @@ export function QuestionRequestCard({
                   value={draft.custom}
                   editable={respondable}
                   onChangeText={(value) =>
-                    setDrafts((current) => ({
+                    edit((current) => ({
                       ...current,
                       [question.id]: { ...(current[question.id] ?? draft), custom: value },
                     }))
@@ -178,7 +190,11 @@ export function QuestionRequestCard({
           label="提交回答"
           variant="primary"
           disabled={!respondable || !ready}
-          onPress={() => onAnswer(buildQuestionAnswers(questions, drafts, { preserveWhitespace: true }))}
+          onPress={() => {
+            if (displayed.current?.controls === controls && displayed.current.drafts === drafts) {
+              onAnswer(buildQuestionAnswers(questions, drafts, { preserveWhitespace: true }));
+            }
+          }}
         />
       ) : !statusLabel && (
         <Text style={text(fonts.tiny, { color: colors.textSecondary })}>当前仅可查看，请在电脑端或由会话所有者回答。</Text>

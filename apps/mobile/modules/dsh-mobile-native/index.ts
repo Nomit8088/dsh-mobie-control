@@ -13,6 +13,9 @@ import { requireNativeModule } from "expo";
 import type { EventEmitter } from "expo";
 import type { SpeechNativeEvent } from "../../src/contracts/speech.ts";
 import type { TailnetSnapshot } from "../../src/contracts/tailnet.ts";
+import type { AccessNative } from "../../src/access/startup.ts";
+import type { PersonalNative, PersonalSocketEvent } from "../../src/personal/socket.ts";
+import type { AlertNative } from "../../src/personal/alerts.ts";
 
 export interface NativeSystemBarInsets {
   top?: number;
@@ -316,7 +319,7 @@ export interface NativeBackgroundState {
 }
 
 /** Native module surface of `DshMobileNative` (Android only). */
-export interface DshMobileNativeApi {
+export interface DshMobileNativeApi extends AccessNative, Omit<PersonalNative, "addListener" | "verifyText" | "randomBytes">, AlertNative {
   /** Only the current, explicitly enabled runtime; does not restart after process reclamation. */
   syncBackgroundState(state: { enabled: boolean; hostNames?: string[]; configuredCount?: number; connectedCount?: number;
     mode?: "dsh" | "events" | "both"; eventsEnabled?: boolean; eventsConnected?: boolean;
@@ -613,6 +616,7 @@ export type DshMobileNativeEvents = {
   onNotificationAction: (action: NativeNotificationAction | NativeApprovalHint) => void;
   onBackgroundState: (snapshot: NativeBackgroundState) => void;
   onSocketEvent: (event: NativeSocketEvent) => void;
+  onPersonalSocketEvent: (event: PersonalSocketEvent) => void;
   onPublicWssEvent: (event: NativePublicWssEvent) => void;
   onUpdateDownloadEvent: (snapshot: NativeUpdateDownloadState) => void;
 };

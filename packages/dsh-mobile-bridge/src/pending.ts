@@ -92,6 +92,8 @@ export interface PendingManagerDeps {
   broadcast(frame: OutboundFrame, sessionId: string): void;
   /** Enable strict correlation when approval cards are exposed through platform authorization. */
   strictApprovalEvidence?: boolean;
+  /** Only the direct personal listener captures an originating Agent and live waterfall claim. */
+  personal?: boolean;
   sendTo(connection: MobileSink, frame: OutboundFrame): void;
   log(level: "info" | "warn" | "error", message: string): void;
   /**
@@ -128,7 +130,7 @@ const QUESTION_EVIDENCE_POLL_MS = 1500;
 const OPEN_QUESTION_SETTLE_GRACE_MS = 12_000;
 const CONTINUED_QUESTION_SETTLE_GRACE_MS = 20_000;
 
-function enrichFromToolArguments(raw: unknown): { commandText?: string; diffText?: string } {
+export function enrichFromToolArguments(raw: unknown): { commandText?: string; diffText?: string } {
   let value: unknown = raw;
   if (typeof raw === "string") {
     try {
@@ -164,7 +166,7 @@ function textBlocks(content: unknown): string {
   return "";
 }
 
-function parseToolResultJson(content: unknown): Record<string, unknown> | undefined {
+export function parseToolResultJson(content: unknown): Record<string, unknown> | undefined {
   const text = textBlocks(content);
   if (text.length === 0) return undefined;
   try {
@@ -194,7 +196,7 @@ function parseAnswers(value: unknown): QuestionAnswerItem[] | undefined {
   return out;
 }
 
-function matchesQuestions(questions: QuestionItem[], answers: QuestionAnswerItem[]): boolean {
+export function matchesQuestions(questions: QuestionItem[], answers: QuestionAnswerItem[]): boolean {
   if (!questions.length || answers.length !== questions.length) return false;
   const remaining = new Map(answers.map(answer => [answer.id, answer]));
   for (const question of questions) {
@@ -245,6 +247,9 @@ export class PendingManager {
   private polling = false;
   private disposed = false;
   private readonly submitting = new Map<string, { value: string; promise: Promise<RespondValue> }>();
+  private readonly personalClaims = new WeakMap<PendingRecord, {
+    token: object; agent: WeakRef<object>; session: WeakRef<object>; alive: () => boolean; generation: number;
+  }>();
 
   constructor(deps: PendingManagerDeps) {
     this.deps = deps;
@@ -257,6 +262,60 @@ export class PendingManager {
 
   get currentRevision(): number {
     return this.revision;
+  }
+
+  get personalReady(): boolean {
+    return !this.disposed && this.deps.personal === true && this.deps.strictApprovalEvidence === true
+      && !!this.deps.claimFreshRequest && this.deps.owner.ready && this.ownerGeneration > 0
+      && typeof this.deps.owner.respond === 'function';
+  }
+
+  private capturePersonal(record: PendingRecord, alive?: () => boolean): void {
+    if (!this.personalReady || !alive?.()) return;
+    const agent = this.deps.activeAgent(record.sessionId);
+    if (agent?.id !== record.agentId || agent.session.id !== record.sessionId) return;
+    this.personalClaims.set(record, { token: {}, agent: new WeakRef(agent), session: new WeakRef(agent.session), alive, generation: this.ownerGeneration });
+  }
+
+  personalTarget(pendingId: string) {
+    const record = this.live.get(pendingId);
+    if (!this.personalReady || !record || !this.canAnswer(record) || !record.callId || !record.eventId
+      || (record.kind === 'question' && !record.callIdVerified)) return;
+    const claim = this.personalClaims.get(record);
+    const agent = this.deps.activeAgent(record.sessionId);
+    if (!claim || claim.generation !== this.ownerGeneration || !agent || claim.agent.deref() !== agent
+      || claim.session.deref() !== agent.session || agent.id !== record.agentId || agent.session.id !== record.sessionId
+      || (record.phase !== 'continued' && !claim.alive())) return;
+    for (const other of this.live.values()) {
+      if (other !== record && other.sessionId === record.sessionId && other.kind === record.kind && other.callId === record.callId) return;
+    }
+    return { item: this.listItem(record), session: agent.session, timed: record.waitTimed === true, token: claim.token };
+  }
+
+  /** A reconnect may query a retained decision, never inherit another Agent or owner's attempt. */
+  personalSettlement(bindingId: string, operationId: string) {
+    if (!this.personalReady) return;
+    let match: PendingRecord | undefined;
+    for (const record of this.retained.values()) {
+      if (record.answer?.bindingId !== bindingId || record.attempt?.operationId !== operationId) continue;
+      if (match) return;
+      match = record;
+    }
+    if (!match || match.closedReason !== 'settled' || match.closedAt === undefined
+      || this.now() - match.closedAt >= (this.deps.retentionMs ?? 3_600_000)
+      || !this.personalAcknowledged(match.pendingId, bindingId, operationId)) return;
+    const claim = this.personalClaims.get(match);
+    const agent = this.deps.activeAgent(match.sessionId);
+    if (!claim || claim.generation !== this.ownerGeneration || !agent || agent !== claim.agent.deref()
+      || agent.id !== match.agentId || agent.session !== claim.session.deref() || agent.session.id !== match.sessionId) return;
+    return { token: claim.token, session: agent.session };
+  }
+
+  personalAcknowledged(pendingId: string, bindingId: string, operationId: string): boolean {
+    const record = this.live.get(pendingId) ?? this.retained.get(pendingId);
+    return !!record && record.answer?.bindingId === bindingId && record.answer.acknowledged
+      && record.attempt?.operationId === operationId && !record.external && !record.cancelSeen
+      && !record.answerUnknown && (!record.closedReason || record.closedReason === 'settled');
   }
 
   private nextPendingId(): string { return "p_" + randomUUID(); }
@@ -400,6 +459,7 @@ export class PendingManager {
       };
       this.live.set(record.pendingId, record);
       this.byEventId.set(frame.eventId, record.pendingId);
+      this.capturePersonal(record, fresh);
       this.bumpRevision();
       this.broadcastRecord(record);
       this.openReminder(record, fresh);
@@ -437,6 +497,7 @@ export class PendingManager {
     };
     this.live.set(record.pendingId, record);
     this.byEventId.set(frame.eventId, record.pendingId);
+    this.capturePersonal(record, fresh);
     this.bumpRevision();
     this.broadcastRecord(record);
     this.openReminder(record, fresh);
@@ -528,6 +589,7 @@ export class PendingManager {
     authorize?: (sessionId: string) => void,
     operationId?: string,
     beforeAnswer?: (sessionId: string) => Promise<void>,
+    confirmTarget?: () => void,
   ): Promise<RespondValue> {
     if (this.disposed) throw new BridgeError("interaction/unavailable", "bridge is stopping");
     const record = this.live.get(pendingId) ?? this.retained.get(pendingId);
@@ -552,6 +614,7 @@ export class PendingManager {
     };
     const inFlight = this.submitting.get(pendingId);
     if (inFlight !== undefined) {
+      if (confirmTarget) throw new BridgeError('operation/conflict');
       if (inFlight.value !== value) throw new BridgeError("interaction/conflict", "a different answer is being submitted");
       try {
         const result = await inFlight.promise;
@@ -566,6 +629,7 @@ export class PendingManager {
     let invoked = false;
     const admit = () => {
       checkStillAvailable();
+      confirmTarget?.();
       if (this.live.get(pendingId) !== record || !this.canAnswer(record) || generation !== this.ownerGeneration ||
           (record.phase !== "continued" && this.deps.owner.ready === false)) throw new BridgeError("interaction/unavailable");
       if (authorize) record.guardedAnswer = true;

@@ -45,7 +45,8 @@ internal class PlatformSecureStoreException(val code: String, message: String) :
 internal class PlatformSecureStore(
   context: Context,
   fileName: String = "dsh-mobile-platform-secrets.json",
-) {
+  private val keyAlias: String = ALIAS,
+) : ActiveStore {
   private val file = AtomicFile(File(context.applicationContext.noBackupFilesDir, fileName))
   private val mutexFile = File(file.baseFile.path + ".lock")
   private val witness = AtomicFile(File(file.baseFile.path + ".dispatch"))
@@ -106,6 +107,35 @@ internal class PlatformSecureStore(
   }
   private val random = SecureRandom()
 
+  fun inspect(filter: (String) -> Boolean): Map<String, String> = synchronized(processLock) {
+    val bytes = readInspectionFile(file.baseFile)
+    if (bytes == null) {
+      // A surviving alias without its encrypted records is a damaged install, not a first launch.
+      check(!KeyStore.getInstance(KEYSTORE).apply { load(null) }.containsAlias(keyAlias))
+      return@synchronized emptyMap()
+    }
+    decodeRecords(bytes).filterKeys(filter).mapValues { decrypt(it.value) }
+  }
+
+  override fun activeRaw(): String? {
+    val records = inspect { it.startsWith("cetus.active.") }
+    check(records.keys.all { it == ActiveAccess.KEY })
+    return records[ActiveAccess.KEY]
+  }
+
+  fun managedActive(): Boolean = runCatching { activeRaw()?.let { ActiveAccess.parse(it).permitsManaged() } ?: true }.getOrDefault(false)
+
+  /** Persist one legal phase under the same lock used by login writes, and verify it before returning. */
+  override fun compareAndSetActive(expected: String?, next: String, retired: SwitchIntent?) = exclusive {
+    check(keyAlias == ALIAS && activeRaw() == expected)
+    ActiveAccess.parse(next).requireNext(expected?.let(ActiveAccess::parse), retired)
+    val records = readRecords()
+    records[ActiveAccess.KEY] = encrypt(next)
+    writeRecords(records)
+    syncDirectory()
+    check(activeRaw() == next)
+  }
+
   fun get(logicalKey: String): String? = exclusive {
     validateKey(logicalKey)
     val records = readRecords()
@@ -117,7 +147,7 @@ internal class PlatformSecureStore(
   fun set(logicalKey: String, value: String) = exclusive {
     validateKey(logicalKey)
     val records = readRecords()
-    check(logicalKey != LOCKS && logicalKey != GUARD)
+    check(logicalKey != LOCKS && logicalKey != GUARD && !logicalKey.startsWith("cetus.active."))
     records[logicalKey] = encrypt(value)
     writeRecords(records)
   }
@@ -125,7 +155,7 @@ internal class PlatformSecureStore(
   fun delete(logicalKey: String) = exclusive {
     validateKey(logicalKey)
     val records = readRecords()
-    check(logicalKey != LOCKS && logicalKey != GUARD)
+    check(logicalKey != LOCKS && logicalKey != GUARD && !logicalKey.startsWith("cetus.active."))
     if (records.remove(logicalKey) == null) return@exclusive
     writeRecords(records)
   }
@@ -140,12 +170,13 @@ internal class PlatformSecureStore(
     }
   }
 
-  private fun secretKey(): SecretKey {
+  private fun secretKey(create: Boolean): SecretKey {
     val keyStore = KeyStore.getInstance(KEYSTORE).apply { load(null) }
-    (keyStore.getEntry(ALIAS, null) as? KeyStore.SecretKeyEntry)?.let { return it.secretKey }
+    (keyStore.getEntry(keyAlias, null) as? KeyStore.SecretKeyEntry)?.let { return it.secretKey }
+    check(create && !keyStore.containsAlias(keyAlias) && !file.baseFile.exists())
     val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE)
     generator.init(
-      KeyGenParameterSpec.Builder(ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+      KeyGenParameterSpec.Builder(keyAlias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
         .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
         .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
         .setRandomizedEncryptionRequired(true)
@@ -156,7 +187,7 @@ internal class PlatformSecureStore(
 
   private fun encrypt(value: String): String {
     val cipher = Cipher.getInstance(TRANSFORMATION)
-    cipher.init(Cipher.ENCRYPT_MODE, secretKey())
+    cipher.init(Cipher.ENCRYPT_MODE, secretKey(create = true))
     val iv = cipher.iv
     val ciphertext = cipher.doFinal(value.toByteArray(Charsets.UTF_8))
     val packed = ByteArray(iv.size + ciphertext.size)
@@ -176,8 +207,8 @@ internal class PlatformSecureStore(
     }
     return try {
       val cipher = Cipher.getInstance(TRANSFORMATION)
-      cipher.init(Cipher.DECRYPT_MODE, secretKey(), GCMParameterSpec(TAG_BITS, packed, 0, IV_BYTES))
-      String(cipher.doFinal(packed, IV_BYTES, packed.size - IV_BYTES), Charsets.UTF_8)
+      cipher.init(Cipher.DECRYPT_MODE, secretKey(create = false), GCMParameterSpec(TAG_BITS, packed, 0, IV_BYTES))
+      cipher.doFinal(packed, IV_BYTES, packed.size - IV_BYTES).decodeToString(throwOnInvalidSequence = true)
     } catch (_: Throwable) {
       throw PlatformSecureStoreException(PlatformSecureStoreException.DECRYPT_FAILED, "cannot decrypt platform secret")
     }
@@ -190,9 +221,13 @@ internal class PlatformSecureStore(
     } catch (_: Throwable) {
       throw PlatformSecureStoreException(PlatformSecureStoreException.READ_FAILED, "cannot read platform store")
     }
+    return decodeRecords(bytes)
+  }
+
+  private fun decodeRecords(bytes: ByteArray): LinkedHashMap<String, String> {
     if (bytes.isEmpty()) throw PlatformSecureStoreException(PlatformSecureStoreException.READ_FAILED, "empty platform store")
     val json = try {
-      JSONObject(String(bytes, Charsets.UTF_8))
+      JSONObject(bytes.decodeToString(throwOnInvalidSequence = true))
     } catch (_: Throwable) {
       throw PlatformSecureStoreException(PlatformSecureStoreException.READ_FAILED, "corrupt platform store")
     }
@@ -200,7 +235,7 @@ internal class PlatformSecureStore(
     val names = json.names() ?: return records
     for (index in 0 until names.length()) {
       val name = names.getString(index)
-      records[name] = json.getString(name)
+      records[name] = json.get(name) as? String ?: throw PlatformSecureStoreException(PlatformSecureStoreException.READ_FAILED, "invalid record")
     }
     return records
   }

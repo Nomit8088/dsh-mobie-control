@@ -1,0 +1,503 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Cetus 个人直连 · 30 秒交互演示</title>
+<style>
+  :root { color-scheme:light; --paper:#f5f6f8; --card:#fff; --ink:#171a24; --muted:#566175; --line:#dfe4ed;
+    --blue:#354fb7; --pale:#edf1ff; --ok:#117655; --action:#171a24; --buttonText:#fff; --key:#405cc5; }
+  * { box-sizing:border-box }
+  body { margin:0; color:var(--ink); background:var(--paper); font:15px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",system-ui,sans-serif }
+  button,input { font:inherit; color:inherit; cursor:pointer; touch-action:manipulation }
+  button { background:transparent; border:0; min-height:44px; min-width:44px; display:inline-flex; align-items:center; justify-content:center; gap:8px;
+    padding:0 14px; border-radius:12px; font-weight:600; transition:background .18s, color .18s }
+  button:hover:not(:disabled) { background:var(--pale); color:var(--blue) }
+  button:disabled { opacity:.36; cursor:default }
+  :focus-visible { outline:3px solid var(--key); outline-offset:3px }
+  h1,h2,p { margin:0 }
+  .wrap { width:min(1160px,94%); margin:auto }
+  .symbols { position:absolute; width:0; height:0; overflow:hidden }
+  .icon { display:block; width:20px; height:20px; flex-shrink:0; fill:none; stroke:currentColor; stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round }
+  header { background:var(--card); border-bottom:1px solid var(--line) }
+  header>.wrap, .intro, .controlRow, .brand, .mode, .chapterTitle { display:flex; align-items:center; justify-content:space-between; gap:12px }
+  header>.wrap { padding:13px 0 }
+  .brand { gap:9px; font-size:23px; font-weight:730; letter-spacing:-.7px }
+  .brand span { font-size:15px; letter-spacing:.06em; font-weight:550; color:var(--muted); padding-left:15px; margin-left:6px; border-left:1px solid var(--line) }
+  .brand svg { width:42px; height:38px }
+  .mode { padding:4px; gap:3px; border-radius:27px; background:var(--paper); border:1px solid var(--line) }
+  .mode button { padding:0 20px; border-radius:23px; color:var(--muted); font-size:14px }
+  .mode [aria-pressed=true] { color:var(--blue); background:var(--card); box-shadow:0 2px 6px #152e5517,0 0 0 1px #8292c425 }
+  .intro { margin:26px 0 20px; flex-wrap:wrap }
+  h1 { font-size:clamp(25px,2.5vw,34px); line-height:1.35; letter-spacing:-.035em; font-weight:720 }
+  .label { display:flex; align-items:center; gap:8px; font-size:14px; color:var(--muted) }
+  .label svg { width:18px }
+  .lesson { display:grid; grid-template-columns:minmax(0,1fr) 280px; align-items:stretch; gap:18px }
+  .player,.chapters { border-radius:24px; background:var(--card); border:1px solid var(--line); box-shadow:0 9px 26px #182f5407; min-width:0 }
+  .player { overflow:hidden; display:flex; flex-direction:column }
+  .stage { position:relative; isolation:isolate; background:linear-gradient(145deg,#102347,#153e73 62%,#0b4c69); color:white; overflow:hidden }
+  .ocean { position:absolute; inset:0; width:100%; height:100%; z-index:-1 }
+  .equipment { display:flex; justify-content:space-between; align-items:center; padding:3.8% 6.5% 3.8% 3%; position:relative }
+  .device { display:flex; flex-direction:column; align-items:center; min-width:0; gap:10px }
+  .computer { width:65% }
+  .handset { width:28% }
+  .deviceLabel { display:flex; gap:7px; align-items:center; color:#dce9ff; font-size:13px; font-weight:600; letter-spacing:.055em }
+  .deviceLabel .icon { width:16px; height:16px }
+  .device>svg { display:block; width:100%; height:auto; filter:drop-shadow(0 16px 15px #05122f4d); overflow:visible }
+  .wire { position:absolute; left:58%; top:51%; width:13%; height:auto; z-index:-1 }
+  .wire>path { stroke-dasharray:3 6; animation:flow 3s linear infinite }
+  .cue { transform-box:fill-box; transform-origin:center; animation:tap 2.3s ease-in-out infinite }
+  .tapRing { animation:press 1.9s ease-out infinite; transform-box:fill-box; transform-origin:center }
+  .scanline { animation:scan 2.4s ease-in-out infinite alternate }
+  .stage[data-playing=false] * { animation-play-state:paused }
+  @keyframes flow { to { stroke-dashoffset:-54 } }
+  @keyframes tap { 0%,80%,100% { transform:translate(0,0) } 44% { transform:translate(3px,5px) } 57% { transform:scale(.91) } }
+  @keyframes press { 0% { opacity:1; transform:scale(.7) } 100% { opacity:.1; transform:scale(1.35) } }
+  @keyframes scan { from { transform:translateY(-22px) } to { transform:translateY(22px) } }
+  .deviceToggle,.comparison { display:none }
+  .caption { padding:20px 26px 16px; flex:1; min-height:139px }
+  .caption>div { display:flex; align-items:center; gap:12px; margin-bottom:9px }
+  .caption h2 { font-size:clamp(19px,1.7vw,23px); font-weight:700; line-height:1.45 }
+  .caption p { color:var(--muted); font-size:16px; line-height:1.75 }
+  .counter { display:inline-flex; border-radius:8px; color:var(--blue); background:var(--pale); padding:3px 10px; font-size:13px; font-variant-numeric:tabular-nums; font-weight:700; flex-shrink:0 }
+  .controls { padding:0 26px 19px }
+  #seek { width:100%; min-height:34px; display:block; margin:0; padding:0; appearance:none; background:transparent; --fraction:0%; border-radius:6px }
+  #seek::-webkit-slider-runnable-track { height:5px; background:linear-gradient(to right,var(--blue) var(--fraction),var(--line) var(--fraction)); border-radius:9px }
+  #seek::-moz-range-track { height:5px; background:linear-gradient(to right,var(--blue) var(--fraction),var(--line) var(--fraction)); border-radius:9px }
+  #seek::-webkit-slider-thumb { appearance:none; width:17px; height:17px; border-radius:50%; background:var(--blue); margin-top:-6px; border:2px solid var(--card); box-shadow:0 1px 3px #17224d35 }
+  #seek::-moz-range-thumb { width:14px; height:14px; border-radius:50%; background:var(--blue); border:2px solid var(--card) }
+  .controlRow { gap:3px }
+  .controlRow button { border-radius:25px; padding:0 12px }
+  .controlRow #play { min-width:114px; padding:0 18px; border-radius:24px; color:var(--buttonText); background:var(--action); margin-right:9px }
+  .controlRow #play:hover { background:var(--key); color:#fff }
+  .controlRow #play .icon { width:17px; height:17px; fill:currentColor; stroke:none }
+  .clock { display:flex; gap:6px; align-items:baseline; margin-left:auto; font-size:14px; font-variant-numeric:tabular-nums; color:var(--muted) }
+  #time { color:var(--ink); font-weight:650 }
+  .chapters { display:flex; flex-direction:column; padding:20px 15px 16px }
+  .chapterTitle { padding:2px 7px 13px 9px; border-bottom:1px solid var(--line); margin:0 3px 10px }
+  .chapterTitle h2 { font-size:18px }
+  .chapterTitle span { color:var(--muted); font-size:13px }
+  #steps { display:grid; grid-template-rows:repeat(9,1fr); flex:1; gap:2px }
+  #steps button { padding:0 12px; display:flex; justify-content:flex-start; font-size:14px; gap:11px; min-height:47px; font-weight:550 }
+  #steps b { display:grid; place-items:center; border:1px solid var(--line); color:var(--muted); width:26px; height:26px; border-radius:50%; font-size:12px; font-weight:600; flex-shrink:0 }
+  #steps time { font-weight:400; color:var(--muted); margin-left:auto; font-size:12px; font-variant-numeric:tabular-nums }
+  #steps [aria-current=step] { color:var(--blue); background:var(--pale); font-weight:700 }
+  #steps [aria-current=step] b { color:var(--card); background:var(--blue); border-color:var(--blue) }
+  #steps [aria-current=step] time { color:var(--blue) }
+  .keys { color:var(--muted); display:flex; flex-wrap:wrap; justify-content:center; gap:8px; align-items:center; padding-top:15px; margin-top:13px; border-top:1px solid var(--line); font-size:12px }
+  kbd { background:var(--paper); border:1px solid var(--line); border-bottom-width:2px; border-radius:5px; padding:0 5px; font:inherit }
+  .note { display:flex; align-items:flex-start; gap:10px; padding:18px 3px 14px; color:var(--muted); font-size:14px }
+  .note svg { color:var(--blue); margin-top:2px }
+  .note strong { color:var(--ink); margin-right:8px }
+  details { border-top:1px solid var(--line); padding:10px 3px 24px; color:var(--muted); font-size:14px }
+  summary { cursor:pointer; padding:9px 0; font-weight:600; width:fit-content }
+  details li { margin:7px 0 14px }
+  details strong { color:var(--ink); display:block }
+  @media(min-width:1001px) and (max-height:820px) {
+    .wrap { width:min(1030px,94%) }
+    .intro { margin:17px 0 }
+    .caption { min-height:118px; padding:15px 23px 8px }
+    .controls { padding-bottom:14px }
+    .chapters { padding-top:14px; padding-bottom:14px }
+    .equipment { padding-top:2.4%; padding-bottom:2.4% }
+  }
+  @media(max-width:1000px) {
+    .wrap { width:min(820px,94%) }
+    .lesson { grid-template-columns:1fr; gap:14px }
+    #steps { grid-template-columns:repeat(3,minmax(0,1fr)); grid-template-rows:auto }
+    .keys { display:none }
+    .caption { min-height:125px }
+    .chapters { padding:14px }
+    .chapterTitle { padding-bottom:8px; margin-bottom:8px }
+  }
+  @media(max-width:670px) {
+    .wrap { width:calc(100% - 28px) }
+    header>.wrap { gap:10px; padding:10px 0; flex-wrap:wrap }
+    .brand { font-size:20px; gap:5px }
+    .brand svg { width:33px; height:30px }
+    .brand span { display:none }
+    .mode button { padding:0 11px; font-size:13px; gap:6px }
+    .mode .icon { width:16px }
+    .intro { margin:17px 0 12px; gap:6px }
+    .label { font-size:13px; gap:6px }
+    .player,.chapters { border-radius:19px }
+    .equipment { padding:10px 12px 14px; justify-content:center; height:clamp(286px,85vw,385px) }
+    .wire,.deviceLabel,.stage[data-view=host] .handset,.stage[data-view=phone] .computer { display:none }
+    .device { height:100%; width:100%; justify-content:center }
+    .device>svg { width:100%; height:100% }
+    .deviceToggle { display:flex; justify-content:center; gap:8px; padding-top:10px }
+    .deviceToggle button { font-size:14px; background:#123564; border-radius:23px; color:#e5f0ff }
+    .deviceToggle button[aria-pressed=true] { background:#fff; color:#193e7b }
+    .comparison { display:block; text-align:center; color:#dce9ff; font-size:13px; padding:0 5px 12px; font-variant-numeric:tabular-nums }
+    .stage[data-compare=true] .comparison { color:white; font-weight:650 }
+    .caption { min-height:164px; padding:14px 16px 4px }
+    .caption>div { gap:8px; margin-bottom:6px; align-items:baseline }
+    .caption h2 { font-size:18px }
+    .counter { padding:1px 6px; font-size:12px }
+    .caption p { font-size:15px; line-height:1.65 }
+    .controls { padding:0 14px 13px }
+    .controlRow button { padding:0; font-size:14px }
+    .controlRow #play { padding:0 12px; min-width:90px; margin-right:0 }
+    .controlRow .optional { display:none }
+    .controlRow .clock { font-size:13px; gap:3px }
+    #steps button { padding:5px 3px; font-size:13px; gap:3px; flex-direction:column }
+    #steps b { width:22px; height:22px }
+    #steps time { display:none }
+    .chapters { padding:10px }
+    .note { font-size:13px }
+  }
+  @media(max-width:365px) {
+    .mode { width:100% }
+    .mode button { flex:1 }
+    .brand span { display:inline; font-size:13px }
+    .controlRow { flex-wrap:wrap }
+    .controlRow #play { min-width:80px; padding:0 8px; gap:4px }
+    .controlRow .clock { gap:2px; font-size:12px }
+    .caption { min-height:174px }
+  }
+  @media(prefers-color-scheme:dark) {
+    :root { color-scheme:dark; --paper:#10131c; --card:#1b1f2b; --ink:#f1f3fb; --muted:#b2bbd0; --line:#363e53;
+      --blue:#afc0ff; --pale:#283455; --action:#e5ebff; --buttonText:#121a35; --key:#4364d4 }
+  }
+  @media(prefers-reduced-motion:reduce) { *,*::before,*::after { transition:none!important; animation:none!important } }
+</style>
+</head>
+<body>
+<svg class="symbols" aria-hidden="true">
+  <defs>
+    <symbol id="whale" viewBox="0 0 64 53">
+      <path d="M49 12c2-7 7-10 14-10-1 7-5 12-11 13-3 20-13 32-29 32C9 47 2 37 2 25c8 5 14 2 20-2 11-8 22-2 25-8-5 0-10-3-12-10 6-1 11 1 14 7Z" fill="#4c72ea"/>
+      <path d="M3 29c11 6 22 0 33-3 6-2 11-5 14-8-4 15-13 25-27 25C12 43 5 38 3 29Z" fill="#a6dff9"/>
+      <path d="M19 34c5 3 10 4 16 3-3 7-8 10-12 10-3-3-5-8-4-13Z" fill="#3255b8"/>
+      <circle cx="14" cy="33" r="2.4" fill="#152e65"/>
+      <path d="M12 20C8 14 7 12 3 12m14 7c0-5 2-9 6-11" fill="none" stroke="#58bace" stroke-width="3.5" stroke-linecap="round"/>
+    </symbol>
+    <symbol id="desktop" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="13" rx="2"/><path d="M12 17v4m-5 0h10"/></symbol>
+    <symbol id="bothead" viewBox="0 0 24 24"><rect x="4" y="7" width="16" height="13" rx="4"/><path d="M9 12v2m6-2v2M12 7V3M2 12v3m20-3v3"/></symbol>
+    <symbol id="mobile" viewBox="0 0 24 24"><rect x="5" y="2" width="14" height="20" rx="3"/><path d="M11 18h2"/></symbol>
+    <symbol id="film" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="M10 9l5 3-5 3Z"/></symbol>
+    <symbol id="playIcon" viewBox="0 0 24 24"><path d="M6 3a1.5 1.5 0 0 1 2-.4l13 8a1.6 1.6 0 0 1 0 2.8l-13 8A1.5 1.5 0 0 1 6 20Z"/></symbol>
+    <symbol id="pauseIcon" viewBox="0 0 24 24"><rect x="5" y="3" width="5" height="18" rx="1.5"/><rect x="14" y="3" width="5" height="18" rx="1.5"/></symbol>
+    <symbol id="restart" viewBox="0 0 24 24"><path d="M4 9a8.5 8.5 0 1 1 0 7M4 4v5h5"/></symbol>
+    <symbol id="back" viewBox="0 0 24 24"><path d="M5 5v14m14-14L9 12l10 7Z"/></symbol>
+    <symbol id="forward" viewBox="0 0 24 24"><path d="M19 5v14M5 5l10 7-10 7Z"/></symbol>
+    <symbol id="shield" viewBox="0 0 24 24"><path d="M12 2 3.5 5v6q0 7 8.5 11 8.5-4 8.5-11V5ZM8 12l3 3 5-6"/></symbol>
+  </defs>
+</svg>
+<header>
+  <div class="wrap">
+    <div class="brand"><svg aria-hidden="true"><use href="#whale"/></svg>Cetus<span>个人直连</span></div>
+    <div class="mode" role="group" aria-label="选择演示场景">
+      <button id="workbench" aria-pressed="true"><svg class="icon" aria-hidden="true"><use href="#desktop"/></svg>个人工作台</button>
+      <button id="bot" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#bothead"/></svg>独立 Bot</button>
+    </div>
+  </div>
+</header>
+<main class="wrap">
+  <div class="intro">
+    <h1 id="title">在手机上继续电脑会话</h1>
+    <div class="label"><svg aria-hidden="true" class="icon"><use href="#film"/></svg>30 秒交互演示 · 开发示意，非真机录屏</div>
+  </div>
+  <div class="lesson">
+    <section class="player" aria-label="个人直连操作演示">
+      <div class="stage" id="stage" data-view="host" data-playing="false">
+        <svg class="ocean" aria-hidden="true" viewBox="0 0 800 450" preserveAspectRatio="xMidYMid slice">
+          <defs><radialGradient id="light"><stop stop-color="#6698ff" stop-opacity=".52"/><stop offset="1" stop-color="#408ffa" stop-opacity="0"/></radialGradient></defs>
+          <ellipse cx="382" cy="183" rx="560" ry="325" fill="url(#light)"/>
+          <g fill="none" stroke="#8ec7ff" opacity=".13">
+            <circle cx="531" cy="221" r="156"/><circle cx="531" cy="221" r="194"/><circle cx="531" cy="221" r="246"/>
+          </g>
+          <g fill="#d7e9ff" opacity=".6"><circle cx="120" cy="48" r="2"/><circle cx="426" cy="34" r="1.4"/><circle cx="492" cy="76" r="2"/><circle cx="743" cy="53" r="2"/><circle cx="33" cy="124" r="1.5"/><circle cx="546" cy="352" r="1.6"/></g>
+          <g stroke="#b9daff" stroke-linecap="round" opacity=".7"><path d="M50 75h10m-5-5v10m487 38h10m-5-5v10m209 173h10m-5-5v10"/></g>
+          <path d="M0 341Q98 295 200 354T400 381Q490 336 609 361T800 330V450H0" fill="#3e78b0" opacity=".33"/>
+          <path d="M0 379Q81 348 189 383C293 417 360 428 468 394S715 324 800 392V450H0" fill="#0e2d58" opacity=".48"/>
+          <path d="M0 423Q92 386 231 415T498 427Q602 402 657 402T800 415V450H0" fill="#0d274f" opacity=".65"/>
+        </svg>
+        <div class="deviceToggle" role="group" aria-label="选择要放大的设备画面">
+          <button id="showHost" aria-pressed="true"><svg class="icon" aria-hidden="true"><use href="#desktop"/></svg>电脑画面</button>
+          <button id="showPhone" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#mobile"/></svg>手机画面</button>
+        </div>
+        <div class="equipment" aria-hidden="true">
+          <div class="device computer">
+            <span class="deviceLabel"><svg class="icon"><use href="#desktop"/></svg><span id="hostName">电脑 · DSH</span></span>
+            <svg viewBox="0 0 490 344" id="host"></svg>
+          </div>
+          <svg class="wire" viewBox="0 0 104 50"><path d="M0 25H104" stroke="#b7e8ff" stroke-width="2"/><circle cx="52" cy="25" r="18" fill="#133667" stroke="#91cffc"/><g id="signal"></g></svg>
+          <div class="device handset">
+            <span class="deviceLabel"><svg class="icon"><use href="#mobile"/></svg>手机 · Cetus</span>
+            <svg viewBox="0 0 224 410" id="phone"></svg>
+          </div>
+        </div>
+        <div class="comparison" id="comparison" aria-hidden="true"></div>
+      </div>
+      <div class="caption" aria-live="polite" aria-atomic="true">
+        <div><span id="counter" class="counter"></span><h2 id="headline"></h2></div>
+        <p id="instruction"></p>
+      </div>
+      <div class="controls" role="group" aria-label="播放控制">
+        <input type="range" min="0" max="30000" value="0" step="1" id="seek" aria-label="演示进度，拖动后暂停">
+        <div class="controlRow">
+          <button id="play" aria-keyshortcuts="Space">播放演示</button>
+          <button id="prev" aria-label="上一步" aria-keyshortcuts="ArrowLeft" title="上一步"><svg class="icon" aria-hidden="true"><use href="#back"/></svg><span class="optional">上一步</span></button>
+          <button id="next" aria-label="下一步" aria-keyshortcuts="ArrowRight" title="下一步"><svg class="icon" aria-hidden="true"><use href="#forward"/></svg><span class="optional">下一步</span></button>
+          <button id="replay" title="从头重播" aria-label="从头重播"><svg class="icon" aria-hidden="true"><use href="#restart"/></svg><span class="optional">重播</span></button>
+          <span class="clock"><span id="time">00:00</span> / 00:30</span>
+        </div>
+      </div>
+    </section>
+    <nav class="chapters" aria-label="跳转至演示步骤">
+      <div class="chapterTitle"><h2>操作步骤</h2><span>点按跳转并暂停</span></div>
+      <div id="steps">
+        <button data-step="0" id="step-0"></button><button data-step="1" id="step-1"></button><button data-step="2" id="step-2"></button>
+        <button data-step="3" id="step-3"></button><button data-step="4" id="step-4"></button><button data-step="5" id="step-5"></button>
+        <button data-step="6" id="step-6"></button><button data-step="7" id="step-7"></button><button data-step="8" id="step-8"></button>
+      </div>
+      <div class="keys"><kbd>空格</kbd> 播放 / 暂停 <kbd>←</kbd><kbd>→</kbd> 跳步</div>
+    </nav>
+  </div>
+  <aside class="note"><svg class="icon" aria-hidden="true"><use href="#shield"/></svg><p><strong>断线后不要重发</strong><span id="recovery"></span></p></aside>
+  <details><summary>查看文字步骤与适用范围</summary>
+    <p>这里只演示个人直连。已有托管账号请沿用「登录已有平台」或「返回原托管平台」。页面使用虚构示例，无法扫码，不会启动相机或发送消息。30 秒仅为演示时长。</p>
+    <ol id="transcript"></ol>
+  </details>
+  <noscript>此演示需要在浏览器启用本地 JavaScript。</noscript>
+</main>
+<script>
+  'use strict';
+  const $ = id => document.getElementById(id);
+  const duration = 30000;
+  const starts = [0, 4000, 7000, 11000, 14000, 17000, 21000, 24000, 27000];
+  const paths = {
+    workbench: [
+      ['获取 Bridge', '从可信来源获取兼容的 Bridge', '在未托管的 DSH 插件管理器中，核对直连版 Bridge 的发行签名、固定提交和兼容版本后安装。'],
+      ['连接同一网络', '在电脑上开启局域网直连', '两端接入同一可信局域网。在 DSH 设置里打开「连接 Cetus 手机」，选择网卡并开启直连。'],
+      ['授权会话', '只授权要继续的那段会话', '选中「春日展览」，勾选「允许发消息」，再点「生成配对码」。消息可能触发电脑工具，沿用原会话的审批设置。'],
+      ['选择手机入口', '在 Cetus 选择「连接我的电脑」', '首次打开手机应用时选择个人入口。托管账号沿用「登录已有平台」，无需扫描个人配对码。'],
+      ['扫描配对码', '扫描自己电脑上的配对码', '点「扫描电脑配对码」，允许使用相机。扫码后核对电脑名称和授权范围，再点「连接并核对短码」。请勿分享配对码。'],
+      ['核对六位数', '逐位核对两端的六位数', '两端都应显示相同数字。核对电脑、手机和会话权限，任一项不符就拒绝配对，回到原电脑重新出码。'],
+      ['两端同意', '分别在手机和电脑上同意', '手机点「短码一致，同意配对」，电脑点「核对一致，同意连接」。双方都同意后，手机才能打开已授权的会话。'],
+      ['发送文字', '在原会话里发送一条消息', '只有一个可用会话时会直接打开。确认会话标题是「春日展览」，输入一条文字，点一次「发送」。'],
+      ['核对受理', '用原请求号核对「电脑已受理」', '手机点「查看消息请求号」。在电脑的「已授权的手机」中选这台手机，点「核对消息受理」，输入完整请求号。受理只表示已入队。'],
+    ],
+    bot: [
+      ['启动 Bot', '在电脑上启动独立 Bot Runtime', '使用可信发行包，以个人模式和独立数据目录启动。选好可用的默认模型并核对限额。独立 Bot 无需 DSH、Bridge 或 Gateway。'],
+      ['连接同一网络', '为 Bot 开启局域网访问', '手机与运行 Bot 的电脑接入同一可信局域网。在本机终端选择「1 开启局域网」，确认使用的网卡。'],
+      ['授权聊天', '选择配对并允许手机聊天', '在本机终端选「2 配对」，再选「2 另允许聊天和新建话题」。切换模型需要单独授权。保持终端打开。'],
+      ['选择手机入口', '在 Cetus 选择「连接我的 Bot」', '托管账号沿用「登录已有平台」。独立 Bot 需要自己的配对码，不能使用工作台配对码。'],
+      ['扫描配对码', '扫描本机终端里的 Bot 配对码', '点「扫描 Bot 配对码」，允许相机扫码。核对 Bot 名称、可用权限和剩余时间，再点「连接并核对短码」。'],
+      ['核对六位数', '对照终端和手机上的六位数', '核对两端数字、手机名称和 Bot 权限。发现不一致就拒绝配对，回到本机终端重新出码。'],
+      ['两端同意', '在终端输入「同意」，再确认手机', '电脑终端输入「同意」，手机点「短码一致，同意配对」。两端确认后进入自己的 Bot 话题。'],
+      ['发送文字', '在当前话题发送一条文字', '确认话题与模型后，输入文字并点「发送」。云模型会把内容发给提供方，可能产生费用。本演示不会调用模型。'],
+      ['核对回复', '区分「正在回复」和「已完成」', '看到「消息 · 正在回复」时，等待原回合结束。只有收到完整结果后再核对「已完成」和实际答复。'],
+    ],
+  };
+  const ink = '#171a24', muted = '#54617a', blue = '#3659c8', tint = '#edf1ff', green = '#117655', mint = '#e7f6ee';
+  const rect = (x,y,w,h,fill,r=10,stroke='none') => `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="${r}" fill="${fill}" stroke="${stroke}"/>`;
+  const line = (d,color,width=2) => `<path d="${d}" fill="none" stroke="${color}" stroke-width="${width}" stroke-linecap="round" stroke-linejoin="round"/>`;
+  const dot = (x,y,r,color) => `<circle cx="${x}" cy="${y}" r="${r}" fill="${color}"/>`;
+  const text = (x,y,value,size=16,color=ink,weight=500,anchor='start') => `<text x="${x}" y="${y}" font-size="${size}" fill="${color}" font-weight="${weight}" text-anchor="${anchor}">${value}</text>`;
+  const center = (x,y,value,size,color,weight) => text(x,y,value,size,color,weight,'middle');
+  const whale = (x,y,w) => `<use href="#whale" x="${x}" y="${y}" width="${w}" height="${w*.83}"/>`;
+  const check = (x,y,color=green) => line(`M${x} ${y}l4 4 8-9`,color,2.4);
+  const badge = (x,y,label,w,active=true) => rect(x,y,w,28,active?mint:tint,14)+center(x+w/2,y+19,label,13,active?green:blue,650);
+  const pointer = (x,y) => `<g transform="translate(${x} ${y})"><g class="cue"><path d="M0 0L6 25l5-7 7 9 5-4-7-9 9-2Z" fill="#162b53" stroke="#fff" stroke-width="2" stroke-linejoin="round"/></g></g>`;
+  const tap = (x,y) => `<g transform="translate(${x} ${y})"><circle r="12" class="tapRing" fill="#87ccff" fill-opacity=".22" stroke="#73bffc" stroke-width="2"/>${dot(0,0,5,'#fff')}${dot(0,0,3,'#5488f2')}</g>`;
+  const action = (x,y,w,label,lit=true) => rect(x,y,w,40,lit?blue:'#edf0f6',12)+center(x+w/2,y+26,label,16,lit?'#fff':muted,650);
+  const terminal = label => rect(55,245,380,40,'#12294a',8)+text(72,271,'›',24,'#9adaff',700)+text(96,271,label,16,'#fff',600)+rect(407,258,8,16,'#93dfd4',1);
+  const phoneAction = (y,label,lit=true,centerX=112) => rect(24,y,176,38,lit?ink:'#eff1f5',18)+center(centerX,y+24,label,14,lit?'#fff':ink,600);
+  function wifi(x,y,scale,color) {
+    return `<g transform="translate(${x} ${y}) scale(${scale})">${line('M-19 -5Q0 -22 19 -5M-13 2Q0 -10 13 2M-7 9Q0 3 7 9',color,3.4)}${dot(0,15,2.8,color)}</g>`;
+  }
+  function previewMark(x,y,scale,scan=false) {
+    return `<g transform="translate(${x} ${y}) scale(${scale})">${rect(-52,-52,104,104,tint,21)}${whale(-35,-31,70)}
+      ${line('M-34 -50h-7a9 9 0 0 0-9 9v7M34 -50h7a9 9 0 0 1 9 9v7M-34 50h-7a9 9 0 0 1-9-9v-7M34 50h7a9 9 0 0 0 9-9v-7',blue,3)}
+      ${scan?'<g class="scanline">'+rect(-62,-1.5,124,3,'#12ab8b',2)+'</g>':''}</g>`;
+  }
+  const codes = {workbench:'482 615',bot:'736 042'};
+  const target = bot => bot?'小鲸助手':'书房电脑';
+  const exampleMessage = bot => bot?'请想三个展览标题。':'请整理展览提纲。';
+  function computerFrame(bot, title, body) {
+    return rect(17,2,456,322,'#b0c0d8',20)+rect(19,4,452,320,'#16243a',18)+dot(245,10,2,'#6a7d9d')+
+      rect(29,17,432,293,'#fff',10)+rect(29,17,432,36,'#eff2f8',10)+rect(29,41,432,12,'#eff2f8',0)+
+      dot(48,35,4,'#c8d0de')+dot(62,35,4,'#c8d0de')+dot(76,35,4,'#c8d0de')+
+      center(245,40,(bot?'Bot Runtime  /  ':'DSH  /  ')+title,14,muted,600)+body+
+      '<path d="M1 322H489V326Q484 341 455 341H35Q6 341 1 326Z" fill="#c9d6ea"/>'+
+      '<path d="M2 329H488Q480 341 455 341H35Q10 341 2 329Z" fill="#8297b6"/>'+
+      '<path d="M196 322H294Q292 329 283 329H207Q198 329 196 322Z" fill="#8e9fbb"/>';
+  }
+  function desktopScene(step,bot) {
+    const name = target(bot), code = codes[mode];
+    const show = (title,body) => computerFrame(bot,title,body);
+    const heading = title => text(55,89,title,21,ink,700);
+    const row = (y,label,value) => text(61,y,label,16,muted)+check(239,y-6)+text(262,y,value,16,ink,600);
+    if (step === 0) return show(bot?'本机终端':'插件管理器',
+      rect(53,72,61,61,tint,16)+whale(61,82,45)+text(130,97,bot?'独立个人 Bot':'Cetus Bridge',23,ink,700)+
+      text(130,121,bot?'个人模式 · 独立目录':'个人直连 · 兼容当前 DSH',15,muted)+line('M55 150H435','#e4e7ee',1)+
+      row(181,bot?'默认模型':'发行来源',bot?'已选择可用模型':'已核对发布者')+row(214,bot?'每日限额':'版本和提交',bot?'已核对用量上限':'已核对发行签名')+
+      (bot?terminal('输入「确认」保存'):action(55,245,380,'安装 Bridge')+pointer(376,265)));
+    if (step === 1) return show(bot?'本机终端':'设置',heading(bot?'1  开启局域网':'连接 Cetus 手机')+
+      rect(55,109,380,80,tint,14)+wifi(92,148,1,blue)+text(130,142,'可信局域网',19,ink,650)+text(130,168,bot?'选择 Bot 所在的网卡':'选择电脑的网卡地址',15,muted)+check(393,150)+
+      text(56,220,'手机和电脑需在同一网络内互通。',16,muted)+(bot?terminal('输入网卡序号'):action(55,245,380,'开启局域网直连')+pointer(377,263)));
+    if (step === 2) return show(bot?'本机终端':'连接 Cetus 手机',heading(bot?'2  配对 · 手机权限':'选择手机可访问的会话')+
+      rect(55,107,380,56,tint,12,'#aebff7')+rect(70,125,20,20,blue,5)+check(74,135,'white')+
+      text(105,142,bot?'2  另允许聊天和新建话题':'春日展览',18,ink,650)+
+      (bot?text(57,196,'可读本人历史 · 未开放切换模型',16,muted):
+        rect(58,179,18,18,blue,5)+check(61,188,'white')+text(87,194,'读取',16,ink,600)+rect(168,179,18,18,blue,5)+check(171,188,'white')+text(196,194,'允许发消息',16,blue,650))+
+      text(57,226,bot?'请勿分享终端内容或配对码。':'手机发消息可能触发电脑工具。',15,'#905118')+
+      (bot?terminal('输入 2 生成配对码'):action(55,245,380,'生成配对码')+pointer(374,263)));
+    if (step <= 4) return show(bot?'本机终端':'连接 Cetus 手机',heading(name)+badge(334,68,'等待扫码',101,false)+
+      previewMark(134,185,1.21)+center(134,279,'示意图 · 无法扫码',14,muted,600)+
+      text(229,136,'本次配对码',21,ink,700)+text(229,170,'仅供本人手机使用',16,muted)+text(229,201,'过期后重新生成',16,muted)+
+      (bot?text(229,246,'Ctrl+C 退出',15,muted):action(228,234,178,'取消邀请',false)));
+    if (step <= 6) return show(bot?'本机终端':'连接 Cetus 手机',heading('核对手机与授权范围')+badge(331,68,'Cetus 手机',104,false)+
+      center(245,128,bot?'小鲸助手 · 读取历史、聊天和新建话题':'春日展览 · 读取、允许发消息',16,muted)+
+      rect(55,149,380,73,tint,14)+center(245,200,code,43,blue,720)+
+      (bot?terminal(step===6?'输入「同意」':'不符时拒绝配对'):
+        action(55,245,88,'拒绝',false)+action(156,245,279,'核对一致，同意连接',step===6)+(step===6?pointer(396,263):'')));
+    if (bot) return show('本机终端',heading('小鲸助手')+badge(318,68,'手机已获授权',117)+
+      rect(55,110,380,116,'#f4f7fc',14)+row(146,'运行方式','独立个人模式')+row(178,'服务状态','模型可用')+row(210,'授权范围','本人话题与聊天')+
+      text(57,266,'请在手机上查看原话题和回复状态。',16,muted));
+    if (step===8) return show('连接 Cetus 手机',heading('已授权的手机')+
+      rect(55,111,380,73,'#f4f7fc',14)+text(74,140,'Cetus 手机',17,ink,700)+text(74,164,'春日展览',14,muted)+
+      action(264,127,155,'核对消息受理')+pointer(399,147)+
+      text(56,217,'输入手机上显示的完整请求号，请勿分享。',16,muted)+
+      rect(55,239,380,45,mint,12)+check(74,261)+text(100,267,'已核实电脑受理了这条消息',17,green,650));
+    return show('工作台',heading('春日展览')+badge(325,68,'手机已配对',110)+
+      rect(55,111,380,1,'#e3e6ec',0)+whale(55,131,34)+text(103,150,'展览资料已归类。',17,ink,550)+
+      rect(55,239,380,48,'#f4f6fa',16)+text(73,270,'继续对话…',16,muted));
+  }
+  function phoneScene(step,bot) {
+    const name=target(bot);
+    const shell = rect(2,2,220,406,'#0d1a2b',32,'#abbcda')+rect(9,9,206,392,'#fff',26)+dot(112,22,4,'#142037')+
+      text(28,28,'9:41',11,ink,650)+wifi(166,24,.29,ink)+rect(181,19,15,8,ink,2)+rect(197,21,2,4,ink,1)+rect(78,389,68,4,'#17243b',2);
+    const top = title => line('M38 50l-6 6 6 6',ink,1.9)+center(112,62,title,16,ink,700)+line('M20 78H204','#e6e9f0',1);
+    if (step === 0) return shell+whale(65,118,94)+center(112,232,'Cetus',29,ink,750)+center(112,261,'个人直连',15,muted,550)+
+      rect(79,292,66,4,'#dce5fc',2);
+    if (step === 1) return shell+top('无线网络')+dot(112,155,46,tint)+wifi(112,152,1.4,blue)+center(112,233,'可信局域网',18,ink,650)+
+      badge(67,255,'已连接',90)+center(112,326,'与电脑同网',14,muted);
+    if (step <= 3) return shell+whale(84,64,56)+center(112,145,'选择接入方式',19,ink,700)+
+      phoneAction(174,'连接我的电脑',!bot)+phoneAction(223,'连接我的 Bot',bot)+phoneAction(272,'登录已有平台',false)+
+      center(112,344,'体验离线演示',13,muted,600)+(step===3?tap(184,bot?242:193):'');
+    if (step === 4) return shell+top(bot?'扫描 Bot 配对码':'扫描电脑配对码')+previewMark(112,153,1.02,true)+
+      center(112,233,name,18,ink,700)+center(112,260,bot?'历史 · 聊天和新建话题':'1 个会话 · 读取和发送',14,muted)+
+      center(112,285,'示意图 · 无法扫码',13,muted,650)+phoneAction(313,'连接并核对短码')+tap(184,332);
+    if (step <= 6) return shell+top('核对配对信息')+center(112,115,name,18,ink,700)+
+      center(112,143,bot?'历史 · 聊天和新建话题':'1 个会话 · 读取和发送',14,muted)+
+      rect(23,168,178,73,tint,14)+center(112,216,codes[mode],31,blue,740)+
+      phoneAction(271,'短码一致，同意配对',step===6,104)+center(112,348,'拒绝配对',14,'#b33140',600)+(step===6?tap(186,290):'');
+    return shell+top(bot?name:'春日展览')+center(112,103,bot?'主话题':`${name} · 可发送`,14,muted,550)+
+      (bot?whale(27,142,32)+text(64,161,'今天想聊什么？',14,ink):whale(26,143,30)+text(29,192,'展览资料已归类。',15,ink))+
+      (step===7?rect(23,262,178,46,'#f2f4f8',14)+center(112,291,exampleMessage(bot),15,ink)+phoneAction(320,'发送')+tap(169,339):
+        rect(43,215,157,45,'#e9efff',16)+center(122,243,exampleMessage(bot),15,ink)+rect(21,278,182,43,mint,12)+
+        check(31,299)+text(51,305,bot?'消息 · 正在回复':'电脑已受理',15,green,700)+
+        (bot?center(112,357,'等待原回合结束',14,muted):phoneAction(333,'查看消息请求号')+tap(182,352)));
+  }
+
+  let mode='workbench', step=-1, elapsed=0, startedAt=0, playing=false, frame=0;
+  const clock = ms => '00:' + String(Math.floor(ms/1000)).padStart(2,'0');
+  function view(device) {
+    $('stage').dataset.view = device;
+    $('showHost').setAttribute('aria-pressed',device==='host');
+    $('showPhone').setAttribute('aria-pressed',device==='phone');
+  }
+  function draw() {
+    const current = starts.findLastIndex(at => elapsed >= at);
+    $('seek').value = String(Math.floor(elapsed));
+    $('seek').style.setProperty('--fraction',`${elapsed/duration*100}%`);
+    const time = clock(elapsed);
+    if ($('time').textContent !== time || current !== step) {
+      $('time').textContent = time;
+      $('seek').setAttribute('aria-valuetext',`第 ${Math.floor(elapsed/1000)} 秒，共 30 秒，${paths[mode][current][0]}`);
+    }
+    if (step === current) return;
+    step = current;
+    const bot = mode === 'bot';
+    const [,headline,instruction] = paths[mode][step];
+    $('counter').textContent = `${String(step+1).padStart(2,'0')} / 09`;
+    $('headline').textContent = headline;
+    $('instruction').textContent = instruction;
+    $('host').innerHTML = desktopScene(step,bot);
+    $('phone').innerHTML = phoneScene(step,bot);
+    $('signal').innerHTML = step>=7 ? check(46,26,'#91ffcf') : wifi(52,24,.48,'#d6f7ff');
+    $('stage').dataset.compare = String(step===5 || step===6);
+    $('comparison').textContent = step===5 || step===6 ? `电脑 ${codes[mode]}　·　手机 ${codes[mode]}` : '点上方按钮可暂停并切换画面';
+    view(step<3 || step===6 ? 'host':'phone');
+    $('prev').disabled = step===0;
+    $('next').disabled = step===starts.length-1;
+    starts.forEach((_,i) => $('step-'+i).setAttribute('aria-current', i===step ? 'step':'false'));
+  }
+  function controls() {
+    $('stage').dataset.playing = String(playing);
+    const label = playing ? '暂停' : elapsed===duration ? '重播' : elapsed ? '继续' : '播放';
+    $('play').innerHTML = `<svg class="icon" aria-hidden="true"><use href="#${playing?'pauseIcon':'playIcon'}"/></svg>${label}`;
+    $('play').setAttribute('aria-label',label+'演示');
+  }
+  function animate() {
+    elapsed = Math.min(duration,performance.now()-startedAt);
+    draw();
+    if (elapsed < duration) frame = requestAnimationFrame(animate);
+    else { playing=false; controls(); }
+  }
+  function seek(ms) {
+    cancelAnimationFrame(frame);
+    playing=false;
+    elapsed = Math.max(0,Math.min(duration,ms));
+    draw(); controls();
+  }
+  function pause() { if (playing) seek(performance.now()-startedAt); }
+  function start() {
+    if (elapsed===duration) seek(0);
+    startedAt=performance.now()-elapsed;
+    playing=true; controls();
+    frame=requestAnimationFrame(animate);
+  }
+  function choose(next) {
+    mode=next;
+    const bot=mode==='bot';
+    $('workbench').setAttribute('aria-pressed',!bot);
+    $('bot').setAttribute('aria-pressed',bot);
+    $('title').textContent=bot?'在手机上与独立 Bot 聊天':'在手机上继续电脑会话';
+    $('hostName').textContent=bot?'电脑 · Bot 终端':'电脑 · DSH';
+    $('recovery').textContent=`重新连接原${bot?' Bot':'电脑'}，点「核对 1 项原操作」。结果待核实时，先查原${bot?'回合':'会话'}，不要再次发送。`;
+    const transcript = paths[mode].map(([label,title,body],i) => {
+      const time = clock(starts[i]);
+      $('step-'+i).innerHTML = `<b>${i+1}</b><span>${label}</span><time>${time}</time>`;
+      return `<li><strong>${title}</strong>${body}</li>`;
+    });
+    $('transcript').innerHTML=transcript.join('');
+    step=-1; seek(0);
+  }
+  $('workbench').addEventListener('click',()=>choose('workbench'));
+  $('bot').addEventListener('click',()=>choose('bot'));
+  $('play').addEventListener('click',()=>playing?pause():start());
+  $('replay').addEventListener('click',()=>{ seek(0); start(); });
+  $('seek').addEventListener('input',e=>seek(Number(e.target.value)));
+  $('prev').addEventListener('click',()=>seek(starts[Math.max(0,step-1)]));
+  $('next').addEventListener('click',()=>seek(starts[Math.min(starts.length-1,step+1)]));
+  $('steps').addEventListener('click',e=>{
+    const button=e.target.closest('button[data-step]');
+    if (button) seek(starts[Number(button.dataset.step)]);
+  });
+  $('showHost').addEventListener('click',()=>{ pause(); view('host'); });
+  $('showPhone').addEventListener('click',()=>{ pause(); view('phone'); });
+  document.addEventListener('visibilitychange',()=>{ if (document.hidden) pause(); });
+  document.addEventListener('keydown',e=>{
+    if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+    if (e.target === $('seek') && ['ArrowLeft','ArrowRight','ArrowUp','ArrowDown'].includes(e.key)) {
+      seek(elapsed+(['ArrowLeft','ArrowDown'].includes(e.key)?-1000:1000));
+      e.preventDefault();
+      return;
+    }
+    if (e.key===' ' && !['BUTTON','SUMMARY'].includes(e.target.tagName)) { if (!e.repeat) $('play').click(); }
+    else if (e.key==='ArrowLeft') $('prev').click();
+    else if (e.key==='ArrowRight') $('next').click();
+    else if (e.key==='Home') seek(0);
+    else if (e.key==='End') seek(duration);
+    else return;
+    e.preventDefault();
+  });
+  choose('workbench');
+</script>
+</body>
+</html>

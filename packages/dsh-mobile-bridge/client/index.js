@@ -7,7 +7,7 @@
  * so this file is the built artifact as well as the source — keep it plain
  * ES2020 with no syntax the served browser would need transpiling.
  *
-   * Contract notes (verified against DSH 0.3.0-rc.4 sources):
+ * Contract notes (verified against DSH 0.4.0-rc.1):
  *   - `require` resolves only the shell's frozen platform table (react,
  *     react/jsx-runtime, @deepseek-ai/cordis, dsh-client-ui-slots, ...). The
  *     settings/config-services are reached as *services* (`ctx.configForms`),
@@ -40,9 +40,48 @@ window.__ModuleLoader__.load({
       queue: "本人待发队列", choose: "选择 DSH 会话", pause: "暂停", resume: "继续", clear: "清空待发", edit: "编辑", remove: "移除",
       applying: "等待节点确认", stale: "当前无可用队列，或节点已离线", changed: "操作未确认，请核对最新队列", confirm: "清空所有尚未发送的消息？",
       waiting: "等待中", sending: "发送中", accepted: "已接收", unknown: "结果未知", running: "运行中", stopped: "已停止", completed: "已完成", failed: "失败", conflict: "写入冲突", idle: "空闲",
-      summary: "Tailscale 虚拟内网桥：手机 App 连本机 DSH 的端口与默认 Workspace。",
-      title: "DSH Mobile Tailscale 桥",
-      intro: "手机 App 通过这里配置的端口直连本机 DSH。所有改动写入当前 profile，重启 DSH 后生效。",
+      summary: "连接 Cetus 手机，管理本机授权与托管工作台。",
+      title: "Cetus 手机与工作台",
+      intro: "以下是托管工作台与本机诊断设置，保存后重启 DSH 生效。",
+      'pm:title': '连接 Cetus 手机',
+      'pm:intro': '仅限这台电脑的所有者操作。让手机与电脑连接同一可信局域网。',
+      'pm:blocked': '无法核实个人独占权限。请在电脑上检查当前 profile、历史目录和平台归属。仍可关闭直连或撤销设备。',
+      'pm:offline': '没有可用的局域网地址。请检查电脑的 Wi-Fi 或有线连接。',
+      'pm:local': '请在这台电脑上通过 DSH 的本机地址登录，再重新打开管理页。',
+      'pm:unavailable': '此实例未提供个人管理。请确认使用的是本机未托管的 DSH 实例，并已启用兼容的 Bridge。',
+      'pm:storage': '设备授权记录暂时不可用。请在电脑上检查存储，操作结果需重新核实。',
+      'pm:expired': '邀请已失效，请核对当前状态后重新生成。',
+      'pm:conflict': '设置已变化，请刷新并重新核对。',
+      'pm:pageExpired': '本次管理已结束。请刷新页面状态，再核对设备和权限。',
+      'pm:revoked': '已撤销该手机的授权。', 'pm:replaced': '已更新权限。手机重新连接后生效。', 'pm:ready': '手机已配对。',
+      'pm:keepOpen': '请保持管理页打开，等待手机确认。', 'pm:cancelled': '已取消本次邀请。',
+      'pm:remember': '开启后，电脑会记住这个网卡地址，并在重启时核对原网卡。关闭直连会停止监听并保留已授权的手机。',
+      'pm:unknown': '未确认操作结果。请刷新核对，系统不会自动重试。',
+      'pm:release': '为转托管永久停用个人入口',
+      'pm:receipt': '核对消息受理', 'pm:receiptPrompt': '输入这台手机上显示的完整消息请求号。只查询原操作。',
+      'pm:receiptAccepted': '已核实电脑受理了这条消息，回复进度请在原会话查看。', 'pm:receiptBefore': '已核实这条消息未投递。',
+      'pm:releaseCheck': '这会永久停用本历史目录的个人入口，无法通过恢复个人备份撤回。请确认已查清未决操作并完成停机备份。此步骤不会授予平台权限，转托管仍需单独核实原历史归属。继续吗？',
+      'pm:released': '个人入口已永久停用。请按原历史域接入流程核实平台和固定所有者。',
+      'pm:lan': '电脑的局域网地址', 'pm:select': '选择网卡地址', 'pm:enable': '开启局域网直连', 'pm:disable': '关闭直连',
+      'pm:enabled': '直连已开启', 'pm:disabled': '直连已关闭', 'pm:scope': '选择手机可访问的会话',
+      'pm:empty': '暂无可授权的会话。请在 DSH 创建会话并发送首条消息，再刷新。',
+      'pm:tools': '允许发消息或新建会话后，手机可能触发电脑工具。请核对下方的文件权限和审批设置。',
+      'pm:read': '读取', 'pm:send': '允许发消息', 'pm:create': '允许在指定工作区新建会话', 'pm:noCreate': '不允许新建会话',
+      'pm:approve': '处理工具审批', 'pm:answer': '回答提问', 'pm:files': '读取交付文件',
+      'pm:sensitive': '审批可能允许电脑执行工具。手机上保存的文件无法通过撤销授权收回。新建会话不会自动获得这三项权限。',
+      'pm:vpn': '已有系统 VPN', 'pm:vpnEnable': '开启 VPN 重连', 'pm:vpnDisable': '关闭 VPN 重连',
+      'pm:vpnIntro': '仅供已配对手机重连。请确认双方已加入同一可信 VPN，再选择电脑上的 VPN 网卡地址。不能根据地址判断网卡类型。',
+      'pm:vpnActive': 'VPN 重连已开启。请在手机的局域网连接中更新路径，再明确选择系统 VPN。',
+      'pm:vpnInactive': 'VPN 重连已关闭。局域网连接与设备授权保留。',
+      'pm:vpnMissing': '暂无其他可用的私网地址。请连接已有 VPN 后刷新。',
+      'pm:vpnError': '无法核实 VPN 接口或启用状态，请刷新后检查。局域网入口仍可单独使用。',
+      'pm:invite': '生成配对码', 'pm:scan': '在 Cetus 选择连接电脑，扫描下方二维码。请勿分享。', 'pm:qr': '本次配对二维码',
+      'pm:cancel': '取消邀请', 'pm:again': '重新生成', 'pm:left': '秒后失效', 'pm:match': '请核对手机上显示的六位数与下方一致',
+      'pm:allow': '核对一致，同意连接', 'pm:deny': '拒绝', 'pm:wait': '等待手机确认', 'pm:phoneOK': '手机已确认',
+      'pm:devices': '已授权的手机', 'pm:none': '暂无已授权的手机', 'pm:replace': '保存授权', 'pm:revoke': '撤销授权',
+      'pm:revokeCheck': '撤销这台手机的授权并断开连接？', 'pm:replaceCheck': '按当前选择替换这台手机的权限并断开旧连接？',
+      'pm:edit': '修改权限', 'pm:editing': '正在修改', 'pm:back': '取消修改', 'pm:until': '有效期至', 'pm:paired': '已授权',
+      'pm:review': '请重新核对会话与工作区。不可用的项目无法继续授权。', 'pm:clear': '清空选择', 'pm:scopeLabel': '本次授权范围',
       loading: "正在读取 Host 配置…",
       unavailable: "当前部署没有向浏览器开放该配置项。",
       readonly: "这份部署的配置是只读的，改动不会被保存。",
@@ -152,9 +191,48 @@ window.__ModuleLoader__.load({
       queue: "Personal outbox", choose: "Choose a DSH session", pause: "Pause", resume: "Resume", clear: "Clear pending", edit: "Edit", remove: "Remove",
       applying: "Waiting for node confirmation", stale: "No live queue available", changed: "Change unconfirmed. Check the current queue.", confirm: "Clear all unsent messages?",
       waiting: "Waiting", sending: "Sending", accepted: "Accepted", unknown: "Unknown", running: "Running", stopped: "Stopped", completed: "Completed", failed: "Failed", conflict: "Write conflict", idle: "Idle",
-      summary: "Tailscale bridge: the port the phone app uses to reach this DSH, plus its default workspace.",
-      title: "DSH Mobile Tailscale bridge",
-      intro: "The phone app connects directly to this DSH over the port configured here. Changes are written to the active profile and apply after a DSH restart.",
+      summary: "Connect a Cetus phone and manage access to this computer and its managed workbench.",
+      title: "Cetus phones and workbench",
+      intro: "The managed workbench and local diagnostics settings below apply after a DSH restart.",
+      'pm:title': 'Connect a Cetus phone',
+      'pm:intro': 'Only the owner of this computer can grant access. Join the same trusted local network on both devices.',
+      'pm:blocked': 'Exclusive access could not be verified. Check the profile, history directory and platform ownership. You can still stop access or revoke devices.',
+      'pm:offline': 'No local network address is available. Check your Wi-Fi or Ethernet connection.',
+      'pm:local': 'Sign in on this computer using its local DSH address, then reopen this panel.',
+      'pm:unavailable': 'Personal access is unavailable here. Check that this is an unmanaged local DSH instance with a compatible Bridge enabled.',
+      'pm:storage': 'Device permissions are unavailable. Check the storage and verify whether the change took effect.',
+      'pm:expired': 'This invitation is no longer valid. Refresh before creating another.',
+      'pm:conflict': 'Settings changed. Refresh and review them again.',
+      'pm:pageExpired': 'This management session ended. Refresh and review the devices and permissions.',
+      'pm:revoked': 'Phone access revoked.', 'pm:replaced': 'Permissions updated. The phone must reconnect.', 'pm:ready': 'Phone paired.',
+      'pm:keepOpen': 'Keep this panel open while the phone confirms.', 'pm:cancelled': 'Invitation cancelled.',
+      'pm:remember': 'DSH remembers the address and checks the same interface on restart. Stopping access keeps the authorized phones.',
+      'pm:unknown': 'The result is unknown. Refresh to check it. No action will be retried automatically.',
+      'pm:release': 'Permanently retire personal access for migration',
+      'pm:receipt': 'Check a message', 'pm:receiptPrompt': 'Enter the full message request ID shown on this phone. This only checks the original request.',
+      'pm:receiptAccepted': 'The computer accepted this message. Check the session for a reply.', 'pm:receiptBefore': 'The message was never dispatched.',
+      'pm:releaseCheck': 'Permanently retire personal access to this history? Confirm that you have checked pending operations and made a backup with all writers stopped. Restoring personal data cannot undo this. Platform access still needs separate ownership verification.',
+      'pm:released': 'Personal access was retired. Verify the platform and fixed owner before connecting this history.',
+      'pm:lan': 'Computer LAN address', 'pm:select': 'Choose an address', 'pm:enable': 'Enable LAN access', 'pm:disable': 'Stop LAN access',
+      'pm:enabled': 'LAN access is on', 'pm:disabled': 'LAN access is off', 'pm:scope': 'Choose sessions this phone can access',
+      'pm:empty': 'No eligible sessions. Create a DSH session and send a message, then refresh.',
+      'pm:tools': 'A phone that sends messages or creates sessions can trigger tools on this computer. Review file access and approval settings below.',
+      'pm:read': 'Read', 'pm:send': 'Allow sending messages', 'pm:create': 'Allow new sessions in one workspace', 'pm:noCreate': 'Do not allow new sessions',
+      'pm:approve': 'Handle tool approvals', 'pm:answer': 'Answer questions', 'pm:files': 'Read delivered files',
+      'pm:sensitive': 'Approvals can let tools run on this computer. Revocation cannot remove files saved on a phone. New sessions do not inherit these three permissions.',
+      'pm:vpn': 'Existing system VPN', 'pm:vpnEnable': 'Enable VPN reconnection', 'pm:vpnDisable': 'Stop VPN reconnection',
+      'pm:vpnIntro': 'For paired phones only. Join the same trusted VPN on both devices and select its interface address here. An address alone cannot identify a VPN.',
+      'pm:vpnActive': 'VPN reconnection is enabled. While connected over LAN, refresh routes on the phone and select the system VPN.',
+      'pm:vpnInactive': 'VPN reconnection is off. LAN connections and device permissions are unchanged.',
+      'pm:vpnMissing': 'No other private address is available. Connect your existing VPN and refresh.',
+      'pm:vpnError': 'Refresh to check the VPN interface and its status. LAN access works independently.',
+      'pm:invite': 'Create pairing code', 'pm:scan': 'In Cetus, choose to connect a computer and scan this code. Keep it private.', 'pm:qr': 'Pairing code',
+      'pm:cancel': 'Cancel invitation', 'pm:again': 'Create a new code', 'pm:left': 'seconds remaining', 'pm:match': 'Check that these six digits match the code on your phone',
+      'pm:allow': 'Codes match, allow access', 'pm:deny': 'Decline', 'pm:wait': 'Waiting for phone confirmation', 'pm:phoneOK': 'Phone confirmed',
+      'pm:devices': 'Authorized phones', 'pm:none': 'No authorized phones yet', 'pm:replace': 'Save permissions', 'pm:revoke': 'Revoke access',
+      'pm:revokeCheck': 'Revoke this phone’s access and disconnect it?', 'pm:replaceCheck': 'Replace this phone’s permissions with the selected scope and disconnect the old session?',
+      'pm:edit': 'Edit access', 'pm:editing': 'Editing', 'pm:back': 'Cancel edit', 'pm:until': 'Valid until', 'pm:paired': 'Authorized',
+      'pm:review': 'Review sessions and workspaces again. Unavailable items cannot be granted.', 'pm:clear': 'Clear selection', 'pm:scopeLabel': 'Selected permissions',
       loading: "Reading the Host configuration…",
       unavailable: "This deployment does not expose that configuration to the browser.",
       readonly: "This deployment stores configuration read-only; changes will not be saved.",
@@ -358,6 +436,61 @@ window.__ModuleLoader__.load({
       return { ops: ops, invalid: invalid };
     }
 
+    async function personalRequest(input, page, signal) {
+      var location = window.location;
+      if ((window.top && window.top !== window) || !['http:', 'https:'].includes(location.protocol) || !['127.0.0.1', '[::1]'].includes(location.hostname)) {
+        throw Object.assign(new Error(), { code: 'auth/invalid' });
+      }
+      var headers = { 'content-type': 'application/json', 'x-cetus-panel': 'personal-v1' };
+      if (page) {
+        headers['x-cetus-page'] = page.pageId;
+        headers['x-cetus-csrf'] = page.csrf;
+      }
+      var response = await fetch(new URL('/api/cetus/personal', location.origin), {
+        method: 'POST', mode: 'same-origin', credentials: 'same-origin', redirect: 'error', cache: 'no-store',
+        headers: headers, body: JSON.stringify(input), signal: signal,
+      });
+      if (response.status === 404) throw Object.assign(new Error(), { code: 'capability/unavailable' });
+      if ([401, 403].includes(response.status)) throw Object.assign(new Error(), { code: 'auth/invalid' });
+      var value = await response.json();
+      if (!response.ok) throw Object.assign(new Error(), { code: value.code });
+      return value;
+    }
+
+    function changeScope(draft, type, id, actions) {
+      var rules = draft.rules.filter(rule => rule.type !== type || (type === 'session' && rule.id !== id));
+      if (id && actions) rules.push({ type: type, id: id, actions: actions });
+      return Object.assign({}, draft, { rules: rules });
+    }
+
+    var sessionActions = [
+      { action: 'session.send', flag: 'canSend', label: 'pm:send' },
+      { action: 'pending.approval', flag: 'canApprove', label: 'pm:approve' },
+      { action: 'pending.question', flag: 'canAnswer', label: 'pm:answer' },
+      { action: 'file.read', flag: 'canReadFiles', label: 'pm:files' },
+    ];
+    function toggleSessionAction(draft, item, action, enabled) {
+      var selected = draft.rules.find(r => r.type === 'session' && r.id === item.sessionId);
+      var option = sessionActions.find(value => value.action === action);
+      if (!selected?.actions.includes('session.read') || !option || (enabled && item[option.flag] !== true)) return draft;
+      var next = selected.actions.filter(value => value !== action);
+      if (enabled) next.push(action);
+      return changeScope(draft, 'session', item.sessionId, next);
+    }
+    function grantAvailable(rule, item) {
+      return rule.type === 'session' && rule.id === item.sessionId && rule.actions.includes('session.read')
+        && rule.actions.every(action => action === 'session.read' || sessionActions.some(opt => opt.action === action && item[opt.flag] === true));
+    }
+
+    // The server returns the image once. A refresh may keep it only for the same, unclaimed invitation.
+    function keepInviteImage(previous, next) {
+      if (!next.invite) return next;
+      var invite = Object.assign({}, next.invite);
+      if (next.blocked || !next.enabled || next.pending) delete invite.svg;
+      else if (!invite.svg && previous?.invite?.inviteId === invite.inviteId) invite.svg = previous.invite.svg;
+      return Object.assign({}, next, { invite: invite });
+    }
+
     exports.NS = NS;
     exports.inject = inject;
     /**
@@ -365,7 +498,9 @@ window.__ModuleLoader__.load({
      * file whose correctness a mount-less test can prove, and a wrong `undefined`
      * check here silently turns every save into "invalid fields".
      */
-    exports.__test = { FIELDS: FIELDS, parseField: parseField, diff: diff, toDraft: toDraft };
+    exports.__test = { FIELDS: FIELDS, parseField: parseField, diff: diff, toDraft: toDraft,
+      personalRequest: personalRequest, changeScope: changeScope, keepInviteImage: keepInviteImage,
+      sessionActions: sessionActions, toggleSessionAction: toggleSessionAction, grantAvailable: grantAvailable };
 
     exports.apply = function apply(ctx) {
       var t = ctx.locale.bind(NS);
@@ -575,6 +710,258 @@ window.__ModuleLoader__.load({
               item.state === 'waiting' && button('edit', item), item.state === 'waiting' && button('remove', item)); }))));
       }
 
+      function PersonalPanel() {
+        var [open, setOpen] = React.useState(false);
+        return h('details', { style: S.slCard, onToggle: function (e) { setOpen(e.currentTarget.open); } },
+          h('summary', { style: Object.assign({}, S.slTitle, { cursor: 'pointer' }) }, t('pm:title')),
+          open && h(PersonalControls));
+      }
+
+      function PersonalControls() {
+        var active = React.useRef(null);
+        var [view, show] = React.useState(null);
+        var [busy, lock] = React.useState(false);
+        var [error, warn] = React.useState('');
+        var [notice, notify] = React.useState('');
+        var [host, chooseHost] = React.useState('');
+        var [vpnHost, chooseVpn] = React.useState('');
+        var [draft, select] = React.useState({ rules: [] });
+        var [editing, setEditing] = React.useState(null);
+        var [clock, tick] = React.useState(Date.now());
+
+        function editDevice(device) {
+          setEditing(device);
+          select(device ? device.scope : { rules: [] });
+        }
+
+        async function run(action, args) {
+          var current = active.current;
+          if (!current || current.busy) return;
+          current.busy = true;
+          lock(true);
+          warn('');
+          notify('');
+          var signal = AbortSignal.any([current.controller.signal, AbortSignal.timeout(15000)]);
+          try {
+            if (!current.page) {
+              if (action !== 'status') throw new Error();
+              current.page = await personalRequest({ action: 'open' }, null, signal);
+              if (active.current !== current) return;
+              clearTimeout(current.expiry);
+              current.expiry = setTimeout(function () {
+                if (active.current !== current) return;
+                current.page = null;
+                show(null);
+                editDevice(null);
+                warn('pm:pageExpired');
+              }, 300000);
+            }
+            var command = action === 'status' ? { action: 'status' } : Object.assign({ action: action, revision: view.revision }, args);
+            var next = await personalRequest(command, current.page, signal);
+            if (active.current !== current) return;
+            if (action === 'watch') {
+              if (!current.page) return;
+              if (next.revision !== view.revision || next.inviteId !== view.invite?.inviteId || typeof next.active !== 'boolean'
+                  || (next.pending && next.pending.inviteId !== next.inviteId)) throw new Error();
+              if (next.active) {
+                show(keepInviteImage(view, Object.assign({}, view, { pending: next.pending })));
+                return;
+              }
+              action = 'status';
+              next = await personalRequest({ action: 'status' }, current.page, signal);
+              if (active.current !== current) return;
+            }
+            if (action === 'receipt' && current.page) {
+              notify(next.receipt === 'accepted' ? 'pm:receiptAccepted' : next.receipt === 'not_dispatched' ? 'pm:receiptBefore' : 'pm:unknown');
+              return;
+            }
+            if (!Number.isSafeInteger(next.revision) || !Array.isArray(next.devices)) throw new Error();
+            if (!current.page) return;
+            if (action === 'revoke') notify('pm:revoked');
+            else if (action === 'vpnDisable') notify(next.vpnHost ? 'pm:vpnError' : 'pm:vpnInactive');
+            else if (action === 'vpnEnable' && next.vpnHost !== args.host) notify('pm:vpnError');
+            else if (action === 'replace') notify('pm:replaced');
+            else if (action === 'cancel' || (action === 'decide' && args.decision === 'deny')) notify('pm:cancelled');
+            else if (view?.pending && next.devices.some(d => d.bindingId === view.pending.bindingId)) notify('pm:ready');
+            else if (view?.invite && !next.invite && action === 'status') notify('pm:expired');
+            if (next.blocked || action !== 'status' || (view && view.revision !== next.revision)) editDevice(null);
+            if (!next.addresses?.includes(host)) chooseHost('');
+            if (action !== 'status' || !next.vpnAddresses?.includes(vpnHost)) chooseVpn('');
+            tick(Date.now());
+            show(keepInviteImage(view, next));
+          } catch (err) {
+            if (active.current !== current) return;
+            var code = err?.code;
+            var expired = code === 'auth/invalid' && current.page;
+            if (expired || code === 'capability/unavailable') { current.page = null; clearTimeout(current.expiry); }
+            show(null);
+            editDevice(null);
+            warn(expired ? 'pm:pageExpired' : code === 'auth/invalid' ? 'pm:local' : code === 'capability/unavailable' ? 'pm:unavailable'
+              : code === 'operation/conflict' ? 'pm:conflict'
+              : (action === 'vpnEnable' || action === 'vpnDisable') && code !== 'storage/unavailable' ? 'pm:vpnError'
+              : code === 'authority/unavailable' || code === 'permission/denied' ? 'pm:blocked'
+              : code === 'storage/unavailable' ? 'pm:storage' : /^pair\//.test(code) ? 'pm:expired' : 'pm:unknown');
+          } finally {
+            current.busy = false;
+            if (active.current === current) lock(false);
+          }
+        }
+
+        React.useEffect(function () {
+          var current = { controller: new AbortController(), page: null, busy: false };
+          active.current = current;
+          run('status');
+          return function () {
+            active.current = null;
+            clearTimeout(current.expiry);
+            current.controller.abort();
+            if (current.page) personalRequest({ action: 'close' }, current.page, AbortSignal.timeout(3000)).catch(function () {});
+          };
+        }, []);
+        React.useEffect(function () {
+          if (!view?.invite || view.blocked) return;
+          var timer = setInterval(function () { tick(Date.now()); }, 1000);
+          var poll = !busy && setTimeout(function () { run('watch', { inviteId: view.invite.inviteId }); }, 2000);
+          return function () { clearInterval(timer); clearTimeout(poll); };
+        }, [view, busy]);
+
+        function button(key, click, disabled, primary) {
+          return h('button', { type: 'button', style: primary ? Object.assign({}, S.button, S.primary) : S.button,
+            disabled: busy || !!disabled, onClick: click }, t(key));
+        }
+        var toolbar = h('div', { style: S.slHead }, h('p', { style: S.hint }, t('pm:intro')),
+          button(busy ? 'sl:refreshing' : 'sl:refresh', function () { run('status'); }));
+        if (!view) return h('div', { style: S.row }, toolbar, error && h('p', { role: 'alert', style: S.error }, t(error)));
+
+        var addresses = view.addresses || [];
+        var vpnAddresses = view.vpnAddresses || [];
+        var sessions = view.sessions || [];
+        var workspaces = view.workspaces || [];
+        var invite = view.invite;
+        var pending = view.pending;
+        var left = invite ? Math.max(0, Math.ceil((invite.expiresAt - clock) / 1000)) : 0;
+        var canManage = view.enabled && !view.blocked;
+        function sessionLabel(item) {
+          return (item.title ? item.title + ' · ' : '') + item.sessionId;
+        }
+        function workspaceLabel(item) { return (item.title ? item.title + ' · ' : '') + item.workspaceId; }
+        function describe(scope) {
+          return h('div', { style: Object.assign({}, S.hint, { overflowWrap: 'anywhere' }) }, scope.rules.map(function (rule) {
+            var workspace = rule.type === 'workspace';
+            var item = workspace ? workspaces.find(w => w.workspaceId === rule.id) : sessions.find(s => s.sessionId === rule.id);
+            var label = item ? (workspace ? workspaceLabel(item) : sessionLabel(item)) : rule.id;
+            var extras = sessionActions.filter(opt => rule.actions.includes(opt.action));
+            return h('div', { key: rule.type + ':' + rule.id }, label, ' · ', t(workspace ? 'pm:create' : 'pm:read'),
+              extras.map(opt => ' · ' + t(opt.label)), (workspace || extras.length > 0) && item?.permission && ' · ' + item.permission);
+          }), scope.validUntil && h('span', null, t('pm:until') + ' ' + new Date(scope.validUntil).toLocaleString()));
+        }
+
+        function updateRule(type, id, actions) {
+          select(changeScope(draft, type, id, actions));
+        }
+        var workspace = draft.rules.find(rule => rule.type === 'workspace');
+        var valid = draft.rules.every(rule => rule.type === 'workspace' ? workspaces.some(w => w.workspaceId === rule.id)
+          : sessions.some(s => grantAvailable(rule, s)));
+        var choose = canManage && !invite && !pending && h('div', { style: S.row },
+          editing && h('strong', null, t('pm:editing') + ' · ' + editing.deviceName + ' · ' + editing.bindingId),
+          h('h4', { style: S.slTitle }, t('pm:scope')),
+          h('p', { style: S.slCallout }, t('pm:tools')),
+          h('p', { style: S.hint }, t('pm:sensitive')),
+          !sessions.length && h('p', { style: S.hint }, t('pm:empty')),
+          h('div', { style: Object.assign({}, S.row, { maxHeight: 245, overflowY: 'auto', overflowWrap: 'anywhere' }) }, sessions.map(function (s) {
+            var selected = draft.rules.find(r => r.type === 'session' && r.id === s.sessionId);
+            return h('div', { key: s.sessionId, style: S.slCell },
+              h('label', { style: S.check }, h('input', { type: 'checkbox', disabled: busy, checked: !!selected,
+                onChange: e => updateRule('session', s.sessionId, e.target.checked ? ['session.read'] : null) }), t('pm:read') + ' · ' + sessionLabel(s)),
+              selected && s.permission && h('span', { style: S.hint }, s.permission),
+              selected && h('div', { style: S.actions }, sessionActions.map(function (opt) {
+                var checked = selected.actions.includes(opt.action);
+                if (!checked && s[opt.flag] !== true) return null;
+                return h('label', { style: S.check, key: opt.action }, h('input', { type: 'checkbox', disabled: busy, checked: checked,
+                  onChange: e => select(toggleSessionAction(draft, s, opt.action, e.target.checked)) }), t(opt.label));
+              })));
+          })),
+          workspaces.length > 0 && h('label', { style: S.row }, t('pm:create'),
+            h('select', { style: S.input, disabled: busy, value: workspace?.id || '',
+              onChange: e => updateRule('workspace', e.target.value, ['session.create']) },
+              h('option', { value: '' }, t('pm:noCreate')), workspaces.map(w => h('option', { key: w.workspaceId, value: w.workspaceId },
+                workspaceLabel(w) + ' · ' + w.permission)))),
+          !valid && h('p', { role: 'alert', style: S.error }, t('pm:review')),
+          editing && describe(draft),
+          h('div', { style: S.actions },
+            button(editing ? 'pm:replace' : 'pm:invite', function () {
+              if (!editing) return run('invite', { host: view.host, scope: draft });
+              if (window.confirm(t('pm:replaceCheck') + '\n' + editing.deviceName + ' · ' + editing.bindingId)) {
+                run('replace', { bindingId: editing.bindingId, expectedRev: editing.grantRev, scope: draft });
+              }
+            }, !valid || !draft.rules.length, true),
+            draft.rules.length > 0 && button('pm:clear', () => select(Object.assign({}, draft, { rules: [] }))),
+            editing && button('pm:back', () => editDevice(null))));
+
+        function decide(decision) {
+          run('decide', { inviteId: pending.inviteId, bindingId: pending.bindingId, decision: decision });
+        }
+        var pairing = canManage && invite && h('div', { style: S.bindingsBox },
+          h('div', { style: S.slHead }, h('strong', null, t('pm:scopeLabel')),
+            h('span', { style: S.slBadge }, left ? left + ' ' + t('pm:left') : t('pm:expired'))),
+          invite.scope && describe(invite.scope),
+          !!left && !pending && invite.svg && h('div', { style: S.row },
+            h('p', { style: S.intro }, t('pm:scan')),
+            h('img', { alt: t('pm:qr'), src: 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(invite.svg),
+              style: { width: 'min(100%, 340px)', alignSelf: 'center', imageRendering: 'pixelated' } })),
+          !!left && pending && invite.scope && pending.inviteId === invite.inviteId && h('div', { style: S.row },
+            h('strong', null, pending.deviceName), h('span', null, t('pm:match')),
+            h('strong', { style: { fontSize: 32, letterSpacing: '0.16em', fontVariantNumeric: 'tabular-nums' } }, pending.shortCode),
+            h('span', { role: 'status', style: S.status }, t(pending.phoneOK ? 'pm:phoneOK' : pending.ownerOK ? 'pm:keepOpen' : 'pm:wait')),
+            h('div', { style: S.actions }, !pending.ownerOK && button('pm:allow', () => decide('allow'), false, true),
+              button('pm:deny', () => decide('deny')))),
+          h('div', { style: S.actions }, button('pm:cancel', () => run('cancel', { inviteId: invite.inviteId })),
+            !pending && invite.scope && button('pm:again', () => run('invite', { host: view.host, scope: invite.scope }))));
+
+        return h('div', { style: Object.assign({}, S.card, { paddingTop: 12, overflowWrap: 'anywhere' }) }, toolbar,
+          notice && h('p', { role: 'status', style: S.slCallout }, t(notice)),
+          view.blocked && h('p', { role: 'alert', style: S.error }, t(view.transition === 'released' ? 'pm:released' : 'pm:blocked')),
+          h('div', { style: S.slHead }, h('strong', null, t(view.enabled ? 'pm:enabled' : 'pm:disabled'), view.enabled && ' · ' + view.host + ':' + view.port),
+            view.enabled && button('pm:disable', () => run('disable'))),
+          !view.blocked && h('p', { style: S.hint }, t('pm:remember')),
+          !view.enabled && !view.blocked && (addresses.length ? h('div', { style: S.actions },
+            h('label', { style: S.row }, t('pm:lan'), h('select', { style: S.input, value: host, disabled: busy, onChange: e => chooseHost(e.target.value) },
+              h('option', { value: '' }, t('pm:select')), addresses.map(ip => h('option', { key: ip, value: ip }, ip)))),
+            button('pm:enable', () => run('enable', { host: host }), !addresses.includes(host), true)) : h('p', { style: S.hint }, t('pm:offline'))),
+          choose, pairing,
+          (view.vpnHost || (canManage && view.devices.length > 0 && Array.isArray(view.vpnAddresses))) && h('div', { style: S.slCell },
+            h('h4', { style: S.slTitle }, t('pm:vpn')),
+            h('p', { style: S.hint }, t(view.vpnHost ? 'pm:vpnActive' : 'pm:vpnIntro')),
+            view.vpnHost ? h('div', { style: S.slHead }, h('strong', null, view.vpnHost + ':' + view.vpnPort),
+              button('pm:vpnDisable', () => run('vpnDisable'))) : vpnAddresses.length ? h('div', { style: S.actions },
+              h('select', { style: S.input, 'aria-label': t('pm:vpn'), value: vpnHost, disabled: busy, onChange: e => chooseVpn(e.target.value) },
+                h('option', { value: '' }, t('pm:select')), vpnAddresses.map(ip => h('option', { key: ip, value: ip }, ip))),
+              button('pm:vpnEnable', () => run('vpnEnable', { host: vpnHost }), !vpnAddresses.includes(vpnHost)))
+              : h('p', { style: S.hint }, t('pm:vpnMissing'))),
+          h('div', { style: S.divider }), h('h4', { style: S.slTitle }, t('pm:devices')),
+          !view.devices.length && h('p', { style: S.hint }, t('pm:none')),
+          !view.devices.length && !view.enabled && view.transition === 'ready' && button('pm:release', function () {
+            if (window.confirm(t('pm:releaseCheck'))) run('release', { confirm: 'retire-personal' });
+          }),
+          view.devices.map(function (device) {
+            return h('div', { key: device.bindingId, style: S.slCell },
+              h('strong', null, device.deviceName), h('span', { style: S.hint }, device.bindingId + ' · ' + t('pm:paired') + ' ' + new Date(device.createdAt).toLocaleString()),
+              describe(device.scope),
+              h('div', { style: S.actions }, canManage && !invite && !pending && button('pm:edit', () => editDevice(device)),
+                canManage && !invite && !pending && button('pm:receipt', function () {
+                  var id = window.prompt(t('pm:receiptPrompt'));
+                  if (id === null) return;
+                  if (!/^[a-f0-9]{32}$/.test(id.trim())) { notify('pm:unknown'); return; }
+                  run('receipt', { bindingId: device.bindingId, expectedRev: device.grantRev, operationId: id.trim() });
+                }),
+                button('pm:revoke', function () {
+                  if (window.confirm(t('pm:revokeCheck') + '\n' + device.deviceName + ' · ' + device.bindingId)) {
+                    run('revoke', { bindingId: device.bindingId, expectedRev: device.grantRev });
+                  }
+                })));
+          }));
+      }
+
       /** One page for the whole bundle; the form comes from the Host namespace. */
       function BridgeConfigPage(props) {
         var view = props.view;
@@ -678,6 +1065,7 @@ window.__ModuleLoader__.load({
 
         return h("div", { style: S.card },
           h("h3", { style: S.heading }, t("title")),
+          h(PersonalPanel),
           h(SkillLibraryHealthPanel),
           h(PersonalQueue),
           h("p", { style: S.intro }, t("intro")),
@@ -694,9 +1082,17 @@ window.__ModuleLoader__.load({
 
       ctx.effect(function () {
         return ctx.configForms.whileServed([NS], function () {
-          return ctx.slots.inject("plugins.bundle.config", function () {
+          var stopBundle = ctx.slots.inject("plugins.bundle.config", function () {
             return ctx.slots.register({ name: "plugins.bundle.config", key: BUNDLE, locale: NS }, BridgeConfigPage);
           });
+          var stopRemote;
+          try {
+            stopRemote = ctx.slots.inject('settings.remoteConnection.extensions', function () {
+              return ctx.slots.register({ name: 'settings.remoteConnection.extensions', id: 'cetus-personal', order: 10,
+                label: () => t('pm:title'), locale: NS }, PersonalPanel);
+            });
+          } catch (_) { /* Keep bundle settings available on shells without remote settings. */ }
+          return function () { try { stopRemote?.(); } finally { stopBundle(); } };
         });
       }, "dsh-mobile-bridge: web configuration page");
     };

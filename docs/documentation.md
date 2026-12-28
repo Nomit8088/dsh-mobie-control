@@ -35,3 +35,5 @@
 ## 检查
 
 从仓库根目录运行 `pnpm docs:check` 和 `git diff --check`。修改检查器时运行 `pnpm test:docs`。检查器扫描跟踪或未忽略的 Markdown 中的本地目标；标题锚点和外部网址由本次修改人工核实。新增文件也应审阅。产品构建和环境验收按源码影响选择，记录实际执行结果。
+
+Windows 下，[检查器](../tools/docs/check-links.mjs)让 Git 将以空字符分隔的文件清单写入独占临时文件，读取后清理。Git 执行失败或发现断链时返回非零退出码。[入口测试](../tools/docs/check-links.test.mjs)使用独立临时仓库，验证包含空格和中文的路径、跟踪与未跟踪文档、忽略规则、断链及清单清理。`pnpm test:docs` 在同一个 Node 进程中加载文档测试文件。

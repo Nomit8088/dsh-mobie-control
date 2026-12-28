@@ -3,6 +3,7 @@
 Bridge `2.1.0` 仅支持 DSH `0.4.0-rc.1`。Bridge 将手机业务请求适配到宿主的会话、工作区、审批及可选服务。新设备经 Gateway 登记，托管 App 通过内嵌 Tailnet 直连 `/mobile/v3`。
 
 - [模块说明](../../packages/dsh-mobile-bridge/README.md)
+- [个人工作台的隔离验证](development.md#个人工作台的隔离验证) · [扫码操作](../app/usage.md#扫码连接自己的电脑)（开发中）
 - [构建、安装、配置与排障](development.md)
 - [CET-076 · DSH 0.4.0 RC1 适配方案](../开发设计/CET-076%20【Bridge】DSH%200.4.0%20RC1%20单版本适配与原生能力复用.md) · [2.1.0 正式切换记录](../shared/implementation-facts.md#bridge-210-正式切换)
 - [RC1 接入与迁移](development.md#rc1-接入与迁移) · [原历史域与单写入者](development.md#原历史域-provider) · [市场安装与升级](development.md#原生市场安装与升级)

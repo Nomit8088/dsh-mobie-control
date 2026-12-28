@@ -4,6 +4,12 @@ import { StatusBar } from "expo-status-bar";
 import * as SplashScreen from "expo-splash-screen";
 
 import { createAppDependencies } from "./src/bootstrap.ts";
+import { PlatformSetupError, type ManagedSelection } from "./src/access/startup.ts";
+import { Connections, AccessReload } from "./src/access/Connections.tsx";
+import type { AccessId } from "./src/access/active.ts";
+import { SwitchBlocked, type AccessLaunch } from "./src/access/manager.ts";
+import { PersonalScreen } from "./src/personal/PersonalScreen.tsx";
+import { AccessScreen, type PersonalLifecycle } from "./src/screens/AccessScreen.tsx";
 import { PlatformAdmission, platformStartupProgress } from "./src/ui/PlatformAdmission.tsx";
 import { PlatformLoginScreen } from "./src/screens/PlatformLoginScreen.tsx";
 import type { PlatformAccountClient } from "./src/agent/platform-account.ts";
@@ -148,6 +154,8 @@ const idleOverlay = () => "idle" as const;
 
 type AppBootState =
   | { kind: "loading" }
+  | AccessLaunch
+  | { kind: "switching" }
   | { kind: "ready"; deps: AppDependencies; account: PlatformAccountClient }
   | { kind: "failed"; message: string };
 
@@ -156,7 +164,13 @@ function BootApp() {
   const colors = CODEX_COLORS[resolvedScheme];
   const [boot, setBoot] = useState<AppBootState>({ kind: "loading" });
   const [attempt, setAttempt] = useState(0);
+  const [showConnections, setShowConnections] = useState(false);
+  const personal = useRef<PersonalLifecycle | null>(null);
+  const switching = useRef(false);
+  const onLifecycle = useCallback((controls: PersonalLifecycle | null) => { personal.current = controls; }, []);
+  const openConnections = () => setShowConnections(true);
   const deps = boot.kind === "ready" ? boot.deps : null;
+  const access = boot.kind === "choose" || boot.kind === "personal" ? boot.access : deps?.access;
   const account = boot.kind === "ready" ? boot.account : undefined;
   const overlay = deps?.platformOverlay;
   const recent = deps?.platformRecent;
@@ -170,18 +184,50 @@ function BootApp() {
     ? platformStartupProgress(phase, cached || cachedBots || account?.getScope() != null, approvedRegistration !== null)
     : null;
 
+  function publish(created: AppDependencies | AccessLaunch) {
+    if (switching.current) return;
+    if ("kind" in created) return setBoot(created);
+    const client = created.platformAccount;
+    setBoot(client ? { kind: "ready", deps: { ...created, openConnections }, account: client }
+      : { kind: "failed", message: "平台配置或安全存储不可用，请核对安装包配置后重试" });
+  }
+
+  async function switchTo(id: AccessId) {
+    if (!access || switching.current) return;
+    if (access.current === id) return;
+    switching.current = true;
+    const close = personal.current?.close;
+    try {
+      await access.switchTo(id, close, () => {
+        setShowConnections(false);
+        setBoot({ kind: "switching" });
+      });
+      setBoot({ kind: "reload" });
+    } catch (error) {
+      if (error instanceof SwitchBlocked) {
+        switching.current = false;
+        throw error;
+      }
+      setBoot({ kind: "reload", failed: true });
+    }
+  }
+
+  async function chooseManaged(selection: ManagedSelection) {
+    try {
+      publish(await createAppDependencies(selection));
+    } catch (cause) {
+      if (cause instanceof PlatformSetupError) throw cause;
+      setBoot({ kind: "failed", message: describeError(cause) });
+    }
+  }
+
   useEffect(() => {
     let cancelled = false;
-    createAppDependencies()
-      .then((created) => {
-        if (cancelled) return;
-        const client = created.platformAccount;
-        setBoot(client ? { kind: "ready", deps: created, account: client }
-          : { kind: "failed", message: "平台配置或安全存储不可用，请核对安装包配置后重试" });
-      })
-      .catch((cause: unknown) => {
-        if (!cancelled) setBoot({ kind: "failed", message: describeError(cause) });
-      });
+    createAppDependencies().then(created => {
+      if (!cancelled) publish(created);
+    }).catch((cause: unknown) => {
+      if (!cancelled) setBoot({ kind: "failed", message: describeError(cause) });
+    });
     return () => {
       cancelled = true;
     };
@@ -193,13 +239,27 @@ function BootApp() {
         setBoot({ kind: "loading" });
         setAttempt(value => value + 1);
       }} />}
-      {boot.kind === "ready" && settingsLoaded && <AccountGate deps={boot.deps} client={boot.account} />}
+      {boot.kind === "choose" && settingsLoaded ? <AccessScreen hasPreset={boot.hasPreset} hasManaged={boot.hasManaged}
+        onManaged={chooseManaged} onResume={() => switchTo("managed")} personalScreen={PersonalScreen}
+        onSelect={(keyRef, kind) => switchTo(`${kind}:${keyRef}`)} onLifecycle={onLifecycle} />
+        : boot.kind === "ready" && settingsLoaded && <AccountGate deps={boot.deps} client={boot.account} />}
+      {boot.kind === "switching" && <BootStage><Text style={{ color: colors.text }}>正在关闭原连接…</Text></BootStage>}
+      {boot.kind === "reload" && <AccessReload failed={!!boot.failed} />}
+      {boot.kind === "personal" && settingsLoaded && (boot.unavailable ? <BootShell
+        error="无法验证已选择的设备。请打开连接与设备，选择其他连接或返回接入方式选择页。" onRetry={openConnections} action="连接与设备" />
+        : <PersonalScreen kind={boot.personalKind} initialKeyRef={boot.keyRef} onBack={openConnections} onLifecycle={onLifecycle}
+          onRemoved={async keyRef => {
+            if (keyRef !== boot.keyRef || boot.access.current !== `${boot.personalKind}:${keyRef}`) throw new SwitchBlocked();
+            await switchTo(null);
+          }} />)}
+      {access && showConnections && <Connections access={access} personal={personal.current}
+        onCancel={() => setShowConnections(false)} onSwitch={switchTo} />}
       <BootSplash key={attempt} failed={boot.kind === "failed"} initializing={boot.kind === "loading"} connection={connection} />
     </View>
   );
 }
 
-function BootShell({ error, onRetry }: { error: string; onRetry: () => void }) {
+function BootShell({ error, onRetry, action }: { error: string; onRetry: () => void; action?: string }) {
   const { resolvedScheme } = useTheme();
   const colors = CODEX_COLORS[resolvedScheme];
   return (
@@ -208,7 +268,7 @@ function BootShell({ error, onRetry }: { error: string; onRetry: () => void }) {
       <Text style={{ color: "#f87171", fontSize: 15, textAlign: "center" }}>初始化失败：{error}</Text>
       <Text
         accessibilityRole="button"
-        accessibilityLabel="重试初始化"
+        accessibilityLabel={action ?? "重试初始化"}
         onPress={onRetry}
         style={{
           color: "#000000",
@@ -220,7 +280,7 @@ function BootShell({ error, onRetry }: { error: string; onRetry: () => void }) {
           overflow: "hidden",
         }}
       >
-        重试
+        {action ?? "重试"}
       </Text>
     </BootStage>
   );
@@ -244,7 +304,7 @@ function AccountGate({ deps, client }: { deps: AppDependencies; client: Platform
     check();
     return () => { subscription.remove(); clearTimeout(timer); };
   }, [expiresAt]);
-  if (!session) return <PlatformLoginScreen client={client} />;
+  if (!session) return <PlatformLoginScreen client={client} openConnections={deps.openConnections} />;
   return <ManagedSession key={session.loginSessionId} deps={deps} client={client} />;
 }
 
@@ -256,7 +316,7 @@ function ManagedSession({ deps, client }: { deps: AppDependencies; client: Platf
     return () => { subscription.remove(); overlay?.setForeground(false); };
   }, [overlay]);
   if (!overlay) return <BootStage><Text>托管网络组件不可用，请更新安装包</Text></BootStage>;
-  return <PlatformAdmission client={client} overlay={overlay} recent={deps.platformRecent} botCache={deps.botCache}>
+  return <PlatformAdmission client={client} overlay={overlay} recent={deps.platformRecent} botCache={deps.botCache} openConnections={deps.openConnections}>
     <AuthorizedShell deps={deps} />
   </PlatformAdmission>;
 }

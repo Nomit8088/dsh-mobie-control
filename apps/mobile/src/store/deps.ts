@@ -1,4 +1,5 @@
 import type { PlatformPush } from "./platform-push.ts";
+import type { AccessManager } from "../access/manager.ts";
 import type { BotCache } from "./bot-cache.ts";
 import type { BotStore } from "./bot-store.ts";
 import type { BotAccountLibraryStore } from "./bot-account-library.ts";
@@ -7,11 +8,8 @@ import type { PlatformNotificationDestination } from "../contracts/notifications
  * Runtime dependency container injected into the UI/store by the app bootstrap
  * (`apps/mobile/src/bootstrap.ts`).
  *
- * The App is a gateway-managed client only: it logs in against the public
- * platform, enrolls this phone's node and connects to platform-authorized DSH
- * instances over the business channel. There is no host-local pairing world,
- * so this container carries only the platform surface plus phone-local tools
- * (device control, on-device assistant, updates and diagnostics).
+ * Only the managed environment receives this container. Personal connections
+ * are mounted independently, without a platform account or its transports.
  */
 import type { DeviceControlApi } from "../contracts/device-control.ts";
 import type { PluginClipboard } from "../contracts/plugin-interactions.ts";
@@ -46,6 +44,8 @@ export interface OfflineAssistantTurn {
 }
 
 export interface AppDependencies {
+  access?: AccessManager;
+  openConnections?: () => void;
   /** Phone-local key material for business leases and platform HTTP proofs. */
   crypto: DeviceCrypto;
   settingsStore: KeyValueStore;

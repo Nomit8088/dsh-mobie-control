@@ -22,6 +22,7 @@ import android.content.Context
 import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
+import java.io.File
 import java.security.KeyPairGenerator
 import java.security.KeyStore
 import java.security.PrivateKey
@@ -45,9 +46,10 @@ internal class IdentityNotInitializedException :
 internal class IdentityStorageException(message: String, cause: Throwable? = null) :
   Exception(message, cause)
 
-internal class DeviceIdentityStore(context: Context) {
-  private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-  private val lock = Any()
+internal class DeviceIdentityStore(context: Context, personalRef: String? = null) {
+  private val names = identityNames(personalRef)
+  private val prefsFile = File(context.applicationInfo.dataDir, "shared_prefs/${names.preferences}.xml")
+  private val prefs by lazy { context.applicationContext.getSharedPreferences(names.preferences, Context.MODE_PRIVATE) }
 
   /** Loads the persisted identity, generating it on first use (idempotent). */
   fun ensureIdentity(): DeviceIdentity = synchronized(lock) {
@@ -59,9 +61,9 @@ internal class DeviceIdentityStore(context: Context) {
 
   /** "Forget device" / reinstall flow: remove identity metadata and Keystore entries. */
   fun deleteIdentity() = synchronized(lock) {
-    prefs.edit().clear().commit()
-    deleteKeystoreEntry(ED25519_KEY_ALIAS)
-    deleteKeystoreEntry(WRAP_KEY_ALIAS)
+    check(prefs.edit().clear().commit())
+    deleteKeystoreEntry(names.signing)
+    deleteKeystoreEntry(names.wrapping)
     Unit
   }
 
@@ -141,43 +143,22 @@ internal class DeviceIdentityStore(context: Context) {
   }
 
   private fun loadIdentity(): DeviceIdentity? {
-    val storageMode = prefs.getString(KEY_STORAGE_MODE, null) ?: return null
-    val publicKeyB64url = prefs.getString(KEY_PUBLIC_KEY, null) ?: return null
-    val storedDeviceId = prefs.getString(KEY_DEVICE_ID, null) ?: return null
-
-    val publicKey = try {
-      Base64Url.decode(publicKeyB64url)
-    } catch (error: Throwable) {
-      return clearCorruptedIdentity()
+    // SharedPreferences repairs backups on open and can report a malformed XML file as empty.
+    check(!File(prefsFile.path + ".bak").exists())
+    val values = if (prefsFile.exists()) prefs.all else emptyMap<String, String>()
+    if (values.isEmpty() && prefsFile.exists()) {
+      check(prefsFile.length() in 1..512 && prefsFile.readText().substringAfter("?>").trim() == "<map />")
     }
-    if (publicKey.size != ED25519_PUBLIC_KEY_BYTES) return clearCorruptedIdentity()
-    // Defensive check: deviceId must always be derived from the stored public key.
-    if (deriveDeviceId(publicKey) != storedDeviceId) return clearCorruptedIdentity()
-
-    if (storageMode == MODE_ANDROID_KEYSTORE_ED25519) {
-      if (!androidKeyStore().containsAlias(ED25519_KEY_ALIAS)) return clearCorruptedIdentity()
-      return DeviceIdentity(storedDeviceId, publicKeyB64url, storageMode)
+    val store = androidKeyStore()
+    return inspectDeviceMetadata(values, store.containsAlias(names.signing), store.containsAlias(names.wrapping)) { sealed ->
+      if (sealed == null) {
+        if (store.getKey(names.signing, null) !is PrivateKey) null
+        else rawEd25519PublicKey(store.getCertificate(names.signing)?.publicKey?.encoded)
+      } else {
+        val seed = unsealSeed(sealed)
+        try { SoftwareEd25519.publicKeyFromSeed(seed) } finally { seed.fill(0) }
+      }
     }
-
-    val sealedSeed = prefs.getString(KEY_SEALED_SEED, null) ?: return clearCorruptedIdentity()
-    // Self-check: the Keystore-wrapped seed must still decrypt. After uninstall/reinstall or a
-    // backup restore the Keystore key is gone, which means the identity is unusable and the
-    // device must re-pair (docs/security.md §5.4) - a new deviceId is the honest outcome.
-    try {
-      val seed = unsealSeed(sealedSeed)
-      seed.fill(0)
-    } catch (error: Throwable) {
-      return clearCorruptedIdentity()
-    }
-    return DeviceIdentity(storedDeviceId, publicKeyB64url, MODE_SOFTWARE_KEYSTORE_WRAPPED)
-  }
-
-  private fun clearCorruptedIdentity(): DeviceIdentity? {
-    prefs.edit().clear().commit()
-    // The wrap key is kept: a fresh seed can be sealed with it again. Only the (unusable)
-    // Ed25519 alias, if any, is removed.
-    deleteKeystoreEntry(ED25519_KEY_ALIAS)
-    return null
   }
 
   private fun deriveDeviceId(publicKey: ByteArray): String =
@@ -202,13 +183,13 @@ internal class DeviceIdentityStore(context: Context) {
     }
   }
 
-  private fun getOrCreateWrapKey(): SecretKey {
+  private fun createWrapKey(): SecretKey {
     val keyStore = androidKeyStore()
-    (keyStore.getKey(WRAP_KEY_ALIAS, null) as? SecretKey)?.let { return it }
+    check(!keyStore.containsAlias(names.wrapping))
 
     val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
     val spec = KeyGenParameterSpec.Builder(
-      WRAP_KEY_ALIAS,
+      names.wrapping,
       KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
     )
       .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
@@ -222,7 +203,7 @@ internal class DeviceIdentityStore(context: Context) {
 
   private fun sealSeed(seed: ByteArray): String {
     val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
-    cipher.init(Cipher.ENCRYPT_MODE, getOrCreateWrapKey())
+    cipher.init(Cipher.ENCRYPT_MODE, createWrapKey())
     val iv = cipher.iv
     check(iv.size == GCM_IV_BYTES) { "unexpected AES-GCM IV size ${iv.size}" }
     val ciphertext = cipher.doFinal(seed)
@@ -243,7 +224,9 @@ internal class DeviceIdentityStore(context: Context) {
     val iv = blob.copyOfRange(0, GCM_IV_BYTES)
     val ciphertext = blob.copyOfRange(GCM_IV_BYTES, blob.size)
     val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
-    cipher.init(Cipher.DECRYPT_MODE, getOrCreateWrapKey(), GCMParameterSpec(GCM_TAG_BITS, iv))
+    val key = androidKeyStore().getKey(names.wrapping, null) as? SecretKey
+      ?: throw IdentityStorageException("device seed key is unavailable")
+    cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
     return cipher.doFinal(ciphertext)
   }
 
@@ -261,40 +244,33 @@ internal class DeviceIdentityStore(context: Context) {
    */
   private fun tryCreateKeystoreEd25519Identity(): ByteArray? {
     if (Build.VERSION.SDK_INT < BUILD_VERSION_ANDROID_13) return null
+    check(!androidKeyStore().containsAlias(names.signing))
     return try {
-      val keyStore = androidKeyStore()
-      if (!keyStore.containsAlias(ED25519_KEY_ALIAS)) {
-        val generator = KeyPairGenerator.getInstance("Ed25519", ANDROID_KEYSTORE)
-        val spec = KeyGenParameterSpec.Builder(
-          ED25519_KEY_ALIAS,
-          KeyProperties.PURPOSE_SIGN or KeyProperties.PURPOSE_VERIFY
-        )
-          .setDigests(KeyProperties.DIGEST_NONE)
-          .build()
-        generator.initialize(spec)
-        val keyPair = generator.generateKeyPair()
-        // Prove the provider can actually sign before persisting this identity path.
-        val prober = Signature.getInstance("Ed25519")
-        prober.initSign(keyPair.private)
-        prober.update(ByteArray(1))
-        prober.sign()
-        rawEd25519PublicKey(keyPair.public.encoded)
-          ?: throw IdentityStorageException("Keystore Ed25519 SPKI is not a raw Ed25519 key")
-      } else {
-        val certificate = keyStore.getCertificate(ED25519_KEY_ALIAS)
-          ?: throw IdentityStorageException("Keystore Ed25519 alias has no certificate")
-        rawEd25519PublicKey(certificate.publicKey.encoded)
-          ?: throw IdentityStorageException("Keystore Ed25519 SPKI is not a raw Ed25519 key")
-      }
+      val generator = KeyPairGenerator.getInstance("Ed25519", ANDROID_KEYSTORE)
+      val spec = KeyGenParameterSpec.Builder(
+        names.signing,
+        KeyProperties.PURPOSE_SIGN or KeyProperties.PURPOSE_VERIFY
+      )
+        .setDigests(KeyProperties.DIGEST_NONE)
+        .build()
+      generator.initialize(spec)
+      val keyPair = generator.generateKeyPair()
+      // Prove the provider can actually sign before persisting this identity path.
+      val prober = Signature.getInstance("Ed25519")
+      prober.initSign(keyPair.private)
+      prober.update(ByteArray(1))
+      prober.sign()
+      rawEd25519PublicKey(keyPair.public.encoded)
+        ?: throw IdentityStorageException("Keystore Ed25519 SPKI is not a raw Ed25519 key")
     } catch (error: Throwable) {
-      deleteKeystoreEntry(ED25519_KEY_ALIAS)
+      deleteKeystoreEntry(names.signing)
       null
     }
   }
 
   private fun signWithKeystoreKey(message: ByteArray): ByteArray {
     val privateKey = try {
-      androidKeyStore().getKey(ED25519_KEY_ALIAS, null) as? PrivateKey
+      androidKeyStore().getKey(names.signing, null) as? PrivateKey
     } catch (error: Throwable) {
       throw IdentityStorageException("AndroidKeyStore Ed25519 key is unavailable", error)
     } ?: throw IdentityStorageException("AndroidKeyStore Ed25519 key is unavailable")
@@ -313,7 +289,9 @@ internal class DeviceIdentityStore(context: Context) {
   private fun rawEd25519PublicKey(spkiDer: ByteArray?): ByteArray? {
     if (spkiDer == null) return null
     return try {
-      val raw = SubjectPublicKeyInfo.getInstance(spkiDer).publicKeyData.bytes
+      val info = SubjectPublicKeyInfo.getInstance(spkiDer)
+      if (info.algorithm.algorithm.id != "1.3.101.112") return null // RFC 8410 id-Ed25519
+      val raw = info.publicKeyData.bytes
       if (raw.size == ED25519_PUBLIC_KEY_BYTES) raw else null
     } catch (error: Throwable) {
       null
@@ -329,19 +307,15 @@ internal class DeviceIdentityStore(context: Context) {
   }
 
   private fun deleteKeystoreEntry(alias: String) {
-    try {
-      val keyStore = androidKeyStore()
-      if (keyStore.containsAlias(alias)) keyStore.deleteEntry(alias)
-    } catch (error: Throwable) {
-      // Keystore may be temporarily unavailable; identity metadata removal already happened.
-    }
+    val keyStore = androidKeyStore()
+    if (keyStore.containsAlias(alias)) keyStore.deleteEntry(alias)
   }
 
-  private companion object {
+  companion object {
+    private val lock = Any()
     const val MODE_ANDROID_KEYSTORE_ED25519 = "android-keystore-ed25519"
     const val MODE_SOFTWARE_KEYSTORE_WRAPPED = "software-ed25519-keystore-wrapped"
 
-    const val PREFS_NAME = "dsh_mobile_device_identity"
     const val KEY_STORAGE_MODE = "storageMode"
     const val KEY_PUBLIC_KEY = "publicKeyB64url"
     const val KEY_DEVICE_ID = "deviceId"
@@ -349,8 +323,6 @@ internal class DeviceIdentityStore(context: Context) {
     const val KEY_CREATED_AT = "createdAt"
 
     const val ANDROID_KEYSTORE = "AndroidKeyStore"
-    const val WRAP_KEY_ALIAS = "dsh_mobile_device_seed_wrap_v1"
-    const val ED25519_KEY_ALIAS = "dsh_mobile_device_ed25519_v1"
     const val AES_GCM_TRANSFORMATION = "AES/GCM/NoPadding"
     const val AES_KEY_SIZE_BITS = 256
     const val GCM_IV_BYTES = 12

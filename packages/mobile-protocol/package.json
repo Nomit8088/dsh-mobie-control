@@ -11,6 +11,22 @@
       "types": "./lib/index.d.ts",
       "default": "./lib/index.js"
     },
+    "./personal-network": {
+      "types": "./lib/personal-network.d.ts",
+      "default": "./lib/personal-network.js"
+    },
+    "./personal-vpn": {
+      "types": "./lib/personal-vpn.d.ts",
+      "default": "./lib/personal-vpn.js"
+    },
+    "./personal-target": {
+      "types": "./lib/personal-target.d.ts",
+      "default": "./lib/personal-target.js"
+    },
+    "./personal-store": {
+      "types": "./lib/personal-store.d.ts",
+      "default": "./lib/personal-store.js"
+    },
     "./task-journal": {
       "types": "./lib/task-journal.d.ts",
       "default": "./lib/task-journal.js"

@@ -277,6 +277,7 @@ import {
   type PlatformPolicyFact,
   type PlatformRegistrationFact,
 } from "../contracts/platform-status.ts";
+import { readAccountSnapshot } from "./install-inspection.ts";
 import {
   PLATFORM_SCOPE_RECORD_KEY,
   parsePlatformScope,
@@ -501,6 +502,8 @@ export class PlatformAccountClient {
   private timeFutureSchema = false;
 
   private pendingRefresh: PendingRefresh | null = null;
+  private rotationInDoubt: string | null = null;
+  private switchingAccess = false;
   private refreshInFlight: {
     readonly session: PlatformSessionRecord;
     readonly promise: Promise<PlatformAccountResult<PlatformSessionRecord>>;
@@ -583,6 +586,23 @@ export class PlatformAccountClient {
 
   // ----- generation fence -------------------------------------------------
 
+  /** A dispatched refresh may have rotated the only usable credential. Let it commit before freezing. */
+  prepareAccessSwitch(): Promise<boolean> {
+    const loginId = this.session?.loginSessionId;
+    return this.withLifecycle(async () => {
+      await this.refreshInFlight?.promise;
+      await this.sessionWriteTail;
+      if (this.switchingAccess || this.refreshInFlight || this.session?.loginSessionId !== loginId
+        || (this.session && this.rotationInDoubt === loginId)) return false;
+      this.switchingAccess = true;
+      try {
+        if (await this.store.get(PLATFORM_RETIREMENT_STORAGE_KEY) === null) return true;
+      } catch { /* An unreadable retirement marker must keep the old session in place. */ }
+      this.switchingAccess = false;
+      return false;
+    });
+  }
+
   currentGeneration(): PlatformTransportGeneration {
     return this.generation;
   }
@@ -625,13 +645,19 @@ export class PlatformAccountClient {
    * Loads the persisted single-account session + scope into memory and validates them against the
    * current install device key. A future-schema record is never reinterpreted (and never deleted).
    */
-  init(): Promise<PlatformAccountResult<void>> {
-    return this.withLifecycle(() => this.withSessionWrites(() => this.initInner()));
+  init(inspected?: DeviceIdentity): Promise<PlatformAccountResult<void>> {
+    return this.withLifecycle(() => this.withSessionWrites(() => this.initInner(inspected)));
   }
 
-  private async initInner(): Promise<PlatformAccountResult<void>> {
+  private async initInner(inspected?: DeviceIdentity): Promise<PlatformAccountResult<void>> {
     try {
-      const identity = await this.crypto.ensureIdentity();
+      if (this.transport.kind === "android" && !inspected) return fail("storage", false);
+      const identity = inspected ? await this.crypto.getIdentity() : await this.crypto.ensureIdentity();
+      if (!identity || (inspected && (identity.deviceId !== inspected.deviceId || identity.publicKeyB64url !== inspected.publicKeyB64url))) {
+        return fail("storage", false);
+      }
+      // Android startup validates a single snapshot before any retirement callback or deletion.
+      const snapshot = inspected ? await readAccountSnapshot(identity, this.store, this.origin, this.expectedPlatformId) : null;
       this.deviceId = identity.deviceId;
       this.fingerprint = await fingerprintOfPublicKey(identity.publicKeyB64url, this.digest);
 
@@ -639,9 +665,9 @@ export class PlatformAccountClient {
       // previous logout/switch did not finish; complete it (native retire + storage purge + session
       // delete) so no live credentials or business binding can revive. If the native retire still fails
       // we keep the marker and fail closed rather than report a false local retirement.
-      const rawPending = await this.store.get(PLATFORM_RETIREMENT_STORAGE_KEY);
+      const rawPending = snapshot ? snapshot[PLATFORM_RETIREMENT_STORAGE_KEY] ?? null : await this.store.get(PLATFORM_RETIREMENT_STORAGE_KEY);
+      const marker = rawPending === null ? null : parseRetirementMarker(safeJson(rawPending));
       if (rawPending !== null) {
-        const marker = parseRetirementMarker(safeJson(rawPending));
         if (marker === null || marker.reason === "logout" || marker.nextLoginSessionId !== null) await this.onLoginRetired?.();
         if (marker === null) {
           // Unparseable / legacy marker (older app shape): fail closed and force a full logout-style
@@ -673,7 +699,9 @@ export class PlatformAccountClient {
         }
       }
 
-      const rawSession = await this.store.get(platformLoginStorageKey(identity.deviceId));
+      const loginKey = platformLoginStorageKey(identity.deviceId);
+      const rawSession = snapshot ? (marker?.reason === "logout" ? null : snapshot[loginKey] ?? null) : await this.store.get(loginKey);
+      let retiredOnExpiry = false;
       if (rawSession !== null) {
         const parsed = parsePlatformSessionRecord(safeJson(rawSession));
         if (parsed.ok) {
@@ -682,8 +710,18 @@ export class PlatformAccountClient {
             this.fireInvalidation("switch");
           } else if (parsed.record.deviceId === identity.deviceId && parsed.record.deviceKeyFingerprint === this.fingerprint) {
             if (parsed.record.absoluteExpiresAt <= this.clock()) {
-              // Expired absolute login: never hydrate live tokens into memory; retire the stale record.
-              await this.store.delete(platformLoginStorageKey(identity.deviceId));
+              // An interruption must not leave an orphaned scope with neither a login nor a retirement marker.
+              if (snapshot) {
+                const raw = marker?.scope ? undefined : snapshot[PLATFORM_SCOPE_RECORD_KEY];
+                const saved = raw === undefined ? null : parsePlatformScope(safeJson(raw));
+                if (saved && !saved.ok) return fail("storage", false);
+                const scope = saved?.scope ?? null;
+                const staged = await this.stageRetirement(scope, "logout");
+                if (!staged.ok) return staged;
+                const retired = await this.retireLocal({ scope });
+                if (!retired.ok) return retired;
+                retiredOnExpiry = true;
+              } else await this.store.delete(loginKey);
               this.fireInvalidation("expired");
             } else {
               const profile = await this.loadAccountProfile(parsed.record);
@@ -701,9 +739,9 @@ export class PlatformAccountClient {
         }
       }
 
-      if (this.session === null && !this.futureSchemaBlocked) await this.storeAccountProfile(identity.deviceId, null);
+      if (this.session === null && !this.futureSchemaBlocked && !retiredOnExpiry) await this.storeAccountProfile(identity.deviceId, null);
 
-      const rawScope = await this.store.get(PLATFORM_SCOPE_RECORD_KEY);
+      const rawScope = snapshot ? (marker?.scope || retiredOnExpiry ? null : snapshot[PLATFORM_SCOPE_RECORD_KEY] ?? null) : await this.store.get(PLATFORM_SCOPE_RECORD_KEY);
       if (rawScope !== null) {
         const stored = safeJson(rawScope);
         const parsed = parsePlatformScope(stored);
@@ -725,7 +763,7 @@ export class PlatformAccountClient {
         }
       }
 
-      const rawTrust = await this.store.get(PLATFORM_TRUST_STORAGE_KEY);
+      const rawTrust = snapshot ? snapshot[PLATFORM_TRUST_STORAGE_KEY] ?? null : await this.store.get(PLATFORM_TRUST_STORAGE_KEY);
       const storedTrust = rawTrust === null ? null : safeJson(rawTrust);
       if (this.matchesStoredAuthority(storedTrust) && "trust" in storedTrust) {
         // Legacy single-key trust (schema 1) does not parse and is simply re-bootstrapped.
@@ -740,7 +778,7 @@ export class PlatformAccountClient {
       const foreignTrust = (rawTrust !== null && !this.matchesStoredAuthority(storedTrust)) || this.trustBelongsToOtherPlatform();
       if (foreignTrust) await this.discardForeignTrust();
 
-      const rawTime = await this.store.get(PLATFORM_TIME_STORAGE_KEY);
+      const rawTime = snapshot ? snapshot[PLATFORM_TIME_STORAGE_KEY] ?? null : await this.store.get(PLATFORM_TIME_STORAGE_KEY);
       const storedTime = rawTime === null ? null : safeJson(rawTime);
       if (!foreignTrust && this.matchesStoredAuthority(storedTime)) this.restoreTimeState(storedTime);
 
@@ -1051,18 +1089,27 @@ export class PlatformAccountClient {
 
   // ----- login / refresh / logout ----------------------------------------
 
+  /** Android creates its key only on first selection. Never replace one lost after startup. */
+  private async loginIdentity(): Promise<DeviceIdentity | null> {
+    try {
+      if (this.transport.kind !== "android") return await this.crypto.ensureIdentity();
+      const identity = await this.crypto.getIdentity();
+      return identity && identity.deviceId === this.deviceId &&
+        await fingerprintOfPublicKey(identity.publicKeyB64url, this.digest) === this.fingerprint ? identity : null;
+    } catch {
+      return null;
+    }
+  }
+
   login(input: { username: string; password: string; signal?: AbortSignal; timeoutMs?: number }): Promise<PlatformAccountResult<PlatformSessionRecord>> {
     return this.withLifecycle(() => this.loginInner(input));
   }
 
   private async loginInner(input: { username: string; password: string; signal?: AbortSignal; timeoutMs?: number }): Promise<PlatformAccountResult<PlatformSessionRecord>> {
+    if (this.switchingAccess) return fail("stale-generation", false);
     if (this.futureSchemaBlocked || this.passwordChangeNotice === "local-retirement-pending") return fail("storage", false);
-    let identity: DeviceIdentity;
-    try {
-      identity = await this.crypto.ensureIdentity();
-    } catch {
-      return fail("storage", true);
-    }
+    const identity = await this.loginIdentity();
+    if (!identity) return fail("storage", true);
     this.deviceId = identity.deviceId;
     const fingerprint = await fingerprintOfPublicKey(identity.publicKeyB64url, this.digest);
     this.fingerprint = fingerprint;
@@ -1142,6 +1189,7 @@ export class PlatformAccountClient {
 
   /** Refreshes the access token. Concurrent callers for the same session share one refresh. */
   refresh(): Promise<PlatformAccountResult<PlatformSessionRecord>> {
+    if (this.switchingAccess) return Promise.resolve(fail("stale-generation", false));
     const current = this.session;
     if (current === null) return Promise.resolve(fail("not-logged-in", false));
     if (this.refreshInFlight?.session === current) return this.refreshInFlight.promise;
@@ -1182,6 +1230,11 @@ export class PlatformAccountClient {
       body: { requestId: pending.requestId },
       identity: { deviceId: this.deviceId ?? current.deviceId, publicKey: null, hostId: null, registrationId: null },
       credential: { scheme: "bearer", token: current.refreshToken },
+      beforeDispatch: async () => {
+        if (!currentRequest() || this.switchingAccess) return fail("stale-generation", false);
+        this.rotationInDoubt = current.loginSessionId;
+        return ok(undefined);
+      },
     });
     if (!currentRequest()) return fail("stale-generation", true);
     if (!res.ok) {
@@ -1228,6 +1281,7 @@ export class PlatformAccountClient {
       }
       if (!currentLogin()) return fail("stale-generation", true);
       const requestStillCurrent = currentRequest();
+      this.rotationInDoubt = null;
       this.pendingRefresh = null;
     this.businessConnectUnsupported = false;
       // A completed credential rotation and profile belong to the active login across task changes.
@@ -1294,6 +1348,7 @@ export class PlatformAccountClient {
   }
 
   private async logoutInner(options: { offline?: boolean; signal?: AbortSignal; timeoutMs?: number }): Promise<PlatformAccountResult<PlatformLogoutOutcome>> {
+    if (this.switchingAccess) return fail("stale-generation", false);
     const current = this.session;
     this.bumpAll();
     // Synchronous invalidation first: the business layer fences its connections/bindings before we
@@ -1511,7 +1566,8 @@ export class PlatformAccountClient {
     const generation = this.generation;
     const access = await this.access();
     if (!access.ok) return access;
-    const identity = await this.crypto.ensureIdentity();
+    const identity = await this.loginIdentity();
+    if (!identity) return fail("storage", true);
     if (!platformGenerationMatches(generation, this.generation)) return fail("stale-generation", true);
     const res = await this.proven({
       path: PLATFORM_REGISTER_PHONE_PATH,
@@ -2504,6 +2560,7 @@ export class PlatformAccountClient {
   }
 
   private async acceptScopeInner(scope: PlatformScope, input: PlatformScopeAcceptInput): Promise<PlatformAccountResult<PlatformScope>> {
+    if (this.switchingAccess) return fail("stale-generation", false);
     const session = this.session;
     if (session === null) return fail("not-logged-in", false);
     const lease = input.lease;
@@ -2791,7 +2848,7 @@ export class PlatformAccountClient {
   }
 
   private async send(request: PlatformApiRequest): Promise<PlatformAccountResult<PlatformApiResponse>> {
-    if (!platformGenerationMatches(request.generation, this.generation)) return fail("stale-generation", true);
+    if (this.switchingAccess || !platformGenerationMatches(request.generation, this.generation)) return fail("stale-generation", true);
     const started = this.monotonic();
     const record = (status?: number, code?: string) => {
       if (!platformGenerationMatches(request.generation, this.generation)) return;
@@ -2805,7 +2862,7 @@ export class PlatformAccountClient {
     };
     try {
       const response = await this.transport.request(request);
-      if (!platformGenerationMatches(response.generation, this.generation)) return fail("stale-generation", true);
+      if (this.switchingAccess || !platformGenerationMatches(response.generation, this.generation)) return fail("stale-generation", true);
       record(response.status, response.status >= 400 ? errorCodeFrom(response.body) : undefined);
       return ok(response);
     } catch (error) {

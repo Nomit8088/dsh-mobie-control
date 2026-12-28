@@ -1,7 +1,7 @@
 import { hkdfSync } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import {
   BOT_CAP_CTEAM_CONNECTION, BOT_CAP_DISPATCH_CONFIG, BOT_CAP_DSH_DISPATCH, BOT_CAP_GITLAB_CONNECTION, BOT_CAP_OBSIDIAN_CONNECTION,
   BOT_PUSH_EVENT_LIFETIME_MS,
@@ -57,6 +57,7 @@ import { BotCliConnections, type BotCliOptions } from "./cli-connections.ts";
 import { BotMailConnections, type BotMailOptions } from "./mail-connections.ts";
 import { BotMcpConnections, type BotMcpOptions } from "./mcp-connections.ts";
 import { BotLedger, type SchedulePrepareDecisionEvent } from "./ledger.ts";
+import { assertManagedDataDir, openManagedLedger } from "./personal-node.ts";
 import { BotModelCatalogManager } from "./model-catalog.ts";
 import { BotNotificationPublisher } from "./notifications.ts";
 import { BotManagedSkills } from "./managed-skills.ts";
@@ -256,6 +257,8 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
   const control = options.upgradeGateFile === undefined ? undefined : new UpgradeControl(options.upgradeGateFile);
   const canStartWork = () => control?.serving ?? true;
   const config = validateBotRuntimeConfig(options.config);
+  assertManagedDataDir(config.dataDir);
+  if (options.ledgerDbPath && options.ledgerDbPath !== ":memory:") assertManagedDataDir(dirname(options.ledgerDbPath));
   const dshEnabled = config.dshDispatch?.enabled === true && options.platformSync?.enabled === true;
   // P7 spaces and P6 knowledge: off unless the node config opts in.
   const spacesOn = spacesEnabled(config);
@@ -266,9 +269,9 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
   mkdirSync(config.dataDir, { recursive: true });
 
   let getTimeRef: (() => PlatformTime) | null = null;
-  const ledger = new BotLedger(options.ledgerDbPath ?? join(config.dataDir, "ledger.sqlite"), {
+  const ledger = openManagedLedger(config.dataDir, () => new BotLedger(options.ledgerDbPath ?? join(config.dataDir, "ledger.sqlite"), {
     now: () => (getTimeRef ? getTimeRef().now : Date.now()),
-  });
+  }), options.ledgerDbPath);
   const sandbox = new BotSandboxFs(config.dataDir, options.sandboxLimits);
 
   let platformSyncRef: BotPlatformSync | null = null;

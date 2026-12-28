@@ -1,0 +1,39 @@
+{
+  "signKey": "6kpsY-KcUgq-9VB7Ey7F-ZVHdq6-vnuSQh7qaRRG0iw",
+  "deviceKey": "E5j2LG0aRXxRumpLXz29L2n8qTIWIY3ImX5Ba9F9k8o",
+  "bindingId": "AwMDAwMDAwMDAwMDAwMDAw",
+  "pin": "BAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ",
+  "targetId": "AQEBAQEBAQEBAQEBAQEBAQ",
+  "scopeHash": "4PhBfeGHqxfQIqiOoUfw30yGQQi_g-QG1UH6EL5nLUE",
+  "shortCode": "070376",
+  "proofs": [
+    {
+      "text": "cetus/personal/v1/pair/target\n{\"transcript\":{\"bindingId\":\"AwMDAwMDAwMDAwMDAwMDAw\",\"bootId\":\"CQkJCQkJCQkJCQkJCQkJCQ\",\"deviceKey\":\"E5j2LG0aRXxRumpLXz29L2n8qTIWIY3ImX5Ba9F9k8o\",\"deviceName\":\"手机\",\"expiresAt\":120001,\"flow\":\"pair\",\"inviteHash\":\"RPyzK40iMpULMCkjrLgo_SYaXbxNT-Du9I4d18R_dy4\",\"inviteId\":\"AgICAgICAgICAgICAgICAg\",\"kind\":\"workbench\",\"name\":\"我的电脑\",\"path\":\"/personal/pair/v1\",\"phoneNonce\":\"BgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgY\",\"pin\":\"BAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ\",\"scopeHash\":\"4PhBfeGHqxfQIqiOoUfw30yGQQi_g-QG1UH6EL5nLUE\",\"signKey\":\"6kpsY-KcUgq-9VB7Ey7F-ZVHdq6-vnuSQh7qaRRG0iw\",\"targetId\":\"AQEBAQEBAQEBAQEBAQEBAQ\",\"targetNonce\":\"CgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgo\",\"v\":1}}",
+      "proof": "JLWiDJWilbqnjFLeYH5S_holsJzhmcN24foSbqd-u5gEwEBIjWrvKhMe_RWXQbCCEtc2Tha39quoSL9Ip-yQDA"
+    },
+    {
+      "text": "cetus/personal/v1/pair/device\n{\"decision\":\"allow\",\"targetProof\":\"JLWiDJWilbqnjFLeYH5S_holsJzhmcN24foSbqd-u5gEwEBIjWrvKhMe_RWXQbCCEtc2Tha39quoSL9Ip-yQDA\",\"transcript\":{\"bindingId\":\"AwMDAwMDAwMDAwMDAwMDAw\",\"bootId\":\"CQkJCQkJCQkJCQkJCQkJCQ\",\"deviceKey\":\"E5j2LG0aRXxRumpLXz29L2n8qTIWIY3ImX5Ba9F9k8o\",\"deviceName\":\"手机\",\"expiresAt\":120001,\"flow\":\"pair\",\"inviteHash\":\"RPyzK40iMpULMCkjrLgo_SYaXbxNT-Du9I4d18R_dy4\",\"inviteId\":\"AgICAgICAgICAgICAgICAg\",\"kind\":\"workbench\",\"name\":\"我的电脑\",\"path\":\"/personal/pair/v1\",\"phoneNonce\":\"BgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgY\",\"pin\":\"BAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ\",\"scopeHash\":\"4PhBfeGHqxfQIqiOoUfw30yGQQi_g-QG1UH6EL5nLUE\",\"signKey\":\"6kpsY-KcUgq-9VB7Ey7F-ZVHdq6-vnuSQh7qaRRG0iw\",\"targetId\":\"AQEBAQEBAQEBAQEBAQEBAQ\",\"targetNonce\":\"CgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgo\",\"v\":1}}",
+      "proof": "8iHh6Ueonvl8Cf1Jp25r1b70gdjAxJctdy7N9FaBDS6EnRwaO9OOQJDF9Ya_oJ290zVvw1xW4KovrE53QVEhBw"
+    },
+    {
+      "text": "cetus/personal/v1/pair/accepted\n{\"decision\":\"allow\",\"deviceProof\":\"8iHh6Ueonvl8Cf1Jp25r1b70gdjAxJctdy7N9FaBDS6EnRwaO9OOQJDF9Ya_oJ290zVvw1xW4KovrE53QVEhBw\",\"result\":{\"bindingId\":\"AwMDAwMDAwMDAwMDAwMDAw\",\"grantRev\":1,\"scopeHash\":\"4PhBfeGHqxfQIqiOoUfw30yGQQi_g-QG1UH6EL5nLUE\",\"t\":\"pair/accepted\"},\"targetProof\":\"JLWiDJWilbqnjFLeYH5S_holsJzhmcN24foSbqd-u5gEwEBIjWrvKhMe_RWXQbCCEtc2Tha39quoSL9Ip-yQDA\",\"transcript\":{\"bindingId\":\"AwMDAwMDAwMDAwMDAwMDAw\",\"bootId\":\"CQkJCQkJCQkJCQkJCQkJCQ\",\"deviceKey\":\"E5j2LG0aRXxRumpLXz29L2n8qTIWIY3ImX5Ba9F9k8o\",\"deviceName\":\"手机\",\"expiresAt\":120001,\"flow\":\"pair\",\"inviteHash\":\"RPyzK40iMpULMCkjrLgo_SYaXbxNT-Du9I4d18R_dy4\",\"inviteId\":\"AgICAgICAgICAgICAgICAg\",\"kind\":\"workbench\",\"name\":\"我的电脑\",\"path\":\"/personal/pair/v1\",\"phoneNonce\":\"BgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgY\",\"pin\":\"BAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ\",\"scopeHash\":\"4PhBfeGHqxfQIqiOoUfw30yGQQi_g-QG1UH6EL5nLUE\",\"signKey\":\"6kpsY-KcUgq-9VB7Ey7F-ZVHdq6-vnuSQh7qaRRG0iw\",\"targetId\":\"AQEBAQEBAQEBAQEBAQEBAQ\",\"targetNonce\":\"CgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgo\",\"v\":1}}",
+      "proof": "ob1-KzrR3hNeb8hOHZOfEdlEZTfwQZFqdqrI0zvltNsijlIm1HbnqQQK9x0eHyo4Io39yjdByUoeo8s6F2k9Cg"
+    },
+    {
+      "text": "cetus/personal/v1/connect/target\n{\"transcript\":{\"bindingId\":\"AwMDAwMDAwMDAwMDAwMDAw\",\"bootId\":\"CQkJCQkJCQkJCQkJCQkJCQ\",\"caps\":[\"session/list/page\",\"personal/operation/get\"],\"connectionId\":\"CwsLCwsLCwsLCwsLCwsLCw\",\"deviceKey\":\"E5j2LG0aRXxRumpLXz29L2n8qTIWIY3ImX5Ba9F9k8o\",\"flow\":\"connect\",\"grantRev\":1,\"kind\":\"workbench\",\"path\":\"/personal/workbench/v1\",\"phoneNonce\":\"DAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAw\",\"pin\":\"BAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ\",\"requested\":[\"session/list/page\",\"personal/operation/get\",\"session/send\"],\"signKey\":\"6kpsY-KcUgq-9VB7Ey7F-ZVHdq6-vnuSQh7qaRRG0iw\",\"targetId\":\"AQEBAQEBAQEBAQEBAQEBAQ\",\"targetNonce\":\"DQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0\",\"v\":1}}",
+      "proof": "f27JvMAa77H7xGp2oQZhz1ohCjgeR3kRVoEG28EVK3pG4xVsJcLKtkCWZQA4e0UExRI9MNE98_WK8Bw8aOY-BA"
+    },
+    {
+      "text": "cetus/personal/v1/connect/device\n{\"decision\":\"allow\",\"targetProof\":\"f27JvMAa77H7xGp2oQZhz1ohCjgeR3kRVoEG28EVK3pG4xVsJcLKtkCWZQA4e0UExRI9MNE98_WK8Bw8aOY-BA\",\"transcript\":{\"bindingId\":\"AwMDAwMDAwMDAwMDAwMDAw\",\"bootId\":\"CQkJCQkJCQkJCQkJCQkJCQ\",\"caps\":[\"session/list/page\",\"personal/operation/get\"],\"connectionId\":\"CwsLCwsLCwsLCwsLCwsLCw\",\"deviceKey\":\"E5j2LG0aRXxRumpLXz29L2n8qTIWIY3ImX5Ba9F9k8o\",\"flow\":\"connect\",\"grantRev\":1,\"kind\":\"workbench\",\"path\":\"/personal/workbench/v1\",\"phoneNonce\":\"DAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAw\",\"pin\":\"BAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ\",\"requested\":[\"session/list/page\",\"personal/operation/get\",\"session/send\"],\"signKey\":\"6kpsY-KcUgq-9VB7Ey7F-ZVHdq6-vnuSQh7qaRRG0iw\",\"targetId\":\"AQEBAQEBAQEBAQEBAQEBAQ\",\"targetNonce\":\"DQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0\",\"v\":1}}",
+      "proof": "h6OMSjVMtS-5XZa9n-Q9BZ0YijnKsQ24-VcxyAgNDXE4xOQo4M9vJTzSM1QwzjDXGEmagCZo5sHwvmdIL-CRCQ"
+    },
+    {
+      "text": "cetus/personal/v1/connect/accepted\n{\"decision\":\"allow\",\"deviceProof\":\"h6OMSjVMtS-5XZa9n-Q9BZ0YijnKsQ24-VcxyAgNDXE4xOQo4M9vJTzSM1QwzjDXGEmagCZo5sHwvmdIL-CRCQ\",\"result\":{\"caps\":[\"session/list/page\",\"personal/operation/get\"],\"connectionId\":\"CwsLCwsLCwsLCwsLCwsLCw\",\"context\":{\"kind\":\"workbench\",\"limits\":{\"maxFrameBytes\":1048576},\"ownerRef\":\"Dg4ODg4ODg4ODg4ODg4ODg\",\"targetId\":\"AQEBAQEBAQEBAQEBAQEBAQ\",\"workspaceIds\":[]},\"grantRev\":1,\"scopeHash\":\"4PhBfeGHqxfQIqiOoUfw30yGQQi_g-QG1UH6EL5nLUE\",\"t\":\"connect/accepted\"},\"targetProof\":\"f27JvMAa77H7xGp2oQZhz1ohCjgeR3kRVoEG28EVK3pG4xVsJcLKtkCWZQA4e0UExRI9MNE98_WK8Bw8aOY-BA\",\"transcript\":{\"bindingId\":\"AwMDAwMDAwMDAwMDAwMDAw\",\"bootId\":\"CQkJCQkJCQkJCQkJCQkJCQ\",\"caps\":[\"session/list/page\",\"personal/operation/get\"],\"connectionId\":\"CwsLCwsLCwsLCwsLCwsLCw\",\"deviceKey\":\"E5j2LG0aRXxRumpLXz29L2n8qTIWIY3ImX5Ba9F9k8o\",\"flow\":\"connect\",\"grantRev\":1,\"kind\":\"workbench\",\"path\":\"/personal/workbench/v1\",\"phoneNonce\":\"DAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAw\",\"pin\":\"BAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ\",\"requested\":[\"session/list/page\",\"personal/operation/get\",\"session/send\"],\"signKey\":\"6kpsY-KcUgq-9VB7Ey7F-ZVHdq6-vnuSQh7qaRRG0iw\",\"targetId\":\"AQEBAQEBAQEBAQEBAQEBAQ\",\"targetNonce\":\"DQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0\",\"v\":1}}",
+      "proof": "LsV82dLh-ZglIYw3oWtFudzjAd-wZP8fTLRTCZDvvBIjWqXM0E4_sbF3g9igpzOLtPvTp_Fq4AbLGg6ETB1dCw"
+    }
+  ],
+  "revocation": {
+    "text": "cetus/personal/v1/revoked\n{\"bindingId\":\"AwMDAwMDAwMDAwMDAwMDAw\",\"kind\":\"workbench\",\"phoneNonce\":\"DAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAw\",\"pin\":\"BAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ\",\"signKey\":\"6kpsY-KcUgq-9VB7Ey7F-ZVHdq6-vnuSQh7qaRRG0iw\",\"targetId\":\"AQEBAQEBAQEBAQEBAQEBAQ\"}",
+    "proof": "y8aKx8VIzqy4NTEXHTplQdK3rdkLkq67FFpCR6MquTAGXkPCR3QBNuOVky8PdkseS5MT_HK8ADyZ5a0axObFCg"
+  }
+}

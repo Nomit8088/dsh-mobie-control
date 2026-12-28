@@ -6,7 +6,7 @@
  */
 import type { SessionAttachmentControllerLike } from "./session-attachment.ts";
 import { type ScopedSessionSearch, type SessionSearchController } from "./session-search.ts";
-import { type ArchivedFilter, type MethodArgsMap, type MethodValueMap, type OutboundFrame, type RawSessionEvent, type ResFrame, type SessionRecord, type SessionSummary, type SessionListPageArgs, type SessionListPageValue, type QueueItemAction } from "@dsh-mobile/protocol";
+import { type ArchivedFilter, type MethodArgsMap, type MethodValueMap, type OutboundFrame, type RawSessionEvent, type ResFrame, type SessionRecord, type SessionSnapshot, type SessionSummary, type SessionListPageArgs, type SessionListPageValue, type QueueItemAction } from "@dsh-mobile/protocol";
 import { RAW_LIST_TTL_MS, MAX_RAW_LIST_CACHE_ROWS, LIST_SNAPSHOT_TTL_MS, MAX_LIST_SNAPSHOTS, UNGROUPED_CONTAINER_KEY, mapUpstreamError, mapCreateError, hostCreationErrorSessionId, mapSessionSummary, containerKeyFor, effectiveContainerOrder, reorderContainer, projectSessionOrder, type ManualOrderStore } from "./sessions-organization.ts";
 import { truncateEventLeaves, promptHashMaterial, fitSnapshotToBudget, fitPageToBudget, type DsPromptContentPart } from "./sessions-budget.ts";
 export { RAW_LIST_TTL_MS, MAX_RAW_LIST_CACHE_ROWS, LIST_SNAPSHOT_TTL_MS, MAX_LIST_SNAPSHOTS, UNGROUPED_CONTAINER_KEY, mapUpstreamError, mapCreateError, hostCreationErrorSessionId, mapSessionSummary, containerKeyFor, effectiveContainerOrder, reorderContainer, projectSessionOrder, truncateEventLeaves, promptHashMaterial, fitSnapshotToBudget, fitPageToBudget, type ManualOrderStore, type DsPromptContentPart, type ScopedSessionSearch, };
@@ -145,6 +145,8 @@ export interface SessionListScope {
     canRead(sessionId: string): boolean;
     authorize(): void;
     connectionId?: string;
+    /** A grant can name an explicitly chosen, durable blank session before its first turn. */
+    includeBlank?: boolean;
 }
 /** RC1 reads a contiguous suffix ending immediately before the exclusive offset. */
 export declare function validEventPage(page: {
@@ -328,7 +330,7 @@ export declare class SessionService {
     }>;
     resolveAgent(sessionId: string): Promise<unknown>;
     /** Open a follow stream; resolves with the opening snapshot and then pumps frames. */
-    subscribe(conn: MobileSink, args: MethodArgsMap["session/subscribe"], authorize?: () => void): Promise<MethodValueMap["session/subscribe"]>;
+    subscribe(conn: MobileSink, args: MethodArgsMap["session/subscribe"], authorize?: () => void, project?: (opening: SessionSnapshot) => SessionSnapshot): Promise<MethodValueMap["session/subscribe"]>;
     private subscriptionValue;
     private canPublish;
     private pump;

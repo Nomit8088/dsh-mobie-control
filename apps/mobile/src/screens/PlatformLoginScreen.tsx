@@ -16,7 +16,7 @@ const passwordChangeMessages = {
   "local-retirement-pending": "本机安全清理尚未完成，请重新启动 App 后登录。",
 };
 
-export function PlatformLoginScreen({ client }: { client: PlatformAccountClient }) {
+export function PlatformLoginScreen({ client, openConnections }: { client: PlatformAccountClient; openConnections?: () => void }) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   const [username, setUsername] = useState("");
@@ -142,6 +142,8 @@ export function PlatformLoginScreen({ client }: { client: PlatformAccountClient 
           </Text>
         ) : null}
         <ActionButton label={busy ? "正在登录…" : "登录"} variant="primary" disabled={disabled} onPress={submit} />
+        {openConnections && <ActionButton label="连接与设备" disabled={busy || passwordChange === "local-retirement-pending"}
+          onPress={() => { Keyboard.dismiss(); openConnections(); }} />}
         <ActionButton label="体验离线演示" disabled={busy} onPress={() => {
           if (busy) return;
           Keyboard.dismiss();

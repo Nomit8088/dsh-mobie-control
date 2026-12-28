@@ -32,14 +32,19 @@ const operationTimeout = 10 * time.Second
 // between foreground and headless consumers, and retire its OkHttp pools before
 // Stop or Logout. stateDir must be a dedicated directory under noBackupFilesDir.
 type Node struct {
-	lifecycle  sync.Mutex
-	mu         sync.Mutex
-	stateDir   string
-	hostname   string
-	active     *nodeRun
-	generation uint64
-	snapshot   safeSnapshot
-	factory    func(string, string, string) backend
+	lifecycle     sync.Mutex
+	mu            sync.Mutex
+	stateDir      string
+	personalID    string
+	retired       bool     // protected by mu; a paused personal handle cannot claim a later run
+	root          *os.Root // protected by lifecycle
+	dirLock       *os.File
+	stateIdentity os.FileInfo
+	hostname      string
+	active        *nodeRun
+	generation    uint64
+	snapshot      safeSnapshot
+	factory       func(string, string, string) backend
 }
 
 type safeSnapshot struct {
@@ -64,6 +69,7 @@ type backend interface {
 }
 
 type nodeRun struct {
+	id             int64
 	ctx            context.Context
 	cancel         context.CancelFunc
 	backend        backend
@@ -72,6 +78,7 @@ type nodeRun struct {
 	loginRequested bool                     // protected by Node.mu
 	lastProbe      map[netip.Addr]time.Time // protected by Node.mu
 	closeOnce      sync.Once
+	closeErr       error
 }
 
 var validHostname = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9-]{0,61}[a-zA-Z0-9]$`)
@@ -80,8 +87,15 @@ var validHostname = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9-]{0,61}[a-zA-Z0-9
 // Network credentials live only in stateDir/tsnet; Logout removes that child.
 func NewNode(stateDir string, hostname string) (*Node, error) {
 	clean := filepath.Clean(stateDir)
-	if !filepath.IsAbs(clean) || clean == filepath.VolumeName(clean)+string(filepath.Separator) || !validHostname.MatchString(hostname) {
+	if !validRoot(clean) || !validHostname.MatchString(hostname) {
 		return nil, errors.New("invalid_node_configuration")
+	}
+	// Android can alias the application data parent. Keep the original managed directory itself.
+	if parent, err := filepath.EvalSymlinks(filepath.Dir(clean)); err == nil {
+		clean = filepath.Join(parent, filepath.Base(clean))
+		if !validRoot(clean) {
+			return nil, errors.New("invalid_node_configuration")
+		}
 	}
 	return &Node{stateDir: filepath.Join(clean, "tsnet"), hostname: hostname,
 		snapshot: safeSnapshot{State: "stopped"}, factory: newTSBackend}, nil
@@ -99,7 +113,7 @@ var enrollmentHostname = regexp.MustCompile(`^cetus-phone-[a-z0-9-]{7}[a-z0-9]$`
 // StartWithAuthKey creates a fresh identity only for an explicit platform enrollment.
 // Subsequent Start calls use the persisted hostname and node credentials.
 func (n *Node) StartWithAuthKey(authKey, hostname string) error {
-	if !strings.HasPrefix(authKey, "tskey-auth-") || len(authKey) <= len("tskey-auth-") || len(authKey) > 4096 || strings.ContainsAny(authKey, " \t\r\n") || !enrollmentHostname.MatchString(hostname) {
+	if n.personalID != "" || !strings.HasPrefix(authKey, "tskey-auth-") || len(authKey) <= len("tskey-auth-") || len(authKey) > 4096 || strings.ContainsAny(authKey, " \t\r\n") || !enrollmentHostname.MatchString(hostname) {
 		return errors.New("invalid_platform_enrollment")
 	}
 	return n.start(authKey, hostname, true)
@@ -108,12 +122,19 @@ func (n *Node) StartWithAuthKey(authKey, hostname string) error {
 func (n *Node) start(authKey, hostname string, force bool) error {
 	n.lifecycle.Lock()
 	defer n.lifecycle.Unlock()
+	if n.factory == nil || (n.personalID != "" && (authKey != "" || hostname != "")) {
+		return errors.New("personal_enrollment_unavailable")
+	}
 	for _, key := range []string{"TS_AUTHKEY", "TS_AUTH_KEY", "TS_CLIENT_SECRET", "TS_CLIENT_ID", "TS_ID_TOKEN", "TS_AUDIENCE", "TS_CONTROL_URL"} {
 		if os.Getenv(key) != "" {
 			return errors.New("ambient_enrollment_configuration_forbidden")
 		}
 	}
 	n.mu.Lock()
+	if n.retired {
+		n.mu.Unlock()
+		return errors.New("node_retired")
+	}
 	old := n.active
 	generation := n.generation
 	if !force && authKey == "" && old != nil && old.ctx.Err() == nil && n.snapshot.State != "error" {
@@ -122,23 +143,32 @@ func (n *Node) start(authKey, hostname string, force bool) error {
 	}
 	n.mu.Unlock()
 	if old != nil {
-		n.closeRun(old)
+		if err := n.closeRun(old); err != nil {
+			return err
+		}
+	}
+	defer n.releaseIfIdle()
+	if err := n.claimDirectory(); err != nil {
+		return err
 	}
 	// tsnet ignores AuthKey if an identity already exists in its store.
-	hostnamePath := filepath.Join(n.stateDir, "platform-hostname")
+	hostnamePath := filepath.Join("tsnet", "platform-hostname")
 	if authKey != "" {
-		if err := os.RemoveAll(n.stateDir); err != nil {
+		if err := n.root.RemoveAll("tsnet"); err != nil {
 			return errors.New("local_state_clear_failed")
 		}
-		if err := os.MkdirAll(n.stateDir, 0700); err != nil {
+		n.stateIdentity = nil
+		if err := n.ensureState(); err != nil {
 			return errors.New("local_state_create_failed")
 		}
-		if err := os.WriteFile(hostnamePath, []byte(hostname), 0600); err != nil {
+		if err := n.root.WriteFile(hostnamePath, []byte(hostname), 0600); err != nil {
 			return errors.New("hostname_save_failed")
 		}
+	} else if n.personalID != "" {
+		hostname = n.hostname
 	} else {
 		hostname = n.hostname
-		saved, err := os.ReadFile(hostnamePath)
+		saved, err := n.root.ReadFile(hostnamePath)
 		if err == nil && enrollmentHostname.Match(saved) {
 			hostname = string(saved)
 		} else if !os.IsNotExist(err) {
@@ -153,7 +183,7 @@ func (n *Node) start(authKey, hostname string, force bool) error {
 	logtail.Disable()
 	envknob.SetNoLogsNoSupport()
 	ctx, cancel := context.WithCancel(context.Background())
-	r := &nodeRun{ctx: ctx, cancel: cancel, backend: n.factory(n.stateDir, hostname, authKey)}
+	r := &nodeRun{id: runSequence.Add(1), ctx: ctx, cancel: cancel, backend: n.factory(n.stateDir, hostname, authKey)}
 	n.mu.Lock()
 	if n.generation != generation {
 		n.mu.Unlock()
@@ -198,6 +228,9 @@ func (n *Node) start(authKey, hostname string, force bool) error {
 
 // Login requests an interactive URL; it never accepts a shared auth key.
 func (n *Node) Login() error {
+	if n.personalID != "" {
+		return errors.New("personal_enrollment_unavailable")
+	}
 	if err := n.Start(); err != nil {
 		return err
 	}
@@ -257,9 +290,10 @@ func (n *Node) SnapshotJSON() (string, error) {
 }
 
 // Stop immediately cancels dials and retires both sides of every proxy stream,
-// then closes the SDK. State remains available for a subsequent Start.
+// then closes the SDK. Resume a personal node with a fresh handle for the same key reference.
 func (n *Node) Stop() error {
 	n.mu.Lock()
+	n.retired = n.personalID != ""
 	n.generation++
 	r := n.active
 	if r != nil {
@@ -276,8 +310,9 @@ func (n *Node) Stop() error {
 	}
 	n.lifecycle.Lock()
 	defer n.lifecycle.Unlock()
+	defer n.releaseIfIdle()
 	if r != nil {
-		n.closeRun(r)
+		return n.closeRun(r)
 	}
 	return nil
 }
@@ -287,6 +322,13 @@ func (n *Node) Stop() error {
 // removal. A failed remote logout still erases local credentials.
 func (n *Node) Logout() error {
 	n.mu.Lock()
+	if n.personalID != "" {
+		if n.retired || n.active == nil || !n.active.ready {
+			n.mu.Unlock()
+			return errors.New("node_retired")
+		}
+		n.retired = true
+	}
 	n.generation++
 	r := n.active
 	if r != nil {
@@ -303,10 +345,14 @@ func (n *Node) Logout() error {
 	}
 	n.lifecycle.Lock()
 	defer n.lifecycle.Unlock()
+	defer n.releaseIfIdle()
 	// Start may have won the lifecycle lock after the initial cancellation.
 	n.mu.Lock()
 	current := n.active
 	n.mu.Unlock()
+	if n.personalID != "" && current != r {
+		return errors.New("node_retired")
+	}
 	if current != nil && current != r {
 		current.cancel()
 		if current.proxy != nil {
@@ -315,12 +361,21 @@ func (n *Node) Logout() error {
 		r = current
 	}
 	if r != nil {
+		if err := n.claimDirectory(); err != nil {
+			n.closeRun(r)
+			return err
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), operationTimeout)
 		_ = r.backend.logout(ctx)
 		cancel()
-		n.closeRun(r)
+		if err := n.closeRun(r); err != nil {
+			return err
+		}
 	}
-	if err := os.RemoveAll(n.stateDir); err != nil {
+	if err := n.claimDirectory(); err != nil {
+		return err
+	}
+	if err := n.root.RemoveAll("tsnet"); err != nil {
 		return errors.New("local_state_clear_failed")
 	}
 	return nil
@@ -352,19 +407,24 @@ func (n *Node) Password() string {
 	return n.active.proxy.password
 }
 
-func (n *Node) closeRun(r *nodeRun) {
+func (n *Node) closeRun(r *nodeRun) error {
 	r.closeOnce.Do(func() {
 		r.cancel()
 		if r.proxy != nil {
 			r.proxy.stop()
 		}
-		_ = r.backend.close()
+		r.closeErr = r.backend.close()
 	})
+	if r.closeErr != nil {
+		// Keep the exclusive lease until process exit when SDK retirement is uncertain.
+		return errors.New("node_close_failed")
+	}
 	n.mu.Lock()
 	if n.active == r {
 		n.active = nil
 	}
 	n.mu.Unlock()
+	return nil
 }
 func (n *Node) failRun(r *nodeRun, code string) {
 	n.mu.Lock()

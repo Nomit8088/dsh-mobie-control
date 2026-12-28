@@ -450,6 +450,13 @@ class CetusBackgroundService : Service() {
       main.post { stopRetiredLogin(context) }
     }
 
+    internal fun pauseForAccessSwitch(context: Context) {
+      check(Looper.myLooper() == Looper.getMainLooper())
+      loginEpoch.incrementAndGet()
+      stopRetiredLogin(context)
+      check(active == null && pending == null)
+    }
+
     private fun stopRetiredLogin(context: Context) {
       val current = active?.session ?: pending?.session ?: return
       if (current.loginEpoch == loginEpoch.get()) return
@@ -501,6 +508,7 @@ class CetusBackgroundService : Service() {
       inbox(context).isVerifiedEventsLogin(key)
 
     private fun canStart(context: Context, session: Session): Boolean {
+      if (!PlatformSecureStore.get(context).managedActive()) return false
       val dshOk = session.proof != null && passesPlatformFence(context, session.proof) &&
         (session.loginKey == null || isCurrentBackgroundLogin(context, session.loginKey))
       val eventsOk = session.eventsEnabled && session.loginKey != null && isVerifiedEventsLogin(context, session.loginKey)
@@ -508,6 +516,7 @@ class CetusBackgroundService : Service() {
     }
 
     private fun canKeepRunning(context: Context, session: Session): Boolean {
+      if (!PlatformSecureStore.get(context).managedActive()) return false
       val dshOk = session.proof != null &&
         (session.loginKey?.let { isCurrentBackgroundLogin(context, it) } ?: passesPlatformFence(context, session.proof))
       val eventsOk = session.eventsEnabled && session.loginKey != null && isVerifiedEventsLogin(context, session.loginKey)

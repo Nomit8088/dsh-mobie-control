@@ -32,6 +32,7 @@ internal class CetusTailnet private constructor(context: Context) {
   }.getOrDefault(TailnetRecoveryState(false, false, true))
   @Volatile private var enabled = recovery.resume
   private var node: Node? = null
+  private var suspendedTicket: Long? = null
   private var generation = 0L
   private var state = if (recovery.interrupted) "error" else "stopped"
   private var online = false
@@ -70,6 +71,7 @@ internal class CetusTailnet private constructor(context: Context) {
 
   companion object {
     @Volatile private var instance: CetusTailnet? = null
+    fun existing(): CetusTailnet? = instance
     fun get(context: Context): CetusTailnet = instance ?: synchronized(this) {
       instance ?: CetusTailnet(context.applicationContext).also { instance = it }
     }
@@ -278,6 +280,26 @@ internal class CetusTailnet private constructor(context: Context) {
     networkFeed.close()
     scheduleMonitorLocked()
     snapshotLocked()
+  }
+
+  /** Invalidate queued work and stop the writer without changing the user's enabled preference. */
+  fun pauseForAccessSwitch() = synchronized(lock) {
+    suspendedTicket = intents.issue(true)
+    invalidateLocked()
+    scheduleMonitorLocked()
+    node?.stop()
+    networkFeed.close()
+    node = null
+    state = "stopped"
+    online = false
+    backendState = null
+    authUrl = null
+    if (enabled) persistMode(true, active = false)
+  }
+
+  fun resumeAfterAccessSwitch() = synchronized(lock) {
+    suspendedTicket?.let { if (enabled) check(intents.resume(it)) }
+    suspendedTicket = null
   }
 
   fun logout(ticket: Long): Map<String, Any?> = synchronized(lock) {

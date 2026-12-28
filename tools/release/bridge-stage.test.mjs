@@ -43,7 +43,7 @@ test('Git distribution builds from source with embedded protocol and no workspac
   }
   assert.match(read('lib/platform-skills.js'), /import\(["']#protocol\/skill-consumer["']\)/);
   const local = createRequire(join(lib, 'index.js'));
-  for (const sub of ['', '/task-journal', '/skill-bundle', '/skill-consumer']) {
+  for (const sub of ['', '/task-journal', '/skill-bundle', '/skill-consumer', '/personal-network', '/personal-store', '/personal-target', '/personal-vpn']) {
     const path = local.resolve('#protocol' + sub);
     assert.equal(path, join(lib, 'protocol', (sub.slice(1) || 'index') + '.js'));
     await import(pathToFileURL(path));

@@ -33,6 +33,8 @@
     "@mastra/memory": "1.41.3",
     "pdfjs-dist": "6.4.299",
     "playwright-core": "1.65.1",
+    "selfsigned": "^5.5.0",
+    "uqr": "0.1.2",
     "ws": "^8.22.0",
     "zod": "^4.2.0"
   },

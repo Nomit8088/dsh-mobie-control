@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import androidx.core.app.NotificationCompat
@@ -18,6 +19,11 @@ import java.util.concurrent.CopyOnWriteArrayList
 internal class CetusPushNotifications private constructor(private val context: Context) {
   private val store = CetusPushStore(context)
   private val loginStore = PlatformSecureStore.get(context)
+  private val retirementIndex by lazy {
+    @Suppress("DEPRECATION")
+    context.packageManager.getApplicationInfo(context.packageName, PackageManager.GET_META_DATA)
+      .metaData?.getString(InstallInspection.RETIREMENT_INDEX)
+  }
   private val identity = DeviceIdentityStore(context)
   private val manager = context.getSystemService(NotificationManager::class.java)
   private val listeners = CopyOnWriteArrayList<(String, Map<String, Any?>?) -> Unit>()
@@ -75,6 +81,7 @@ internal class CetusPushNotifications private constructor(private val context: C
   @Synchronized fun setScope(scope: CetusPushScope?): Boolean {
     val current = state ?: return false
     if (scope == null) {
+      if (!loginStore.managedActive()) return false
       if (current.scope == null) return true
       scopeEpoch++
       token = null
@@ -97,6 +104,13 @@ internal class CetusPushNotifications private constructor(private val context: C
 
   private fun retiredScope(current: CetusPushState) = CetusPushState(tokenVersion = current.tokenVersion,
     rejectedTokenVersion = current.rejectedTokenVersion, generationFloor = current.generationFloor)
+
+  @Synchronized fun pauseForAccessSwitch() {
+    scopeEpoch++
+    token = null
+    val current = checkNotNull(state)
+    if (current.opens.isNotEmpty()) check(commit(current.copy(opens = emptyMap()), signal = false))
+  }
 
   @Synchronized fun requestToken(complete: (Map<String, Any?>) -> Unit) = requestToken(complete, repairRejected = true)
 
@@ -464,13 +478,9 @@ internal class CetusPushNotifications private constructor(private val context: C
   }
 
   private fun matchesLogin(scope: CetusPushScope, now: Long): Boolean = runCatching {
-    if (now >= scope.absoluteExpiresAt || identity.getIdentity()?.deviceId != scope.deviceId) return false
-    val key = "dsh-mobile.platform.login.v1." + Base64Url.encode("device\u0000${scope.deviceId}".toByteArray(Charsets.UTF_8))
-    val persisted = loginStore.get(key)?.let(::JSONObject) ?: return false
-    persisted.optInt("schemaVersion") == 2 && persisted.optString("deviceId") == scope.deviceId &&
-      persisted.optString("accountId") == scope.accountId && persisted.optString("loginSessionId") == scope.loginSessionId &&
-      persisted.optString("platformId") == scope.platformId && persisted.optString("platformOrigin") == scope.platformOrigin &&
-      persisted.optLong("absoluteExpiresAt") == scope.absoluteExpiresAt
+    val device = identity.getIdentity() ?: return false
+    val records = InstallInspection.pushRecords(retirementIndex, loginStore::inspect) ?: return false
+    matchesManagedLogin(records, device, scope, now)
   }.getOrDefault(false)
 
   private fun notificationStatus(channel: String = CHANNEL_ID): String = when {

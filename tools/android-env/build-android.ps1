@@ -21,9 +21,13 @@ $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $appRoot = Join-Path $repoRoot 'apps\mobile'
 $releaseApk = if ($Task) { $Task -match '(^|:)assembleRelease$' } else { $Release -and -not $Install }
-if ($releaseApk) {
-  if ($env:CETUS_PLATFORM_ENV_FILE) {
-    foreach ($line in (Get-Content -LiteralPath $env:CETUS_PLATFORM_ENV_FILE)) {
+if ($releaseApk -or $null -ne $env:CETUS_PLATFORM_PRESET -or $null -ne $env:CETUS_PLATFORM_ENV_FILE -or
+    $null -ne $env:EXPO_PUBLIC_PLATFORM_ORIGIN -or $null -ne $env:EXPO_PUBLIC_PLATFORM_ID) {
+  if ($null -eq $env:CETUS_PLATFORM_PRESET) { $env:CETUS_PLATFORM_PRESET = 'managed' }
+  if ($env:CETUS_PLATFORM_PRESET -ceq 'managed' -and $null -ne $env:CETUS_PLATFORM_ENV_FILE) {
+    try { $platformLines = Get-Content -LiteralPath $env:CETUS_PLATFORM_ENV_FILE -Encoding utf8 }
+    catch { throw 'Cannot read CETUS_PLATFORM_ENV_FILE' }
+    foreach ($line in $platformLines) {
       if ($line -cmatch '^(EXPO_PUBLIC_PLATFORM_ORIGIN|EXPO_PUBLIC_PLATFORM_ID)=(.*)$' -and
           -not [Environment]::GetEnvironmentVariable($Matches[1])) {
         [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2])
@@ -32,7 +36,8 @@ if ($releaseApk) {
   }
   $bundleCheck = Join-Path $PSScriptRoot 'check-platform-bundle.mjs'
   & node $bundleCheck
-  if ($LASTEXITCODE -ne 0) { throw 'Invalid managed App platform configuration' }
+  if ($LASTEXITCODE -ne 0) { throw 'Invalid App platform configuration' }
+  if ($env:CETUS_PLATFORM_PRESET -ceq 'none') { $env:EXPO_NO_DOTENV = '1' }
 }
 
 # Expo inlines this public label into the JS bundle used for acceptance builds.

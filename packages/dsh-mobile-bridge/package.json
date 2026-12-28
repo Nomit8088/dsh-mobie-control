@@ -57,6 +57,7 @@
     "@deepseek-ai/schemastery": "^3.18.5",
     "@dsh-mobile/protocol": "workspace:*",
     "selfsigned": "^5.5.0",
+    "uqr": "0.1.2",
     "ws": "^8.22.0"
   }
 }

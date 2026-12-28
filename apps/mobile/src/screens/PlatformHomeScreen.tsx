@@ -136,6 +136,7 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
     setSearchAvailable((current) => current === available ? current : available);
   }, []);
   const navigate = useAppStore(state => state.navigate);
+  const openConnections = useAppStore(state => state.deps.openConnections);
   const showToast = useAppStore(state => state.showToast);
   const phase = useOverlayState(overlay);
   const botState = useSyncExternalStore(botStore?.subscribe ?? noSubscription, botStore?.getSnapshot ?? noBotSnapshot);
@@ -893,6 +894,7 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
         当前连接未提供 NAS 读取能力
       </Hint>)}
       {(hasWorkbench || (instances.rows?.length ?? 0) > 0) && <SheetRow title="电脑管理" icon={<ComputerIcon />} onPress={() => { setDrawer(false); navigate({ name: "computers" }); }} />}
+      {openConnections && <SheetRow title="连接与设备" icon={<SyncIcon />} onPress={() => { setDrawer(false); openConnections(); }} />}
       <SheetRow title="设置" icon={<GearIcon />} onPress={() => { setDrawer(false); navigate({ name: "settings" }); }} />
     </Drawer>
     <ToastHost bottomOffset={insets.bottom + 24} />

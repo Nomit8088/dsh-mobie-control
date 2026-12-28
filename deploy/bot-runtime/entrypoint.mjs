@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { b64urlEncode } from "../../packages/mobile-protocol/lib/index.js";
 import { loadBotRuntimeConfig } from "../../packages/bot-runtime/lib/config.js";
+import { assertManagedDataDir, assertManagedDatabases } from "../../packages/bot-runtime/lib/personal-node.js";
 import { createNotionUpstream } from "../../packages/bot-runtime/lib/notion-api.js";
 import { holdRestoreGuard } from "./restore-point.mjs";
 import { connectorKeyFiles, DEFAULT_CONNECTOR_KEY, readConnectorKey } from "./connector-keys.mjs";
@@ -171,7 +172,9 @@ async function main() {
 
   // Refuse to open (or auto-create keys in) a data directory whose restore has not completed, and keep the restore
   // lock shared for the life of this process so no restore can start underneath the runtime.
+  assertManagedDataDir(config.dataDir);
   restoreGuard = holdRestoreGuard(config.dataDir);
+  assertManagedDatabases(config.dataDir);
 
   // Load the engine and native database drivers only after the restore guard admits this process.
   const { createBotRuntimeServer, createDeepSeekSearchBackend, createPublicUrlReader, startBotModelConfigPolling } =

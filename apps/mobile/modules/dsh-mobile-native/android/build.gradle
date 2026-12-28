@@ -67,4 +67,5 @@ dependencies {
   // no Ed25519 signing key type. See README "Fallback strategy" and docs/security.md §5.1.
   implementation 'org.bouncycastle:bcprov-jdk15to18:1.78.1'
   testImplementation 'junit:junit:4.13.2'
+  testImplementation 'org.json:json:20180813'
 }

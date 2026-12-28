@@ -4,6 +4,7 @@ import test from "node:test";
 import { compileFunction } from "node:vm";
 import ts from "typescript";
 import { codexColors, metrics } from "../src/ui/codex/palette.ts";
+import * as logic from "../src/store/logic.ts";
 
 function fixture(file) {
   const slots = [];
@@ -19,13 +20,23 @@ function fixture(file) {
         return [slots[i], value => { slots[i] = typeof value === "function" ? value(slots[i]) : value; }];
       },
       useRef: value => slots[cursor++] ??= { current: value },
-      useEffect: noop, useMemo: f => f(),
+      useEffect: noop,
+      useMemo(fn, deps) {
+        const i = cursor++;
+        if (!slots[i] || !deps.every((v, j) => v === slots[i].deps[j])) slots[i] = { deps, value: fn() };
+        return slots[i].value;
+      },
+      useLayoutEffect(fn, deps) {
+        const i = cursor++;
+        if (slots[i] && deps.every((v, j) => slots[i].deps[j] === v)) return;
+        slots[i]?.cleanup?.(); slots[i] = { deps, cleanup: fn() };
+      },
     },
     "react/jsx-runtime": { jsx, jsxs: jsx, Fragment: "Fragment" },
     "./Motion.tsx": { useHaptics: () => noop, RotatingChevron: "RotatingChevron" },
     "../../store/platform-outbox.ts": { OFFLINE_OUTBOX_LIMITS: { maxTextChars: 4000 } },
     "../../chat/approval-risk.ts": { classifyApprovalRisk: () => "high", REJECTION_REASON_PRESETS: [] },
-    "../../store/logic.ts": { emptyQuestionDrafts: () => ({}), acceptsQuestionText: () => true, allQuestionsAnswerable: () => true },
+    "../../store/logic.ts": logic,
     "tokens.ts": { metrics, useCodexColors: () => codexColors("dark"), useCodexFonts: () => metrics.font },
     "Primitives.tsx": { text: (fontSize, style) => ({ fontSize, ...style }), ActionButton: "ActionButton", Badge: "Badge" },
   };
@@ -131,4 +142,20 @@ test("a pending decision keeps its entered reason or answer visible without a fa
   assert.equal(later.nodes("TextInput")[0].editable, false);
   assert.doesNotMatch(later.text, /仅可查看/);
   assert.match(question({ ...base, answerable: false }).text, /仅可查看/);
+});
+
+test("shared question card retires old submit actions while retaining the draft across a busy interval", () => {
+  const render = fixture("ui/codex/QuestionRequestCard"), sent = [];
+  const props = { pendingId: "one", phase: "open", questions: [{ id: "A", question: "回答" }], answerable: true,
+    onAnswer: answers => sent.push(answers[0].custom) };
+  render(props).nodes("TextInput")[0].onChangeText("  内容  ");
+  const old = render(props).byLabel("提交回答");
+  const waiting = render({ ...props, busy: true });
+  assert.equal(waiting.nodes("TextInput")[0].value, "  内容  ");
+  old.onPress();
+  const current = render(props).byLabel("提交回答");
+  old.onPress();
+  assert.deepEqual(sent, []);
+  current.onPress();
+  assert.deepEqual(sent, ["  内容  "]);
 });

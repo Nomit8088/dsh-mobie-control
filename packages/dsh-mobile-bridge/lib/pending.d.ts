@@ -71,6 +71,8 @@ export interface PendingManagerDeps {
     broadcast(frame: OutboundFrame, sessionId: string): void;
     /** Enable strict correlation when approval cards are exposed through platform authorization. */
     strictApprovalEvidence?: boolean;
+    /** Only the direct personal listener captures an originating Agent and live waterfall claim. */
+    personal?: boolean;
     sendTo(connection: MobileSink, frame: OutboundFrame): void;
     log(level: "info" | "warn" | "error", message: string): void;
     /**
@@ -94,6 +96,12 @@ export interface PendingManagerDeps {
     /** Cancel-frame grace before closed-unconfirmed; test hook (default 3000ms). */
     cancelGraceMs?: number;
 }
+export declare function enrichFromToolArguments(raw: unknown): {
+    commandText?: string;
+    diffText?: string;
+};
+export declare function parseToolResultJson(content: unknown): Record<string, unknown> | undefined;
+export declare function matchesQuestions(questions: QuestionItem[], answers: QuestionAnswerItem[]): boolean;
 /** One mobile pending identity per occurrence. */
 export declare class PendingManager {
     private readonly deps;
@@ -115,8 +123,27 @@ export declare class PendingManager {
     private polling;
     private disposed;
     private readonly submitting;
+    private readonly personalClaims;
     constructor(deps: PendingManagerDeps);
     get currentRevision(): number;
+    get personalReady(): boolean;
+    private capturePersonal;
+    personalTarget(pendingId: string): {
+        item: PendingItem;
+        session: {
+            readonly id: string;
+        };
+        timed: boolean;
+        token: object;
+    } | undefined;
+    /** A reconnect may query a retained decision, never inherit another Agent or owner's attempt. */
+    personalSettlement(bindingId: string, operationId: string): {
+        token: object;
+        session: {
+            readonly id: string;
+        };
+    } | undefined;
+    personalAcknowledged(pendingId: string, bindingId: string, operationId: string): boolean;
     private nextPendingId;
     private nextInteractionKey;
     reminderCurrent(pendingId: string): boolean;
@@ -143,7 +170,7 @@ export declare class PendingManager {
      */
     private matchesApproval;
     private settleApprovalFromSessionEvents;
-    respond(deviceId: string, bindingId: string | undefined, pendingId: string, kind: "approval" | "question", payload: AnswerPayload, authorize?: (sessionId: string) => void, operationId?: string, beforeAnswer?: (sessionId: string) => Promise<void>): Promise<RespondValue>;
+    respond(deviceId: string, bindingId: string | undefined, pendingId: string, kind: "approval" | "question", payload: AnswerPayload, authorize?: (sessionId: string) => void, operationId?: string, beforeAnswer?: (sessionId: string) => Promise<void>, confirmTarget?: () => void): Promise<RespondValue>;
     private respondOnce;
     private scheduleSettleGrace;
     /** Migrate an open timed question to the continued answer path (same pendingId). */

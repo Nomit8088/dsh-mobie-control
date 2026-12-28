@@ -147,6 +147,8 @@ function appBootFixture(createAppDependencies) {
   const effects = [];
   let cursor = 0;
   const stubs = {
+    useRef(initial) { return hooks[cursor++] ??= { current: initial }; },
+    useCallback: callback => callback,
     useState(initial) {
       const index = cursor++;
       hooks[index] ??= initial;
@@ -173,7 +175,9 @@ function appBootFixture(createAppDependencies) {
   return {
     render() {
       cursor = 0;
-      const { children: [failure, account, splash] } = BootApp();
+      const { children } = BootApp();
+      const [failure, account] = children;
+      const splash = children.at(-1);
       effects.splice(0).forEach(effect => effect());
       return { failure: failure ? failure.type(failure.props) : null, account, splash };
     },

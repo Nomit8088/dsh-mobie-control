@@ -26,6 +26,8 @@ The generated Java package is requested as `dev.cetus.tailnet.tailnet` using `-j
 
 ```text
 NewNode(stateDir string, hostname string) (*Node, error)
+NewPersonalNode(noBackupDir string, keyRef string) (*Node, error)
+Node.Generation() int64
 Node.Start() error
 Node.StartWithAuthKey(authKey, hostname string) error
 Node.Restart() error
@@ -39,7 +41,11 @@ Node.Username() string
 Node.Password() string
 ```
 
-`stateDir` must be a dedicated absolute directory under Android `noBackupFilesDir`. The SDK owns its `tsnet` child. `Stop` keeps that child for restart; `Logout` attempts SDK logout, shuts down the node, and removes that child even when remote logout is unavailable. Local logout does not claim to delete the control-plane node or the separate Cetus business pairing.
+Managed `NewNode` keeps the original absolute `noBackupFilesDir/cetus-tailnet` directory. The SDK owns its `tsnet` child. `Stop` keeps that child for restart. `Logout` attempts SDK logout, shuts down the node, and removes that child after confirming directory ownership and SDK retirement. Local logout does not claim to delete the control-plane node or the separate Cetus business pairing.
+
+`NewPersonalNode` is dormant. It takes the canonical native `noBackupFilesDir` and the 32-character lowercase hexadecimal reference generated privately for one pairing. A domain-separated digest selects `cetus-personal/<digest>/network/tsnet`. Personal handles reject managed auth keys and interactive login. Production startup stays disabled until the official authorization page and the identity of the joining device can be securely associated. No personal network preference, credential, or UI is enabled by construction.
+
+One SDK run owns the process-wide Android feed and temporary directory settings at a time. An OS file lock protects each node directory across processes. `Generation()` returns a positive process-local run ID after startup and zero after cancellation. Native callers must retire prior clients and callbacks on generation changes. In the isolated test backend, stopping a personal handle retires it permanently. Resume with a fresh handle for the same reference. Logout requires the active handle and rechecks the physical directory and owner marker before removal.
 
 `Start` initializes the SDK and a dedicated SOCKS5 listener on `127.0.0.1` with an ephemeral port and fresh random username/password. It does not wait for the node to become authorized. For explicit enrollment the managed App passes a platform-issued single-use key and hostname to `StartWithAuthKey`, which replaces the previous node identity. `Start` and `Restart` reuse the persisted identity. Ambient enrollment environment variables are rejected. `Login` is the SDK interactive login interface, unused by the managed enrollment flow.
 

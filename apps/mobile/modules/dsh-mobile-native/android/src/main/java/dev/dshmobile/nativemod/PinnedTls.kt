@@ -58,6 +58,10 @@ internal class PinnedTrustManager(expectedSpkiB64: String) : X509TrustManager {
     val leaf = chain?.firstOrNull() ?: throw CertificateException("empty peer certificate chain")
     val spkiDer = leaf.publicKey?.encoded
       ?: throw CertificateException("peer certificate has no public key")
+    checkPeerSpki(spkiDer)
+  }
+
+  internal fun checkPeerSpki(spkiDer: ByteArray) {
     val actualSpkiB64 = Base64Url.sha256Base64Url(spkiDer)
     // Constant-time compare; the expected pin is a public value but this keeps the check uniform.
     if (!MessageDigest.isEqual(expectedPinBytes, actualSpkiB64.toByteArray(Charsets.US_ASCII))) {

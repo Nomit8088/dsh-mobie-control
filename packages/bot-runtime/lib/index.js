@@ -1,7 +1,7 @@
 import { hkdfSync } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { BOT_CAP_CTEAM_CONNECTION, BOT_CAP_DISPATCH_CONFIG, BOT_CAP_DSH_DISPATCH, BOT_CAP_GITLAB_CONNECTION, BOT_CAP_OBSIDIAN_CONNECTION, BOT_PUSH_EVENT_LIFETIME_MS, BotError, makeBotPushEventId, } from "@dsh-mobile/protocol";
 import { BotAdmissionController, nodeSha256Hex, } from "./admission.js";
 import { BotBrowserManager, } from "./capabilities/browser.js";
@@ -21,6 +21,7 @@ import { BotCliConnections } from "./cli-connections.js";
 import { BotMailConnections } from "./mail-connections.js";
 import { BotMcpConnections } from "./mcp-connections.js";
 import { BotLedger } from "./ledger.js";
+import { assertManagedDataDir, openManagedLedger } from "./personal-node.js";
 import { BotModelCatalogManager } from "./model-catalog.js";
 import { BotNotificationPublisher } from "./notifications.js";
 import { BotManagedSkills } from "./managed-skills.js";
@@ -103,6 +104,9 @@ export function createBotRuntimeServer(options) {
     const control = options.upgradeGateFile === undefined ? undefined : new UpgradeControl(options.upgradeGateFile);
     const canStartWork = () => control?.serving ?? true;
     const config = validateBotRuntimeConfig(options.config);
+    assertManagedDataDir(config.dataDir);
+    if (options.ledgerDbPath && options.ledgerDbPath !== ":memory:")
+        assertManagedDataDir(dirname(options.ledgerDbPath));
     const dshEnabled = config.dshDispatch?.enabled === true && options.platformSync?.enabled === true;
     // P7 spaces and P6 knowledge: off unless the node config opts in.
     const spacesOn = spacesEnabled(config);
@@ -112,9 +116,9 @@ export function createBotRuntimeServer(options) {
     const dshRelay = relayConfig ? new DshTailnetRelayServer(relayConfig) : null;
     mkdirSync(config.dataDir, { recursive: true });
     let getTimeRef = null;
-    const ledger = new BotLedger(options.ledgerDbPath ?? join(config.dataDir, "ledger.sqlite"), {
+    const ledger = openManagedLedger(config.dataDir, () => new BotLedger(options.ledgerDbPath ?? join(config.dataDir, "ledger.sqlite"), {
         now: () => (getTimeRef ? getTimeRef().now : Date.now()),
-    });
+    }), options.ledgerDbPath);
     const sandbox = new BotSandboxFs(config.dataDir, options.sandboxLimits);
     let platformSyncRef = null;
     const syncEnabled = options.platformSync?.enabled === true;

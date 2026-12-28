@@ -38,6 +38,13 @@
       <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
         android:value="User-enabled continuous authenticated remote computer connection, actionable task notifications and phone-control status while the app is in background; stops when the user disables background connections." />
     </service>
+    <service android:name="dev.dshmobile.nativemod.PersonalOnlineService"
+      android:exported="false" android:foregroundServiceType="specialUse" android:stopWithTask="true">
+      <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+        android:value="User-initiated retention of the current authenticated personal connection for local activity alerts. Ends on disconnect, identity change or user request." />
+    </service>
+    <activity android:name="dev.dshmobile.nativemod.PersonalAlertTapActivity" android:exported="false"
+      android:theme="@android:style/Theme.NoDisplay" android:noHistory="true" android:excludeFromRecents="true" />
     <receiver android:name="dev.dshmobile.nativemod.CetusNotificationActionReceiver" android:exported="false" />
     <service android:name="dev.dshmobile.nativemod.DeviceAccessibilityService"
       android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE" android:exported="true">

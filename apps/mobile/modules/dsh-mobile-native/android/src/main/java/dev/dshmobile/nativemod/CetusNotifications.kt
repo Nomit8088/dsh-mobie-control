@@ -31,6 +31,7 @@ internal class CetusNotifications private constructor(private val context: Conte
   private val listeners = CopyOnWriteArrayList<(Map<String, Any?>) -> Unit>()
   private val manager get() = context.getSystemService(NotificationManager::class.java)
   private val identity by lazy { DeviceIdentityStore(context) }
+  private fun currentDeviceId(): String? = runCatching { identity.getIdentity()?.deviceId }.getOrNull()
   private val platformInbox by lazy { PlatformNotificationInbox.get(context) }
 
   fun addListener(listener: (Map<String, Any?>) -> Unit) { listeners.add(listener) }
@@ -354,7 +355,7 @@ internal class CetusNotifications private constructor(private val context: Conte
                       staged: MutableMap<String, JSONObject>? = null): PendingIntent {
     val bytes = ByteArray(32).also { SecureRandom().nextBytes(it) }
     val token = Base64Url.encode(bytes)
-    val deviceId = identity.getIdentity()?.deviceId.orEmpty()
+    val deviceId = currentDeviceId().orEmpty()
     check(staged == null || deviceId.isNotEmpty()) { "Notification device identity unavailable" }
     val record = JSONObject(payload.toString()).put("token", token).put("actionId", actionId)
       .put("expiresAt", expiresAt).put("deviceId", deviceId)
@@ -384,7 +385,8 @@ internal class CetusNotifications private constructor(private val context: Conte
   }
 
   @Synchronized fun receive(token: String, content: Boolean = false) {
-    if (content && approvalTaps.capture(token, identity.getIdentity()?.deviceId.orEmpty(),
+    val deviceId = currentDeviceId() ?: return
+    if (content && approvalTaps.capture(token, deviceId,
         platformInbox.currentBootSignature(), System.currentTimeMillis())) {
       pendingApprovalHint()?.let(::emit)
       return
@@ -393,7 +395,6 @@ internal class CetusNotifications private constructor(private val context: Conte
     if (!NotificationActionPolicy.valid(record.optString("token"), token, record.optLong("expiresAt"), System.currentTimeMillis())) return
     val actionId = record.optString("actionId")
     if (content != (actionId == "open") || !canDeliverAction(record, System.currentTimeMillis())) return
-    val deviceId = identity.getIdentity()?.deviceId ?: return
     if (record.optString("deviceId") != deviceId) return
     val locked = (context.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager).isKeyguardLocked
     if (!NotificationActionPolicy.isQuickActionAllowed(actionId, locked)) {
@@ -412,7 +413,7 @@ internal class CetusNotifications private constructor(private val context: Conte
   }
 
   private fun pendingApprovalHint(): Map<String, Any>? = if (allPlatformCleanupPending || !approvalTaps.hasPending()) null else
-    approvalTaps.drain(identity.getIdentity()?.deviceId.orEmpty(), platformInbox.currentBootSignature(),
+    approvalTaps.drain(currentDeviceId().orEmpty(), platformInbox.currentBootSignature(),
       System.currentTimeMillis(), platformInbox::isVerifiedEventsLogin)
 
   @Synchronized fun drain(): List<Map<String, Any?>> {
@@ -497,7 +498,7 @@ internal class CetusNotifications private constructor(private val context: Conte
     val record = records().optJSONObject(token) ?: return false
     if (record.optString("kind") != "control-stop") return false
     if (!NotificationActionPolicy.valid(record.optString("token"), token, record.optLong("expiresAt"), System.currentTimeMillis())) return true
-    if (record.optString("deviceId") != (identity.getIdentity()?.deviceId ?: "")) return true
+    if (record.optString("deviceId") != currentDeviceId().orEmpty()) return true
     val task = record.getString("taskId"); val source = record.getString("sourceId")
     DeviceControlRuntime.existing()?.stopTask(task) // Native authority is revoked before emitting anything to JS.
     cancel("control:$task")

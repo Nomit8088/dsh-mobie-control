@@ -9,6 +9,10 @@ import { BOT_CAP_CORE, BOT_CAP_THREADS, BOT_CAP_PRIVATE_RECORDS, BOT_CAP_PRIVATE
 import * as prefsModule from '../src/store/notification-prefs.ts';
 import * as centerModule from '../src/store/notification-center.ts';
 import { AppEventStream } from '../src/transport/app-event-stream.ts';
+import * as startup from '../src/access/startup.ts';
+import * as active from '../src/access/active.ts';
+import * as manager from '../src/access/manager.ts';
+import { ACCESS_KEY } from '../src/agent/install-inspection.ts';
 
 const platformOrigin = 'https://platform.example.com';
 const nodeId = `bn_${'5'.repeat(32)}`, botId = 'coder', threadId = 'thr_main';
@@ -21,9 +25,15 @@ const boot = compileFunction(ts.transpileModule(source, { compilerOptions: {
 } }).outputText, ['exports', 'require', 'process']);
 
 // Execute createAppDependencies itself. Replace unrelated services, the WS transports and Android.
-async function fixture(t, { foreground = false, enabled = true, running = true } = {}) {
-  const posts = [], cancels = [], claims = [], sockets = [], storage = new Map();
+async function fixture(t, { foreground = false, enabled = true, running = true, storage = new Map(), networkFailure = false } = {}) {
+  const posts = [], cancels = [], claims = [], sockets = [];
   const native = {
+    async inspectInstall() { return { state: 'absent' }; },
+    async compareAndSetActive(expected, next) {
+      assert.equal(storage.get(active.ACTIVE_KEY) ?? null, expected);
+      storage.set(active.ACTIVE_KEY, next);
+    },
+    async readPlatformPreset() { return JSON.stringify({ schema: 1, kind: 'managed', origin: platformOrigin, issuer: 'fixture' }); },
     async showEventNotification(post) { posts.push(post); return true; },
     async cancelEventNotification(cancel) { cancels.push(cancel); return true; },
   };
@@ -39,8 +49,8 @@ async function fixture(t, { foreground = false, enabled = true, running = true }
     clearAll() {} context() { return {}; }
   }
   const mocks = new Proxy({
-    ...prefsModule, ...centerModule, AppEventStream,
-    resolvePlatformOrigin: () => ({ origin: platformOrigin }), randomUUID: () => 'boot',
+    ...prefsModule, ...centerModule, ...startup, ...active, ...manager, AppEventStream,
+    randomUUID: () => 'boot',
     getNativeModule: () => native, createNativeCrypto: () => ({ ensureIdentity: () => ({ deviceId: 'phone' }) }),
     createNativePlatformStore: () => ({ get: async key => storage.get(key) ?? null,
       set: async (k, v) => storage.set(k, v), delete: async k => storage.delete(k) }),
@@ -73,13 +83,14 @@ async function fixture(t, { foreground = false, enabled = true, running = true }
     },
     utf8: s => Buffer.from(s), sha256: digest, bytesToHex: s => s,
     observeDefaultNetwork: () => ({ getSnapshot: () => network, subscribe: listener => {
+      if (networkFailure) throw new Error('sensitive network failure');
       networkListeners.add(listener); return () => networkListeners.delete(listener);
     } }), createWorkbenchAvailability: () => new Stub(),
     availableSkills: () => [], Platform: { Version: 34 },
   }, { get: (obj, key) => obj[key] ?? function () { return new Stub(); } });
   const exports = {};
-  boot(exports, () => mocks, { env: { EXPO_PUBLIC_PLATFORM_ORIGIN: platformOrigin, EXPO_PUBLIC_PLATFORM_ID: 'fixture' } });
-  const { notificationCenter: center, notificationPrefs: prefs, appEventStream: stream } = await exports.createAppDependencies();
+  boot(exports, () => mocks, { env: {} });
+  const { notificationCenter: center, notificationPrefs: prefs, appEventStream: stream } = await exports.createAppDependencies({ kind: 'preset' });
   assert.ok(stream, 'bootstrap must wire the real stream');
   t.after(() => stream.stop());
   await tick();
@@ -108,6 +119,12 @@ async function fixture(t, { foreground = false, enabled = true, running = true }
   };
   return api;
 }
+
+test('a failed network listener does not commit a partially initialized managed profile', async t => {
+  const storage = new Map();
+  await assert.rejects(fixture(t, { storage, networkFailure: true }), /平台网络监听启动失败/);
+  assert.equal(JSON.parse(storage.get(ACCESS_KEY)).activeId, null);
+});
 
 test('bootstrap wires network transitions to Bot, overlay and workbench alongside the event stream', async t => {
   const f = await fixture(t);

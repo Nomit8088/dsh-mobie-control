@@ -6,6 +6,8 @@ The PowerShell scripts below target Windows. On macOS/Linux use [`build-android.
 
 For a managed Release APK, set `EXPO_PUBLIC_PLATFORM_ORIGIN` and `EXPO_PUBLIC_PLATFORM_ID` or point `CETUS_PLATFORM_ENV_FILE` to a file with one `NAME=value` per line. Both scripts [validate the configuration](check-platform-bundle.mjs) before building and check the embedded bundle after assembly. Keep `tar.exe` available on Windows and `unzip` on macOS/Linux.
 
+For the CET-078 build in development, `CETUS_PLATFORM_PRESET` defaults to `managed`. To build without a bundled platform, explicitly select `none` and omit both `EXPO_PUBLIC_PLATFORM_*` inputs and `CETUS_PLATFORM_ENV_FILE` entirely. Empty strings still count as set. The checker verifies the exact `assets/cetus-platform.json` bytes and the native reader in the JS bundle. See [isolated checks](personal-debug/README.md) for resource and debug build boundaries.
+
 ## What gets installed
 
 | Component | Path | Default version or path |
