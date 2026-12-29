@@ -1,11 +1,11 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { Alert, BackHandler, FlatList, ScrollView, Text, TextInput, View } from "react-native";
+import { Alert, BackHandler, FlatList, Text, TextInput, View } from "react-native";
 import type { PersonalStatus } from "@dsh-mobile/protocol";
 import { buildChatRows, chatTurnActive } from "../chat/index.ts";
 import { messageRunEdges, transcriptRunRole } from "../chat/message-runs.ts";
 import { KeyboardViewport } from "../ui/hooks/KeyboardViewport.tsx";
 import { ChatMessageRow, ChatRow } from "../ui/codex/ChatRows.tsx";
-import { ActionButton, ListRow, text } from "../ui/codex/Primitives.tsx";
+import { ActionButton, text } from "../ui/codex/Primitives.tsx";
 import { TopBar, TopBarBackButton, TopBarTitle } from "../ui/codex/TopBar.tsx";
 import { useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
 import type { PersonalWorkbench } from "./workbench.ts";
@@ -16,6 +16,7 @@ import { RouteSettings } from "./RouteSettings.tsx";
 import { RemovalView, type OnRemoved } from "./RemovalView.tsx";
 import { CacheControl } from "./CacheView.tsx";
 import { AlertSettings } from "./AlertSettings.tsx";
+import { PersonalTaskHome } from "./PersonalTaskHome.tsx";
 
 const labels: Record<PersonalStatus, string> = {
   not_dispatched: "未发送", intent: "已登记，待核实", dispatching: "正在投递，待核实", unknown: "结果待核实",
@@ -111,7 +112,7 @@ export function WorkbenchView({ bench, onBack, externalSwitch, onConnectRoute, o
   return <KeyboardViewport>
     <TopBar>
       <TopBarBackButton onPress={back} />
-      <TopBarTitle title={selected?.title ?? client.binding.name}
+      <TopBarTitle title={selected?.title ?? "工作台"}
         subtitle={selected ? `${client.binding.name} · ${network} · ${selected.canSend ? "可发送" : "只读"}` : `${network} · ${sessions.length} 个授权会话`} />
       {!selected && <ActionButton label="刷新" size="sm" disabled={busy} onPress={() => void run(() => bench.load())} />}
     </TopBar>
@@ -129,7 +130,7 @@ export function WorkbenchView({ bench, onBack, externalSwitch, onConnectRoute, o
     </View>}
     {chat && selected ? <>
       <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", paddingHorizontal: 16, paddingTop: 8, gap: 8 }}>
-        <SessionActions key={subscriptionKey} bench={bench} session={selected} revision={pendingRevision} />
+        <SessionActions key={subscriptionKey} bench={bench} session={selected} revision={pendingRevision} initialPending={snapshot.initialPending} />
         <CacheControl key={subscriptionKey + ":cache"} cache={bench.cache} chat={chat} title={selected.title}
           onDraft={selected.canSend && !busy ? restore : undefined} />
       </View>
@@ -163,10 +164,8 @@ export function WorkbenchView({ bench, onBack, externalSwitch, onConnectRoute, o
             })} />
         </View>
       </View>}
-    </> : <ScrollView contentContainerStyle={{ padding: 16, gap: 8 }}>
-      {sessions.map(s => <ListRow key={s.sessionId} onPress={() => void run(() => bench.open(s.sessionId))}>
-        <Text style={body}>{s.title}</Text><Text style={hint}>{s.canSend ? "可发送" : "只读"} · {s.sessionId}</Text>
-      </ListRow>)}
+    </> : null}
+    <PersonalTaskHome bench={bench} visible={!selected} sessions={sessions} operations={operations} run={run}>
       {!sessions.length && <Text style={hint}>此电脑暂无可见会话。请在电脑上核对授权。</Text>}
       {client.context.kind === "workbench" && client.supports("session/create") && client.context.workspaceIds.map(id => <ActionButton key={id} disabled={busy || unresolved}
         label={`在 ${id} 新建会话`} onPress={() => {
@@ -176,6 +175,6 @@ export function WorkbenchView({ bench, onBack, externalSwitch, onConnectRoute, o
         <ActionButton label="外出访问 · 已有系统 VPN" disabled={busy} onPress={() => setShowRoutes(true)} />}
       <AlertSettings alerts={bench.alerts} />
       {!busy && <RemovalView native={client.native} keyRef={client.binding.keyRef} client={client} onRemoved={onRemoved} freeze={() => bench.dispose()} />}
-    </ScrollView>}
+    </PersonalTaskHome>
   </KeyboardViewport>;
 }

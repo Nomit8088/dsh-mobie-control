@@ -74,11 +74,12 @@ function fixture({ mode = 'exclusive', owner = 'acc', actions = ['session.read',
   bridge.store = { current: { version: 3 } };
   bridge.workspaces = new WorkspaceService(services.workspaceRegistry, undefined, { host });
   const policy = { mode, exclusiveOwnerAccountId: owner };
-  bridge.platformPlane = { admission: { recheckConnection: () => ({ admit: true }) }, authority: { effectivePolicy: () => policy } };
+  bridge.platformPlane = { admission: { recheckConnection: () => ({ admit: true }) }, authority: { effectivePolicy: () => policy },
+    sessions: { listRevision: () => 'v1', versionFor: () => 'allowed' } };
   const principal = { accountId: 'acc' };
   const context = { mode, principal, actions };
   const caps = () => bridge.platformCapabilities(mode === 'shared', context);
-  const connection = { platformPrincipal: principal, platformContext: context, platformAuthorization: { mode },
+  const connection = { platformPrincipal: principal, platformContext: context, platformAuthorization: { mode, principal },
     capturePublicationGuard: () => () => {}, signal: new AbortController().signal, negotiatedCapabilities: caps() };
   const rpc = (method, params = {}) => bridge.handleRequest(connection, { t: 'req', method, id: randomUUID(), args: { sessionId, ...params } });
   return { bridge, agent, controller, services, policy, caps, connection, calls, edits, prompts, sends, view, rpc };
@@ -109,7 +110,7 @@ test('collaboration capabilities require exclusive owner, actual services and ne
   f.services.timeline.edit = undefined;
   f.services.agentTeams.setEnabled = undefined;
   f.services.subagents.prompt = undefined;
-  assert.deepEqual(f.caps().filter(c => collaborationMethods.includes(c)), ['session/timeline/get', 'session/team/get']);
+  assert.deepEqual(f.caps().filter(c => collaborationMethods.includes(c)), ['session/timeline/get', 'session/timeline/overview/get', 'session/team/get']);
   f.connection.negotiatedCapabilities = [];
   const notNegotiated = await f.rpc('session/team/get');
   assert.equal(notNegotiated.error.code, 'protocol/unsupported-capability');
@@ -183,6 +184,46 @@ test('timeline fits complete active tree and newest reports, without exposing ho
   assert.ok(Buffer.byteLength(JSON.stringify(value)) < 2048);
   f.view.trees[0].tasks[0].parent = 't1';
   assert.equal((await f.rpc('session/timeline/get')).ok, false);
+});
+
+test('home overview reads hot roots only, weights leaves and never resumes sessions or sends reports', async () => {
+  const f = fixture({ actions: ['session.read'] });
+  const method = 'session/timeline/overview/get';
+  const read = args => f.bridge.handleRequest(f.connection, { t: 'req', method, id: randomUUID(), args });
+  const sessionIds = [sessionId, 's2', 'cold', 'not-listed'];
+  f.controller.list = async () => ({ items: [{ sessionId, running: true }, { sessionId: 's2', origin: 'subagent' }, { sessionId: 'cold' }] });
+  const tree = f.view.trees[0];
+  const task = tree.tasks[0];
+  tree.tasks = [task, ...[20, 20, 24, 16, 20, 1000].map((timeShare, i) => ({ ...task, id: `c${i}`, parent: task.id,
+    title: `步骤${i}`, done: [0, 1], timeShare, note: 'private', status: i < 3 ? 'done' : i === 5 ? 'retired' : 'active' }))];
+  assert.deepEqual((await read({ sessionIds })).value, { items: [
+    { sessionId, treeId: 'tree', status: 'active', step: '步骤3', progressBps: 6400, completed: 3, total: 5 },
+  ] });
+  tree.tasks = [{ ...task, done: [100, 100] }];
+  assert.equal((await read({ sessionIds })).value.items[0].progressBps, 9999);
+  tree.tasks[0].status = 'done';
+  assert.deepEqual((await read({ sessionIds })).value.items, []);
+  tree.tasks[0].status = 'paused';
+  assert.equal((await read({ sessionIds })).value.items[0].status, 'paused');
+  const access = f.bridge.platformPlane.sessions;
+  access.versionFor = () => null;
+  assert.deepEqual((await read({ sessionIds })).value.items, []);
+  assert.equal((await f.rpc('session/timeline/get')).error.code, 'session/not-found');
+  access.versionFor = () => 'allowed';
+  const request = { t: 'req', method, id: randomUUID(), args: { sessionIds } };
+  assert.equal((await f.bridge.handleRequest(f.connection, request)).value.items.length, 1);
+  access.listRevision = () => 'v2';
+  assert.throws(f.bridge.responseFences.get(request), { code: 'session/not-found' });
+  f.services.workspaceRegistry.archivedSessionIds = [sessionId];
+  assert.deepEqual((await read({ sessionIds })).value.items, []);
+  f.services.workspaceRegistry.archivedSessionIds = [];
+  f.services.timeline.available = () => false;
+  assert.deepEqual((await read({ sessionIds })).value.items, []);
+  assert.deepEqual(f.calls, []);
+  assert.equal((await read({ sessionIds, botId: 'other' })).error.code, 'protocol/args-invalid');
+  f.connection.negotiatedCapabilities = [method];
+  assert.equal((await read({ sessionIds })).error.code, 'protocol/unsupported-capability');
+  assert.equal((await f.rpc('host/info')).value.caps.includes(method), false);
 });
 
 test('Bot Timeline summary reuses the host projection and returns a full snapshot digest', async () => {

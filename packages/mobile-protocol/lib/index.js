@@ -20,6 +20,7 @@ export * from "./session-attachment.js";
 export * from "./session-resume.js";
 export * from "./turn-diff.js";
 export * from "./workspace-review.js";
+export * from "./workspace-management.js";
 export * from "./dev-preview.js";
 export * from "./tailnet.js";
 export * from "./schedules.js";

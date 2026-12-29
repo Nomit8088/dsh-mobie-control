@@ -131,9 +131,9 @@ export function CachedHomeSessions({ host, status, topSection, visible, onSelect
           return renderSession(item.session);
         }} />
     )}
-    <HomeWorkspaceSheet visible={visible && picker} workspaces={host.workspaces} workspaceId={workspace?.workspaceId ?? null}
+    {visible && picker && !!host.workspaces?.length && <HomeWorkspaceSheet host={host} workspaceId={workspace?.workspaceId ?? null}
       bottomInset={insets.bottom} onClose={() => setPicker(false)} onSelect={select}
-      countLabel={row => `${counts.get(row.workspaceId) ?? 0} 个已缓存会话`} />
+      countLabel={row => `${counts.get(row.workspaceId) ?? 0} 个已缓存会话`} />}
   </>;
 }
 

@@ -99,6 +99,7 @@ export declare class Bridge {
     private owner;
     private pending;
     private workspaces;
+    private workspaceManagement?;
     private controls;
     private commandCatalog;
     private transport;
@@ -232,7 +233,7 @@ export declare class Bridge {
     private createLocalSession;
     private canListSessionReferences;
     private collaborationRejection;
-    private canCollaborate;
+    private managementMethods;
     private platformCapabilities;
     private handleSharedBusiness;
     /**

@@ -59,6 +59,8 @@ import { CAP_SESSION_REFERENCES } from "@dsh-mobile/protocol";
 import { SessionReferenceService } from "./session-references.js";
 import { ControlSettingsService } from "./control-settings.js";
 import { WorkspaceService } from "./workspaces.js";
+import { CAP_SESSION_TIMELINE_OVERVIEW, isWorkspaceManagementMethod } from "@dsh-mobile/protocol";
+import { WorkspaceManagement, workspaceMethods } from "./workspace-management.js";
 import { scopedCreationError } from "./sessions-organization.js";
 import { captureSubagentEnvironment, directoryIdentity } from "./workspace-environment.js";
 import { BridgeStore, identityFromStored, newStoreData } from "./store.js";
@@ -272,6 +274,7 @@ export class Bridge {
     owner;
     pending;
     workspaces;
+    workspaceManagement;
     controls;
     commandCatalog;
     transport;
@@ -2079,6 +2082,50 @@ export class Bridge {
                 && !connection.negotiatedCapabilities.includes(frame.method))
                 throw new BridgeError("protocol/unsupported-capability");
             const guard = connection.capturePublicationGuard();
+            if (isWorkspaceManagementMethod(frame.method)) {
+                const method = frame.method;
+                const context = connection.platformContext;
+                const plane = this.platformPlane;
+                const negotiated = connection.negotiatedCapabilities;
+                const authorize = () => {
+                    guard();
+                    if (this.stopped || authorization.mode !== "exclusive" || !context || context.principal !== principal
+                        || authorization.principal !== principal || connection.platformContext !== context
+                        || connection.platformAuthorization !== authorization || this.platformPlane !== plane)
+                        throw new BridgeError("permission/denied");
+                    if (!this.managementMethods(context, negotiated).includes(method))
+                        throw new BridgeError("protocol/unsupported-capability");
+                };
+                authorize();
+                const list = this.platformListScope(connection);
+                const check = () => { authorize(); list.authorize(); };
+                this.responseFences.set(frame, check);
+                const owner = sha256Hex(platformCanonicalJson([this.config.platformId, principal.hostId, principal.accountId,
+                    principal.loginSessionId, principal.deviceId, principal.registrationId, principal.bindingId, principal.authEpoch,
+                    plane.authority.effectivePolicy()?.fixedOwnerDomainId]));
+                try {
+                    const manager = this.workspaceManagement ??= new WorkspaceManagement(this.ctx, this.dataDir, () => new Set(this.requirePending().botSnapshot().items.map(item => item.sessionId)));
+                    const value = await manager.request(method, args, { owner, negotiated, authorize: check, canRead: list.canRead,
+                        budget: (this.config.outboundMaxBytes ?? DEFAULT_LIMITS.maxFrameBytes) - 256,
+                        now: () => {
+                            const time = plane.time();
+                            if (!time.trusted)
+                                throw new BridgeError("auth/time-untrusted");
+                            return time.now;
+                        } });
+                    check();
+                    return makeResOk(id, value);
+                }
+                catch (error) {
+                    if (error instanceof BridgeError)
+                        throw error;
+                    throw new BridgeError("operation/unknown");
+                }
+                finally {
+                    if (args.operationId !== undefined && !method.endsWith("/status"))
+                        this.sessions?.invalidateList();
+                }
+            }
             let objectGuard = guard;
             const readCap = READ_CAPABILITIES.get(frame.method);
             if (readCap) {
@@ -2476,6 +2523,7 @@ export class Bridge {
                     return makeResOk(id, this.requireSessions().unsubscribe(connection.id, requireString(args, "subId")));
                 case "session/activity":
                     return makeResOk(id, await this.activity.list({ sessionId: requireString(args, "sessionId") }, organization));
+                case CAP_SESSION_TIMELINE_OVERVIEW:
                 case "session/timeline/get":
                 case "session/timeline/update":
                 case "session/team/get":
@@ -2496,6 +2544,23 @@ export class Bridge {
                         objectGuard = (await this.captureLocalScope(requireString(args, 'sessionId'), objectGuard)).check;
                     };
                     authorize();
+                    const overview = frame.method === CAP_SESSION_TIMELINE_OVERVIEW ? this.platformListScope(connection) : undefined;
+                    const checked = new Set();
+                    if (overview) {
+                        const previous = objectGuard;
+                        objectGuard = () => {
+                            previous();
+                            overview.authorize();
+                            for (const id of checked)
+                                if (!overview.canRead(id) || this.workspaces?.archivedSessionIds().includes(id)) {
+                                    throw new BridgeError("session/not-found");
+                                }
+                        };
+                    }
+                    else if (frame.method === "session/timeline/get" || frame.method === "session/timeline/update") {
+                        const sessionFence = this.platformSessionFence(connection, requireString(args, "sessionId"));
+                        objectGuard = () => { guard(); sessionFence(); };
+                    }
                     if (frame.method === 'session/timeline/update' || frame.method === 'session/team/update') {
                         await captureLocal();
                         authorize();
@@ -2503,6 +2568,12 @@ export class Bridge {
                     this.responseFences.set(frame, authorize);
                     const value = await this.collaboration.request(frame.method, args, {
                         authorize, accountId: principal.accountId, signal: connection.signal,
+                        canRead: id => {
+                            if (!overview?.canRead(id))
+                                return false;
+                            checked.add(id);
+                            return true;
+                        },
                         captureBlankTeamRead: captureLocal,
                         captureSubagent: async (children) => {
                             authorize();
@@ -2896,7 +2967,8 @@ export class Bridge {
         if (!context.actions.includes("session.read") || (!method.endsWith("/get") && !context.actions.includes("session.create"))) {
             return new BridgeError("permission/denied", undefined, { reason: "missing-permission" });
         }
-        if (negotiatedCaps !== undefined && !negotiatedCaps.includes(method)) {
+        if (negotiatedCaps !== undefined && (!negotiatedCaps.includes(method)
+            || (method === CAP_SESSION_TIMELINE_OVERVIEW && !negotiatedCaps.includes("session/timeline/get")))) {
             return new BridgeError("protocol/unsupported-capability", undefined, { reason: "not-negotiated" });
         }
         if (!this.collaboration.supports(method)) {
@@ -2904,13 +2976,18 @@ export class Bridge {
         }
         return null;
     }
-    canCollaborate(context, method) {
-        return this.collaborationRejection(context, method) === null;
+    managementMethods(context, negotiated) {
+        if (!context || !this.workspaces?.managementAvailable || !this.controls || !this.pending
+            || !this.canListSessionReferences(context) || !context.actions.includes("session.create")
+            || (negotiated && (!negotiated.includes("workspace/list") || !negotiated.includes("control/catalog"))))
+            return [];
+        return workspaceMethods(this.ctx, negotiated);
     }
     platformCapabilities(shared, context, negotiatedCaps) {
         const base = this.capabilities();
         if (!shared) {
-            base.push(...collaborationMethods.filter(method => this.canCollaborate(context, method) && (negotiatedCaps === undefined || negotiatedCaps.includes(method))));
+            base.push(...this.managementMethods(context, negotiatedCaps));
+            base.push(...collaborationMethods.filter(method => this.collaborationRejection(context, method, negotiatedCaps) === null));
         }
         if (!shared && this.canListSessionReferences(context) && this.sessionReferences.available)
             base.push(CAP_SESSION_REFERENCES);
@@ -3511,6 +3588,7 @@ export class Bridge {
         this.dispatchWatch?.clear();
         this.dispatchConfig?.close();
         this.observations?.close();
+        this.workspaceManagement?.close();
         // C-03 lifecycle: (1) stop admission FIRST — from this instant no new
         // platform business may start and every publication fence denies, so a
         // deferred callback/stream cannot publish after the host starts closing.

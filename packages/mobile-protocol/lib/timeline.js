@@ -1,7 +1,26 @@
+/** Exclusive mobile/v3 read of already-loaded sessions. No reports, arguments or session paths. */
+export const CAP_SESSION_TIMELINE_OVERVIEW = 'session/timeline/overview/get';
+export const TIMELINE_OVERVIEW_LIMIT = 20;
 export const MAX_SUBAGENT_TEXT = 16_000;
 function record(v) { return !!v && typeof v === 'object' && !Array.isArray(v); }
 function text(v, max = 256) { return typeof v === 'string' && !!v.trim() && v.length <= max; }
 function id(v) { return text(v, 80) && v.trim() === v; }
+function sessionId(v) { return text(v) && v.trim() === v && !/[\u0000-\u001f\u007f]/u.test(v); }
+export function isSessionTimelineOverviewArgs(v) {
+    return record(v) && Object.keys(v).length === 1 && Array.isArray(v.sessionIds) && v.sessionIds.length > 0 &&
+        v.sessionIds.length <= TIMELINE_OVERVIEW_LIMIT && [...v.sessionIds].every(sessionId) && new Set(v.sessionIds).size === v.sessionIds.length;
+}
+export function isSessionTimelineOverviewValue(v, requested) {
+    if (!record(v) || Object.keys(v).length !== 1 || !Array.isArray(v.items) || v.items.length > TIMELINE_OVERVIEW_LIMIT)
+        return false;
+    const remaining = new Set(requested);
+    return [...v.items].every(row => record(row) && Object.keys(row).length === 7 && sessionId(row.sessionId) && remaining.delete(row.sessionId)
+        && id(row.treeId) && sessionId(row.treeId) && text(row.step, 120) && !/[\u0000-\u001f\u007f]/u.test(row.step)
+        && (row.status === 'active' || row.status === 'paused' || row.status === 'pending' || row.status === 'blocked')
+        && typeof row.progressBps === 'number' && Number.isInteger(row.progressBps) && row.progressBps >= 0 && row.progressBps < 10000
+        && typeof row.completed === 'number' && Number.isSafeInteger(row.completed) && row.completed >= 0
+        && typeof row.total === 'number' && Number.isSafeInteger(row.total) && row.total > row.completed);
+}
 function priority(v) { return v === null || v === 'P0' || v === 'P1' || v === 'P2' || v === 'P3'; }
 function time(v) { return typeof v === 'number' && v >= 0 && v <= 8.64e15; }
 function target(v) {

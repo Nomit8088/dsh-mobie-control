@@ -22,6 +22,7 @@ import {
   BOT_CAP_TASK_INTERACTIONS,
   BOT_CAP_TASKS,
   BOT_CAP_TASKS_VIEW,
+  CAP_PLATFORM_SESSION_ACCESS,
   CAP_PENDING_INTERACTION_KEY,
   isPushEventId,
   parsePlatformCanonicalWire,
@@ -36,6 +37,8 @@ import { BOT_CLIENT_CAPS, supportsBotTaskInteractions } from "../src/transport/b
 import { buildQuestionAnswers, isQuestionDraftAnswerable, validateQuestionAnswers } from "../src/store/logic.ts";
 import { parsePending } from "../src/store/platform-business/parsers.ts";
 import { pendingKey, PlatformBusinessStore } from "../src/store/platform-business.ts";
+import { PendingOperations } from "../src/store/pending-operations.ts";
+import { connectExclusive, connectShared, fixture, pendingStorage } from "./platform-business-harness.mjs";
 import { openBotDshReceipt } from "../src/store/bot-dsh-view.ts";
 import { PlatformBusinessRpcError } from "../src/protocol/platform-client.ts";
 import { failureLabel } from "../src/screens/platform-chat/helpers.ts";
@@ -296,6 +299,7 @@ async function connectStore(t, f, { rpc, onPendingReminderClosed } = {}) {
   };
   const store = new PlatformBusinessStore({
     account,
+    pendingOperations: new PendingOperations(pendingStorage()),
     platformId: PLATFORM,
     platformOrigin: ORIGIN,
     transport,
@@ -317,6 +321,9 @@ async function connectStore(t, f, { rpc, onPendingReminderClosed } = {}) {
   await store.listSessions();
   return { store, socket: sockets[0] };
 }
+
+const approvalKey = (pendingId, sessionId = "S") => pendingKey({ kind: "approval", pendingId, sessionId });
+const questionKey = (pendingId, sessionId = "S") => pendingKey({ kind: "question", pendingId, sessionId });
 
 function makeApprovalItem(overrides = {}) {
   const now = overrides.createdAt ?? Date.now();
@@ -602,7 +609,7 @@ test("respondPending: submitted & queued keep card non-answerable until interact
   const apCard = store.getSnapshot().pending.find((row) => row.pendingId === "ap_1");
   assert.ok(apCard, "submitted approval must stay in pending list until confirmed settled");
   assert.equal(apCard.answerable, false);
-  const apSettlement = store.getSnapshot().pendingSettlements["approval:ap_1"];
+  const apSettlement = store.getSnapshot().pendingSettlements[approvalKey("ap_1")];
   assert.equal(apSettlement.status, "submitted");
   assert.equal(apSettlement.interactionKey, "ik_ap_1");
   assert.match(apSettlement.detail, /等待电脑端结算确认/);
@@ -610,7 +617,7 @@ test("respondPending: submitted & queued keep card non-answerable until interact
   // Refresh while host still lists it must preserve answerable: false overlay!
   await store.refreshPending();
   assert.equal(store.getSnapshot().pending.find((row) => row.pendingId === "ap_1")?.answerable, false);
-  assert.equal(store.getSnapshot().pendingSettlements["approval:ap_1"].status, "submitted");
+  assert.equal(store.getSnapshot().pendingSettlements[approvalKey("ap_1")].status, "submitted");
 
   // Second tap on submitted card blocked locally with interaction/conflict (no 2nd RPC!)
   const rpcCountBeforeSecondTap = rpcs.filter((r) => r.method === "approval/respond").length;
@@ -630,7 +637,7 @@ test("respondPending: submitted & queued keep card non-answerable until interact
     at: f.getNow() + 50,
   });
   assert.equal(store.getSnapshot().pending.find((row) => row.pendingId === "ap_1"), undefined);
-  assert.equal(store.getSnapshot().pendingSettlements["approval:ap_1"].status, "settled");
+  assert.equal(store.getSnapshot().pendingSettlements[approvalKey("ap_1")].status, "settled");
   const expectedApReminderId = "pe_" + sha256(pushEventIdentityBytes(HOST_MAC, "approval/request", "S", "ap_1")).toString("hex");
   assert.equal(isPushEventId(expectedApReminderId), true);
   assert.deepEqual(closedReminders, [{
@@ -650,13 +657,13 @@ test("respondPending: submitted & queued keep card non-answerable until interact
   const qRpc = rpcs.find((r) => r.method === "question/respond");
   assert.equal(qRpc.args.answers[0].custom, exactCustom);
   assert.equal(store.getSnapshot().pending.find((row) => row.pendingId === "q_1")?.answerable, false);
-  assert.equal(store.getSnapshot().pendingSettlements["question:q_1"].status, "queued");
+  assert.equal(store.getSnapshot().pendingSettlements[questionKey("q_1")].status, "queued");
 
   // If queued item vanishes from pending/list WITHOUT interaction/closed -> closed-unconfirmed (NEVER settled!)
   liveList = [];
   await store.refreshPending();
   assert.equal(store.getSnapshot().pending.length, 0);
-  const vanished = store.getSnapshot().pendingSettlements["question:q_1"];
+  const vanished = store.getSnapshot().pendingSettlements[questionKey("q_1")];
   assert.equal(vanished.status, "closed-unconfirmed");
   assert.match(vanished.detail, /状态待核实/);
 });
@@ -691,7 +698,7 @@ test("respondPending: concurrent double-tap sends exactly 1 RPC and rejects 2nd 
   const second = store.respondPending("S", "ap_1", { kind: "approval", value: "allowed-once" });
 
   await assert.rejects(second, { code: "interaction/conflict" });
-  assert.equal(store.getSnapshot().pendingSettlements["approval:ap_1"].status, "submitting");
+  assert.equal(store.getSnapshot().pendingSettlements[approvalKey("ap_1")].status, "submitting");
 
   // Wait for first request to reach handler
   while (!resolveRpc) await new Promise((r) => setImmediate(r));
@@ -700,7 +707,7 @@ test("respondPending: concurrent double-tap sends exactly 1 RPC and rejects 2nd 
   assert.equal(res.settleState, "settled");
   assert.equal(respondCalls, 1);
   assert.equal(store.getSnapshot().pending.length, 0);
-  assert.equal(store.getSnapshot().pendingSettlements["approval:ap_1"].status, "settled");
+  assert.equal(store.getSnapshot().pendingSettlements[approvalKey("ap_1")].status, "settled");
 });
 
 test("desktop-first interaction/closed(settled, external: true) settles honestly and blocks late phone tap", async (t) => {
@@ -743,7 +750,7 @@ test("desktop-first interaction/closed(settled, external: true) settles honestly
   });
 
   assert.equal(store.getSnapshot().pending.length, 0);
-  const settlement = store.getSnapshot().pendingSettlements["approval:ap_1"];
+  const settlement = store.getSnapshot().pendingSettlements[approvalKey("ap_1")];
   assert.equal(settlement.status, "external");
   assert.match(settlement.detail, /已在其他端/);
   const expectedReminderId = "pe_" + sha256(pushEventIdentityBytes(HOST_MAC, "approval/request", "S", "ap_1")).toString("hex");
@@ -799,7 +806,7 @@ test("respondPending handles conflict, expired, unavailable, operation/unknown, 
     { code: "interaction/expired" },
   );
   assert.equal(methodsCalled.length, callsBeforeExpired, "expired approval must NOT call RPC");
-  assert.equal(store.getSnapshot().pendingSettlements["approval:ap_exp_local"].status, "expired");
+  assert.equal(store.getSnapshot().pendingSettlements[approvalKey("ap_exp_local")].status, "expired");
 
   // 2) Fabricated option label on question rejected BEFORE sending RPC
   listItems = [makeQuestionItem({ pendingId: "q_bad", interactionKey: "ik_q_bad" })];
@@ -828,7 +835,7 @@ test("respondPending handles conflict, expired, unavailable, operation/unknown, 
       { code: errorCode },
     );
     await new Promise((r) => setImmediate(r));
-    assert.equal(store.getSnapshot().pendingSettlements[`approval:${pendingId}`].status, expectedStatus);
+    assert.equal(store.getSnapshot().pendingSettlements[approvalKey(pendingId)].status, expectedStatus);
     if (expectRefresh) {
       assert.ok(
         methodsCalled.filter((m) => m === "pending/list").length > listCallsBefore,
@@ -867,13 +874,13 @@ test("pendingSettlements are wiped on session revocation and disconnect", async 
   await store.refreshPending();
   socket.push({ t: "interaction/closed", kind: "approval", pendingId: "ap_s", interactionKey: "ik_s", reason: "settled", at: f.getNow() });
   socket.push({ t: "interaction/closed", kind: "approval", pendingId: "ap_t", interactionKey: "ik_t", reason: "settled", at: f.getNow() });
-  assert.ok(store.getSnapshot().pendingSettlements["approval:ap_s"]);
-  assert.ok(store.getSnapshot().pendingSettlements["approval:ap_t"]);
+  assert.ok(store.getSnapshot().pendingSettlements[approvalKey("ap_s")]);
+  assert.ok(store.getSnapshot().pendingSettlements[approvalKey("ap_t", "T")]);
 
   // Revoking session S wipes only S's settlements
   socket.push({ t: "session/access/revoked", sessionId: "S" });
-  assert.equal(store.getSnapshot().pendingSettlements["approval:ap_s"], undefined);
-  assert.ok(store.getSnapshot().pendingSettlements["approval:ap_t"]);
+  assert.equal(store.getSnapshot().pendingSettlements[approvalKey("ap_s")], undefined);
+  assert.ok(store.getSnapshot().pendingSettlements[approvalKey("ap_t", "T")]);
 
   // Disconnect wipes everything
   store.disconnect();
@@ -1676,7 +1683,7 @@ test("P1-2: refreshPending() and approval/request push NEVER re-enable cards dis
       store.respondPending("S", pendingId, { kind: "approval", value: "allowed-once" }),
       { code: errCode },
     );
-    assert.equal(store.getSnapshot().pendingSettlements[`approval:${pendingId}`].status, expectedStatus);
+    assert.equal(store.getSnapshot().pendingSettlements[approvalKey(pendingId)].status, expectedStatus);
 
     // Host returns answerable: true on refreshPending() -> MUST remain answerable: false!
     await store.refreshPending();
@@ -1772,7 +1779,7 @@ test("P1-4: pendingRespondToast handles expired/revoked/conflict/failed/closed-u
   });
   resolveRpc(ok({ submitted: true, settleState: "settled" }));
   const rpcVal = await inFlight;
-  const finalSettlement = store.getSnapshot().pendingSettlements["approval:ap_race_exp"];
+  const finalSettlement = store.getSnapshot().pendingSettlements[approvalKey("ap_race_exp")];
   assert.equal(finalSettlement.status, "expired");
   assert.equal(pendingRespondToast("approval", rpcVal, finalSettlement), "该待办已过期");
 
@@ -1826,7 +1833,7 @@ test("P0-2 & P2-4: background session interaction/closed uses frame.sessionId (n
     external: true,
     at: f.getNow(),
   });
-  const bgSettlement = store.getSnapshot().pendingSettlements["question:q_bg"];
+  const bgSettlement = store.getSnapshot().pendingSettlements[questionKey("q_bg", "BG_T")];
   assert.equal(bgSettlement.sessionId, "BG_T");
   assert.equal(bgSettlement.status, "external");
   const expectedBgPushId = "pe_" + sha256(pushEventIdentityBytes(HOST_MAC, "question/request", "BG_T", "q_bg")).toString("hex");
@@ -1845,7 +1852,7 @@ test("P0-2 & P2-4: background session interaction/closed uses frame.sessionId (n
     reason: "settled",
     at: f.getNow(),
   });
-  const legacySettlement = store.getSnapshot().pendingSettlements["approval:ap_legacy_nosess"];
+  const legacySettlement = store.getSnapshot().pendingSettlements[approvalKey("ap_legacy_nosess", "")];
   assert.equal(legacySettlement.sessionId, "");
   assert.equal(closedEvents.length, 1, "must not call onPendingReminderClosed without valid sessionId/pe_ id");
 
@@ -1961,22 +1968,22 @@ test("P3-2: listSessions(hide/only) and refreshPending preserve pendingSettlemen
     external: true,
     at: f.getNow(),
   });
-  assert.ok(store.getSnapshot().pendingSettlements["approval:ap_arch"]);
+  assert.ok(store.getSnapshot().pendingSettlements[approvalKey("ap_arch", "ARCH")]);
 
   // listSessions with default archivedFilter === "hide" MUST NOT delete ARCH's settlement!
   await store.listSessions();
-  assert.ok(store.getSnapshot().pendingSettlements["approval:ap_arch"], "hide filter must preserve archived session settlement");
+  assert.ok(store.getSnapshot().pendingSettlements[approvalKey("ap_arch", "ARCH")], "hide filter must preserve archived session settlement");
 
   // refreshPending while ARCH is hidden MUST NOT delete ARCH's settlement!
   await store.refreshPending();
-  assert.ok(store.getSnapshot().pendingSettlements["approval:ap_arch"], "refreshPending must preserve archived session settlement");
+  assert.ok(store.getSnapshot().pendingSettlements[approvalKey("ap_arch", "ARCH")], "refreshPending must preserve archived session settlement");
 
   // Switching to "show" when ARCH is still listed keeps it; once ARCH is genuinely removed from "show", it is pruned!
   await store.setArchivedFilter("show");
-  assert.ok(store.getSnapshot().pendingSettlements["approval:ap_arch"]);
+  assert.ok(store.getSnapshot().pendingSettlements[approvalKey("ap_arch", "ARCH")]);
   archivedList = [];
   await store.listSessions();
-  assert.equal(store.getSnapshot().pendingSettlements["approval:ap_arch"], undefined);
+  assert.equal(store.getSnapshot().pendingSettlements[approvalKey("ap_arch", "ARCH")], undefined);
 });
 
 test("E03 two questions in one session: desktop closes one, phone submits the exact answer to the other only", async t => {
@@ -2012,4 +2019,190 @@ test("E03 two questions in one session: desktop closes one, phone submits the ex
   assert.equal(responses[0].sessionId, "S");
   assert.equal(responses[0].pendingId, "q_1");
   assert.deepEqual(responses[0].answers, [{ id: "compat", selected: ["B"], custom: "B，保留兼容" }]);
+});
+
+function recoveryFixture(t, shared = true) {
+  const storage = pendingStorage();
+  const f = fixture({ shared });
+  const calls = [];
+  const evidence = { status: "committed", sessionId: "S", requestId: null, messageId: null, sequence: null, error: null };
+  const approval = makeApprovalItem({ createdAt: f.now, commandText: "private-command", diffText: "private-diff", reason: "private-reason" });
+  const scenario = {
+    f, storage, calls, approval, evidence, sessions: [{ sessionId: "S" }], items: [approval],
+    caps: ["session/list", "session/history", "pending/list", CAP_PLATFORM_SESSION_ACCESS, CAP_PENDING_INTERACTION_KEY],
+    result: () => rpcErr("session/not-found"),
+    respond: () => rpcErr("operation/unknown"),
+    async boot() {
+      const pendingOperations = new PendingOperations(storage);
+      const rpc = ({ method, args }) => {
+        calls.push({ method, args });
+        if (method === "host/info") return ok({ caps: scenario.caps });
+        if (method === "session/list") return ok({ items: scenario.sessions });
+        if (method === "session/history") return ok(HISTORY);
+        if (method === "pending/list") return ok({ items: scenario.items });
+        if (method === "session/operation/get") return scenario.result(args.operationId);
+        if (method === "approval/respond" || method === "question/respond") return scenario.respond(args);
+        throw new Error(`unexpected request ${method}`);
+      };
+      const result = await (shared ? connectShared : connectExclusive)(t, f, { rpc, pendingOperations,
+        accountOptions: { bootId: id("boot-") } });
+      await result.store.openHistory("S");
+      await result.store.refreshPending();
+      return { ...result, pendingOperations, answer: () => result.store.respondPending("S", approval.pendingId,
+        { kind: "approval", value: "allowed-once" }) };
+    },
+  };
+  return scenario;
+}
+
+test("CET-031: restarted shared approvals reserve before dispatch and settle only from an exact original operation", async t => {
+  const s = recoveryFixture(t);
+  let atDispatch;
+  s.respond = () => { atDispatch = [...s.storage.rows]; return rpcErr("transport/request-timeout"); };
+  const first = await s.boot();
+  await assert.rejects(first.answer(), { code: "transport/request-timeout" });
+  first.store.disconnect();
+  const operationId = s.calls.find(call => call.method === "approval/respond").args.operationId;
+  assert.equal(atDispatch.length, 1);
+  const [[key, raw]] = atDispatch;
+  assert.ok(key.length <= 200);
+  assert.deepEqual(JSON.parse(raw), { operationId, pendingId: "ap_1", interactionKey: "ik_ap_1", kind: "approval", sessionId: "S", updatedAt: s.f.now });
+  for (const value of [s.f.accountId, s.f.loginSessionId, s.f.registrationId, s.f.bindingId, "private-", "allowed-once"]) {
+    assert.equal((key + raw).includes(value), false);
+  }
+  const second = await s.boot();
+  const snapshot = () => second.store.getSnapshot();
+  const status = () => snapshot().pendingSettlements[approvalKey("ap_1")].status;
+  assert.equal(status(), "closed-unconfirmed");
+  assert.equal(snapshot().pending[0].answerable, false);
+  await assert.rejects(second.answer(), { code: "interaction/unavailable" });
+  const overview = await second.store.readHostOverview({ hostId: s.f.verifiedBinding.hostId, registrationId: s.f.registrationId,
+    signal: new AbortController().signal });
+  assert.equal(overview.pendingItems[0].status, "check");
+  assert.equal(JSON.stringify(overview).includes(operationId), false);
+  s.items = [];
+  for (const patch of [{ operationId: id("bop_") }, { sessionId: "other" }, { status: "unknown" }, { status: "intent" },
+    { status: "failed" }, { messageId: "different-business" }, { error: "operation/conflict" }, { pendingId: "unexpected" }]) {
+    s.result = () => ok({ ...s.evidence, operationId, ...patch });
+    await second.store.refreshPending();
+    assert.equal(status(), "closed-unconfirmed");
+    assert.equal(s.storage.rows.size, 1);
+  }
+  s.result = () => ok({ ...s.evidence, operationId });
+  await second.store.refreshPending();
+  assert.equal(status(), "settled");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(s.storage.rows.size, 0);
+  const queries = s.calls.filter(call => call.method === "session/operation/get");
+  assert.equal(queries.length, 10);
+  for (const row of queries) assert.deepEqual(row.args, { operationId });
+  assert.equal(s.calls.filter(call => call.method.endsWith("/respond")).length, 1);
+});
+
+test("CET-031: queued questions persist no answer, unsupported and exclusive hosts retain their locks without querying", async t => {
+  for (const shared of [false, true]) {
+    const s = recoveryFixture(t, shared);
+    if (shared) s.caps = s.caps.filter(cap => cap !== CAP_PLATFORM_SESSION_ACCESS);
+    s.items = [makeQuestionItem({ createdAt: s.f.now, callId: "private-call" })];
+    s.respond = () => ok({ submitted: true, settleState: "queued" });
+    const first = await s.boot();
+    const answer = { kind: "question", answers: [{ id: "q1", selected: ["canary"], custom: "private-answer" }] };
+    await first.store.respondPending("S", "q_1", answer);
+    assert.equal(s.storage.rows.size, 1);
+    assert.doesNotMatch(JSON.stringify([...s.storage.rows]), /private-|canary|选择部署环境/);
+    first.store.disconnect();
+    const second = await s.boot();
+    const receipt = second.store.getSnapshot().pendingSettlements[questionKey("q_1")];
+    assert.equal(receipt.status, "closed-unconfirmed");
+    assert.match(receipt.detail, /电脑端核实/);
+    await assert.rejects(second.store.respondPending("S", "q_1", answer), { code: "interaction/unavailable" });
+    assert.equal(s.calls.filter(call => call.method === "session/operation/get").length, 0);
+    assert.equal(s.calls.filter(call => call.method.endsWith("/respond")).length, 1);
+    second.transport.sockets[0].push({ t: "interaction/closed", sessionId: "S", pendingId: "q_1", interactionKey: "ik_q_1",
+      kind: "question", reason: "settled", external: true, at: s.f.now });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(s.storage.rows.size, 0);
+    assert.equal(second.store.getSnapshot().pendingSettlements[questionKey("q_1")].status, "external");
+  }
+});
+
+test("CET-031: a revoked or unlisted session cannot recover a pending operation or publish its late proof", async t => {
+  const s = recoveryFixture(t);
+  const first = await s.boot();
+  await assert.rejects(first.answer(), { code: "operation/unknown" });
+  first.store.disconnect();
+  s.sessions = [{ sessionId: "other" }];
+  const other = await connectShared(t, s.f, { pendingOperations: new PendingOperations(s.storage), rpc: ({ method }) => {
+    if (method === "host/info") return ok({ caps: s.caps });
+    if (method === "session/list") return ok({ items: s.sessions });
+    if (method === "pending/list") return ok({ items: [] });
+    throw new Error(method);
+  } });
+  await other.store.refreshPending();
+  assert.deepEqual(other.store.getSnapshot().pendingSettlements, {});
+  assert.equal(s.storage.rows.size, 1);
+  other.store.disconnect();
+  s.sessions = [{ sessionId: "S" }];
+  const second = await s.boot();
+  const started = Promise.withResolvers();
+  const result = Promise.withResolvers();
+  s.result = operationId => { started.resolve(operationId); return result.promise; };
+  const refresh = second.store.refreshPending();
+  const operationId = await started.promise;
+  second.transport.sockets[0].push({ t: "session/access/revoked", sessionId: "S" });
+  result.resolve(ok({ ...s.evidence, operationId }));
+  await refresh;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(second.store.getSnapshot().pendingSettlements, {});
+  assert.equal(s.storage.rows.size, 0);
+});
+
+test("CET-031: damaged or unwritable secure storage blocks dispatch, retirement clears only its scope", async t => {
+  const s = recoveryFixture(t);
+  const set = s.storage.set;
+  s.storage.set = async () => { throw new Error("storage write failed"); };
+  const first = await s.boot();
+  await assert.rejects(first.answer(), { code: "interaction/storage" });
+  assert.equal(s.calls.some(call => call.method.endsWith("/respond")), false);
+  s.storage.set = set;
+  await assert.rejects(first.answer(), { code: "operation/unknown" });
+  const scope = first.store.getSnapshot().active;
+  first.store.disconnect();
+  const [key] = s.storage.rows.keys();
+  s.storage.rows.set(key, "malformed");
+  const second = await s.boot();
+  assert.equal(second.store.getSnapshot().pending[0].answerable, false);
+  await assert.rejects(second.answer(), { code: "interaction/storage" });
+  assert.equal(s.calls.filter(call => call.method.endsWith("/respond")).length, 1);
+  await second.pendingOperations.retireScope({ ...scope, accountId: id("acc_") });
+  assert.equal(s.storage.rows.size, 1);
+  await second.pendingOperations.retireScope(scope);
+  assert.equal(s.storage.rows.size, 0);
+  s.storage.rows.set(key, "malformed");
+  s.storage.rows.set("unrelated", "preserve");
+  await second.pendingOperations.retireLogin();
+  assert.deepEqual([...s.storage.rows], [["unrelated", "preserve"]]);
+});
+
+test("CET-031: a replacement interaction or conflicting answer cannot settle or unlock the original approval", async t => {
+  const s = recoveryFixture(t);
+  const first = await s.boot();
+  await assert.rejects(first.answer(), { code: "operation/unknown" });
+  first.store.disconnect();
+  s.items = [{ ...s.approval, interactionKey: "replacement" }];
+  s.result = operationId => ok({ ...s.evidence, operationId });
+  const second = await s.boot();
+  const status = () => second.store.getSnapshot().pendingSettlements[approvalKey("ap_1")].status;
+  assert.equal(status(), "closed-unconfirmed");
+  assert.equal(s.calls.some(call => call.method === "session/operation/get"), false);
+  second.transport.sockets[0].push({ t: "interaction/closed", sessionId: "S", kind: "approval", pendingId: "ap_1",
+    interactionKey: "replacement", reason: "settled", at: s.f.now });
+  assert.equal(status(), "closed-unconfirmed");
+  s.items = [s.approval];
+  s.result = operationId => ok({ ...s.evidence, operationId, status: "failed", error: "operation/conflict" });
+  await second.store.refreshPending();
+  assert.equal(status(), "conflict");
+  await assert.rejects(second.answer(), { code: "interaction/conflict" });
+  assert.equal(s.calls.filter(call => call.method.endsWith("/respond")).length, 1);
+  assert.equal(s.storage.rows.size, 1);
 });

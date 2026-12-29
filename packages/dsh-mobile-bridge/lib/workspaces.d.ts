@@ -1,3 +1,4 @@
+import type { CheckedWorkspaceManagementV1 } from "./workspace-management.ts";
 import { BridgeError, type SessionSummary, type WorkspaceListValue } from "@dsh-mobile/protocol";
 import { type ManualOrderStore } from "./sessions.ts";
 import { type EnvironmentHost, type LocalEnvironment } from "./workspace-environment.ts";
@@ -35,6 +36,7 @@ export interface WorkspaceRegistryLike {
 }
 /** Minimal shape of the `workspaceController` Remote service we consume. */
 export interface WorkspaceControllerLike {
+    readonly checkedManagementV1?: CheckedWorkspaceManagementV1;
     create(request: {
         path: string;
     }): Promise<{

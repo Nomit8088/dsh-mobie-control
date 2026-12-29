@@ -80,7 +80,7 @@ type OpeningGroupState = {
 function mapDshOutcome(outcome: PlatformNotificationOpenOutcome): DshNavigationOutcome {
   switch (outcome.status) {
     case "opened":
-      return outcome.pendingSettled ? "pending-settled" : "opened";
+      return outcome.pendingStatus ? `pending-${outcome.pendingStatus}` : outcome.pendingSettled ? "pending-settled" : "opened";
     case "session-deleted":
       return "session-missing";
     case "offline":
@@ -353,7 +353,7 @@ export function AppNavigator() {
         setNewSession(null);
         replaceRecovery(null);
         store.setState({ routes: [{ name: "home" }] });
-        return res.pendingSettled ? "pending-settled" : "opened";
+        return res.pendingStatus ? `pending-${res.pendingStatus}` : res.pendingSettled ? "pending-settled" : "opened";
       }
       const snap = business.getSnapshot();
       if (platformComputers?.getSnapshot().denied.has(destination.hostId)) return "denied";

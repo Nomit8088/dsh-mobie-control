@@ -1,10 +1,11 @@
-import { type SessionActivitySendValue, type SessionTimelineValue, type DshTimelineLocateBinding, type DshTimelineLocateReply, type DshTimelineSummary } from "@dsh-mobile/protocol";
+import { type SessionTimelineOverviewItem, type SessionActivitySendValue, type SessionTimelineValue, type DshTimelineLocateBinding, type DshTimelineLocateReply, type DshTimelineSummary } from "@dsh-mobile/protocol";
 import type { ActivityService, CaptureSubagent } from "./activity.ts";
 import type { SessionControllerLike } from "./sessions.ts";
-export declare const collaborationMethods: readonly ["session/timeline/get", "session/timeline/update", "session/team/get", "session/team/update", "session/activity/send"];
+export declare const collaborationMethods: readonly ["session/timeline/get", "session/timeline/overview/get", "session/timeline/update", "session/team/get", "session/team/update", "session/activity/send"];
 interface RequestScope {
     authorize(): void;
     archived(id: string): boolean;
+    canRead?(sessionId: string): boolean;
     accountId: string;
     signal: AbortSignal;
     captureBlankTeamRead?: () => Promise<void>;
@@ -33,7 +34,11 @@ export declare class CollaborationService {
         binding: DshTimelineLocateBinding;
     }, scope: RequestScope): Promise<DshTimelineLocateReply>;
     private once;
+    /** Never resolveAgent here. A home read must not resume a cold session. */
+    private overview;
     request(method: string, args: Record<string, unknown>, scope: RequestScope): Promise<SessionActivitySendValue | SessionTimelineValue | {
+        items: SessionTimelineOverviewItem[];
+    } | {
         sessionId: string;
         enabled: boolean;
     }>;

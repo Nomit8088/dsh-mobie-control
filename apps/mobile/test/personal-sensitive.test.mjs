@@ -72,6 +72,73 @@ const question = { kind: "question", phase: "open", answerPath: "waterfall", age
 const allowed = { kind: "approval", value: "allowed-once" };
 const answer = { kind: "question", answers: [{ id: "q1", selected: ["private selection"] }] };
 
+function directHome() {
+  const f = setup(["session.read"]);
+  f.client.binding.name = "我的电脑";
+  f.client.connectionId = "direct";
+  f.handlers["session/list/page"] = () => ({ total: 2, hasMore: false,
+    items: [{ sessionId: "s1", title: "同名" }, { sessionId: "s2", title: "同名", running: true, updatedAt: 20 }],
+    actionsBySession: { s1: ["session.read", "pending.approval"], s2: ["session.read"] } });
+  f.handlers["pending/list"] = () => ({ revision: 1, items: [approval, question,
+    { ...approval, pendingId: "expired", interactionKey: "old", expiresAt: 1 },
+    { ...approval, agentId: "s2", sessionId: "s2", interactionKey: "readonly" },
+    { ...approval, agentId: "other", sessionId: "other", interactionKey: "outside" }] });
+  return f;
+}
+
+test("CET-031 个人直连独立汇总，仅取本机有权的待办和运行标记，原卡重新核权", async () => {
+  const { bench, calls, journal } = directHome();
+  await bench.load();
+  const snapshot = await bench.readHomeTasks();
+  assert.deepEqual(calls.map(c => c.method), ["session/list/page", "pending/list"]);
+  assert.deepEqual(snapshot.sources.map(s => [s.label, s.status]), [["我的电脑", "partial"]]);
+  assert.deepEqual(snapshot.items.map(i => [i.bucket, i.origin.sessionId, i.progressBps]), [["todo", "s1", undefined], ["running", "s2", undefined]]);
+  assert.doesNotMatch(JSON.stringify(snapshot), /private command|private selection|outside|readonly|expired/);
+  assert.equal(journal(), null);
+  const [item] = snapshot.items;
+  await assert.rejects(bench.openHomeTask({ ...item }), /permission/);
+  await bench.openHomeTask(item);
+  assert.deepEqual(bench.getSnapshot().initialPending, { kind: "approval", pendingId: "p1", interactionKey: "k1" });
+  assert.equal(bench.getSnapshot().chat.sessionId, "s1");
+  assert.deepEqual(await bench.cards(), [approval]);
+  assert.equal(calls.filter(c => c.method === "pending/list").length, 2);
+  bench.back();
+  assert.equal(bench.getSnapshot().initialPending, undefined);
+  await assert.rejects(bench.openHomeTask(item), /permission/);
+  assert.ok(!calls.some(c => c.operationId));
+});
+
+test("CET-031 个人直连撤权、退后台、同号换连接和刷新后丢弃旧任务与在途结果", async () => {
+  for (const revoke of [true, false]) {
+    const f = directHome();
+    await f.bench.load();
+    const [task] = (await f.bench.readHomeTasks()).items;
+    const next = directHome();
+    await next.bench.load();
+    await next.bench.readHomeTasks();
+    await assert.rejects(next.bench.openHomeTask(task), /permission/);
+    let finish;
+    f.handlers["pending/list"] = () => new Promise(resolve => { finish = resolve; });
+    const late = f.bench.readHomeTasks();
+    await tick();
+    if (revoke) f.revoke(); else f.bench.clearHomeTasks();
+    finish({ revision: 2, items: [approval] });
+    await assert.rejects(late, /permission|revoked/);
+    await assert.rejects(f.bench.openHomeTask(task), /permission/);
+    assert.ok(f.calls.every(c => ["pending/list", "session/list/page"].includes(c.method)));
+  }
+});
+
+test("CET-031 个人只读不请求敏感列表，缺少待办能力不伪造进度或隐藏已知运行", async () => {
+  const f = directHome();
+  f.client.supports = name => name !== "pending/list";
+  await f.bench.load();
+  const snapshot = await f.bench.readHomeTasks();
+  assert.deepEqual(snapshot.items.map(i => i.bucket), ["running"]);
+  assert.equal(snapshot.items[0].progressBps, undefined);
+  assert.deepEqual(f.calls.map(c => c.method), ["session/list/page"]);
+});
+
 // Keep the sheet, both actual cards, the workbench and the journal. Delay React cleanup deliberately.
 function component(path) {
   const source = readFileSync(new URL(path, import.meta.url), "utf8");
@@ -82,7 +149,7 @@ function component(path) {
 const components = ["../src/ui/codex/ApprovalRequestCard.tsx", "../src/ui/codex/QuestionRequestCard.tsx",
   "../src/personal/sensitive/SessionActions.tsx"].map(component);
 
-async function panel(t, card) {
+async function panel(t, card, initialPending) {
   const f = setup(["session.read", `pending.${card.kind}`]);
   await f.bench.load();
   f.handlers["pending/list"] = () => ({ revision: 1, items: [card] });
@@ -124,7 +191,7 @@ async function panel(t, card) {
       }
       nodes.push(node); visit(node.props.children);
     }
-    visit(jsx(exports.SessionActions, { bench: f.bench, session: f.bench.getSnapshot().sessions[0], revision: 0 }));
+    visit(jsx(exports.SessionActions, { bench: f.bench, session: f.bench.getSnapshot().sessions[0], revision: 0, initialPending }));
     return name => nodes.find(n => n.type === name || n.props.label === name || n.props.accessibilityLabel === name)?.props;
   }
   t.after(() => {
@@ -133,11 +200,19 @@ async function panel(t, card) {
     f.bench.dispose();
   });
   function change(state) { AppState.currentState = state; [...listeners].forEach(fn => fn(state)); }
-  render()("会话待办").onPress(); render(); await tick(); render();
+  if (!initialPending) render()("会话待办").onPress();
+  render(); await tick(); render();
   return { ...f, render, change, writes: () => f.calls.filter(c => c.operationId) };
 }
 
 const high = { ...approval, toolName: "edit_file" };
+test("CET-031 从个人任务中心回跳只展示原请求，响应已替换时不打开另一笔", async t => {
+  for (const interactionKey of ["k1", "replaced"]) {
+    const f = await panel(t, high, { kind: "approval", pendingId: "p1", interactionKey });
+    assert.equal(!!f.render()("允许一次"), interactionKey === "k1");
+    assert.equal(f.writes().length, 0);
+  }
+});
 const textQuestion = { ...question, questions: [{ id: "text", question: "reply?" }] };
 function ready(f, card) {
   if (card.kind === "approval") {
@@ -306,6 +381,10 @@ test("X02 validate question answers, persist no choice or free text, after resta
   handlers["personal/operation/get"] = args => ({ ...args, method: "question/respond", resourceId: "s1", status: "accepted" });
   await fresh.load();
   assert.equal(fresh.getSnapshot().operations[0].status, "accepted");
+  handlers["pending/list"] = () => ({ revision: 3, items: [{ ...question, interactionKey: "new-connection" }] });
+  assert.deepEqual(await fresh.cards(), []);
+  fresh.back();
+  assert.deepEqual((await fresh.readHomeTasks()).items, []);
   assert.equal(calls.filter(c => c.operationId).length, 1);
   assert.equal(calls.find(c => c.method === "personal/operation/get").args.operationId, op.operationId);
 });

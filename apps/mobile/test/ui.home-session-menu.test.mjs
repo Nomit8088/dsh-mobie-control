@@ -7,9 +7,11 @@ import * as organization from "../src/ui/codex/session-organization.ts";
 import * as priority from "../src/ui/codex/home-priority.ts";
 import * as sessions from "../src/ui/codex/home-sessions.ts";
 import * as tree from "../src/ui/codex/home-workspace-tree.ts";
+import * as workspacePicker from "../src/ui/codex/workspace-picker.ts";
 import * as copyText from "../src/ui/codex/copy-text.ts";
 import { codexColors, metrics } from "../src/ui/codex/palette.ts";
 import { visiblePlatformSessions } from "../src/store/platform-business/types.ts";
+import { taskPercent } from "../src/store/home-tasks.ts";
 
 // Render the actual panel and button separately, as FlatList does with its header.
 const jsx = (type, props) => ({ type, props });
@@ -37,12 +39,14 @@ function renderComponent(name, deps, file = name) {
     "./Primitives.tsx": { text: (size, style) => ({ fontSize: size, ...style }), ActionButton: "ActionButton", Hint: "Hint" },
     "./session-organization.ts": organization, "./copy-text.ts": copyText,
     "./home-priority.ts": priority, "./home-workspace-tree.ts": tree,
+    "./workspace-picker.ts": workspacePicker,
     "./usePopover.ts": { usePopover: target => ({ target }) },
     "./Motion.tsx": { useHaptics: () => noop, BusyIndicator: "ActivityIndicator" }, "./HomeFeedback.tsx": { useHomeFold: () => noop },
     "./home-sessions.ts": sessions,
     "../../store/notification-prefs.ts": { hostTargetKey: id => id },
     "../../store/AppStoreProvider.tsx": { useAppStore: noop },
     "../../store/platform-business.ts": { visiblePlatformSessions },
+    "../../store/home-tasks.ts": { taskPercent },
     "../hooks/useScreenInsets.ts": { useScreenInsets: () => ({ left: 16, right: 16, top: 32, bottom: 24 }) },
   };
   for (const [id, overrides] of Object.entries(deps ?? {})) modules[id] = { ...modules[id], ...overrides };
@@ -95,35 +99,87 @@ test("session taps, long presses and TalkBack follow independent permissions wit
   }
 });
 
-test("pending cards keep the actionable deadline, read-only context and muted unread status over older outcomes", () => {
+test("CET-031 the summary owns pending cards, session rows keep pending, running, unread and mute hints", () => {
   const first = { kind: "question", pendingId: "1", sessionId: "A", answerable: true, expiresAt: 20, questions: [{ question: "如何处理？" }] };
   const readOnly = { kind: "approval", pendingId: "2", sessionId: "B", answerable: false, expiresAt: 10, toolName: "写入图片" };
   const pending = [readOnly, { ...first, pendingId: "3", expiresAt: 40 }, { ...readOnly, pendingId: "4", answerable: true, expiresAt: 30 }, first];
   const recentTurns = [{ sessionId: "A", at: Date.now() - 1000, outcome: "failed" }];
-  const opened = [];
-  const { state, row, list } = workbench({ pending, recentTurns, caps: ["session/history"] }, {
-    openPending: async item => opened.push(item),
-  }, { unread: { h: { count: 112 } }, mutedTargets: { h: { muted: true } } });
+  const top = jsx("HomeTaskSummary", {});
+  const origin = { kind: "host", hostId: "h", expectedBindingId: "b", policyRevision: 3, sessionId: "A" };
+  const task = item => ({ bucket: "todo", todoKind: item.kind, origin: { ...origin, sessionId: item.sessionId, pending: item } });
+  const taskItems = pending.filter(item => item.answerable).map(task);
+  for (const mismatch of [{ hostId: "other" }, { expectedBindingId: "other" }, { policyRevision: 4 }]) {
+    taskItems.push({ ...task(readOnly), origin: { ...origin, ...mismatch, pending: readOnly } });
+  }
+  const { state, row, list } = workbench({ pending, recentTurns, caps: ["session/history"], active: { hostId: "h", bindingId: "b" }, policyRevision: 3 }, {}, {
+    taskItems, renderTopSection: () => top, unread: { h: { count: 112 } }, mutedTargets: { h: { muted: true } },
+  });
   state.sessions[0].running = true;
   const header = () => nodes(list().ListHeaderComponent);
-  const cards = () => header().filter(n => n.type?.name === "PendingHomeRow").map(n => n.type(n.props).props);
-  assert.equal(cards().length, 1);
-  assert.match(cards()[0].accessibilityLabel, /如何处理？.*待回答/);
-  cards()[0].onPress();
-  assert.deepEqual(opened, [first]);
-  header().find(n => n.props.accessibilityLabel?.includes("查看全部")).props.onPress();
-  assert.equal(cards().length, 4);
-  assert.match(cards().at(-1).accessibilityLabel, /仅查看.*待审批/);
+  assert.equal(header().filter(n => n === top).length, 1);
+  assert.ok(!header().some(n => n.type?.name === "PendingHomeRow" || n.props.accessibilityLabel?.startsWith("待处理")));
+  assert.match(row(1).context, /待审批/);
   assert.match(row().context, /待回答.*运行中.*未读.*已静音/);
+  assert.doesNotMatch(row().context, /待审批/);
   assert.doesNotMatch(row().context, /本轮失败/);
-  state.pending = Array.from({ length: 101 }, (_, i) => ({ ...first, pendingId: String(i) }));
+  taskItems.splice(0, taskItems.length, ...Array.from({ length: 101 }, (_, i) => task({ ...first, pendingId: String(i) })));
   assert.match(row().context, /101 项待处理/);
   assert.ok(nodes({ props: row() }).some(n => n.props.children?.join?.("") === "101 项"));
   assert.equal(row().stateKind, "question");
-  state.pending = [];
+  taskItems.splice(0, taskItems.length, { ...task(first), todoKind: "check" }, { origin, bucket: "paused", state: "已暂停" });
+  assert.match(row().context, /待核实.*已暂停/);
+  assert.doesNotMatch(row().context, /运行中/);
+  taskItems.splice(0, taskItems.length, { origin, bucket: "running", progressBps: 6400 },
+    { origin: { ...origin, expectedBindingId: "other" }, bucket: "running", progressBps: 9000 });
+  assert.match(row().context, /运行中.*加权进度 64%/);
+  assert.ok(nodes({ props: row() }).some(n => n.props.children === "64%"));
+  taskItems.length = 0;
+  assert.doesNotMatch(row().context, /%/);
   assert.doesNotMatch(row().context, /本轮失败/);
   state.sessions[0].running = false;
   assert.match(row().context, /本轮失败/);
+});
+
+test("CET-031 returning to the same binding restores the measured anchor across task header changes", async () => {
+  const listReaders = new Map();
+  async function mount(bindingId, workspaceId = "w") {
+    const state = { active: { hostId: "mac", bindingId }, mode: "exclusive", caps: ["session/list", "session/search"],
+      pending: [], recentTurns: [], archivedFilter: "hide", workspaceId, sessionId: null,
+      workspaces: [{ workspaceId, title: "项目", sessionCount: 2 }], sessions: ["A", "B"].map(sessionId => ({ sessionId, workspaceId })) };
+    const effects = [], offsets = [];
+    const panel = renderComponent("PlatformBusinessPanel", {
+      react: { useEffect: action => effects.push(action) },
+      "react-native": { AppState: { currentState: "active", addEventListener: () => ({ remove: noop }) } },
+      "./HomeSessionDrag.tsx": { HomeSessionDragContext: { Provider: "Provider" },
+        useHomeSessionDrag: ({ rows }) => ({ rows, activeId: null, isDragging: () => false, onScroll: noop }) },
+    });
+    const business = { getSnapshot: () => state, listSessions: noop, refreshPending: noop, loadCapabilities: noop,
+      subscribeNotifications: noop, selectWorkspace: noop };
+    const render = () => {
+      const list = propsOf(panel({ business, listReaders, visible: true, renderHeader: noop, readPreferredWorkspace: () => workspaceId }), "FlatList");
+      list.ref({ scrollToOffset: event => offsets.push(event.offset) });
+      for (const effect of effects.splice(0)) effect();
+      return list;
+    };
+    render(); await tick();
+    const list = render();
+    const cell = list.CellRendererComponent({ item: state.sessions[1], index: 1 });
+    return { offsets, layout: (y) => cell.props.onLayout({ nativeEvent: { layout: { y, height: 71 } } }),
+      scroll: y => list.onScroll({ nativeEvent: { contentOffset: { y } } }), cancel: list.onScrollBeginDrag };
+  }
+  const first = await mount("binding-1");
+  first.layout(420); first.scroll(439);
+  assert.deepEqual(listReaders.get("binding-1").anchor, { key: "B", delta: 19 });
+  const next = await mount("binding-1");
+  next.layout(690);
+  assert.deepEqual(next.offsets, [439, 709]);
+  const unrelated = await mount("binding-2");
+  unrelated.layout(690); assert.deepEqual(unrelated.offsets, []);
+  const cancelled = await mount("binding-1");
+  cancelled.cancel(); cancelled.layout(800);
+  assert.deepEqual(cancelled.offsets, [439]);
+  const differentWorkspace = await mount("binding-1", "other");
+  differentWorkspace.layout(200); assert.deepEqual(differentWorkspace.offsets, []);
 });
 
 test("full-width workspace picker, accessible counts and cached rows keep the original workspace and session IDs", () => {
@@ -134,7 +190,7 @@ test("full-width workspace picker, accessible counts and cached rows keep the or
   assert.equal(live.detail, "21 个可见会话");
   const viewport = { width: 390, fontScale: 1 };
   const render = renderComponent("HomeWorkspacePicker", { "react-native": { useWindowDimensions: () => viewport } }, "HomeSessionList");
-  for (const [width, fontScale, count] of [[390, 1, true], [320, 1, false], [390, 2, false]]) {
+  for (const [width, fontScale, inline] of [[390, 1, true], [320, 1, false], [390, 2, false]]) {
     Object.assign(viewport, { width, fontScale });
     const picker = render(live);
     const style = Object.assign({}, ...picker.props.style({ pressed: false }));
@@ -143,15 +199,18 @@ test("full-width workspace picker, accessible counts and cached rows keep the or
     assert.equal(picker.props.accessibilityLabel, `选择工作区，${title}，21 个可见会话`);
     assert.equal(propsOf(picker, "Text").ellipsizeMode, "middle");
     assert.ok(propsOf(picker, "ChevronDownIcon"));
-    assert.equal(nodes(picker).some(n => n.props.children === live.detail), count);
+    const details = nodes(picker).filter(n => n.props.children === live.detail);
+    assert.equal(details.length, 1);
+    assert.equal(details[0].props.numberOfLines === 1, inline);
   }
   Object.assign(viewport, { width: 580, fontScale: 1 });
   render(live).props.onLayout({ nativeEvent: { layout: { width: 340 } } });
-  assert.ok(!nodes(render(live)).some(n => n.props.children === live.detail));
+  assert.ok(nodes(render(live)).some(n => n.props.children === live.detail && n.props.numberOfLines === undefined));
   render(live).props.onPress();
-  assert.equal(propsOf(screen(), "HomeWorkspaceSheet").visible, true);
+  assert.equal(propsOf(screen(), "WorkspaceManagementSheet").visible, true);
   const selected = [], opened = [];
-  const host = { workspaces, preferredWorkspaceId: "w", sessionList: state.sessions, sessions: [state.sessions[0], { sessionId: "outside", workspaceId: "retired" }] };
+  const host = { hostId: "h", displayName: "Mac", workspaces, preferredWorkspaceId: "w", sessionList: state.sessions,
+    sessions: [{ ...state.sessions[0], openedAt: 10 }, { sessionId: "outside", workspaceId: "retired", openedAt: 11 }] };
   const cached = renderComponent("CachedHomeSessions");
   const topSection = jsx("WorkbenchBotsSection", {});
   const view = () => cached({ host, visible: true, topSection, outboxCount: id => id === "B" ? 2 : 0,
@@ -166,10 +225,21 @@ test("full-width workspace picker, accessible counts and cached rows keep the or
   row.onPress();
   assert.deepEqual(opened, ["B"]);
   propsOf(view(), "HomeWorkspacePicker").onPress();
-  const sheet = renderComponent("HomeWorkspaceSheet", {}, "HomeSessionList")(propsOf(view(), "HomeWorkspaceSheet"));
+  const renderCache = renderComponent("HomeWorkspaceSheet", {}, "HomeSessionList");
+  const picker = () => renderCache(propsOf(view(), "HomeWorkspaceSheet"));
+  const sheet = picker();
+  assert.equal(sheet.props.fullScreen, true);
+  assert.equal(sheet.props.headerAction, undefined);
+  assert.deepEqual(nodes(sheet).filter(n => n.props.accessibilityRole === "tab").map(n => n.props.accessibilityLabel), ["全部", "最近"]);
   const options = nodes(sheet).filter(n => n.type === "SheetRow");
-  assert.deepEqual(options.map(n => n.props.accessibilityLabel), ["全部工作区，2 个工作区", `${title}，2 个已缓存会话`, `${title}，0 个已缓存会话`]);
-  options[2].props.onPress();
+  assert.deepEqual(options.map(n => n.props.accessibilityLabel), ["全部工作区，2 个工作区", `${title} · w，2 个已缓存会话`, `${title} · w2，0 个已缓存会话`]);
+  nodes(sheet).find(n => n.props.accessibilityLabel === "最近").props.onPress();
+  assert.deepEqual(nodes(picker()).filter(n => n.type === "SheetRow").map(n => n.props.title), [`${title} · w`]);
+  propsOf(picker(), "SearchField").onChangeText("missing");
+  assert.equal(propsOf(picker(), "SheetRow"), undefined);
+  propsOf(picker(), "SearchField").onChangeText("android");
+  nodes(picker()).find(n => n.props.accessibilityLabel === "全部").props.onPress();
+  nodes(picker()).filter(n => n.type === "SheetRow")[1].props.onPress();
   assert.deepEqual(selected, ["w2"]);
   host.preferredWorkspaceId = "missing";
   assert.equal(propsOf(view(), "HomeWorkspacePicker").detail, "2 个工作区");
@@ -288,12 +358,12 @@ test("create-only hosts ask for a workspace before creating, selecting alone nev
   }, { onWorkspaceChange: noop });
   const create = () => nodes(list().ListHeaderComponent).find(n => n.props.accessibilityLabel === "新建会话").props.onPress();
   create();
-  const sheet = propsOf(screen(), "HomeWorkspaceSheet");
+  const sheet = propsOf(screen(), "WorkspaceManagementSheet");
   assert.equal(sheet.visible, true);
   sheet.onClose();
-  assert.equal(propsOf(screen(), "HomeWorkspaceSheet").visible, false);
+  assert.equal(propsOf(screen(), "WorkspaceManagementSheet").visible, false);
   create();
-  propsOf(screen(), "HomeWorkspaceSheet").onSelect("w");
+  propsOf(screen(), "WorkspaceManagementSheet").onSelect("w");
   await tick();
   assert.deepEqual(created, []);
   create();

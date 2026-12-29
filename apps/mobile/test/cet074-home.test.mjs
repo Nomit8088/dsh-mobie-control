@@ -7,6 +7,7 @@ import * as jsx from "react/jsx-runtime";
 import ts from "typescript";
 import * as computers from "../src/store/platform-computers.ts";
 import * as notifications from "../src/store/notification-prefs.ts";
+import { homeHosts, homeTaskSnapshot, hostTaskSource } from "../src/store/home-tasks.ts";
 import { DEFAULT_BOT_HOME_PREFS, getBotHomePrefsStore } from "../src/store/bot-home-prefs.ts";
 import { EMPTY_BOT_GROUPS } from "../src/store/bot-group-store.ts";
 import { emptyBotStoreSnapshot } from "../src/store/bot-store.ts";
@@ -29,7 +30,6 @@ function compile(path) {
   };
 }
 const loadHome = compile("screens/PlatformHomeScreen");
-const loadInbox = compile("ui/codex/GlobalInboxSheet");
 const noop = () => {};
 const native = { View: "View", Text: "Text", Pressable: "Pressable", ScrollView: "ScrollView", Image: "Image",
   RefreshControl: "RefreshControl", AppState: { currentState: "active" }, Keyboard: { dismiss: noop },
@@ -56,6 +56,7 @@ function fixture({ storage = true, personal = false, join = true, workbench = tr
   const login = { loginSessionId: "login", accountId: "user", platformOrigin: "https://example.com" };
   const store = storage ? getBotHomePrefsStore({ get: async () => null, set: async () => { if (fail) throw new Error("full"); } }, login) : null;
   const env = { login, store, routes: [], notifications: [], opened: [], workbench, landscape: false,
+    taskSources: [],
     group: { ...EMPTY_BOT_GROUPS, scope: 4, canJoinShared: join },
     bots: { ...emptyBotStoreSnapshot, personal: personal ? { ...emptyBotStoreSnapshot.personal, scope: 5, status: "ready",
       directory: { bots: [], creation: { available: true } } } : emptyBotStoreSnapshot.personal },
@@ -66,11 +67,13 @@ function fixture({ storage = true, personal = false, join = true, workbench = tr
   const deps = {
     platformAccount: { getAuthorizedSession: () => env.login, getScope: () => null, getAccountDisplayName: () => "Name" },
     botStore: { getSnapshot: () => env.bots, findPersonalBot: () => personal, groups: { getSnapshot: () => env.group } },
-    workbenchAvailability: { getSnapshot: () => env.workbench }, platformComputers: { getSnapshot: () => env.computers },
+    workbenchAvailability: { getSnapshot: () => env.workbench }, platformComputers: { getSnapshot: () => env.computers, getRegistration: () => ({ registrationId: "reg", epoch: 1 }) },
     platformOverlay: { getReadyRegistrationId: () => "reg" },
     platformBusiness: { getSnapshot: () => ({ active: env.active, caps: [] }), openHostSession: async input => { env.opened.push(input); return { ok: true }; } },
   };
   const { PlatformHomeScreen } = loadHome({ ...shared, react: hooks,
+    "useHomeTasks.ts": { useHomeTasks: () => ({ snapshot: homeTaskSnapshot(env.taskSources, 1), busy: false,
+      available: homeHosts(env.computers, "user"), overview: new Map(), requestRefresh: noop }) },
     "AppStoreProvider.tsx": { useAppStore: select => select({ deps, navigate: route => env.routes.push(route), showToast: msg => env.notifications.push(msg) }) },
     "platform-computers.ts": computers, "notification-prefs.ts": notifications, "bot-create-view.ts": createView,
     "platform-account-view.ts": accountView, "PlatformAccountControls.tsx": { useOverlayState: () => "ready" },
@@ -93,6 +96,39 @@ function fixture({ storage = true, personal = false, join = true, workbench = tr
   };
   return env;
 }
+
+test("B03 横竖屏的搜索栏固定在列表下方，顶栏可聚焦，清空搜索后恢复滚动位置", () => {
+  for (const landscape of [false, true]) {
+    const f = fixture({ workbench: false });
+    f.landscape = landscape;
+    const { active } = f.render();
+    const viewport = first(active, "KeyboardViewport");
+    assert.deepEqual(viewport.children.map(child => child.type), ["HomeTaskSummary", "ScrollView", "BotHomeToolbar"]);
+    const list = first(active, "ScrollView"), toolbar = first(active, "BotHomeToolbar");
+    assert.equal(list.style.flex, 1);
+    assert.equal(list.contentContainerStyle?.paddingBottom, undefined);
+    assert.equal(toolbar.bottomInset, 0);
+    let focused = false;
+    toolbar.inputRef.current = { focus() { focused = true; } };
+    named(active, "搜索 Bot 和群聊").onPress();
+    assert.ok(focused);
+    const offsets = [];
+    list.ref.current = { scrollTo: ({ y }) => offsets.push(y) };
+    list.onScroll({ nativeEvent: { contentOffset: { y: 160 } } });
+    toolbar.onQueryChange("项目");
+    const results = f.render().active;
+    assert.equal(first(results, "BotHomeSection").searchQuery, "项目");
+    assert.deepEqual(offsets, [0]);
+    first(results, "BotHomeToolbar").onOpenConnections();
+    first(f.render().active, "AppConnectionsModal").onClose();
+    const back = f.render().active;
+    assert.equal(first(back, "AppConnectionsModal"), undefined);
+    assert.equal(first(back, "BotHomeToolbar").query, "项目");
+    first(back, "BotHomeToolbar").onQueryChange("");
+    first(f.render().active, "ScrollView").onContentSizeChange();
+    assert.deepEqual(offsets, [0, 160]);
+  }
+});
 
 test("D04/B01: join-only account can switch without storage, preserves search and rechecks rights at the +", () => {
   const f = fixture({ storage: false });
@@ -159,14 +195,21 @@ test("D01/D04/D05: online, offline and landscape retain the picker, the inbox us
   assert.equal(rail.props.title, "本机别名");
   rail.props.onPress();
   assert.equal(first(f.render().root, "CodexSheet").visible, true);
-  named(initial.header, "全局待处理收件箱").onPress();
+  assert.equal(named(initial.header, "全局待处理收件箱"), undefined);
+  f.taskSources = [hostTaskSource(homeHosts(f.computers, "user")[0], { bindingId: "binding", policyRevision: 4, checkedAt: 1,
+    pendingItems: [{ hostId: "h", sessionId: "s", kind: "approval", pendingId: "id", interactionKey: "exact", summary: "修改文件", createdAt: 1 }] }, 1)];
+  first(initial.panel.renderTopSection(), "HomeTaskSummary").onOpenCenter("todo");
   const inbox = first(f.render().root, "GlobalInboxSheet");
   assert.equal(inbox.visible, true);
-  const target = { hostId: "h", sessionId: "s", kind: "approval", pendingId: "id" };
-  inbox.onOpenPending(target);
-  assert.deepEqual(f.opened, [{ hostId: "h", sessionId: "s", registrationId: "reg", displayName: "Original", pending: { kind: "approval", pendingId: "id" } }]);
+  assert.equal(inbox.initialBucket, "todo");
+  const target = inbox.snapshot.items[0];
+  inbox.onOpenItem(target);
+  inbox.onOpenItem(target);
+  assert.deepEqual(f.opened, [{ hostId: "h", sessionId: "s", registrationId: "reg", displayName: "Original", expectedBindingId: "binding", policyRevision: 4,
+    pending: { kind: "approval", pendingId: "id", interactionKey: "exact" } }]);
+  inbox.onClose();
   f.computers = { ...f.computers, denied: new Map([["h", {}]]) };
-  inbox.onOpenPending(target);
+  inbox.onOpenItem(target);
   assert.equal(f.opened.length, 1);
   f.active = null;
   assert.ok(named(f.render().header, "电脑管理与任务概览"));
@@ -174,13 +217,34 @@ test("D01/D04/D05: online, offline and landscape retain the picker, the inbox us
   assert.ok(named(f.render().header, "电脑管理与任务概览"));
 });
 
-test("D05: unavailable and revoked targets cannot fabricate an empty inbox or expose previous details", () => {
-  const { GlobalInboxSheet } = loadInbox(shared);
-  const hosts = [{ hostId: "a", canConnect: true, denied: true }, { hostId: "b", canConnect: true }];
-  const overviews = new Map([["a", { pending: 1, running: 0, pendingItems: [{ summary: "不可见", kind: "approval" }] }], ["b", "unavailable"]]);
-  const render = () => nodes(GlobalInboxSheet({ hosts, overviews })).map(n => n.props.children).filter(s => typeof s === "string").join(" ");
-  assert.match(render(), /待处理 未知 · 运行中 未知/);
-  assert.doesNotMatch(render(), /不可见|没有待处理/);
-  overviews.set("b", { pending: 0, checkedAt: 0 });
-  assert.match(render(), /待处理 0（部分） · 运行中 未知/);
+test("CET-084 工作区切换电脑入口只在多台获权电脑时出现，复用原选择器", () => {
+  const f = fixture();
+  assert.equal(f.render().panel.onPickComputer, undefined);
+  f.computers = { ...f.computers, rows: [...f.computers.rows, { ...f.computers.rows[0], hostId: "b" }] };
+  f.render().panel.onPickComputer();
+  assert.equal(first(f.render().root, "CodexSheet").visible, true);
+  f.computers = { ...f.computers, denied: new Map([["b", {}]]) };
+  assert.equal(f.render().panel.onPickComputer, undefined);
+  assert.deepEqual(f.opened, []);
+});
+
+test("D05: revoked hosts do not reach the selector, and incomplete counts stay partial", () => {
+  const f = fixture();
+  const rows = homeHosts({ ...f.computers, rows: [...f.computers.rows, { ...f.computers.rows[0], hostId: "b" }], denied: new Map([["h", {}]]) }, "user");
+  assert.deepEqual(rows.map(row => row.hostId), ["b"]);
+  assert.equal(hostTaskSource(rows[0], "unavailable", 0).status, "unavailable");
+  assert.equal(hostTaskSource(rows[0], { pending: 0, checkedAt: 0 }, 0).status, "partial");
+});
+
+test("CET-031: the compact Bots entry opens the same drawer and the Bot-only selector", () => {
+  const f = fixture({ workbench: false });
+  const entry = first(f.render().active, "HomeTaskSummary");
+  assert.equal(entry.compact, true);
+  entry.onOpenCenter("done");
+  const drawer = first(f.render().root, "GlobalInboxSheet");
+  assert.equal(drawer.botOnly, true);
+  assert.equal(drawer.visible, true);
+  assert.equal(drawer.initialBucket, "done");
+  drawer.onClose();
+  assert.equal(first(f.render().root, "GlobalInboxSheet").visible, false);
 });

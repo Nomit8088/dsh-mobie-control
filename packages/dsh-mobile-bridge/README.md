@@ -1,5 +1,7 @@
 # DSH Mobile Bridge
 
+开发树增加[首页进度和工作区管理](../../docs/bridge/development.md#首页进度和工作区管理)。标准 RC1 可在权限允许时读取已知工作区成员，缺少原子写保护时不提供新增管理写入。
+
 开发树增加[个人扫码连接](../../docs/bridge/development.md#个人工作台的隔离验证)，仅供本人从电脑本机显式开启。请先核对[实测环境与未放行项](../../docs/shared/feature-matrix.md#cet-078-个人直连)。
 
 `@dsh-mobile/bridge` 是加载到电脑 DSH 的 Cordis 插件。当前源码仅支持 DSH `0.4.0-rc.1` 和 Node.js `^24.22.3 || >=26.13.1`。原历史域提供方核验同一安装中的 Cordis `4.3.0` 与 JSONL `0.4.0-rc.1`。[接入与迁移](../../docs/bridge/development.md#rc1-接入与迁移) · [宿主实现事实](../../docs/shared/implementation-facts.md)

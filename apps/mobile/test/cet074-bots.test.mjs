@@ -26,8 +26,8 @@ function render(path, name, options = {}) {
       modules["usePopover.ts"] = { usePopover: target => ({ target }) };
       modules["ThemeProvider.tsx"] = { useTheme: () => ({ settings: {}, reduceMotion: options.reduceMotion }) };
       modules["AppStoreProvider.tsx"] = { useAppStore: select => select({ back: options.back, deps: { botStore: options.store, pluginClipboard: options.clipboard } }) };
+      if (options.width) modules["react-native"].useWindowDimensions = () => ({ width: options.width, height: 692, fontScale: options.fontScale ?? 1 });
       if (options.reading) {
-        modules["react-native"].useWindowDimensions = () => ({ width: options.width, height: 692, fontScale: 1 });
         modules["BotReading.tsx"] = { useBotReading: () => options.reading, BotLatestButton: "BotLatestButton" };
       }
     },
@@ -191,6 +191,7 @@ test("CET-074 工作台仅列已添加的 Bot，可折叠、私聊、移除，�
   label(draw(desk), "常用 Bot").onPress();
   await prefsStore.load();
   assert.equal(label(draw(desk), "阿团"), undefined);
+  assert.equal(find(draw(desk), "BotAvatar").name, "阿团");
   label(draw(desk), "常用 Bot").onPress();
   await prefsStore.load();
   label(draw(desk), "阿团").onPress();
@@ -210,6 +211,104 @@ test("CET-074 工作台仅列已添加的 Bot，可折叠、私聊、移除，�
   assert.deepEqual(draw(desk), []);
   props.visible = false;
   assert.equal(find(draw(bot), "BotContextMenu"), undefined);
+});
+
+test("CET-031 整理沿用群聊和私聊的逐项菜单，收起时最多显示四个常用头像", async () => {
+  const { draw, props, prefsStore, opened } = fixture();
+  props.snapshot.bots = Array.from({ length: 5 }, (_, i) => granted(`Bot${i}`));
+  props.organizing = true;
+  const bot = render("ui/codex", "BotHomeSection");
+  label(draw(bot), "Bot1，").onPress();
+  assert.ok(actions(draw(bot)).includes("置顶"));
+  const groups = find(draw(bot), "BotGroupHomeSection");
+  groups.onOpen(groups.rows[0].target);
+  assert.ok(find(draw(bot), "BotGroupContextMenu").target);
+  assert.deepEqual(opened, []);
+  for (let i = 0; i < 5; i++) await prefsStore.toggleWorkbench(`bn_b:Bot${i}`, true);
+  await prefsStore.setWorkbenchBotsCollapsed(true);
+  assert.equal(draw(workbench()).filter(n => n.type === "BotAvatar").length, 4);
+});
+
+test("CET-031 常用 Bot 单排横滑、头像下方单行名称，撤权后菜单与折叠预览同步移除", async () => {
+  const { draw, props, prefsStore, opened } = fixture();
+  let all = 0;
+  props.onShowAll = () => all++;
+  const names = ["阿团", "Gamma", "Beta", "一个很长很长的名字", "Delta"];
+  props.snapshot.bots.push(granted(names[3]), granted(names[4]));
+  await prefsStore.togglePinned(pins[0], true);
+  for (const key of [pins[0], ...names.slice(1).map(name => `bn_b:${name}`)]) await prefsStore.toggleWorkbench(key, true);
+  const desk = render("ui/codex", "WorkbenchBotsSection", { width: 403 });
+  const rows = draw(desk), strip = find(rows, "ScrollView");
+  assert.equal(strip.horizontal, true);
+  assert.equal(strip.showsHorizontalScrollIndicator, false);
+  assert.deepEqual(strip.children.map(tile => tile.props.children[0].props.name), names);
+  for (const tile of strip.children) {
+    const [face, caption] = tile.props.children;
+    const style = tile.props.style({ pressed: false })[0];
+    assert.equal(style.alignItems, "center");
+    assert.notEqual(style.flexDirection, "row");
+    assert.ok(style.minWidth >= 44 && style.minHeight >= 44);
+    assert.equal(face.props.size, 42);
+    assert.equal(find(nodes(caption), "Text").children, face.props.name);
+    assert.equal(find(nodes(caption), "Text").numberOfLines, 1);
+  }
+  assert.equal(find(rows, "BotAvatar").unreadCount, 120);
+  assert.equal(find(rows, "BotAvatar").muted, true);
+  assert.equal(find(rows, "BotPinBadge").name, names[0]);
+  label(rows, names[3]).onPress();
+  assert.deepEqual(opened, [["bn_b", names[3]]]);
+  label(rows, "Gamma").onLongPress();
+  assert.ok(actions(draw(desk)).includes("从工作台移除"));
+  props.snapshot.active = { nodeId: "bn_b", botId: "Gamma", connectionState: "revoked" };
+  assert.equal(find(draw(desk), "BotContextMenu").target, null);
+  label(draw(desk), "常用 Bot").onPress();
+  await prefsStore.load();
+  for (const [width, fontScale, count, size] of [[403, 1, 4, 24], [330, 1, 4, 20], [320, 1.4, 3, 20]]) {
+    const folded = draw(render("ui/codex", "WorkbenchBotsSection", { width, fontScale }));
+    const faces = folded.filter(node => node.type === "BotAvatar");
+    assert.equal(find(folded, "ScrollView"), undefined);
+    assert.equal(label(folded, "常用 Bot，4 个，展开").accessibilityState.expanded, false);
+    assert.deepEqual(faces.map(node => node.props.name), names.filter(name => name !== "Gamma").slice(0, count));
+    assert.ok(faces.every(node => node.props.size === size));
+    label(folded, "查看全部 Bot").onPress();
+  }
+  assert.equal(all, 3);
+});
+
+test("CET-031 底栏左侧独立显示应用，搜索与整理同行并保留查询，避开底部安全区", () => {
+  for (const [width, bottomInset] of [[320, 0], [403, 24]]) {
+    const toolbar = render("ui/codex", "BotHomeToolbar", { width });
+    const inputRef = { current: null };
+    let query = "", connections = 0, organizing = false;
+    const draw = () => toolbar({ inputRef, query, organizing, bottomInset, onQueryChange: value => { query = value; },
+      onOrganize: () => { organizing = !organizing; }, onOpenConnections: () => connections++ });
+    const start = draw(), field = find(start, "SearchField");
+    assert.equal(start[0].props.style.flexDirection, "row");
+    assert.equal(start[0].props.style.paddingHorizontal, width <= 360 ? 16 : 20);
+    assert.equal(start[0].props.style.paddingBottom, Math.max(8, bottomInset));
+    const [apps, search, organize] = start[0].props.children;
+    assert.equal(apps.props.accessibilityLabel, "连接应用");
+    assert.equal(find(nodes(apps), "Text").children, "应用");
+    assert.equal(find(nodes(search), "SearchField"), field);
+    assert.equal(organize.props.accessibilityLabel, "整理");
+    assert.equal(field.inputRef, inputRef);
+    assert.equal(field.label, "搜索 Bot 和群聊");
+    field.onChangeText("项目");
+    const connect = label(draw(), "连接应用"), edit = label(draw(), "整理");
+    for (const button of [connect, edit]) {
+      const style = button.style({ pressed: false });
+      assert.ok((style.width ?? style.minWidth) >= 44 && style.minHeight >= 44);
+    }
+    connect.onPress();
+    assert.equal(connections, 1);
+    assert.equal(organizing, false);
+    edit.onPress();
+    assert.equal(find(draw(), "SearchField").value, "项目");
+    const finish = label(draw(), "完成整理");
+    assert.equal(finish.accessibilityState.selected, true);
+    finish.onPress();
+    assert.equal(organizing, false);
+  }
 });
 
 test("CET-074 私聊头像减少动效时仍支持长按和读屏，非私聊保持原用途", () => {

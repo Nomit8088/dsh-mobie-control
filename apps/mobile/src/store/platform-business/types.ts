@@ -80,6 +80,8 @@ export interface PlatformHostOverviewPendingItem {
   readonly workspaceId?: string;
   readonly kind: "approval" | "question";
   readonly pendingId: string;
+  readonly interactionKey?: string;
+  readonly status?: "check";
   readonly summary: string;
   readonly toolName?: string;
   readonly risk?: ApprovalRiskLevel;
@@ -93,14 +95,26 @@ export interface PlatformHostOverviewRunningItem {
   readonly sessionTitle?: string;
   readonly workspaceId?: string;
   readonly updatedAt?: number;
+  readonly treeId?: string;
+  readonly status?: "active" | "blocked" | "paused" | "pending";
+  readonly step?: string;
+  readonly progressBps?: number;
+  readonly completed?: number;
+  readonly total?: number;
 }
 
 export interface PlatformHostOverview {
+  readonly bindingId?: string;
+  readonly policyRevision?: number;
   readonly checkedAt: number;
+  readonly partial?: boolean;
   readonly running?: number;
   readonly pending?: number;
   readonly pendingItems?: readonly PlatformHostOverviewPendingItem[];
   readonly runningSessions?: readonly PlatformHostOverviewRunningItem[];
+  readonly waitingSessions?: readonly PlatformHostOverviewRunningItem[];
+  readonly pausedSessions?: readonly PlatformHostOverviewRunningItem[];
+  readonly recentTurns?: readonly (HostNotificationEvent & { sessionTitle?: string })[];
 }
 
 export type PendingSettlementStatus =
@@ -117,6 +131,7 @@ export type PendingSettlementStatus =
 
 export interface PendingSettlementRecord {
   readonly key: string;
+  readonly operationId?: string;
   readonly pendingId: string;
   readonly sessionId: string;
   readonly kind: "approval" | "question";
@@ -141,6 +156,7 @@ export interface PlatformWorkspace {
   readonly workspaceId: string;
   readonly title: string;
   readonly sessionCount: number;
+  readonly runningCount?: number;
 }
 
 export function visiblePlatformSessions(state: PlatformBusinessState) {
@@ -158,6 +174,7 @@ export function canMessageAgent(state: PlatformBusinessState, sessionId: string,
 
 export interface PlatformBusinessState {
   readonly active: (PlatformScope & PlatformRuntimeFence) | null;
+  readonly policyRevision?: number;
   readonly hostLabel: string | null;
   readonly hostVersion: string | null;
   readonly onlineReminders: boolean;
@@ -230,6 +247,8 @@ export interface PlatformBusinessOptions {
   allowsReminder?: (hostId: string, kind: "turn-result" | "approval" | "question") => boolean;
   /** Optional settings bucket for composer drafts and reading anchors. */
   settings?: KeyValueStore;
+  pendingOperations: import("../pending-operations.ts").PendingOperations;
+  workspaceOperations?: import("../workspace-management.ts").WorkspaceOperations;
   newSessionSettings?: KeyValueStore;
   recent?: PlatformRecentSessions;
   outbox?: PlatformOfflineOutbox;
@@ -247,6 +266,7 @@ export interface ActiveSessionState {
   readonly connection: PlatformConnection;
   readonly isCurrent: () => boolean;
   readonly retiredSessions: Set<string>;
+  pendingStorageUnavailable?: boolean;
   pendingSync?: Promise<void>;
   pendingChanges?: Map<string, PendingItem | null>;
   follow?: { subId: string; sessionId: string; cursor: number };
@@ -256,6 +276,7 @@ export interface ActiveSessionState {
 
 export interface ConnectionNotifications {
   caps?: readonly string[];
+  recentTurns?: readonly HostNotificationEvent[];
   sync?: Promise<void>;
   subscribed: boolean;
   nativeReady: boolean;
@@ -281,4 +302,5 @@ export const lostSession = () => new PlatformBusinessRpcError("resource/not-foun
 export const denied = () => new PlatformBusinessRpcError("permission/denied");
 export const badFrame = () => new PlatformBusinessRpcError("protocol/bad-frame");
 
-export const pendingKey = (item: Pick<PendingItem, "kind" | "pendingId">) => `${item.kind}:${item.pendingId}`;
+export const pendingKey = (item: Pick<PendingItem, "sessionId" | "kind" | "pendingId">) =>
+  JSON.stringify([item.sessionId, item.kind, item.pendingId]);

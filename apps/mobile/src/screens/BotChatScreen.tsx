@@ -73,6 +73,7 @@ import { createNativeSpeechInput } from "../speech/native.ts";
 import { useAppStore } from "../store/AppStoreProvider.tsx";
 import { botAppearancePreference, botPrefKey, botThreadSuggestionKey } from "../store/bot-home-prefs.ts";
 import { replyTurnId, type BotLoadedDeliverable, type BotStoreSnapshot, type BotStore } from "../store/bot-store.ts";
+import { confirmationBinding, type BotHomeTarget } from "../store/bot-home-tasks.ts";
 import { ReplyActionStrip } from "../ui/codex/ReplyActionStrip.tsx";
 import { canManageConnector, connectorGuide } from "../store/bot-connector-guide.ts";
 import { planReply, type ReplyPlan } from "../chat/bot-reply-plan.ts";
@@ -592,10 +593,25 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
     };
   }, []);
 
+  const [homeLocation, setHomeLocation] = useState<{ target: BotHomeTarget; context: BotContextV1 }>();
   useEffect(() => {
     if (!botStore || !connectChat) return;
-    void botStore.openBot(nodeId, botId);
+    const target = botStore.takeHomeTask?.(nodeId, botId);
+    setLocatingHome(!!target && !approvalNavigation && !initialSettings);
+    const controller = new AbortController();
+    const opened = botStore.openBot(nodeId, botId);
+    if (target && !approvalNavigation && !initialSettings) {
+      void opened.then(() => botStore.locateHomeTask(target, controller.signal)).catch(() => false).then(found => {
+        if (controller.signal.aborted || !mounted.current) return;
+        setLocatingHome(false);
+        if (AppState.currentState !== "active") return;
+        const context = botStore.getSnapshot().active?.context;
+        if (found && context) setHomeLocation({ target, context });
+        else showToast("无法核实原任务或审批，请返回刷新", "warn");
+      });
+    }
     return () => {
+      controller.abort();
       botStore.closeBot();
     };
   }, [botStore, nodeId, botId, connectChat]);
@@ -666,6 +682,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
   const isConnected = active?.connectionState === "connected";
   const offlineReadOnly = active?.offlineReadOnly === true;
   const canManageDsh = !!active?.context && botStore?.isCurrentDshConnection(active.context) === true;
+  const [locatingHome, setLocatingHome] = useState(false);
   const dshContext = appForeground && canManageDsh ? active.context : null;
   const botHosts = dshContext && active?.dshAccess?.context === dshContext ? active.dshAccess.hosts : null;
   const dshThread = active?.activeThreadId ?? dshContext?.threadId ?? "";
@@ -698,12 +715,14 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
   const coord = appForeground && !revoked && active && !dshSpace && coordSnapshot?.nodeId === nodeId && coordSnapshot.botId === botId
     && coordSnapshot.threadId === (active.activeThreadId ?? active.context?.threadId) ? coordSnapshot : null;
   const coordHosts = coord?.online ? dshHosts : active?.dshAccess?.context === active?.context ? active?.dshAccess?.hosts : null;
-  const coordPending = coord?.pending.filter(p => coordHosts?.has(p.preview.hostId) && !spacesSnapshot.turnRoutes[p.turnId]?.spaceId) ?? [];
+  const coordPending = coord?.pending.filter(p => coordHosts?.has(p.preview.hostId) && !spacesSnapshot.turnRoutes[p.turnId]?.spaceId
+    && !active?.privateChecking?.includes(p.confirmId)) ?? [];
   const checkingTopicAccess = dshContext?.coordTopics === true && !dshSpace && !botHosts
     && active?.connectionState === "connected" && !active.offlineReadOnly;
   const needsAccess = needsDsh || checkingTopicAccess || !!coord?.pending.length || !!coord?.goals.some(g => g.items.some(i => i.receipt));
   useEffect(() => {
-    if (!dshContext || !botStore || !needsAccess) return;
+    // The original-task locator checks access itself. Competing list requests cancel each other.
+    if (!dshContext || !botStore || !needsAccess || (locatingHome && !botHosts)) return;
     const controller = new AbortController();
     // The node's account-wide list probes hosts. Never use it for discovery inside a routed space.
     if (dshSpace) {
@@ -718,7 +737,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
       void botStore.dshConnection(dshContext, { action: "list" }, controller.signal).catch(() => {});
     }
     return () => controller.abort();
-  }, [botStore, dshContext, needsAccess, detailsOpen, dshSpace, spaceRevision, dshSpace ? botHosts : null, platformAccount, nodeId, botId, dshApproval?.confirmId]);
+  }, [botStore, dshContext, needsAccess, detailsOpen, dshSpace, spaceRevision, dshSpace ? botHosts : null, platformAccount, nodeId, botId, dshApproval?.confirmId, locatingHome]);
   const taskCenterOpen = dshAuthorized && taskCenterRequested;
   const coordCenter = useSyncExternalStore(botStore?.coordCenter.subscribe ?? noSubscription,
     botStore?.coordCenter.getSnapshot ?? (() => null));
@@ -1754,6 +1773,30 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
       || skillsOpen || spacesScreenOpen || spacePickerOpen || transferSheetOpen || !!reviewMessage || computerModalOpen || schedulesOpen
       || (!!modelPickerContext && modelPickerContext === active?.context) || !!queueContext || (!!coordCenter && (coordTopics || !!topicAccessNotice)),
     unavailable: () => showToast(allowLookup ? "未能定位原审批，请在审批记录中核对" : "当前话题中未找到这项审批", "warn") });
+  const homeTarget = homeLocation && homeLocation.context === active?.context && appForeground && !approvalNavigation
+    && homeLocation.target.origin.threadId === spaceThreadId ? homeLocation.target : undefined;
+  const focusApproval = useMemo(() => {
+    const link = homeTarget?.link;
+    return link?.kind === "pending" ? (row: (typeof coordPending)[number]) => row.preview.hostId === link.hostId
+      && confirmationBinding(row) === link.confirmation : undefined;
+  }, [homeTarget]);
+  useEffect(() => {
+    if (!homeLocation) return;
+    if (!homeTarget) { setHomeLocation(undefined); return; }
+    const { link, origin } = homeTarget;
+    if (link.kind === "pending") return;
+    setHomeLocation(undefined);
+    if (link.kind === "card" || link.kind === "live") location.locate(origin.confirmId!);
+    if (link.kind === "managed" && dshHosts?.has(link.hostId) && taskState.detail?.taskId === link.taskId) setTaskCenterOpen(true);
+    if (link.kind === "dispatch" && dshHosts?.has(link.hostId)) {
+      const entry = [...taskAnchors.byMessageId].find(([, tasks]) => tasks.some(t => t.attemptId === link.attemptId));
+      const index = entry ? transcriptRows.findLastIndex(row => row.messageId === entry[0]) : -1;
+      if (index >= 0) {
+        setTurnFocus(previous => ({ key: transcriptRows[index]!.key, pulse: previous.pulse + 1 }));
+        reading.scrollToIndex(index, 0.75);
+      }
+    }
+  }, [homeLocation, homeTarget]);
   const stopId = stream?.turnId ?? (isAwaitingReply && active?.inFlightRequest?.threadId === spaceThreadId
     ? active?.inFlightRequest?.turnId : undefined);
   const stopPrivate = useCallback(() => {
@@ -2809,6 +2852,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
 
       {coord && <BotCoordCard key={JSON.stringify([nodeId, botId, coord.threadId, active?.connectionSerial])}
         store={botStore.coord} snapshot={coord} pending={coordPending} bottomInset={insets.bottom}
+        focusApproval={focusApproval}
         onOpenTopic={coordTopics ? goalId => { if (currentTopics()) void botStore.openCoordTopic(coord.threadId, goalId); } : undefined}
         onReviewPending={dispatchConfigEnabled ? confirmId => {
           void botStore.privateDispatch.openFromOrigin({ kind: "pending", confirmId });

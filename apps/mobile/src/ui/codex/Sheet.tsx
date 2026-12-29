@@ -5,7 +5,7 @@ import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, type R
 import { Animated, Easing, Modal, PanResponder, Pressable, ScrollView, Text, View } from "react-native";
 import { useTheme } from "../../theme/ThemeProvider.tsx";
 import { motion, useHaptics } from "./Motion.tsx";
-import { captureSheetDrag, sheetAction } from "./sheet-gesture.ts";
+import { captureSheetDrag, sheetAction, taskSheetAction } from "./sheet-gesture.ts";
 import { KeyboardViewport } from "../hooks/KeyboardViewport.tsx";
 import { useScreenInsets } from "../hooks/useScreenInsets.ts";
 
@@ -26,17 +26,63 @@ export interface SheetProps {
   bottomInset: number;
   scroll?: boolean;
   avoidKeyboard?: boolean;
+  fullScreen?: boolean;
   /** Place a sheet at the trailing edge when vertical space is limited. */
   placement?: "bottom" | "end";
+  /** A fixed-height bottom sheet owns its scrolling and remembers its snap point across navigation. */
+  snap?: {
+    height: number;
+    expandedHeight: number;
+    expanded: boolean;
+    onExpand: (expanded: boolean) => void;
+    leftInset?: number;
+    narrow?: boolean;
+    menuOpen?: boolean;
+  };
 }
 
 const SHEET_SLIDE_OFFSET = 260;
 const DRAWER_SLIDE_OFFSET = -320;
 
-export function CodexSheet({ visible, onClose, onShown, onBack, headerAction, title, subtitle, children, bottomInset, scroll = true, avoidKeyboard = false, placement = "bottom" }: SheetProps) {
+export function CodexSheet(props: SheetProps) {
+  return props.fullScreen ? <FullScreenPanel {...props} /> : <SlidingPanel {...props} />;
+}
+
+function FullScreenPanel({ visible, onClose, onBack, onShown, title, subtitle, headerAction, avoidKeyboard, bottomInset, scroll = true, children }: SheetProps) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
-  const { reduceMotion } = useTheme();
+  const insets = useScreenInsets();
+  const Viewport = avoidKeyboard ? KeyboardViewport : Fragment;
+  const back = onBack ?? onClose;
+  const side = Math.max(52, fonts.body * 4);
+  return <Modal visible={visible} statusBarTranslucent onRequestClose={back} onShow={onShown} animationType="none">
+    <Viewport>
+      <View accessibilityViewIsModal style={{ flex: 1, backgroundColor: colors.bgSheet, paddingTop: insets.top,
+        paddingBottom: Math.max(bottomInset, insets.bottom), paddingLeft: insets.left, paddingRight: insets.right }}>
+        <View style={{ flexDirection: "row", alignItems: "center", minHeight: 52, paddingHorizontal: 8 }}>
+          <View style={{ width: side }}>
+            <Pressable accessibilityRole="button" accessibilityLabel="返回上一级" onPress={back}
+              style={({ pressed }) => ({ width: 44, height: 44, borderRadius: 22, alignItems: "center", justifyContent: "center", backgroundColor: pressed ? colors.bgRow : "transparent" })}>
+              <ChevronLeftIcon size={19} color={colors.text} />
+            </Pressable>
+          </View>
+          <View style={{ flex: 1, paddingVertical: 6 }}>
+            <Text accessibilityRole="header" numberOfLines={2} style={text(fonts.header, { color: colors.text, weight: "700", textAlign: "center" })}>{title}</Text>
+            {!!subtitle && <Text style={text(fonts.tiny, { color: colors.textSecondary, textAlign: "center" })}>{subtitle}</Text>}
+          </View>
+          <View style={{ width: side, alignItems: "flex-end" }}>{headerAction}</View>
+        </View>
+        {scroll ? <ScrollView keyboardShouldPersistTaps="handled" style={{ flex: 1 }}>{children}</ScrollView> : children}
+      </View>
+    </Viewport>
+  </Modal>;
+}
+
+function SlidingPanel({ visible, onClose, onShown, onBack, headerAction, title, subtitle, children, bottomInset, scroll = true, avoidKeyboard = false, placement = "bottom", snap }: SheetProps) {
+  const colors = useCodexColors();
+  const fonts = useCodexFonts();
+  const theme = useTheme();
+  const reduceMotion = snap ? theme.motionPaused : theme.reduceMotion;
   const insets = useScreenInsets();
   const resolvedBottom = Math.max(bottomInset, insets.bottom);
   const Viewport = avoidKeyboard ? KeyboardViewport : Fragment;
@@ -46,7 +92,10 @@ export function CodexSheet({ visible, onClose, onShown, onBack, headerAction, ti
   const progress = useRef(new Animated.Value(visible ? 1 : 0)).current;
   const animToken = useRef(0);
   const haptic = useHaptics();
-  const [expanded, setExpanded] = useState(false);
+  const [localExpanded, setLocalExpanded] = useState(false);
+  const expanded = snap?.expanded ?? localExpanded;
+  const setExpanded = snap?.onExpand ?? setLocalExpanded;
+  const snapHeight = snap && (expanded ? snap.expandedHeight : snap.height);
   const drag = useRef(new Animated.Value(0)).current;
   const horizontal = useRef(new Animated.Value(0)).current;
   const scrollY = useRef(0);
@@ -79,8 +128,10 @@ export function CodexSheet({ visible, onClose, onShown, onBack, headerAction, ti
     if (!visible) return;
     drag.setValue(0);
     scrollY.current = 0;
-    setExpanded(false);
+    setLocalExpanded(false);
   }, [visible, drag, placement]);
+  const snapped = !!snap;
+  const menuOpen = snap?.menuOpen;
   const handlers = useMemo(() => {
     const restore = () => {
       if (reduceMotion) drag.setValue(0);
@@ -88,13 +139,13 @@ export function CodexSheet({ visible, onClose, onShown, onBack, headerAction, ti
     };
     const responder = (header: boolean) => PanResponder.create({
       onMoveShouldSetPanResponderCapture: (_, { dx, dy, numberActiveTouches }) =>
-        visible && numberActiveTouches === 1 && captureSheetDrag(dx, dy, header, scrollY.current),
+        visible && !menuOpen && numberActiveTouches === 1 && captureSheetDrag(dx, dy, header, scrollY.current),
       onPanResponderGrant: () => drag.stopAnimation(),
       onPanResponderMove: (_, { dy }) => {
-        if (!reduceMotion) drag.setValue(Math.max(0, dy));
+        if (!reduceMotion) drag.setValue(Math.max(snapped ? dy * 0.18 : 0, dy));
       },
       onPanResponderRelease: (_, { dy, vy }) => {
-        const action = sheetAction(dy, vy, height.current, expanded);
+        const action = snapped ? taskSheetAction(dy, height.current) : sheetAction(dy, vy, height.current, expanded);
         if (action === "close") {
           callbacks.current.onClose();
           // A busy parent may veto dismissal. Restore only if it stayed open.
@@ -109,8 +160,9 @@ export function CodexSheet({ visible, onClose, onShown, onBack, headerAction, ti
       onPanResponderTerminate: restore,
     }).panHandlers;
     return { header: responder(true), body: responder(false) };
-  }, [visible, drag, reduceMotion, expanded]);
+  }, [visible, drag, reduceMotion, expanded, setExpanded, snapped, menuOpen]);
 
+  const Handle = snapped ? View : Fragment;
   useEffect(() => {
     const token = ++animToken.current;
     progress.stopAnimation();
@@ -124,7 +176,7 @@ export function CodexSheet({ visible, onClose, onShown, onBack, headerAction, ti
       progress.setValue(0);
       Animated.timing(progress, {
         toValue: 1,
-        duration: motion.page,
+        duration: snapped ? 300 : motion.page,
         easing: Easing.out(Easing.cubic),
         useNativeDriver: true,
         isInteraction: false,
@@ -139,18 +191,18 @@ export function CodexSheet({ visible, onClose, onShown, onBack, headerAction, ti
     }
     Animated.timing(progress, {
       toValue: 0,
-      duration: motion.normal,
+      duration: snapped ? 190 : motion.normal,
       easing: Easing.in(Easing.cubic),
       useNativeDriver: true,
       isInteraction: false,
     }).start(({ finished }) => {
       if (finished && animToken.current === token) setRendered(false);
     });
-  }, [progress, reduceMotion, visible]);
+  }, [progress, reduceMotion, visible, snapped]);
 
   const translateY = progress.interpolate({
     inputRange: [0, 1],
-    outputRange: [height.current, 0],
+    outputRange: [snapHeight ?? height.current, 0],
   });
   const translateX = progress.interpolate({
     inputRange: [0, 1],
@@ -162,14 +214,14 @@ export function CodexSheet({ visible, onClose, onShown, onBack, headerAction, ti
   }));
 
   return (
-    <Modal visible={rendered} transparent animationType="none" statusBarTranslucent onRequestClose={onBack ?? onClose}
+    <Modal visible={rendered} transparent animationType="none" statusBarTranslucent onRequestClose={menuOpen ? onClose : onBack ?? onClose}
       onShow={onShown ? () => ready("native") : undefined}>
       <Viewport>
-      <View style={end ? { flex: 1, flexDirection: "row", justifyContent: "flex-end" } : { flex: 1, justifyContent: "flex-end" }}>
+      <View accessibilityViewIsModal={snapped || undefined} style={end ? { flex: 1, flexDirection: "row", justifyContent: "flex-end" } : { flex: 1, justifyContent: "flex-end" }}>
         <Animated.View style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, opacity: shade }}>
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel="关闭面板"
+            accessibilityLabel={menuOpen ? "取消筛选" : "关闭面板"}
             onPress={onClose}
             style={{ flex: 1, backgroundColor: colors.overlay }}
           />
@@ -191,29 +243,35 @@ export function CodexSheet({ visible, onClose, onShown, onBack, headerAction, ti
             transform: [{ translateX }],
           } : {
             backgroundColor: colors.bgSheet,
-            borderTopLeftRadius: metrics.radius.sheet,
-            borderTopRightRadius: metrics.radius.sheet,
+            borderTopLeftRadius: snap?.narrow ? 22 : metrics.radius.sheet,
+            borderTopRightRadius: snap?.narrow ? 22 : metrics.radius.sheet,
             borderTopWidth: 1,
             borderColor: colors.border,
-            paddingTop: metrics.space.sm,
-            paddingBottom: resolvedBottom + metrics.space.lg,
-            ...(expanded ? { flex: 1, marginTop: insets.top + 8 } : { maxHeight: "86%" as const }),
+            paddingTop: snapped ? 0 : metrics.space.sm,
+            paddingBottom: resolvedBottom + (snapped ? 0 : metrics.space.lg),
+            ...(snap ? { height: snapHeight, maxHeight: "100%" as const, marginLeft: Math.max(insets.left, snap.leftInset ?? 0), paddingRight: insets.right }
+              : expanded ? { flex: 1, marginTop: insets.top + 8 } : { maxHeight: "86%" as const }),
             transform: [{ translateY: Animated.add(translateY, drag) }],
           }}
         >
-          <View {...(end ? {} : handlers.header)}>
-          {end ? null : <Pressable accessibilityRole="button" accessibilityLabel={expanded ? "收起面板" : "展开面板"}
-            hitSlop={6} onPress={() => { haptic("selection"); setExpanded(value => !value); }} style={{ alignItems: "center", justifyContent: "center", height: 24 }}>
-            <View style={{ width: 36, height: 4, borderRadius: 2, backgroundColor: colors.borderStrong }} />
-          </Pressable>}
+          <View {...(end || snapped ? {} : handlers.header)}>
+          {end ? null : <Handle {...(snapped ? handlers.header : {})}>
+            <Pressable accessibilityRole="button" accessibilityLabel={menuOpen ? "取消筛选" : snapped ? "收起任务中心" : expanded ? "收起面板" : "展开面板"}
+              accessibilityHint={snapped && !expanded && !menuOpen ? "上拖或长按展开任务中心" : undefined}
+              onLongPress={snapped && !expanded && !menuOpen ? () => setExpanded(true) : undefined}
+              hitSlop={snapped ? 0 : 6} onPress={snapped ? onClose : () => { haptic("selection"); setExpanded(!expanded); }}
+              style={{ alignItems: "center", justifyContent: "center", height: snapped ? 44 : 24, marginBottom: snapped ? -14 : 0, paddingBottom: snapped ? 14 : 0 }}>
+              <View style={{ width: snapped ? 40 : 36, height: 4, borderRadius: 2, backgroundColor: colors.borderStrong }} />
+            </Pressable>
+          </Handle>}
           {title === undefined ? null : (
             <View
               style={{
                 flexDirection: "row",
                 alignItems: "center",
                 paddingHorizontal: metrics.space.xl,
-                paddingTop: metrics.space.sm,
-                paddingBottom: metrics.space.lg,
+                paddingTop: snapped ? 0 : metrics.space.sm,
+                paddingBottom: snapped ? 4 : metrics.space.lg,
                 gap: metrics.space.sm,
               }}
             >
@@ -221,7 +279,7 @@ export function CodexSheet({ visible, onClose, onShown, onBack, headerAction, ti
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel="返回上一级"
-                  onPress={onBack}
+                  onPress={menuOpen ? onClose : onBack}
                   hitSlop={8}
                   style={({ pressed }) => ({
                     minWidth: 44,
@@ -236,14 +294,14 @@ export function CodexSheet({ visible, onClose, onShown, onBack, headerAction, ti
                   <ChevronLeftIcon size={18} color={colors.text} />
                 </Pressable>
               ) : null}
-              <View style={{ flex: 1, gap: 5 }}>
-                <Text accessibilityRole="header" style={text(fonts.header, { weight: "600", color: colors.text })}>{title}</Text>
+              <View {...(snapped ? handlers.header : {})} style={{ flex: 1, gap: 5, ...(snapped && { minHeight: 44, justifyContent: "center" as const }) }}>
+                <Text accessibilityRole="header" style={text(fonts.header, { weight: snapped ? "700" : "600", color: colors.text })}>{title}</Text>
                 {subtitle === undefined ? null : (
                   <Text style={text(fonts.tiny, { color: colors.textSecondary, lineHeight: Math.round(fonts.tiny * 1.55) })}>{subtitle}</Text>
                 )}
               </View>
               {headerAction}
-              <Pressable
+              {!snapped && <Pressable
                 accessibilityRole="button"
                 accessibilityLabel="关闭"
                 onPress={onClose}
@@ -251,12 +309,12 @@ export function CodexSheet({ visible, onClose, onShown, onBack, headerAction, ti
                 style={({ pressed }) => ({ minWidth: 44, minHeight: 44, borderRadius: 22, alignItems: "center", justifyContent: "center", backgroundColor: pressed ? colors.bgRow : "transparent" })}
               >
                 <CloseIcon size={16} color={colors.textSecondary} />
-              </Pressable>
+              </Pressable>}
             </View>
           )}
           </View>
-          <Animated.View {...(!end && scroll ? handlers.body : {})}
-            style={[end || expanded ? { flex: 1 } : { flexShrink: 1 }, { transform: [{ translateX: horizontal }] }]}>
+          <Animated.View {...(!end && scroll && !snapped ? handlers.body : {})}
+            style={[end || expanded || snapped ? { flex: 1 } : { flexShrink: 1 }, { transform: [{ translateX: horizontal }] }]}>
           {scroll ? (
             <ScrollView
               onScroll={event => { scrollY.current = event.nativeEvent.contentOffset.y; }}

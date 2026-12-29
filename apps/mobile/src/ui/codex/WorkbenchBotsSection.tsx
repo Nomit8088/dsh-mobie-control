@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import { Pressable, ScrollView, StyleSheet, Text, useWindowDimensions, View } from "react-native";
 import type { BotHomePrefsState, BotHomePrefsStore } from "../../store/bot-home-prefs.ts";
 import type { BotStoreSnapshot } from "../../store/bot-store.ts";
 import { botFolderMoveAction } from "./bot-folder-actions.ts";
@@ -7,6 +7,7 @@ import { BotAvatar, BotPinBadge } from "./BotAvatar.tsx";
 import { BotContextMenu } from "./BotContextMenu.tsx";
 import { homeBotStatus, homeBotUnread, canOpenBotSettings, resolveDisplayBots, useBotHomeToast, type BotHomeSectionProps, type DisplayBotRow } from "./BotHomeSection.tsx";
 import { useHomeFold } from "./HomeFeedback.tsx";
+import { ChevronRightIcon } from "./icons.tsx";
 import { RotatingChevron } from "./Motion.tsx";
 import { text } from "./Primitives.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
@@ -19,6 +20,7 @@ export interface WorkbenchBotsSectionProps {
   unread?: BotHomeSectionProps["unread"];
   mutedTargets?: BotHomeSectionProps["mutedTargets"];
   onOpenBot: BotHomeSectionProps["onOpenBot"];
+  onShowAll?: () => void;
   onToast?: BotHomeSectionProps["onToast"];
 }
 
@@ -31,10 +33,14 @@ export function WorkbenchBotsSection({
   unread,
   mutedTargets,
   onOpenBot,
+  onShowAll,
   onToast: notify,
 }: WorkbenchBotsSectionProps) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
+  const { width, fontScale = 1 } = useWindowDimensions();
+  const narrow = width <= 360;
+  const previewCount = narrow && fonts.title * fontScale > 18 ? 3 : 4;
   const fold = useHomeFold();
   const onToast = useBotHomeToast(visible, notify);
   const [menuKey, setMenuKey] = useState<string | null>(null);
@@ -51,22 +57,35 @@ export function WorkbenchBotsSection({
   if (optedRows.length === 0) return null;
 
   return (
-    <View style={[styles.wrap, { borderBottomColor: colors.hairline }]}>
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel={`常用 Bot，${optedRows.length} 个，${collapsed ? "展开" : "收起"}`}
-        accessibilityState={{ expanded: !collapsed }}
-        onPress={() => {
-          fold();
-          void prefsStore?.setWorkbenchBotsCollapsed(!collapsed).catch(() => onToast("常用 Bot 折叠状态未保存，请重试", "error"));
-        }}
-        style={({ pressed }) => [styles.toggleBtn, { opacity: pressed ? 0.7 : 1 }]}
-      >
-        <RotatingChevron expanded={!collapsed} size={11} color={colors.textTertiary} />
-        <Text style={text(fonts.small, { color: colors.textSecondary, weight: "600" })}>常用 Bot</Text>
-        <Text style={text(fonts.tiny, { color: colors.textTertiary })}>{optedRows.length}</Text>
-      </Pressable>
-      {!collapsed && <View style={styles.list}>
+    <View style={{ marginHorizontal: narrow ? metrics.space.lg : metrics.space.xl, marginTop: metrics.space.sm,
+      marginBottom: collapsed ? 2 : 7, borderBottomWidth: collapsed ? StyleSheet.hairlineWidth : 0, borderBottomColor: colors.hairline }}>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm }}>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={`常用 Bot，${optedRows.length} 个，${collapsed ? "展开" : "收起"}`}
+          accessibilityState={{ expanded: !collapsed }}
+          onPress={() => {
+            fold();
+            void prefsStore?.setWorkbenchBotsCollapsed(!collapsed).catch(() => onToast("常用 Bot 折叠状态未保存，请重试", "error"));
+          }}
+          style={({ pressed }) => [styles.toggleBtn, { opacity: pressed ? 0.7 : 1 }]}
+        >
+          <Text style={text(fonts.title, { color: colors.text, weight: "700" })}>常用 Bot</Text>
+          <RotatingChevron expanded={!collapsed} size={14} color={colors.textSecondary} />
+          {collapsed && <View importantForAccessibility="no-hide-descendants" style={[styles.previews, { gap: narrow ? 1 : 4, marginLeft: narrow ? 4 : 7 }]}>
+            {optedRows.slice(0, previewCount).map(row => <View key={row.key} style={{ borderRadius: 12, backgroundColor: colors.v2Soft }}>
+              <BotAvatar avatar={row.avatar} accessory={row.accessory} name={row.displayName} size={narrow ? 20 : 24} />
+            </View>)}
+          </View>}
+        </Pressable>
+        {onShowAll && <Pressable accessibilityRole="button" accessibilityLabel="查看全部 Bot" onPress={onShowAll}
+          style={({ pressed }) => [styles.all, { opacity: pressed ? 0.65 : 1 }]}>
+          <Text style={text(fonts.small, { color: colors.textSecondary })}>全部</Text>
+          <ChevronRightIcon size={14} color={colors.textSecondary} />
+        </Pressable>}
+      </View>
+      {!collapsed && <ScrollView horizontal showsHorizontalScrollIndicator={false} keyboardShouldPersistTaps="handled"
+        style={{ flexGrow: 0 }} contentContainerStyle={[styles.list, { gap: narrow ? 2 : 6 }]}>
         {optedRows.map(row => {
           const { presence, label } = homeBotStatus(row, snapshot?.active ?? null);
           const notice = homeBotUnread(row, unread, mutedTargets);
@@ -81,20 +100,17 @@ export function WorkbenchBotsSection({
             onPress={() => onOpenBot(row.nodeId, row.botId)}
             onLongPress={() => setMenuKey(row.key)}
             delayLongPress={320}
-            style={({ pressed }) => [styles.botRow, { backgroundColor: pressed ? colors.v2Soft : "transparent" }]}
+            style={({ pressed }) => [styles.botTile, { backgroundColor: pressed ? colors.v2Soft : "transparent" }]}
           >
-            <BotAvatar avatar={row.avatar} accessory={row.accessory} name={row.displayName} size={38} presence={presence}
+            <BotAvatar avatar={row.avatar} accessory={row.accessory} name={row.displayName} size={42} presence={presence}
               unreadCount={notice.count} muted={notice.muted} />
-            <View style={{ flexShrink: 1 }}>
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 3 }}>
-                <Text numberOfLines={1} style={text(fonts.small, { color: colors.text, weight: "600", flexShrink: 1 })}>{row.displayName}</Text>
-                {pinned && <BotPinBadge name={row.displayName} />}
-              </View>
-              <Text style={text(fonts.tiny, { color: presence === "online" ? colors.online : colors.textSecondary })}>{label}</Text>
+            <View style={styles.name}>
+              <Text numberOfLines={1} ellipsizeMode="tail" style={text(fonts.small, { color: colors.text, weight: "500", flexShrink: 1 })}>{row.displayName}</Text>
+              {pinned && <BotPinBadge name={row.displayName} />}
             </View>
           </Pressable>;
         })}
-      </View>}
+      </ScrollView>}
       {visible && !collapsed && <BotContextMenu
         visible={target !== null}
         target={target}
@@ -122,30 +138,32 @@ export function WorkbenchBotsSection({
 }
 
 const styles = StyleSheet.create({
-  wrap: {
-    paddingHorizontal: metrics.space.xl,
-    paddingTop: metrics.space.xs,
-    paddingBottom: metrics.space.sm,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-  },
   toggleBtn: {
+    flex: 1,
     minHeight: 44,
     flexDirection: "row",
     alignItems: "center",
-    gap: metrics.space.xs + 2,
+    gap: 5,
   },
+  previews: { flexDirection: "row", flexShrink: 1, overflow: "hidden" },
+  all: { minHeight: 44, minWidth: 44, flexDirection: "row", alignItems: "center", justifyContent: "flex-end", gap: 2 },
   list: {
+    flexGrow: 1,
     flexDirection: "row",
-    flexWrap: "wrap",
-    rowGap: 5,
-    columnGap: 18,
+    justifyContent: "space-around",
+    paddingTop: 5,
   },
-  botRow: {
+  botTile: {
+    flexGrow: 1,
+    flexShrink: 0,
+    flexBasis: 60,
+    minWidth: 60,
+    maxWidth: "26%",
     minHeight: 44,
-    maxWidth: 128,
     borderRadius: 12,
-    flexDirection: "row",
+    paddingBottom: metrics.space.xs,
     alignItems: "center",
-    gap: metrics.space.sm,
+    gap: 3,
   },
+  name: { maxWidth: "100%", flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 3 },
 });

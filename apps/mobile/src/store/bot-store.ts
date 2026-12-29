@@ -1,5 +1,7 @@
 import { BotCoordStore } from "./bot-coord.ts";
 import { BotCoordCenter, parseCoordQuestion, type CoordLookup } from "./bot-coord-topics.ts";
+import { botHomeKey, confirmationBinding, dispatchBinding, queryBotHome, type BotHomeTarget } from "./bot-home-tasks.ts";
+import type { HomeTask, HomeTaskSource } from "./home-tasks.ts";
 /**
  * Pure-TS state store for independent remote Bots (`/bot/v1`, M4).
  *
@@ -24,6 +26,8 @@ import {
   BOT_CAP_CLI_CONNECTORS,
   BOT_CAP_COMPUTER,
   BOT_CAP_COORD_TOPICS,
+  BOT_SHARED_GROUP_ANCHOR,
+  parseBotDispatchConfigResult,
   parseBotClientFrame,
   parseBotPrivateRpcArgs, type BotPrivateCard, type BotPrivateOperation, type BotPrivateStep, type BotPrivateTopic,
   type BotPrivateCardResult, type BotPrivateLookupResult, type BotWireAction, type BotActionResult,
@@ -1136,6 +1140,15 @@ export class BotStore {
   private sessionGeneration = 0;
 
   private directoryAbort: AbortController | null = null;
+  private homeRead?: {
+    scope: string;
+    controller: AbortController;
+    results: HomeTaskSource[];
+    listeners: Set<(rows: readonly HomeTaskSource[]) => void>;
+    done: Promise<readonly HomeTaskSource[]>;
+  };
+  private homeLinks = new WeakMap<HomeTask, { scope: string; target: BotHomeTarget }>();
+  private homeDestination?: BotHomeTarget;
   private personalAbort: AbortController | null = null;
   private mutationAbort: AbortController | null = null;
   private personalPoll: ReturnType<typeof setTimeout> | null = null;
@@ -1681,6 +1694,7 @@ export class BotStore {
   setForeground(foreground: boolean): void {
     if (this.foreground === foreground) return;
     this.foreground = foreground;
+    if (!foreground) this.clearHomeTasks();
     if (foreground) this.syncSession();
     this.syncBotRecovery();
     ++this.privateEpoch;
@@ -1712,6 +1726,7 @@ export class BotStore {
     // Android also reports a change of default network when both links are online.
     const changed = state !== this.network;
     this.network = state;
+    if (state === "offline") this.clearHomeTasks();
     this.groups.setNetworkState(state);
     if (changed || (state === "online" && this.connection)) this.syncBotRecovery(state === "online");
   }
@@ -1778,6 +1793,7 @@ export class BotStore {
     this.options.cache.confirmRegistration(registration);
     this.options.taskCache?.confirmRegistration(registration);
     if (changed) {
+      this.clearHomeTasks();
       this.cachedTaskScope = null;
       this.taskQueue.forget();
       this.groupDirectory = [];
@@ -1977,6 +1993,7 @@ export class BotStore {
   }
 
   private resetSession(session: PlatformSessionRecord | null): void {
+    this.clearHomeTasks();
     this.sessionGeneration++;
     this.spacesReconnectRun++;
     this.owner = session;
@@ -2017,6 +2034,184 @@ export class BotStore {
     this.invalidate();
     await this.options.cache.retireLogin();
     await this.options.taskCache?.retireLogin();
+  }
+
+  private clearHomeTasks() {
+    this.homeRead?.controller.abort();
+    this.homeRead = undefined;
+    this.homeLinks = new WeakMap();
+    this.homeDestination = undefined;
+  }
+
+  private homeBots() {
+    return this.snapshot.bots.filter(({ bot, nodeId }) => {
+      const personal = this.findPersonalBot(nodeId, bot.botId);
+      return bot.botId !== BOT_SHARED_GROUP_ANCHOR && bot.status !== "disabled" && (!personal || personal.state === "ready");
+    });
+  }
+
+  /** Directory refresh timestamps are not authorization changes. */
+  homeTaskScope(): string {
+    if (!this.owner?.platformId || !this.registration || !this.botLinkEnabled() || this.snapshot.directoryStatus !== "ready"
+      || this.snapshot.directoryError || !sameSession(this.owner, this.options.account.getAuthorizedSession())) return "";
+    return JSON.stringify([this.sessionGeneration, this.registration.registrationId, this.registration.epoch,
+      this.options.account.currentGeneration(), this.homeBots().map(b => [botHomeKey(b), b.bot.definitionRevision, b.presence])]);
+  }
+
+  /** Temporary sockets never replace the active chat, subscribe to turns or hydrate message history. */
+  async readHomeTasks(signal: AbortSignal, onUpdate?: (sources: readonly HomeTaskSource[]) => void): Promise<readonly HomeTaskSource[]> {
+    const scope = this.homeTaskScope(), owner = this.owner, registration = this.registration;
+    if (!scope || !owner || !registration || signal.aborted) return [];
+    const { account } = this.options;
+    let read = this.homeRead;
+    if (!read || read.scope !== scope || read.controller.signal.aborted) {
+      this.clearHomeTasks();
+      const bots = this.homeBots();
+      const results = bots.map<HomeTaskSource>(entry => ({ key: botHomeKey(entry), label: entry.bot.displayName,
+        status: entry.presence === "offline" ? "offline" : "loading", items: [] }));
+      const controller = new AbortController();
+      const listeners = new Set<(rows: readonly HomeTaskSource[]) => void>();
+      const current = () => !controller.signal.aborted && this.homeTaskScope() === scope;
+      const publish = () => { for (const listener of listeners) listener([...results]); };
+      let index = 0;
+      const worker = async () => {
+        while (current() && index < bots.length) {
+          const position = index++, entry = bots[position]!;
+          if (entry.presence === "offline") continue;
+          try {
+            const { result, targets } = await queryBotHome(this.options, owner, registration, entry, controller.signal, current);
+            if (!current()) return;
+            for (const item of result.items) this.homeLinks.set(item, { scope, target: targets.get(item.key)! });
+            results[position] = result;
+          } catch {
+            if (!current()) return;
+            results[position] = { ...results[position]!, status: "unavailable" };
+          }
+          publish();
+        }
+      };
+      const done = (async () => {
+        try {
+          if (results.some(source => source.status === "loading") && (await account.ensureBusinessTime({ signal: controller.signal })).ok) {
+            await Promise.all([worker(), worker()]);
+          }
+        } catch { /* No trusted time. Keep the directory visible without task data. */ }
+        return current() ? results.map(row => row.status === "loading" ? { ...row, status: "unavailable" as const } : row) : [];
+      })();
+      this.homeRead = read = { scope, controller, listeners, results, done };
+    }
+    const listener = (rows: readonly HomeTaskSource[]) => onUpdate?.(rows);
+    read.listeners.add(listener);
+    const release = () => {
+      read.listeners.delete(listener);
+      if (!read.listeners.size && this.homeRead === read) read.controller.abort();
+    };
+    signal.addEventListener("abort", release, { once: true });
+    try {
+      listener([...read.results]);
+      const result = await read.done;
+      return signal.aborted || this.homeTaskScope() !== scope ? [] : result;
+    } finally {
+      signal.removeEventListener("abort", release);
+      release();
+      if (this.homeRead === read) this.homeRead = undefined;
+    }
+  }
+
+  prepareHomeTask(item: HomeTask): boolean {
+    const entry = this.homeLinks.get(item);
+    if (!entry || this.homeTaskScope() !== entry.scope || this.options.account.sampleTrustedTime().now >= entry.target.expiresAt
+      || this.homeDestination) return false;
+    this.homeDestination = entry.target;
+    return true;
+  }
+
+  takeHomeTask(nodeId: string, botId: string) {
+    const target = this.homeDestination;
+    this.homeDestination = undefined;
+    return target?.origin.nodeId === nodeId && target.origin.botId === botId ? target : undefined;
+  }
+
+  /** Re-authorize the exact original object after the user opened its chat, never a similarly named fallback. */
+  async locateHomeTask(target: BotHomeTarget, signal: AbortSignal) {
+    const conn = this.connection;
+    if (!conn) return false;
+    const { origin, link } = target, { context } = conn, { threadId } = origin;
+    const current = () => !signal.aborted && this.foreground && this.isCurrentAuthorizedConnection(conn)
+      && context.bindingId === target.bindingId && context.nodeId === origin.nodeId && context.botId === origin.botId
+      && botAuthEpochsEqual(context.authEpoch, target.authEpoch) && this.options.account.sampleTrustedTime().now < target.expiresAt;
+    if (!current()) return false;
+    if (this.currentThreadId(conn) !== threadId) {
+      const before = this.currentThreadId(conn);
+      const threads = await this.refreshThreads({ signal });
+      if (!current() || before !== this.currentThreadId(conn) || !threads.some(t => t.threadId === threadId && !t.archived)
+        || !await this.selectThread(threadId, signal)) return false;
+    }
+    const same = () => current() && this.currentThreadId(conn) === threadId;
+    if (!same()) return false;
+    if (link.kind === "turn") return this.snapshot.active?.streaming?.turnId === link.turnId;
+    if (link.kind === "card") {
+      if (link.checking) {
+        await this.refreshPrivateRecords();
+        if (!same()) return false;
+      }
+      const found = await this.loadPrivateCard(origin.confirmId!);
+      return same() && !!found && found.card.source.threadId === threadId && found.card.source.spaceId === origin.spaceId
+        && found.card.source.contextId === link.contextId && confirmationBinding(found.card) === link.confirmation
+        && (!link.checking || found.card.decision !== "pending" || this.snapshot.active?.privateChecking?.includes(found.card.confirmId) === true);
+    }
+    if (link.kind === "live" && !link.hostId) return this.snapshot.active?.pendingConfirmations.some(row =>
+      confirmationBinding(row.confirmation) === link.confirmation && this.isApprovalInThread(row.confirmation.turnId, threadId)) === true;
+    const unscoped = () => {
+      const spaces = this.spaces.getSnapshot(), turn = this.snapshot.active?.streaming?.turnId;
+      return spaces.error !== SPACES_DENIED_TEXT && !this.spaces.threadSpace(threadId) && !this.spaces.sendTarget(threadId)
+        && !(turn && spaces.turnRoutes[turn]);
+    };
+    if (!unscoped() || !this.isCurrentDshConnection(context)) return false;
+    if (!this.snapshot.active?.dshAccess) await this.dshConnection(context, { action: "list" }, signal);
+    const allowed = () => same() && unscoped() && this.snapshot.active?.dshAccess?.context === context && (link.kind === "goal"
+      ? this.supportsCoordTopics() : !!link.hostId && this.snapshot.active.dshAccess.hosts.has(link.hostId));
+    if (!allowed()) return false;
+    if (link.kind === "goal") {
+      await this.openCoord({ kind: "topic", threadId, goalId: link.goalId, minRevision: link.revision });
+      return allowed() && this.coordCenter.getSnapshot()?.detail?.goal.goalId === link.goalId;
+    }
+    if (link.kind === "managed") {
+      if (!supportsBotTasksView(context) || context.managedSkillSpaceId !== origin.spaceId) return false;
+      await this.openTaskDetail(link.taskId, task => allowed() && task.bindingRevision === link.bindingRevision
+        && task.contextId === link.contextId && task.target.hostId === link.hostId && task.latestCommand?.commandId === link.commandId);
+      const detail = this.snapshot.active?.tasks.detail;
+      return allowed() && detail?.taskId === link.taskId && !detail.error && detail.task.latestCommand?.commandId === link.commandId;
+    }
+    if (link.kind === "dispatch") {
+      if (!supportsBotDispatchConfig(context)) return false;
+      const result = parseBotDispatchConfigResult("bot/dispatch/inspect", await conn.rpc("bot/dispatch/inspect",
+        { schemaVersion: 1, threadId, dispatchId: link.dispatchId, attemptId: link.attemptId }, { signal }));
+      const task = result?.task;
+      if (!allowed() || !task?.canOpenWorkbench || task.revision < link.revision || dispatchBinding(task) !== link.binding) return false;
+      this.privateDispatch.ingestTasks([task]);
+      const { tasks, expandedTaskIds } = this.privateDispatch.getSnapshot();
+      const displayed = tasks[task.attemptId];
+      if (!displayed?.canOpenWorkbench || dispatchBinding(displayed) !== link.binding) return false;
+      if (!expandedTaskIds.includes(task.attemptId)) this.privateDispatch.toggleTaskExpanded(task.attemptId);
+      return true;
+    }
+    if (link.kind === "pending") {
+      await this.coord.refresh();
+      const seen = new Set<string>();
+      while (allowed()) {
+        const page = this.coord.getSnapshot();
+        if (!page?.online || page.threadId !== threadId) break;
+        if (page.pending.some(row => confirmationBinding(row) === link.confirmation && row.preview.hostId === link.hostId
+          && !this.snapshot.active?.privateChecking?.includes(row.confirmId))) return true;
+        if (!page.pendingCursor || seen.has(page.pendingCursor) || seen.size >= 40) break;
+        seen.add(page.pendingCursor);
+        await this.coord.refresh("pending");
+      }
+      return false;
+    }
+    return this.snapshot.active?.pendingConfirmations.some(row => confirmationBinding(row.confirmation) === link.confirmation
+      && this.isApprovalInThread(row.confirmation.turnId, threadId)) === true;
   }
 
   async refreshDirectory(): Promise<void> {
@@ -5603,7 +5798,7 @@ export class BotStore {
     );
   }
 
-  async openTaskDetail(taskId: string): Promise<void> {
+  async openTaskDetail(taskId: string, matchesOrigin?: (task: BotTaskView) => boolean): Promise<void> {
     const active = this.snapshot.active;
     if (!active) return;
     const conn = this.connection;
@@ -5625,7 +5820,7 @@ export class BotStore {
     const evidenceEpoch = this.taskEvidenceEpoch;
 
     if (!canFetch) {
-      if (active.connectionState === "revoked" || active.tasks.degradedReason === "revoked") {
+      if (matchesOrigin || active.connectionState === "revoked" || active.tasks.degradedReason === "revoked") {
         return;
       }
       const isOffline = !conn
@@ -5709,7 +5904,7 @@ export class BotStore {
       return;
     }
 
-    const initialDetail: BotTaskDetailState | null = existingDetail
+    const initialDetail: BotTaskDetailState | null = matchesOrigin ? null : existingDetail
       ? {
           ...existingDetail,
           task: cached ?? existingDetail.task,
@@ -5756,6 +5951,7 @@ export class BotStore {
         || detailRes.task.taskId !== taskId
         || detailRes.task.originThreadId !== threadId
         || detailRes.task.spaceId !== context!.managedSkillSpaceId
+        || (matchesOrigin && !matchesOrigin(detailRes.task))
       ) {
         throw new BotError("protocol/bad-frame", "任务详情响应无效或作用域不匹配");
       }

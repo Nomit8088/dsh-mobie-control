@@ -21,6 +21,16 @@ export interface SessionTimelineValue {
   sessionId: string; enabled: boolean; activeTreeId: string | null; trees: TimelineTree[];
   annotations: TimelineAnnotation[]; reports: TimelineReport[]; error: string | null; periodsMs?: number[]; truncated?: boolean;
 }
+/** Exclusive mobile/v3 read of already-loaded sessions. No reports, arguments or session paths. */
+export const CAP_SESSION_TIMELINE_OVERVIEW = 'session/timeline/overview/get' as const;
+export const TIMELINE_OVERVIEW_LIMIT = 20;
+export interface SessionTimelineOverviewArgs { sessionIds: string[] }
+export interface SessionTimelineOverviewItem {
+  sessionId: string; treeId: string; step: string; status: 'active' | 'pending' | 'paused' | 'blocked';
+  progressBps: number; completed: number; total: number;
+}
+/** Missing entries have no available measurement. A completed tree alone cannot establish a successful outcome. */
+export interface SessionTimelineOverviewValue { items: SessionTimelineOverviewItem[] }
 export type TimelineAction =
   | { action: 'annotate'; target: TimelineTarget; text: string }
   | { action: 'control'; target: Exclude<TimelineTarget, { kind: 'report' }>; intent: 'pause' | 'resume'; text: string }
@@ -36,6 +46,21 @@ export interface SessionActivitySendArgs extends SessionWrite { childSessionId: 
 function record(v: unknown): v is Record<string, unknown> { return !!v && typeof v === 'object' && !Array.isArray(v); }
 function text(v: unknown, max = 256): v is string { return typeof v === 'string' && !!v.trim() && v.length <= max; }
 function id(v: unknown): v is string { return text(v, 80) && v.trim() === v; }
+function sessionId(v: unknown): v is string { return text(v) && v.trim() === v && !/[\u0000-\u001f\u007f]/u.test(v); }
+export function isSessionTimelineOverviewArgs(v: unknown): v is SessionTimelineOverviewArgs {
+  return record(v) && Object.keys(v).length === 1 && Array.isArray(v.sessionIds) && v.sessionIds.length > 0 &&
+    v.sessionIds.length <= TIMELINE_OVERVIEW_LIMIT && [...v.sessionIds].every(sessionId) && new Set(v.sessionIds).size === v.sessionIds.length;
+}
+export function isSessionTimelineOverviewValue(v: unknown, requested: readonly string[]): v is SessionTimelineOverviewValue {
+  if (!record(v) || Object.keys(v).length !== 1 || !Array.isArray(v.items) || v.items.length > TIMELINE_OVERVIEW_LIMIT) return false;
+  const remaining = new Set(requested);
+  return [...v.items].every(row => record(row) && Object.keys(row).length === 7 && sessionId(row.sessionId) && remaining.delete(row.sessionId)
+    && id(row.treeId) && sessionId(row.treeId) && text(row.step, 120) && !/[\u0000-\u001f\u007f]/u.test(row.step)
+    && (row.status === 'active' || row.status === 'paused' || row.status === 'pending' || row.status === 'blocked')
+    && typeof row.progressBps === 'number' && Number.isInteger(row.progressBps) && row.progressBps >= 0 && row.progressBps < 10000
+    && typeof row.completed === 'number' && Number.isSafeInteger(row.completed) && row.completed >= 0
+    && typeof row.total === 'number' && Number.isSafeInteger(row.total) && row.total > row.completed);
+}
 function priority(v: unknown): v is TimelinePriority { return v === null || v === 'P0' || v === 'P1' || v === 'P2' || v === 'P3'; }
 function time(v: unknown): v is number { return typeof v === 'number' && v >= 0 && v <= 8.64e15; }
 function target(v: unknown): v is TimelineTarget {

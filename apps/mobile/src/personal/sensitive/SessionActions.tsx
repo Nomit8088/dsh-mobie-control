@@ -9,13 +9,13 @@ import { formatByteSize } from "../../ui/codex/session-progress.ts";
 import { ActionButton, ListRow, text } from "../../ui/codex/Primitives.tsx";
 import { CodexSheet } from "../../ui/codex/Sheet.tsx";
 import { useCodexColors, useCodexFonts } from "../../ui/codex/tokens.ts";
-import type { PersonalWorkbench, Session } from "../workbench.ts";
+import type { PersonalPendingTarget, PersonalWorkbench, Session } from "../workbench.ts";
 import { personalPreviewMode, type PersonalFile } from "./files.ts";
 import type { PersonalCard, PersonalDecision } from "./pending.ts";
 
 type PanelProps = { bench: PersonalWorkbench; close: () => void };
 
-function PendingSheet({ bench, close }: PanelProps) {
+function PendingSheet({ bench, close, target }: PanelProps & { target?: PersonalPendingTarget }) {
   const colors = useCodexColors(), fonts = useCodexFonts();
   const [items, setItems] = useState<PersonalCard[]>([]);
   const [notice, setNotice] = useState("正在核对待办…");
@@ -36,9 +36,11 @@ function PendingSheet({ bench, close }: PanelProps) {
     let timer: ReturnType<typeof setTimeout> | undefined;
     void bench.cards().then(cards => {
       if (active.current !== page) return;
-      setItems(cards);
-      setNotice(cards.length ? "仅显示当前会话获准处理的事项。" : "当前没有可在此手机处理的待办。");
-      const expires = Math.min(...cards.map(c => c.expiresAt ?? Infinity));
+      const matching = target ? cards.filter(card => card.kind === target.kind && card.pendingId === target.pendingId
+        && card.interactionKey === target.interactionKey) : cards;
+      setItems(matching);
+      setNotice(matching.length ? "仅显示当前会话获准处理的事项。" : target ? "原请求已变化或暂时无法核实，请返回查看最新待办。" : "当前没有可在此手机处理的待办。");
+      const expires = Math.min(...matching.map(c => c.expiresAt ?? Infinity));
       if (Number.isFinite(expires)) timer = setTimeout(dismiss, Math.min(2_147_483_647, Math.max(0, expires - Date.now())));
     }).catch(() => { if (active.current === page) setNotice("未能核对待办，请关闭后重新查看。"); });
     return () => {
@@ -46,7 +48,7 @@ function PendingSheet({ bench, close }: PanelProps) {
       listener.remove();
       if (active.current === page) { active.current = null; bench.dismissCards(); }
     };
-  }, [bench]);
+  }, [bench, target]);
   function current() {
     const page = active.current;
     return page && page.confirmation === confirmation && !page.submitting && !busy && AppState.currentState === "active" ? page : null;
@@ -166,14 +168,16 @@ function FileSheet({ bench, close }: PanelProps) {
   </CodexSheet>;
 }
 
-export function SessionActions({ bench, session, revision }: { bench: PersonalWorkbench; session: Session; revision: number }) {
-  const [panel, setPanel] = useState<"pending" | "files">();
+export function SessionActions({ bench, session, revision, initialPending }: {
+  bench: PersonalWorkbench; session: Session; revision: number; initialPending?: PersonalPendingTarget;
+}) {
+  const [panel, setPanel] = useState<"pending" | "target" | "files" | undefined>(initialPending ? "target" : undefined);
   const close = () => setPanel(undefined);
   if (!session.canAnswer && !session.canApprove && !session.canReadFiles) return null;
   return <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
     {(session.canAnswer || session.canApprove) && <ActionButton size="sm" label="会话待办" onPress={() => setPanel("pending")} />}
     {session.canReadFiles && <ActionButton size="sm" label="交付文件" onPress={() => setPanel("files")} />}
-    {panel === "pending" && <PendingSheet key={revision} bench={bench} close={close} />}
+    {(panel === "pending" || panel === "target") && <PendingSheet key={revision} bench={bench} close={close} target={panel === "target" ? initialPending : undefined} />}
     {panel === "files" && <FileSheet bench={bench} close={close} />}
   </View>;
 }

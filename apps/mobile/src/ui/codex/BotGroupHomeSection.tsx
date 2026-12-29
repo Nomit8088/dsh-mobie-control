@@ -41,7 +41,9 @@ function groupPreview(entry: HomeGroupEntry): string {
  * The 「群聊」 section between the pin stage and the Bot sections. Same collapsible header as 「我的 Bot」;
  * creating and joining live behind the home "+".
  */
-export function BotGroupHomeSection({ rows, expanded, directoryError, sharedError, compact = false, unread, mutedTargets, onToggle, onOpen, onMenu }: {
+export function BotGroupHomeSection({ rows, expanded, directoryError, sharedError, compact = false, flat, organizing, unread, mutedTargets, onToggle, onOpen, onMenu }: {
+  flat?: boolean;
+  organizing?: boolean;
   rows: readonly HomeGroupEntry[];
   expanded: boolean;
   directoryError: string | null;
@@ -56,7 +58,7 @@ export function BotGroupHomeSection({ rows, expanded, directoryError, sharedErro
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   return <View style={styles.section}>
-    {rows.length > 0 ? <Pressable
+    {!flat && rows.length > 0 ? <Pressable
       accessibilityRole="button"
       accessibilityLabel={`群聊，${rows.length} 个`}
       accessibilityState={{ expanded }}
@@ -67,7 +69,7 @@ export function BotGroupHomeSection({ rows, expanded, directoryError, sharedErro
       <Text style={text(fonts.tiny, { color: colors.textTertiary })}>{rows.length}</Text>
       <RotatingChevron expanded={expanded} size={11} color={colors.textTertiary} />
     </Pressable> : null}
-    {expanded ? rows.map((entry, index) => {
+    {flat || expanded ? rows.map((entry, index) => {
       const running = entry.kind === "personal" && entry.summary.running;
       const kindLabel = entry.kind === "shared" ? "协作群" : "个人群";
       const preview = groupPreview(entry);
@@ -78,7 +80,7 @@ export function BotGroupHomeSection({ rows, expanded, directoryError, sharedErro
       const unreadA11y = unreadCount > 0 ? `${unreadCount} 条未读${muted ? "（已静音）" : ""}` : null;
       return <Pressable key={entry.key} accessibilityRole="button"
         accessibilityLabel={[entry.title, kindLabel, running ? "正在回复" : null, unreadA11y, time, preview].filter(Boolean).join("，")}
-        accessibilityHint={MENU_HINT}
+        accessibilityHint={organizing ? "点按整理群聊" : MENU_HINT}
         accessibilityActions={MENU_ACTION}
         onAccessibilityAction={event => { if (event.nativeEvent.actionName === "longpress") onMenu(entry); }}
         onPress={() => onOpen(entry.target)}

@@ -3,12 +3,13 @@ import type { SessionAttachmentArgs, SessionAttachmentValue } from "./session-at
 import type { SessionResume } from "./session-resume.ts";
 import type { TurnDiffArgs, TurnDiffPatch, TurnDiffPatchArgs, TurnDiffSummary } from "./turn-diff.ts";
 import type { WorkspaceReviewMethodArgsMap, WorkspaceReviewMethodValueMap } from "./workspace-review.ts";
+import type { WorkspaceManagementMethodArgsMap, WorkspaceManagementMethodValueMap } from "./workspace-management.ts";
 import type { DevPreviewMethodArgsMap, DevPreviewMethodValueMap } from "./dev-preview.ts";
 import type { ScheduleMethodArgsMap, ScheduleMethodValueMap } from "./schedules.ts";
 import type { PluginInteractionMethodArgsMap, PluginInteractionMethodValueMap } from "./plugin-interactions.ts";
 import type { DeviceControlMethodArgsMap, DeviceControlMethodValueMap } from "./device-control.ts";
 import type { SessionActivityValue, SessionActivityHistoryValue, SessionJobOutputValue, SessionJobKillValue } from "./activity.ts";
-import type { SessionActivitySendArgs, SessionActivitySendValue, SessionTeamUpdateArgs, SessionTeamValue, SessionTimelineUpdateArgs, SessionTimelineValue } from "./timeline.ts";
+import type { SessionActivitySendArgs, SessionActivitySendValue, SessionTeamUpdateArgs, SessionTeamValue, SessionTimelineOverviewArgs, SessionTimelineOverviewValue, SessionTimelineUpdateArgs, SessionTimelineValue } from "./timeline.ts";
 import type { SessionGoalUpdateArgs, SessionGoalValue } from "./goals.ts";
 import type { HostInfo } from "./frames.ts";
 import type { NotificationSubscribeArgs, NotificationSubscribeValue } from "./notifications.ts";
@@ -295,7 +296,7 @@ export interface CommandExecuteValue {
     text?: string;
     duplicate?: boolean;
 }
-export interface MethodArgsMap extends DeviceControlMethodArgsMap, ScheduleMethodArgsMap, PluginInteractionMethodArgsMap, WorkspaceReviewMethodArgsMap, DevPreviewMethodArgsMap {
+export interface MethodArgsMap extends DeviceControlMethodArgsMap, ScheduleMethodArgsMap, PluginInteractionMethodArgsMap, WorkspaceReviewMethodArgsMap, WorkspaceManagementMethodArgsMap, DevPreviewMethodArgsMap {
     "account/context": Record<string, never>;
     "session/attachment": SessionAttachmentArgs;
     "session/turn-diff/summary": TurnDiffArgs;
@@ -307,6 +308,7 @@ export interface MethodArgsMap extends DeviceControlMethodArgsMap, ScheduleMetho
     "session/timeline/get": {
         sessionId: string;
     };
+    "session/timeline/overview/get": SessionTimelineOverviewArgs;
     "session/timeline/update": SessionTimelineUpdateArgs;
     "session/team/get": {
         sessionId: string;
@@ -593,7 +595,7 @@ export interface MethodArgsMap extends DeviceControlMethodArgsMap, ScheduleMetho
         answers: QuestionAnswerItem[];
     };
 }
-export type MethodValueMap = DeviceControlMethodValueMap & ScheduleMethodValueMap & PluginInteractionMethodValueMap & WorkspaceReviewMethodValueMap & DevPreviewMethodValueMap & {
+export type MethodValueMap = DeviceControlMethodValueMap & ScheduleMethodValueMap & PluginInteractionMethodValueMap & WorkspaceReviewMethodValueMap & WorkspaceManagementMethodValueMap & DevPreviewMethodValueMap & {
     "session/attachment": SessionAttachmentValue;
     "session/turn-diff/summary": TurnDiffSummary | null;
     "session/turn-diff/patch": TurnDiffPatch | null;
@@ -602,6 +604,7 @@ export type MethodValueMap = DeviceControlMethodValueMap & ScheduleMethodValueMa
     "session/activity": SessionActivityValue;
     "session/activity/send": SessionActivitySendValue;
     "session/timeline/get": SessionTimelineValue;
+    "session/timeline/overview/get": SessionTimelineOverviewValue;
     "session/timeline/update": SessionTimelineValue;
     "session/team/get": SessionTeamValue;
     "session/team/update": SessionTeamValue;

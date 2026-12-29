@@ -74,6 +74,25 @@ export interface SessionTimelineValue {
     periodsMs?: number[];
     truncated?: boolean;
 }
+/** Exclusive mobile/v3 read of already-loaded sessions. No reports, arguments or session paths. */
+export declare const CAP_SESSION_TIMELINE_OVERVIEW: "session/timeline/overview/get";
+export declare const TIMELINE_OVERVIEW_LIMIT = 20;
+export interface SessionTimelineOverviewArgs {
+    sessionIds: string[];
+}
+export interface SessionTimelineOverviewItem {
+    sessionId: string;
+    treeId: string;
+    step: string;
+    status: 'active' | 'pending' | 'paused' | 'blocked';
+    progressBps: number;
+    completed: number;
+    total: number;
+}
+/** Missing entries have no available measurement. A completed tree alone cannot establish a successful outcome. */
+export interface SessionTimelineOverviewValue {
+    items: SessionTimelineOverviewItem[];
+}
 export type TimelineAction = {
     action: 'annotate';
     target: TimelineTarget;
@@ -113,6 +132,8 @@ export interface SessionActivitySendArgs extends SessionWrite {
     childSessionId: string;
     text: string;
 }
+export declare function isSessionTimelineOverviewArgs(v: unknown): v is SessionTimelineOverviewArgs;
+export declare function isSessionTimelineOverviewValue(v: unknown, requested: readonly string[]): v is SessionTimelineOverviewValue;
 export declare function isTimelineAction(v: unknown): v is TimelineAction;
 export declare function isSessionTimelineUpdateArgs(v: unknown): v is SessionTimelineUpdateArgs;
 export declare function isSessionTeamUpdateArgs(v: unknown): v is SessionTeamUpdateArgs;

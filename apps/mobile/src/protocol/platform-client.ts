@@ -6,6 +6,7 @@ import {
   type SessionAccessView,
   type MethodArgsMap,
   type MethodValueMap,
+  type WorkspaceManagementMethod,
   type NasReadRequest,
   type NasTarget,
   type PingFrame,
@@ -26,9 +27,9 @@ type MutatingMethod = "session/create" | "session/fork" | "session/send" | "sess
   | "session/rename" | "session/archive" | "session/unarchive" | "session/pin" | "session/unpin" | "session/reorder"
   | "session/timeline/update" | "session/team/update" | "session/activity/send"
   | "session/goal/update" | "session/job/kill" | "approval/respond" | "question/respond" | "session/settings/update" | "command/execute";
-type ReadMethod = "host/info" | "workspace/list" | "session/list" | "session/search" | "session/history" | "session/subscribe" | "session/unsubscribe" | "session/projections" | "session/attachment" | "pending/list" | "notification/subscribe"
+type ReadMethod = "host/info" | "workspace/list" | "session/list" | "session/list/page" | "session/search" | "session/history" | "session/subscribe" | "session/unsubscribe" | "session/projections" | "session/attachment" | "pending/list" | "notification/subscribe"
   | "session/goal/get" | "session/activity" | "session/activity/history" | "session/job/output" | "command/list" | "skill/list"
-  | "session/timeline/get" | "session/team/get"
+  | "session/timeline/get" | "session/timeline/overview/get" | "session/team/get"
   | "control/catalog" | "session/settings/get" | "session/references/list"
   | "session/turn-diff/summary" | "session/turn-diff/patch"
   | "workspace/git-diff/summary" | "workspace/git-diff/patch" | "workspace/tree" | "workspace/file/read"
@@ -37,8 +38,8 @@ type ReadMethod = "host/info" | "workspace/list" | "session/list" | "session/sea
   | "file/list" | "file/stat" | "file/read" | "file/read/abort" | "file/preview/stat" | "file/preview/read" | "file/preview/abort"
   | "file/resource/stat" | "file/resource/read" | "file/resource/abort"
   | "attachment/begin" | "attachment/chunk" | "attachment/commit" | "attachment/abort";
-/** Host CAS methods. They reject an extra operationId, so they stay off the mutating envelope. */
-type HostMethod = "schedule/update" | "schedule/delete" | "schedule/pause" | "schedule/resume" | "schedule/run"
+/** Host methods with their own exact request contracts, including any required operationId. */
+type HostMethod = WorkspaceManagementMethod | "schedule/update" | "schedule/delete" | "schedule/pause" | "schedule/resume" | "schedule/run"
   | "plugin/interactions/invoke" | "plugin/interactions/cancel";
 type PlatformArgs = Pick<MethodArgsMap, ReadMethod | HostMethod> & {
   [M in MutatingMethod]: MethodArgsMap[M] & { operationId: string } &

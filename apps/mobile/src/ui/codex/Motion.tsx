@@ -197,12 +197,14 @@ export function PulseView({
   active = true,
   minOpacity = 0.35,
   duration = 900,
+  iterations = -1,
   style,
   children,
 }: {
   active?: boolean;
   minOpacity?: number;
   duration?: number;
+  iterations?: number;
   style?: StyleProp<ViewStyle>;
   children: ReactNode;
 }) {
@@ -232,10 +234,11 @@ export function PulseView({
           isInteraction: false,
         }),
       ]),
+      { iterations },
     );
     loop.start();
     return () => loop.stop();
-  }, [active, duration, minOpacity, motionPaused, opacity]);
+  }, [active, duration, iterations, minOpacity, motionPaused, opacity]);
 
   return <Animated.View style={[style, { opacity }]}>{children}</Animated.View>;
 }

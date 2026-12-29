@@ -1,34 +1,40 @@
-import { isPersonalResourceId, parsePersonalScope, platformInteger, type MethodValueMap, type SessionListPageValue, type SessionPage } from "@dsh-mobile/protocol";
+import { CAP_PENDING_INTERACTION_KEY, isPersonalResourceId, parsePersonalScope, platformInteger, type MethodValueMap, type SessionListPageValue, type SessionPage } from "@dsh-mobile/protocol";
 import { createChatReducer } from "../chat/index.ts";
 import type { ChatReducer, ChatViewState } from "../contracts/chat.ts";
 import { businessRecord } from "../protocol/platform-client.ts";
 import { prepareSessionResume } from "../protocol/session-resume.ts";
 import { isAssistantInner, isSessionRecord } from "../store/platform-business/parsers.ts";
+import { homeTaskSnapshot, hostTaskSource, type HomeTask } from "../store/home-tasks.ts";
+import { hostOverview } from "../store/host-home-tasks.ts";
 import type { PersonalClient } from "./access.ts";
 import { pendingOperation, PersonalOperations, type OperationRecord } from "./operations.ts";
-import { PersonalPending, permitted, type PersonalCard, type PersonalDecision } from "./sensitive/pending.ts";
+import { PersonalPending, permitted, readPersonalCards, type PersonalCard, type PersonalDecision } from "./sensitive/pending.ts";
 import { PersonalFiles } from "./sensitive/files.ts";
 import { createPersonalAlerts, type PersonalAlerts } from "./alerts.ts";
 import { PersonalCache } from "./cache.ts";
 
 export interface Session {
   sessionId: string; title: string; canSend: boolean; canApprove: boolean; canAnswer: boolean; canReadFiles: boolean;
+  running?: boolean; updatedAt?: number;
 }
+export type PersonalPendingTarget = Pick<PersonalCard, "kind" | "pendingId" | "interactionKey">;
 interface WorkbenchState {
   sessions: Session[]; operations: OperationRecord[]; chat?: ChatViewState; pending: boolean; error?: string;
   pendingRevision: number; settlement?: string; subscriptionKey?: string;
+  initialPending?: PersonalPendingTarget;
 }
 const empty = (): WorkbenchState => ({ sessions: [], operations: [], pending: false, pendingRevision: 0 });
 const malformed = () => new Error("protocol/bad-frame");
 const token = (v: unknown): v is string => typeof v === "string" && /^[A-Za-z0-9._:-]{1,128}$/.test(v);
 
-async function listSessions(client: PersonalClient) {
+async function listSessions(client: PersonalClient, current?: () => boolean) {
   const sessions = new Map<string, Session>();
   let cursor: string | undefined, total: number | undefined;
   do {
     const page = await client.read("session/list/page", { limit: 50, ...(cursor && { cursor }) }) as
       SessionListPageValue & { actionsBySession: Record<string, unknown> };
     client.check();
+    if (current && !current()) throw new Error("permission/denied");
     if (!page || !Array.isArray(page.items) || page.items.length > 50 || !platformInteger(page.total)
       || sessions.size + page.items.length > page.total || (total !== undefined && total !== page.total) || typeof page.hasMore !== "boolean"
       || (page.hasMore ? !token(page.nextCursor) || !page.items.length : page.nextCursor !== undefined)
@@ -41,6 +47,7 @@ async function listSessions(client: PersonalClient) {
       const actions = parsePersonalScope({ rules: [rule] }, "workbench")?.rules[0]?.actions;
       if (!actions) throw malformed();
       sessions.set(item.sessionId, { sessionId: item.sessionId, title: typeof item.title === "string" && item.title.trim() || "未命名会话",
+        ...(typeof item.running === "boolean" && { running: item.running }), ...(platformInteger(item.updatedAt) && { updatedAt: item.updatedAt }),
         canSend: client.supports("session/send") && actions.includes("session.send"),
         canApprove: actions.includes("pending.approval") && client.supports("pending/list") && client.supports("approval/respond"),
         canAnswer: actions.includes("pending.question") && client.supports("pending/list") && client.supports("question/respond"),
@@ -69,6 +76,9 @@ export class PersonalWorkbench {
   private selection = 0;
   private writing?: { operationId?: string; onReserved?: (id: string) => void };
   private resyncing = false;
+  private homeRead = 0;
+  private home?: { items: readonly HomeTask[]; state: WorkbenchState; expiresAt: number };
+  private freshList = false;
 
   constructor(client: PersonalClient) {
     this.client = client;
@@ -106,6 +116,7 @@ export class PersonalWorkbench {
 
   dispose() {
     this.retired = true;
+    this.clearHomeTasks();
     this.selection++;
     this.cache.clear();
     this.alerts.dispose();
@@ -130,6 +141,7 @@ export class PersonalWorkbench {
     const operations = await this.operations.recover();
     this.client.check();
     if (this.retired || generation !== this.selection) return;
+    this.freshList = true;
     this.publish({ sessions, operations });
     const id = preferred ? sessions.find(s => s.sessionId === preferred)?.sessionId : sessions.length === 1 ? sessions[0]?.sessionId : undefined;
     if (id) await this.open(id);
@@ -150,7 +162,57 @@ export class PersonalWorkbench {
     if (this.client.supports("session/unsubscribe")) void this.client.read("session/unsubscribe", { subId }).catch(() => {});
   }
 
+  clearHomeTasks() {
+    ++this.homeRead;
+    this.home = undefined;
+  }
+
+  /** Direct connections use only this socket's list and journal, never a managed account lease. */
+  async readHomeTasks() {
+    this.clearHomeTasks();
+    const ticket = this.homeRead, before = this.state;
+    const current = () => !this.retired && ticket === this.homeRead && before === this.state && !this.follow && !this.opening;
+    if (!current()) throw new Error("permission/denied");
+    this.client.check();
+    const reuse = this.freshList;
+    this.freshList = false;
+    const directory = reuse ? before.sessions : await listSessions(this.client, current);
+    if (!current()) throw new Error("permission/denied");
+    const original = new Map(before.sessions.map(s => [s.sessionId, s]));
+    const sessions = directory.flatMap(row => {
+      const known = original.get(row.sessionId);
+      return known ? [{ ...row, canApprove: known.canApprove && row.canApprove, canAnswer: known.canAnswer && row.canAnswer }] : [];
+    });
+    const cards = sessions.some(s => s.canApprove || s.canAnswer)
+      ? await readPersonalCards(this.client, sessions, current).catch(() => undefined) : undefined;
+    this.client.check();
+    if (!current()) throw new Error("permission/denied");
+    const { bindingId, grantRev, name, targetId } = this.client.binding;
+    const hostId = JSON.stringify(["personal", targetId, bindingId, grantRev, this.client.connectionId]);
+    const now = Date.now();
+    // The personal parser has verified every interaction key. This flag only controls the local projection.
+    const overview = hostOverview({ hostId, bindingId, sessions, checkedAt: now,
+      decisions: cards?.items.filter(card => !this.alreadyHandled(card)), caps: [CAP_PENDING_INTERACTION_KEY] });
+    const source = hostTaskSource({ hostId, revision: hostId, label: name, offline: false }, overview, now);
+    const snapshot = homeTaskSnapshot([source], now);
+    this.home = { items: snapshot.items, state: before, expiresAt: now + 90_000 };
+    return snapshot;
+  }
+
+  async openHomeTask(item: HomeTask) {
+    if (this.retired || this.home?.state !== this.state || !this.home.items.includes(item) || item.origin.kind !== "host"
+      || Math.min(item.expiresAt ?? Infinity, this.home.expiresAt) <= Date.now()) {
+      throw new Error("permission/denied");
+    }
+    this.client.check();
+    const { sessionId, pending } = item.origin;
+    if (pending && !pending.interactionKey) throw new Error("permission/denied");
+    return this.open(sessionId, pending && { kind: pending.kind, pendingId: pending.pendingId, interactionKey: pending.interactionKey! });
+  }
+
   back() {
+    this.clearHomeTasks();
+    this.freshList = false;
     if (this.follow) this.alerts.clear();
     this.pending?.invalidate();
     this.deliverables?.cancel();
@@ -158,12 +220,12 @@ export class PersonalWorkbench {
     this.selection++;
     const previous = this.follow;
     this.follow = this.opening = undefined;
-    this.publish({ chat: undefined, subscriptionKey: undefined, pending: false, error: undefined, settlement: undefined,
+    this.publish({ chat: undefined, subscriptionKey: undefined, initialPending: undefined, pending: false, error: undefined, settlement: undefined,
       pendingRevision: this.state.pendingRevision + 1 });
     if (previous) this.release(previous.subId);
   }
 
-  async open(sessionId: string) {
+  async open(sessionId: string, initialPending?: PersonalPendingTarget) {
     const session = this.state.sessions.find(s => s.sessionId === sessionId);
     if (!session) throw new Error("permission/denied");
     this.back();
@@ -192,7 +254,7 @@ export class PersonalWorkbench {
       this.opening = undefined;
       subId = undefined;
       // React may coalesce the intermediate empty view with a new subscription to the same session.
-      this.publish({ chat: reducer.getState(), subscriptionKey: `${this.client.connectionId}:${this.selection}`,
+      this.publish({ chat: reducer.getState(), subscriptionKey: `${this.client.connectionId}:${this.selection}`, initialPending,
         pending: snapshot.projections?.pendingOnHost === true });
       for (const frame of opening.events) this.receive(frame);
     } finally {
@@ -283,14 +345,18 @@ export class PersonalWorkbench {
     } finally { this.writing = undefined; }
   }
 
+  private alreadyHandled(card: PersonalCard) {
+    return this.state.operations.some(r => r.resourceId === card.sessionId && r.pendingId === card.pendingId && r.method === `${card.kind}/respond`
+      && (pendingOperation(r) || r.interactionKey === card.interactionKey && r.status !== "not_dispatched"));
+  }
+
   async cards() {
     const pending = this.pending;
     if (!pending) throw new Error("permission/denied");
     const cards = await pending.list();
     this.client.check();
     if (pending !== this.pending) throw new Error("permission/denied");
-    return cards.filter(c => !this.state.operations.some(r => r.resourceId === c.sessionId && r.pendingId === c.pendingId
-      && r.interactionKey === c.interactionKey && r.status !== "not_dispatched"));
+    return cards.filter(c => !this.alreadyHandled(c));
   }
 
   dismissCards() { this.pending?.invalidate(); }

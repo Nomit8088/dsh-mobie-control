@@ -1037,7 +1037,7 @@ test("recent session cache only reconciles when archivedFilter is hide", async (
   assert.deepEqual(cachedIds(), ["active-1", "active-2"]);
 });
 
-test("openFromNotificationWithOutcome and openResolvedPushWithOutcome downgrade settled pending while keeping scope and accessRevision checks", async (t) => {
+test("notification and push distinguish vanished pending from settlement and retain scope and accessRevision checks", async (t) => {
   const f = fixture({ shared: true });
   const owner = id("acc_");
   const scope = { schemaVersion: 1, accountId: f.accountId, hostId: HOST_ID, registrationId: f.registrationId, bindingId: f.bindingId };
@@ -1083,11 +1083,12 @@ test("openFromNotificationWithOutcome and openResolvedPushWithOutcome downgrade 
     expiresAt: Date.now() + 60_000,
   };
 
-  // Settled pending with valid session + matching shared accessRevision opens the original session with pendingSettled: true.
+  // The list no longer contains the card, but it returned no receipt.
   const settledFromNotif = create();
   const notifOutcome = await settledFromNotif.store.openFromNotificationWithOutcome(notification, () => true);
   assert.equal(notifOutcome.status, "opened");
-  assert.equal(notifOutcome.pendingSettled, true);
+  assert.equal(notifOutcome.pendingSettled, undefined);
+  assert.equal(notifOutcome.pendingStatus, "unknown");
   assert.equal(notifOutcome.active, settledFromNotif.store.getSnapshot().active);
   assert.equal(settledFromNotif.store.getSnapshot().sessionId, "S");
   assert.equal(settledFromNotif.store.getSnapshot().pendingFocus, null);
@@ -1095,10 +1096,15 @@ test("openFromNotificationWithOutcome and openResolvedPushWithOutcome downgrade 
   const settledFromPush = create();
   const pushOutcome = await settledFromPush.store.openResolvedPushWithOutcome(resolvedPush, f.registrationId, () => true);
   assert.equal(pushOutcome.status, "opened");
-  assert.equal(pushOutcome.pendingSettled, true);
+  assert.equal(pushOutcome.pendingSettled, undefined);
+  assert.equal(pushOutcome.pendingStatus, "unknown");
   assert.equal(pushOutcome.active, settledFromPush.store.getSnapshot().active);
   assert.equal(settledFromPush.store.getSnapshot().sessionId, "S");
   assert.equal(settledFromPush.store.getSnapshot().pendingFocus, null);
+  settledFromPush.transport.sockets[0].push({ t: "interaction/closed", kind: "approval", sessionId: "S",
+    pendingId: "p-settled", reason: "settled", external: true, at: f.now });
+  const verified = await settledFromPush.store.openResolvedPushWithOutcome(resolvedPush, f.registrationId, () => true);
+  assert.equal(verified.pendingSettled, true);
 
   // Active answerable pending keeps focus and omits pendingSettled.
   pendingItems = [{ sessionId: "S", pendingId: "p-settled", kind: "approval", answerable: true, toolName: "bash", agentId: "a1", createdAt: f.now }];
@@ -1135,7 +1141,7 @@ test("openFromNotificationWithOutcome and openResolvedPushWithOutcome downgrade 
   assert.deepEqual(await expired.store.openFromNotificationWithOutcome({ ...notification, expiresAt: Date.now() - 1 }, () => true), { status: "expired" });
   assert.deepEqual(await expired.store.openResolvedPushWithOutcome({ ...resolvedPush, expiresAt: Date.now() - 1 }, f.registrationId, () => true), { status: "expired" });
   assert.equal(expired.transport.sockets.length, 0);
-  assert.equal(reads, 3);
+  assert.equal(reads, 4);
 });
 
 test("notification presentation suppresses system alert and emits live and revoke signals without leaking replay", async (t) => {

@@ -36,6 +36,7 @@
 
 ## 设计规划
 
+- [CET-031 / CET-084 工作台首页、任务中心与工作区管理](开发设计/CET-031-CET-084%20【App】工作台首页、任务中心与工作区管理.md)保留第四版交互和独立验收清单。当前能力及宿主依赖见[功能现状](shared/feature-matrix.md#cet-031-和-cet-084)。
 - [CET-079 托管 Bot 应用权限与写入确认](开发设计/CET-079%20【Bot】应用权限与写入确认.md)按账号选择服务和动作，现有及新建 Bot 统一共享。升级时旧单 Bot 关闭记录失效。迁移、工具目录与现场待验项见[功能现状](shared/feature-matrix.md#cet-079-应用权限与写入确认)。
 - [CET-078 单用户免 Gateway 扫码直连](开发设计/CET-078单用户免Gateway扫码直连/00-总体架构与产品设计.md)覆盖通用 APK、个人工作台、独立 Bot 和托管零配置升级。开发中的[使用步骤](app/usage.md#扫码连接自己的电脑)、[30 秒离线演示](app/personal-demo.html)和[验证范围](shared/feature-matrix.md#cet-078-个人直连)与已发行产品分开记录，放行条件见[实施计划与验收](开发设计/CET-078单用户免Gateway扫码直连/07-实施计划与验收.md)。
 - [CET-076 DSH 0.4.0 RC1 单版本适配与原生能力复用](开发设计/CET-076%20【Bridge】DSH%200.4.0%20RC1%20单版本适配与原生能力复用.md)保留设计依据与验收清单。结果见[原生能力对照与正式切换记录](shared/implementation-facts.md#rc1-实装与原生能力对照)和[Bridge 2.1.0 发行记录](releases.md#bridge-原生市场发行)。

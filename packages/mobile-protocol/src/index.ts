@@ -20,6 +20,7 @@ export * from "./session-attachment.ts";
 export * from "./session-resume.ts";
 export * from "./turn-diff.ts";
 export * from "./workspace-review.ts";
+export * from "./workspace-management.ts";
 export * from "./dev-preview.ts";
 export * from "./tailnet.ts";
 export * from "./schedules.ts";

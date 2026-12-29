@@ -1,5 +1,49 @@
 # 功能现状与环境依赖
 
+## CET-031 和 CET-084
+
+2026-12-29，工作树基于 `master` 的 `feda7cc84500026ed7fcdbc5a135784292da2bf3`，与当时远端一致。基线 App 为 0.7.17（43），本机已有未提交的 0.7.18（44）调整，沿用本机版本。已加载的 DSH 0.4.0-rc.1 挂载 Bridge 2.1.0，安装包的 Bridge 入口和工作区编译文件与同版本基线的内容摘要不同。以下是开发树证据，运行中的插件没有更新。
+
+首轮按[定稿页](https://app.notion.com/p/445fec54979f81678e7ac7bc9ea06714)的两张卡及明细、整屏图和[第四版技术原文](../开发设计/CET-031-CET-084%20【App】工作台首页、任务中心与工作区管理.md)开发。随后收到同版交接包并实操 HTML，按观察结果修正原生组件。ZIP 的 SHA-256 为 `d4947986ad99fb7a52220398450b04ec8ea268977d4a152b928e564e6a19615f`，14 个归档项通过 CRC 校验，`shasum -a 256 -c SHA256SUMS` 的 13 项全部匹配。技术原文逐字节一致，为 45,829 字节，SHA-256 为 `72fbea0ea9207135b4593a22261550eb05793177a23dd507b7ace9a52263ff07`。包内导航补丁在基线通过 `git apply --check --cached`，文档中心保留较新表述，App 和 Bridge 索引补上直达原文的链接。
+
+**Bots 首页后续调整**　按最新要求，[应用入口和搜索框](../app/usage.md#bots-首页布局与置顶)恢复到列表下方的固定底栏，「整理」保留在右侧。第四版原型中的搜索框位置已被此调整取代。横竖屏组件测试覆盖底栏位置、顶栏聚焦、连接器返回和清空查询后恢复滚动位置。模拟 Android 键盘弹出、窗口部分或完全缩放及键盘收起时，视口只补偿剩余遮挡。真实输入法和触摸仍待设备验证。
+
+**离线原型实操**　Chromium 159.0.8154.6 禁网打开 562,013 字节的 HTML，SHA-256 为 `e8f994df96c253d390e99a0d8f7553bf705b811a312440d2bd7e0bca23ab184d`。四个主要场景及尺寸切换截取 22 张图，随后遍历全部 13 种场景，并核对离线选择页无管理入口。两次均无外部请求或页面错误。以下仅记录原型的合成数据，产品验证单列在表中。
+
+- 默认两笔审批、三项并行。打开原审批时，另两项从 64% 和 36% 分别推进到 78% 和 48%。筛选 Windows 后首页仍为 Mac mini，暂停为空时可查看全部来源。上拖由 80.5% 到 97%，下拖或点遮罩关闭。另核对窄屏 85%、大字 87%、深色和横屏 91%。
+- 拥挤时四笔审批、六项待办和六项并行，分别展开另外两笔审批和三项运行任务。弱网时上方提示已核实两台、另有一台离线。首页只显示有记录的分类，抽屉保留三项。另查看纯 Bot 和离线缓存。
+- 工作区从「官网改版」进入管理，预览 126 个未归档会话，选入置顶后候选从 109 变为 110。取消置顶选项再演示断网，109 项待核实，查证后为 109 项已归档、17 项保护。原型的演示按钮、进度计时和模拟回执均留在仓库外。
+
+| 范围 | 隔离验证 | 仍须核实 |
+| --- | --- | --- |
+| CET-031 A01、A02 | [原生组件测试](../../apps/mobile/test/cet031-drawer.test.mjs)覆盖两笔审批、三项并行、64% 与 36% 以及无比例状态，四笔与六项的展开收起，分类、筛选和抽屉从 80.5% 到 97% 后返回。[首页](../../apps/mobile/test/cet074-home.test.mjs)和 [Bots](../../apps/mobile/test/cet074-bots.test.mjs)覆盖原入口、置顶、搜索和长按。 | 设备手势与系统返回、真实报告和文件往返、中文输入、横竖屏、大字、深色和 TalkBack。 |
+| CET-031 个人工作台 | [直连测试](../../apps/mobile/test/personal-sensitive.test.mjs)核对只读不申请敏感列表、同名会话按权限分开、换连接后旧列表失效、原卡变化不替换及未决项防重。个人电脑列表和抽屉通过独立组件接线测试。 | 实机扫码及多会话切换待测。直连目录只给运行标记，无法复现原型里的百分比和全部历史。 |
+| CET-031 A03、A04 | [电脑概览](../../apps/mobile/test/platform-business.overview.test.mjs)覆盖 51 笔待办、21 个运行会话。独占连接优先核实最多 20 个会话的轻量进度。用[审批测试](../../apps/mobile/test/p4b-pending-settlement.test.mjs)核对应用重启、未决锁和原号，用 [Bot 测试](../../apps/mobile/test/cet031-bot-tasks.test.mjs)核对隔离 WebSocket、原话题、回执丢失和派发目标变化。 | 无全账号一致快照。Bot 的主话题、当前话题、活动回合、协调结果和每话题最多 50 条派发记录不能代表全部历史。独占电脑缺少共享模式的审批原号查询。缺少可核实的成果坐标时只打开原对象。 |
+| CET-031 A05 | [读取生命周期](../../apps/mobile/test/cet031-home-reads.test.mjs)和[任务归并](../../apps/mobile/test/cet031-home-tasks.test.mjs)覆盖临时结果到期、前后台、迟到回包和重新核权。仅看归档时撤销一个共享会话，首页从 4 项降至 2 项。跨机同号测试确认只清除原电脑的对应项，迟到概览和详情不会恢复它。电脑和 Bot 独立读取，各最多两路。1,000 个会话和 100 个 Bot 的重复行归并后保留 1,100 项，更新进度不换位。 | 多机弱网、Android 首帧、内存、掉帧和耗电。 |
+| CET-084 B01、B02 | [选择和管理](../../apps/mobile/test/cet084-picker.test.mjs)覆盖工作区同名、12 行边缘拖动、非手势移动、权限失效。[条件写测试](../../packages/dsh-mobile-bridge/test/cet084-workspace.test.mjs)使用一次性数据核对原号、并发变化、显示名、注销及文件保留。 | 标准 RC1 无原子条件写。实际桌面端与 App 的顺序持久性、目录与历史保留待提供能力后联调。 |
+| CET-084 B03–B05 | [手机与 Bridge 串联](../../apps/mobile/test/workspace-management.test.mjs)采用隔离的条件写提供者及 SQLite。手机只加载 1 条，服务端核对 126 条。默认可归档 109、保护 17，纳入置顶后为 110、16。默认批次一次提交，106 已归档、17 跳过、2 失败、1 待核实，重建后只查原号变为 107、17、2、0。另测桌面改名、预览过期、逐项状态变化、矛盾回执和撤权。执行中替换提供者后，1 项已归档、2 项未开始，重启不续写。 | 旧 Bridge 仅保留选择。开发版 Bridge 在标准 RC1 只能提供管理检查、受限预览和原操作查询。需宿主证明全量成员、队列内逐项核权、活动及工作树保护、持久回执，才开放相应写入。 |
+
+### 隔离复测命令与结果
+
+在 macOS、Node.js 24.22.3、pnpm 11.7.0 和 Chromium Headless Shell 1255 下，从仓库根运行。下列分组有重叠，结果分别记录。`DSH_INSTALL_DIR` 指向已安装的 RC1 包根目录，相关用例仅在临时目录或内存中执行。
+
+```bash
+# CET-031，含底栏、个人直连、审批、主题检查，共 176 项通过
+node --expose-gc --test apps/mobile/test/{cet031-*,cet074-home,cet074-bots,p4b-pending-settlement,platform-business.overview,ui.home-session-menu,personal-workbench,personal-sensitive,ui.codex-text-color}.test.mjs packages/dsh-mobile-bridge/test/collaboration.test.mjs packages/mobile-protocol/test/timeline-overview.test.mjs
+# CET-084，63 项通过
+DSH_INSTALL_DIR="$DSH_INSTALL_DIR" node --expose-gc --test apps/mobile/test/{workspace-management,cet084-picker,platform-recent,ui.home-session-menu}.test.mjs packages/mobile-protocol/test/workspace-management.test.mjs packages/dsh-mobile-bridge/test/cet084-workspace.test.mjs
+# 含实装 RC1 的队列和环境检查，98 项通过
+DSH_PHASE_A_RUNTIME_ROOT="$DSH_INSTALL_DIR" DSH_INSTALL_DIR="$DSH_INSTALL_DIR" node --test packages/dsh-mobile-bridge/test/{cet076-environment,cet084-workspace,session-organization,control-dispatch,workspace-management,workspaces}.test.mjs
+```
+
+- 底栏调整前，`pnpm verify` 完成四包编译、类型、十组测试、文档、版本元数据和差异检查，8,240 项中 8,207 通过、33 条件跳过、0 失败、0 取消。原型对照后的首轮全仓检查发现工作区文字颜色的三处简写未被静态检查识别。改为显式传入主题色后原检查及全仓复跑通过。跳过项涉及可选宿主集成、私网监听、真实样本、额外渲染和浏览器环境、签名测试工具、Windows 与 Caddy。
+- 底栏调整后，`pnpm typecheck:app` 通过，`pnpm test:app` 为 2,783 通过、6 条件跳过、0 失败。`EXPO_OFFLINE=1 EXPO_NO_TELEMETRY=1 pnpm --filter @dsh-mobile/mobile export:android --output-dir <独立目录>` 离线导出 1,516 个模块。Hermes 字节码 18,097,297 字节，包含底栏控件文案、轻量时间线与八个工作区方法名，未发现原型文件名、演示进度和模拟归档标记。
+- 此前以 A05 数据预热 20 次再测 100 次，Node 单进程归并中位数 0.37 ms、P95 为 0.52 ms，仅含数据处理，不含网络和界面渲染。
+- `pnpm build:bridge` 和 `pnpm typecheck:bridge` 通过。另以编译后的 Bridge 在一次性注册表及 SQLite 中核对置顶冲突和管理服务替换。重启前后均为 1 项归档、1 项待核实、1 项未开始。置顶证据一致后只查原号，核实为 2 项归档、1 项未开始，全程只发出 2 次单项写入。
+- 使用内存存储和隔离的个人连接复核跨连接去重。首次审批模拟丢回执，原号查询后从未知变为已受理，结算仍未确认。查询前后分别用不同的交互标识尝试同一待办，均在账本处被拒绝。总计一次投递、一次原号只读查询，未存储决定正文。
+- 另以[双机握手夹具](../../apps/mobile/test/platform-business-harness.mjs)建立两条独立共享连接，在第二台保留后台通知连接。两台初始各有 2 项运行和 2 笔待办。第二台收到 `session/access/revoked` 后只剩 1 项运行和 1 笔待办，第一台快照未变。撤权处理新增请求为 0。仅使用合成数据和内存传输。
+- ADB 未列出设备，本轮未构建或安装 APK，未部署或操作真实项目。另见[宿主条件](../bridge/development.md#首页进度和工作区管理)、[协议](protocol.md#工作区管理和归档回执)和[界面回归](../app/ui-regression.md#工作台与电脑)。
+
 ## 工作台新建会话与 Agent Team 首发
 
 2026-12-29，基于 `889e63a9`。实装 Bridge 2.1.0 和修复前源码在隔离测试中都把首轮前的空白主会话排除在 Team 检查之外，显式开关时首发中断。修复需升级 Bridge，手机界面和恢复操作需升级 App。尚未发布或安装。
@@ -379,7 +423,7 @@ P4～P8 已合入，见[当前进度](../开发设计/Cetus多端智能调度与
 | NAS 共享目录 | Gateway 核对账号、当前手机与指定读取实例的权限，Bridge 从本地只读挂载提供目录和流式分片文件读取，App 使用当前连接浏览并支持流式写入本地缓存后导出。[平台协议](platform.md#nas-共享目录) |
 | 托管实例与 `mobile/v3` | App 登录后优先经 `POST /api/v1/business-connect` 单次持钥请求获取绑定、短期租约与在线状态（遇旧版 Gateway 自动降级为并发 `/business-bindings` + `/business-leases`）并接入 `/mobile/v3`（已完全移除废弃的 `mobile/v2` 链路）。生产固定 owner 验证宿主 provider、物理历史域、认领和当前 checkpoint；共享及模式转换受完整协调门控约束。[平台协议](platform.md) |
 | Android 交互反馈 | 工作台待处理折叠和排序、聊天进度与摘要、转轮标记、面板拖动和文件预览转场已接入。已验证 Android JS 导出、原生模块调试单测与 ARM64 Debug 构建。键盘跟随、预测返回、触感、读屏与流畅度待真机验收。[界面规范](../app/ui-style.md) · [设备回归](../app/development.md#验证范围) |
-| Android 首页与会话窗口 | 曾连接电脑的有效登录可直接进入首页，连接恢复与前台探活异步/事件驱动执行。首页按工作区层级树查看在线及本机加密缓存会话、待处理事项和会话搜索，并提供跨电脑「全局收件箱」前台按需聚合待审批/待回答卡片与运行中会话一键直达。离线缓存会话支持向本机加密离线待发队列写入、编辑和删除消息，恢复实时连接后在输入区上方以确认条显式人工确认发送（严禁自动重放）。会话时间线提供富 Markdown、行内折叠工具、命令结果、实时思考、「记录转轮」与悬浮定位钮，顶栏使用带状态环的助手头像，输入区提供模型、思考强度、权限预设、拍照、相册、文件、`@` 引用、`/` 命令与技能，以及排队和介入。组件统一定型为 `ui/codex` 风格。[App 使用](../app/usage.md#实例会话与文件托管首页) |
+| Android 首页与会话窗口 | 曾连接电脑的有效登录可直接进入首页，连接恢复与前台探活异步/事件驱动执行。首页按工作区层级树查看在线及本机加密缓存会话、待处理事项和会话搜索。开发树的[首页任务中心](#cet-031-和-cet-084)在前台按需读取获权电脑与 Bot 的摘要，逐笔回到原对象。离线缓存会话支持向本机加密离线待发队列写入、编辑和删除消息，恢复实时连接后在输入区上方以确认条显式人工确认发送（严禁自动重放）。会话时间线提供富 Markdown、行内折叠工具、命令结果、实时思考、「记录转轮」与悬浮定位钮，顶栏使用带状态环的助手头像，输入区提供模型、思考强度、权限预设、拍照、相册、文件、`@` 引用、`/` 命令与技能，以及排队和介入。组件统一定型为 `ui/codex` 风格。[App 使用](../app/usage.md#实例会话与文件托管首页) |
 | [工作台会话协作](../app/usage.md#任务进度和会话活动) | 已接入加权任务进度、分层报告图与子报告、讨论及控制请求、会话详情中的 Agent Team（含错误分类与回读对账，CET-14）、新建会话草稿三态 Team 首发前预设及空白主会话授权核对（CET-015、CET-081）、独立子代理会话和任务输出页。新接口限独占实例所有者，不改 `session/create` 线协议。隔离单测已覆盖错误细分、协商交集、应用回读顺序与失败重试不重发；真实 DSH 与 Android 联调待验收，重点核对旧端降级、权限撤销、暂停生效、团队模式读回与报错码、新建会话 Team 首发、子代理唤醒、回执丢失及窄屏图表。 |
 | Bot 任务进度事实来源 | 仅在宿主提供 Timeline 且满足相应授权时，工作台 `session/timeline/get` 和独立 `session/timeline/summary` 才可读取时间线。本次 [RC1 实装](#bridge-宿主适配-cet-076)没有该服务。`bot/v1/coord-view` 只表示 Runtime 协调账本，当前没有通过 Bridge 暴露 Timeline revision、宿主 ETA、`timeline_pull`、watch 或事件游标。summary handler 已 fail-closed 要求 Timeline capability、lease/policy scope digest、workspace owner 和可信 projection verifier。缺少真实 verifier 时保持拒绝，整体保持 `review-required`。详见[时间线进度规范](timeline-progress.md)。 |
 | Android 会话面板、压缩与回合 diff | 外观支持独立开关，关闭时入口移至右上角会话详情。顶部卡片显示时间线或原计划与待办，以及会话活动。`/compact` 使用独立长操作时限，回合文件变更使用 `workspace/changes` 和原生快照；协商 `workspace/git-diff` / `workspace/tree` 后在会话详情开放工作区累计 Git Diff（复用 `TurnDiffModal` 高亮、横屏与行引用）及只读文件树与代码预览（复用 `DeliverablePreviewModal`）。具备宿主能力时支持从已验证回合结束事件分叉。[App 使用](../app/usage.md#实例会话与文件托管首页) |

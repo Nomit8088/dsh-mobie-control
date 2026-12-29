@@ -10,6 +10,7 @@ import { join } from "node:path";
 
 import { parsePlatformCanonicalWire, platformBindingIdFromDigest, platformBindingIdInput, platformCanonicalJson, platformSigningBytes } from "@dsh-mobile/protocol";
 import { PlatformBusinessStore } from "../src/store/platform-business.ts";
+import { PendingOperations } from "../src/store/pending-operations.ts";
 import { AuthorityStore } from "../../../packages/dsh-mobile-bridge/src/platform-authority.ts";
 import { PlatformHandshakeSession } from "../../../packages/dsh-mobile-bridge/src/platform-handshake.ts";
 import { PlatformTrustStore } from "../../../packages/dsh-mobile-bridge/src/platform-trust.ts";
@@ -204,12 +205,20 @@ export function fakeTransport(f, rpcHandler = async () => { throw new Error("une
   };
 }
 
+export function pendingStorage() {
+  const rows = new Map();
+  return { rows, get: async key => rows.get(key) ?? null, set: async (key, value) => { rows.set(key, value); },
+    keys: async prefix => [...rows.keys()].filter(key => key.startsWith(prefix)), delete: async key => { rows.delete(key); } };
+}
+
 export function makeStore(f, overrides = {}) {
   const account = overrides.account ?? fakeAccount(f, overrides.accountOptions);
   const transport = overrides.transport ?? fakeTransport(f, overrides.rpc);
   const store = new PlatformBusinessStore({
     account, platformId: PLATFORM, platformOrigin: ORIGIN, transport, notifications: overrides.notifications,
     settings: overrides.settings,
+    pendingOperations: overrides.pendingOperations ?? new PendingOperations(pendingStorage()),
+    workspaceOperations: overrides.workspaceOperations,
     recent: overrides.recent,
     onHostAccessChecked: overrides.onHostAccessChecked,
     resolveNotificationPresentation: overrides.resolveNotificationPresentation,

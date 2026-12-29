@@ -70,6 +70,8 @@ import { PlatformRecentSessions } from "./store/platform-recent.ts";
 import { stopAllNativeDevPreviews } from "./dev-preview/native.ts";
 import { stopAllNativeBotComputerStreams } from "./computer/native.ts";
 import { PlatformOfflineOutbox } from "./store/platform-outbox.ts";
+import { PendingOperations } from "./store/pending-operations.ts";
+import { WorkspaceOperations } from "./store/workspace-management.ts";
 import { allowsCachedHost, computerPresence, computerPresentation, PlatformComputers } from "./store/platform-computers.ts";
 import { PlatformBackground } from "./store/platform-background.ts";
 import { PlatformPush } from "./store/platform-push.ts";
@@ -236,6 +238,8 @@ export async function createAppDependencies(selection?: ManagedSelection): Promi
       });
       const recent = new PlatformRecentSessions(platformStorage);
       const outbox = new PlatformOfflineOutbox(platformStorage);
+      const pendingOperations = new PendingOperations(platformStorage);
+      const workspaceOperations = new WorkspaceOperations(platformStorage);
       const localBotCache = new BotCache(platformStorage);
       const localBotTaskCache = new BotTaskSnapshotCache(platformStorage);
       const publicWssTransport = createNativePublicWssTransport();
@@ -282,6 +286,7 @@ export async function createAppDependencies(selection?: ManagedSelection): Promi
           if (platformPush?.invalidate() === false) throw new Error("Local push retirement failed");
           await recent.retireLogin();
           await outbox.retireLogin();
+          await Promise.all([workspaceOperations.retireLogin(), pendingOperations.retireLogin()]);
           await (botStore
             ? botStore.retireLogin()
             : Promise.all([localBotCache.retireLogin(), localBotTaskCache.retireLogin()]));
@@ -290,6 +295,7 @@ export async function createAppDependencies(selection?: ManagedSelection): Promi
         onScopeRetired: async (scope) => {
           if (paused) throw new Error("inactive platform");
           outbox.retireScope(scope);
+          await Promise.all([workspaceOperations.retireScope(scope), pendingOperations.retireScope(scope)]);
           const retired = await notifications.retire(scope);
           if (!retired.completed) throw new Error("Platform notification retirement did not complete");
         },
@@ -534,6 +540,8 @@ export async function createAppDependencies(selection?: ManagedSelection): Promi
         newSessionSettings: createSecureStore("dsh-mobile/new-session-drafts/v1/", { strict: true }),
         recent,
         outbox,
+        pendingOperations,
+        workspaceOperations,
         verifiedRegistration: computers.getRegistration,
         allowsReminder: (hostId, kind) => platformBackground?.allowsReminder(hostId, kind) ?? false,
         shouldNotifyPending: (hostId, item, hasInteractionKeyCap) => pendingNotificationDedup.shouldNotify({

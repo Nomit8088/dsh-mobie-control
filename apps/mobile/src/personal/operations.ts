@@ -85,9 +85,10 @@ export class PersonalOperations {
       // Re-read under the same lock as reservation. A screen can be stale after a lost acknowledgement.
       if (reserve && !isResponse(row.method) && rows.some(r => r.scope === row.scope && r.method === row.method
         && (row.method === "session/create" || r.resourceId === row.resourceId) && pendingOperation(r))) throw new Error("operation/conflict");
+      // A reconnect rotates the interaction key. An unresolved decision still belongs to the same pending request.
       if (reserve && isResponse(row.method) && rows.some(r => r.scope === row.scope && r.resourceId === row.resourceId
-        && r.method === row.method && r.interactionKey === row.interactionKey && r.pendingId === row.pendingId
-        && r.status !== "not_dispatched")) throw new Error("operation/conflict");
+        && r.method === row.method && r.pendingId === row.pendingId
+        && (pendingOperation(r) || r.interactionKey === row.interactionKey && r.status !== "not_dispatched"))) throw new Error("operation/conflict");
       if (old && !pendingOperation(old)) return old;
       if (old && ["accepted", "running"].includes(old.status) && ["unknown", "intent", "dispatching"].includes(row.status)) return old;
       return writeJournalRow(this.client, "operations", rows, index, row, () => this.client.check());

@@ -1,5 +1,7 @@
 # Android App / Cetus
 
+开发树在工作台和 Bots 增加[首页任务中心](../../docs/app/usage.md#首页任务中心)，并按电脑能力提供[工作区管理](../../docs/app/usage.md#工作区管理)。宿主限制和设备验证见[现状表](../../docs/shared/feature-matrix.md#cet-031-和-cet-084)。
+
 开发中的[个人接入](../../docs/app/usage.md#扫码连接自己的电脑)在启动时先核对原有登录和活动环境。个人方式可[手动查看发行页](../../docs/app/usage.md#个人方式手动更新-app)，托管方式保留原更新源。[通用包构建说明](../../docs/app/development.md#通用包预设与隔离测试)列出空预设与托管预设的区别。实际发布及设备验证见[现状表](../../docs/shared/feature-matrix.md#cet-078-个人直连)。
 
 工作台配套 DSH `0.4.0-rc.1` 与对应 Bridge，继续使用 `/mobile/v3`。升级时请核对[兼容规则](../../docs/shared/compatibility.md#工作台宿主版本与升级)，并验证[空会话首发、历史与受限检索](../../docs/app/development.md#工作台历史与检索回归)。

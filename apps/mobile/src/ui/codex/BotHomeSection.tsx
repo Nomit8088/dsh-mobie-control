@@ -230,6 +230,7 @@ function BotListSectionHeader({
 
 export interface BotHomeSectionProps {
   visible?: boolean;
+  organizing?: boolean;
   snapshot: BotStoreSnapshot | null;
   botStore: BotStore;
   prefs: BotHomePrefsState;
@@ -269,6 +270,7 @@ export function useBotHomeToast(visible: boolean, notify: BotHomeSectionProps["o
 /** Both orientations share one mixed pin stage above groups and the personal and authorized directories. */
 export function BotHomeSection({
   visible = true,
+  organizing = false,
   snapshot,
   botStore,
   prefs,
@@ -345,7 +347,10 @@ export function BotHomeSection({
     folderCount: projected.folders.length,
     ungroupedCount: projected.ungrouped.length,
   });
-  const openGroup = (target: BotGroupTarget) => onOpenGroup?.(target);
+  const openGroup = (target: BotGroupTarget) => {
+    if (organizing) setGroupKey(groupEntries.find(entry => entry.target === target)?.key ?? null);
+    else onOpenGroup?.(target);
+  };
   // Exactly one visible avatar carries the idle motion. Prefer the pinned
   // stage, fall back to the first visible row, and keep every other avatar
   // still so a long list never turns into a chorus of synchronised blinks.
@@ -426,12 +431,12 @@ export function BotHomeSection({
         key={row.key}
         accessibilityRole="button"
         accessibilityLabel={`${row.displayName}，${pinned ? "已置顶，" : ""}${label}，${subtitle}${notice.label}`}
-        accessibilityHint="点按打开对话，长按打开 Bot 操作菜单"
+        accessibilityHint={organizing ? "点按整理 Bot" : "点按打开对话，长按打开 Bot 操作菜单"}
         accessibilityActions={[{ name: "longpress", label: "打开 Bot 操作菜单" }]}
         onAccessibilityAction={event => {
           if (event.nativeEvent.actionName === "longpress") openMenuFor(row);
         }}
-        onPress={() => onOpenBot(row.nodeId, row.botId)}
+        onPress={() => organizing ? openMenuFor(row) : onOpenBot(row.nodeId, row.botId)}
         onLongPress={() => openMenuFor(row)}
         delayLongPress={320}
         style={({ pressed }) => [
@@ -477,13 +482,13 @@ export function BotHomeSection({
         key={row.key}
         accessibilityRole="button"
         accessibilityLabel={`置顶 Bot ${row.displayName}，${label}${notice.label}`}
-        accessibilityHint="点按打开对话，长按打开 Bot 操作菜单"
+        accessibilityHint={organizing ? "点按整理 Bot" : "点按打开对话，长按打开 Bot 操作菜单"}
         accessibilityActions={[{ name: "longpress", label: "打开 Bot 操作菜单" }, ...(unpin ? [{ name: "unpin", label: "取消置顶" }] : [])]}
         onAccessibilityAction={event => {
           if (event.nativeEvent.actionName === "longpress") openMenuFor(row);
           if (event.nativeEvent.actionName === "unpin") unpin?.();
         }}
-        onPress={() => onOpenBot(row.nodeId, row.botId)}
+        onPress={() => organizing ? openMenuFor(row) : onOpenBot(row.nodeId, row.botId)}
         onLongPress={() => openMenuFor(row)}
         delayLongPress={320}
         style={({ pressed }) => [
@@ -556,6 +561,7 @@ export function BotHomeSection({
 
   return (
     <View style={styles.wrap}>
+      {organizing && <Hint style={styles.noticePad}>点按 Bot 或群聊可整理置顶和分组。</Hint>}
       {/* Pending idempotent createIntent recovery bar */}
       {createIntent ? (
         <View style={[styles.intentBar, { backgroundColor: colors.bgElevated, borderColor: colors.borderStrong }]}>
@@ -585,6 +591,8 @@ export function BotHomeSection({
             return (
               <BotGroupHomeSection
                 key="groups"
+                organizing={organizing}
+                flat={searching}
                 rows={groupRows}
                 expanded={searching ? collapsedSearch !== needle : !groupsCollapsed}
                 directoryError={groups?.directoryError ?? null}

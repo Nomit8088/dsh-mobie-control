@@ -352,7 +352,7 @@ export async function createTaskHarness(t, options = {}) {
             schemaVersion: 1,
             protocolVersion: BOT_PROTOCOL_VERSION,
             nodeId,
-            botId,
+            botId: expectedOffer.binding.botId,
             accountId,
             registrationId,
             deviceId: identity.deviceId,

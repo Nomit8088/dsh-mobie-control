@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ComponentRef, type ReactNode, type RefObject } from "react";
 import { AppState, Image, Keyboard, Pressable, RefreshControl, ScrollView, StyleSheet, Text, type TextInput, View } from "react-native";
-import { CAP_NAS, type PlatformInstance } from "@dsh-mobile/protocol";
+import { CAP_NAS, type ArchivedFilter, type PlatformInstance } from "@dsh-mobile/protocol";
 import whaleMark from "../../assets/brand/whale-maid.png";
 import type { PlatformAccountClient } from "../agent/platform-account.ts";
 import type { PlatformOverlay } from "../agent/platform-overlay.ts";
@@ -10,9 +10,10 @@ import type {
   PlatformBusinessConnectResult,
   PlatformBusinessStore,
   PlatformHostOverview,
-  PlatformHostOverviewPendingItem,
-  PlatformHostOverviewRunningItem,
 } from "../store/platform-business.ts";
+import type { HomeTask, TaskBucket } from "../store/home-tasks.ts";
+import { pendingOpenMessages } from "../store/notification-navigation.ts";
+import { useHomeTasks } from "../ui/hooks/useHomeTasks.ts";
 import type { NewSessionDraftTarget } from "../chat/new-session-draft.ts";
 import type { PlatformRecentSessions } from "../store/platform-recent.ts";
 import type { DualHomeMode } from "../store/bot-home-prefs.ts";
@@ -37,15 +38,16 @@ import { BotHomeToolbar } from "../ui/codex/BotHomeToolbar.tsx";
 import { botCreateOptions, homeCreateButtonLabel, showsHomeCreateButton } from "../ui/codex/bot-create-view.ts";
 import { CachedHomeSessions } from "../ui/codex/CachedHomeSessions.tsx";
 import { ComputerIcon } from "../ui/codex/ComputerIcon.tsx";
-import { GlobalInboxSheet, type GlobalInboxHostEntry } from "../ui/codex/GlobalInboxSheet.tsx";
+import { GlobalInboxSheet } from "../ui/codex/GlobalInboxSheet.tsx";
+import { HomeTaskSummary } from "../ui/codex/HomeTaskSummary.tsx";
 import { HomeEmpty, HomeLoading, HomeSurface } from "../ui/codex/HomeFeedback.tsx";
 import { IndeterminateBar, useHaptics } from "../ui/codex/Motion.tsx";
-import { PlatformBusinessPanel } from "../ui/codex/PlatformBusinessPanel.tsx";
+import { PlatformBusinessPanel, type WorkbenchListReader } from "../ui/codex/PlatformBusinessPanel.tsx";
 import { overlayLabels, useOverlayState } from "../ui/codex/PlatformAccountControls.tsx";
 import { ActionButton, Hint, ListRow, text } from "../ui/codex/Primitives.tsx";
 import { CodexSheet, Drawer, SheetRow } from "../ui/codex/Sheet.tsx";
 import { WorkbenchBotsSection } from "../ui/codex/WorkbenchBotsSection.tsx";
-import { ChevronDownIcon, ChevronRightIcon, DotIcon, FileIcon, GearIcon, InboxIcon, LockIcon, MenuIcon, OfflineIcon, PlusIcon, PowerIcon, QuestionCircleIcon, RefreshIcon, SearchIcon, SidebarIcon, SlidersIcon, SparkIcon, SyncIcon, ThinkIcon } from "../ui/codex/icons.tsx";
+import { ChevronDownIcon, ChevronRightIcon, DotIcon, FileIcon, GearIcon, LockIcon, MenuIcon, OfflineIcon, PlusIcon, PowerIcon, QuestionCircleIcon, RefreshIcon, SearchIcon, SidebarIcon, SlidersIcon, SparkIcon, SyncIcon, ThinkIcon } from "../ui/codex/icons.tsx";
 import { failureLabel, foregroundConnectRetryMs, foregroundFailureDelay, homeConnectionLabel, instanceAvailability, networkRetryCanWake } from "../ui/codex/platform-account-view.ts";
 import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
 import { ToastHost } from "../ui/components/ToastHost.tsx";
@@ -162,8 +164,7 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
   const workbenchVisible = visible && !showBotHome;
   const connectedScope = useSyncExternalStore(business?.subscribe ?? noSubscription, () => business?.getSnapshot().active ?? null);
   const active = connectedScope?.accountId === accountId ? connectedScope : null;
-  const pendingHere = useSyncExternalStore(business?.subscribe ?? noSubscription,
-    () => active && workbenchVisible && business?.getSnapshot().active === active ? business.getSnapshot().pending?.length ?? 0 : 0);
+  const listReaders = useRef(new Map<string, WorkbenchListReader>()).current;
   const outbox = useAppStore(state => state.deps.platformOutbox);
   useSyncExternalStore(outbox?.subscribe ?? noSubscription, () => workbenchVisible ? outbox?.getSnapshot().revision : undefined);
   const nasAvailable = useSyncExternalStore(business?.subscribe ?? noSubscription,
@@ -191,11 +192,15 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
   const [connectionsOpen, setConnectionsOpen] = useState(false);
   const [computerPicker, setComputerPicker] = useState(false);
   const [computerRailOpen, setComputerRailOpen] = useState(true);
-  const [inboxOpen, setInboxOpen] = useState(false);
+  const [center, setCenter] = useState<{ bucket?: TaskBucket; itemKey?: string }>();
   const [inboxOpening, setInboxOpening] = useState<string | null>(null);
-  const [overviewRequest, setOverviewRequest] = useState(0);
-  const [overview, setOverview] = useState<ReadonlyMap<string, PlatformHostOverview | "loading" | "unavailable">>(new Map());
-  const [overviewBusy, setOverviewBusy] = useState(false);
+  const opening = useRef<string | null>(null);
+  const returnTo = useRef<{ hostId: string; bindingId: string; revision: string; registrationId: string;
+    workspaceId: string | null; archivedFilter: ArchivedFilter } | null>(null);
+  const [organize, setOrganize] = useState(false);
+  const botList = useRef<ComponentRef<typeof ScrollView>>(null);
+  const botOffset = useRef(0);
+  const restoreBotOffset = useRef<number | null>(null);
   const computerOffset = useRef(0);
   const computerColumnOffset = useRef(0);
 
@@ -284,7 +289,7 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
     phoneOffline, targetCanConnect, targetDenied, targetPresence, targetRetry]);
 
   useEffect(() => {
-    if (!foreground || phoneOffline || !ready || !business || !targetHostId || !targetOriginalName || !targetCanConnect
+    if (!hasWorkbench || inboxOpening || !foreground || phoneOffline || !ready || !business || !targetHostId || !targetOriginalName || !targetCanConnect
       || active || connectingId || targetDenied || (targetPresence === "offline" && !forceDial)) return;
     if (targetRetry?.nextAt === null) return;
     const attempts = targetRetry?.attempts ?? 0;
@@ -322,83 +327,71 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
         });
     }, Math.max(0, (targetRetry?.nextAt ?? 0) - Date.now()));
     return () => clearTimeout(timer);
-  }, [accountId, active, business, connectingId, directory, forceDial, foreground, isCurrentHome, overlay, ready, retryDenied,
+  }, [accountId, active, business, connectingId, directory, forceDial, foreground, hasWorkbench, inboxOpening, isCurrentHome, overlay, ready, retryDenied,
     phoneOffline, targetCanConnect, targetDenied, targetHostId, targetOriginalName, targetPresence, targetRetry]);
 
-  const overviewActive = workbenchVisible && (inboxOpen || computerPicker);
+  const registrationId = ready && hasWorkbench ? overlay?.getReadyRegistrationId() : null;
+  const registrationEpoch = directory?.getRegistration()?.epoch;
+  const tasks = useHomeTasks({ enabled: visible && foreground && !phoneOffline, hasWorkbench, registrationId,
+    epoch: registrationEpoch, directory: instances, business, botStore, accountId, client, unread: notifPrefs.unread });
+  const latestTasks = useRef(tasks.snapshot);
+  latestTasks.current = tasks.snapshot;
+  const readerScope = JSON.stringify([registrationId, registrationEpoch, tasks.available.map(row => row.revision).sort(),
+    botState?.bots.map(row => JSON.stringify([row.nodeId, row.bot.botId, row.grantEpoch])).sort()]);
+  const readerGeneration = useRef(readerScope);
   useEffect(() => {
-    setOverview(new Map());
-    setOverviewBusy(false);
-    const controller = new AbortController();
-    const { signal } = controller;
-    if (!overviewRequest || !overviewActive || !foreground || phoneOffline || !business || !ready || !instances.rows || instances.failure || connectingId) return;
-    const registrationId = overlay?.getReadyRegistrationId();
-    if (!registrationId) return;
-    const connectableHosts = instances.rows.filter((item) => instanceAvailability(item, accountId).connect);
-    const stop = () => {
-      controller.abort();
-      setOverview(new Map());
-      setOverviewRequest(0);
-      setOverviewBusy(false);
-    };
-    const app = AppState.addEventListener("change", (next) => { if (next !== "active") stop(); });
-    const expiry = setTimeout(stop, 90_000);
-    setOverviewBusy(true);
-    setOverview(new Map(connectableHosts.map((item) => [item.hostId, "loading"] as const)));
-    void (async () => {
-      let cursor = 0;
-      const runWorker = async () => {
-        while (cursor < connectableHosts.length) {
-          const item = connectableHosts[cursor++]!;
-          if (signal.aborted || !isCurrentHome() || overlay?.getReadyRegistrationId() !== registrationId) break;
-          const summary = await business.readHostOverview({ hostId: item.hostId, registrationId, signal })
-            .catch(() => "unavailable" as const);
-          if (!signal.aborted && isCurrentHome() && overlay?.getReadyRegistrationId() === registrationId) {
-            setOverview((previous) => new Map(previous).set(item.hostId, summary));
-          }
-        }
-      };
-      await Promise.all([runWorker(), runWorker()]);
-      if (!signal.aborted) setOverviewBusy(false);
-    })();
-    return () => { controller.abort(); app.remove(); clearTimeout(expiry); };
-  }, [accountId, active, business, connectingId, foreground, isCurrentHome, instances.rows, instances.failure, overlay, overviewActive, overviewRequest, phoneOffline, ready]);
+    if (readerGeneration.current === readerScope) return;
+    readerGeneration.current = readerScope;
+    listReaders.clear();
+    returnTo.current = null;
+    setCenter(undefined);
+  }, [readerScope, listReaders]);
 
-  const closeComputerPicker = () => {
-    setComputerPicker(false);
-    if (!inboxOpen) setOverviewRequest(0);
-  };
-  const openGlobalInbox = () => {
+  const closeComputerPicker = () => setComputerPicker(false);
+  const openGlobalInbox = (bucket?: TaskBucket, itemKey?: string) => {
     Keyboard.dismiss();
     setComputerPicker(false);
-    setInboxOpen(true);
-    setOverviewRequest((request) => request + 1);
+    setCenter({ bucket, itemKey });
+    if (!tasks.busy && !itemKey) tasks.requestRefresh();
   };
   const closeGlobalInbox = () => {
-    setInboxOpen(false);
+    setCenter(undefined);
+    opening.current = null;
     setInboxOpening(null);
-    if (!computerPicker) setOverviewRequest(0);
   };
-  const openFromInbox = (
-    target: {
-      hostId: string;
-      sessionId: string;
-      pending?: { kind: "approval" | "question"; pendingId: string };
-    },
-    key: string,
-  ) => {
-    const registrationId = overlay?.getReadyRegistrationId();
+  const openFromInbox = (item: HomeTask) => {
+    if (!isCurrentHome() || opening.current !== null) return;
+    const latest = latestTasks.current.items.find(row => row.key === item.key);
+    if (!latest || latest.updatedAt !== item.updatedAt || JSON.stringify(latest.origin) !== JSON.stringify(item.origin)
+      || (latest.expiresAt !== undefined && latest.expiresAt <= client.sampleTrustedTime().now)) {
+      showToast("此事项已变化，请刷新后重新选择", "warn");
+      return;
+    }
+    const { key, origin: target } = item;
+    if (target.kind === "bot") {
+      if (!botStore?.prepareHomeTask(latest)) { showToast("原话题或授权已变化，请刷新后核实", "warn"); return; }
+      opening.current = key;
+      openBot(target.nodeId, target.botId);
+      return;
+    }
     const current = directory?.getSnapshot();
     const instance = current?.rows?.find(row => row.hostId === target.hostId);
-    if (!business || !registrationId || inboxOpening !== null || !isCurrentHome() || !workbenchVisible) return;
-    if (!instance || current?.denied.has(target.hostId) || !instanceAvailability(instance, accountId).connect) {
+    if (!business || !registrationId || registrationId !== overlay?.getReadyRegistrationId() || !instance
+      || current?.denied.has(target.hostId) || !instanceAvailability(instance, accountId).connect) {
       showToast("这台电脑当前不可用，请刷新后重试", "warn");
       return;
+    }
+    const previous = tasks.available.find(row => row.hostId === active?.hostId);
+    if (active && previous) {
+      const { workspaceId, archivedFilter } = business.getSnapshot();
+      returnTo.current = { hostId: active.hostId, bindingId: active.bindingId, revision: previous.revision, registrationId,
+        workspaceId, archivedFilter };
     }
     cancelDial();
     setRetry(null);
     setNotice("");
     setForcedHost(null);
+    opening.current = key;
     setInboxOpening(key);
     setSelection({ hostId: target.hostId, reconnect: true, retryDenied: true });
     void business
@@ -408,21 +401,49 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
           registrationId,
           displayName: instance.displayName || target.hostId,
           sessionId: target.sessionId,
+          expectedBindingId: target.expectedBindingId,
+          policyRevision: target.policyRevision,
           ...(target.pending ? { pending: target.pending } : {}),
         },
-        () => isCurrentHome() && overlay?.getReadyRegistrationId() === registrationId,
+        () => opening.current === key && isCurrentHome() && overlay?.getReadyRegistrationId() === registrationId
+          && !directory?.getSnapshot().denied.has(target.hostId),
       )
+      .catch(() => ({ ok: false } as const))
       .then((result) => {
-        if (!isCurrentHome()) return;
-        setInboxOpening(null);
+        if (opening.current !== key || !isCurrentHome()) return;
         if (result.ok) {
-          closeGlobalInbox();
           if (result.pendingSettled) showToast("该待处理项已结算，已打开对应会话", "info");
+          else if (result.pendingStatus) showToast(pendingOpenMessages[result.pendingStatus], "warn");
         } else {
           showToast("无法打开目标会话，请检查电脑连接或权限", "warn");
         }
+      }).finally(() => {
+        if (opening.current === key) { opening.current = null; setInboxOpening(null); }
       });
   };
+  useEffect(() => {
+    if (!visible || !foreground || inboxOpening !== null) return;
+    opening.current = null;
+    const saved = returnTo.current;
+    if (!saved) return;
+    returnTo.current = null;
+    if (!business || registrationId !== saved.registrationId
+      || !tasks.available.some(row => row.revision === saved.revision)) return;
+    if (active?.hostId === saved.hostId) {
+      const latest = business.getSnapshot();
+      if (active.bindingId !== saved.bindingId || latest.active !== active || latest.sessionId !== null) return;
+      if (saved.workspaceId !== latest.workspaceId && (!saved.workspaceId || latest.workspaces?.some(row => row.workspaceId === saved.workspaceId))) {
+        business.selectWorkspace(saved.workspaceId);
+      }
+      if (latest.archivedFilter !== saved.archivedFilter) void business.setArchivedFilter(saved.archivedFilter)
+        .catch(() => { if (business.getSnapshot().active === active) showToast("未能恢复归档筛选，请刷新会话", "warn"); });
+      return;
+    }
+    const scope = recent?.getCachedScope(saved.hostId);
+    if (scope?.bindingId !== saved.bindingId) return;
+    recent?.setPreferredWorkspace(scope, saved.workspaceId, false);
+    chooseComputer(saved.hostId);
+  }, [visible, foreground, inboxOpening, registrationId, recent, active, tasks.available, business, showToast]);
   const computers = new Map<string, Computer>();
   for (const instance of instances.rows ?? []) {
     computers.set(instance.hostId, { hostId: instance.hostId, ...computerPresentation(instances, instance.hostId), instance });
@@ -457,6 +478,7 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
   const cachedScope = cachedHost && recent?.getCachedScope(cachedHost.hostId);
 
   function refreshComputers() {
+    tasks.requestRefresh();
     if (!dial.current) {
       setRetry(null);
       if (targetPresence === "offline") setForcedHost(targetHostId);
@@ -473,7 +495,6 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
     setNotice("");
     setForcedHost(retryOffline ? hostId : null);
     setSelection({ hostId, reconnect: true, retryDenied: true });
-    setOverviewRequest(0);
     const current = business?.getSnapshot().active;
     if (current && current.hostId !== hostId) business?.disconnect();
     if (!ready) overlay?.refresh();
@@ -530,11 +551,12 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
   }, [botStore, groupController, navigate]);
 
   const refreshBotsAndDirectory = useCallback(() => {
+    tasks.requestRefresh();
     void botStore?.refreshDirectory();
     void groupController?.refreshDirectory();
     void groupController?.refreshSharedDirectory();
     void directory?.refresh();
-  }, [botStore, directory, groupController]);
+  }, [botStore, directory, groupController, tasks.requestRefresh]);
 
   useEffect(() => {
     if (!visible || !showBotHome) setConnectionsOpen(false);
@@ -556,23 +578,22 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
     });
   }, [mode, botPrefsStore, canSwitchMode, haptic, isCurrentHome, showToast]);
 
-  const workbenchBotsTopSection = useCallback(() => {
-    if (!hasWorkbench || !canSwitchMode || !botStore) return null;
-    return (
-      <WorkbenchBotsSection
+  const summaryProps = { snapshot: tasks.snapshot, openingKey: inboxOpening, onOpenItem: openFromInbox, onOpenCenter: openGlobalInbox,
+    offline: phoneOffline, listSyncedAt: !showBotHome ? cachedHost?.listSyncedAt : undefined };
+  const workbenchBotsTopSection = () => <>
+    <HomeTaskSummary {...summaryProps} onShowComputers={openComputerPicker} visible={workbenchVisible && !center && foreground} />
+    {hasWorkbench && canSwitchMode && botStore && <WorkbenchBotsSection
         snapshot={botState}
         prefs={botPrefs}
         prefsStore={botPrefsStore}
         unread={notifPrefs.unread}
         mutedTargets={notifPrefs.mutedTargets}
         onOpenBot={openBot}
+        onShowAll={toggleHomeMode}
         visible={workbenchVisible}
         onToast={showToast}
-      />
-    );
-  }, [botPrefs, botPrefsStore, botState, botStore, canSwitchMode, hasWorkbench, notifPrefs, openBot, workbenchVisible, showToast]);
-
-  const showInboxAction = Boolean(business && available?.length);
+      />}
+  </>;
 
   function openComputerPicker() {
     Keyboard.dismiss();
@@ -612,13 +633,6 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
               refreshComputers();
               void botStore?.refreshDirectory();
             }}><RefreshIcon color={colors.text} /></MenuButton>}
-          {showInboxAction && <MenuButton label={`全局待处理收件箱${pendingHere ? `，当前电脑 ${pendingHere} 项待处理` : ""}`}
-            disabled={connectingId !== null} onPress={openGlobalInbox}>
-            <InboxIcon size={21} color={colors.text} />
-            {pendingHere > 0 && <View style={[styles.unreadBadge, { position: "absolute", right: 0, top: 0, backgroundColor: colors.danger }]}>
-              <Text maxFontSizeMultiplier={1.25} style={text(fonts.micro, { color: colors.invert, weight: "700" })}>{pendingHere > 99 ? "99+" : pendingHere}</Text>
-            </View>}
-          </MenuButton>}
         </View>
       </View>
       {!ready && phase && phase !== "idle" && (
@@ -680,6 +694,24 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
     searchBridge={frame.landscape ? searchBridge : undefined}
     onSearchAvailable={frame.landscape ? onSearchAvailable : undefined}
     renderTopSection={workbenchBotsTopSection}
+    onPickComputer={tasks.available.length > 1 ? openComputerPicker : undefined}
+    taskItems={tasks.snapshot.items}
+    onRefreshTasks={tasks.requestRefresh}
+    listReaders={listReaders}
+    recentHosts={hosts.filter(host => tasks.available.some(row => row.hostId === host.hostId)
+      && recent?.getCachedScope(host.hostId)?.registrationId === registrationId)}
+    onSelectRecentWorkspace={(hostId, workspaceId) => {
+      const scope = recent?.getCachedScope(hostId);
+      const now = directory?.getSnapshot();
+      if (!isCurrentHome() || !scope || scope.registrationId !== overlay?.getReadyRegistrationId() || scope.accountId !== accountId
+        || !now?.rows?.some(row => row.hostId === hostId && instanceAvailability(row, accountId).connect) || now.denied.has(hostId)
+        || !recent?.getSnapshot().hosts.find(host => host.hostId === hostId)?.workspaces?.some(row => row.workspaceId === workspaceId)) {
+        showToast("该工作区已失效，请刷新电脑列表", "warn");
+        return;
+      }
+      recent.setPreferredWorkspace(scope, workspaceId);
+      chooseComputer(hostId);
+    }}
     renderCachedSessions={renderCachedSessions}
     unread={notifPrefs.unread}
     mutedTargets={notifPrefs.mutedTargets}
@@ -701,6 +733,8 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
   </ScrollView>;
   const refreshingBots = botState?.refreshingDirectory === true || personal?.refreshing === true || groups.refreshing || groups.refreshingShared;
   return <View style={{ flex: 1, backgroundColor: colors.bg, ...screenEdges(insets) }}>
+    <View style={{ flex: 1 }} pointerEvents={center ? "none" : "auto"} accessibilityElementsHidden={!!center}
+      importantForAccessibility={center ? "no-hide-descendants" : "auto"}>
     <HomeSurface bots={showBotHome} visible={visible}>
     {botStore && (showBotHome || canSwitchMode) && <HomePane active={showBotHome}>
       <View style={[styles.header, frame.landscape && styles.compactHeader, { borderBottomColor: colors.hairline, borderBottomWidth: StyleSheet.hairlineWidth }]}>
@@ -740,7 +774,15 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
         </View>
       </View>
       <KeyboardViewport>
-        <ScrollView style={{ flex: 1 }} keyboardShouldPersistTaps="handled"
+        <HomeTaskSummary {...summaryProps} compact visible={visible && showBotHome && !center && foreground} />
+        <ScrollView ref={botList} style={{ flex: 1 }} keyboardShouldPersistTaps="handled" scrollEventThrottle={32}
+          onScroll={event => { if (!botQuery.trim()) botOffset.current = event.nativeEvent.contentOffset.y; }}
+          onContentSizeChange={() => {
+            if (!botQuery.trim() && restoreBotOffset.current !== null) {
+              botList.current?.scrollTo({ y: restoreBotOffset.current, animated: false });
+              restoreBotOffset.current = null;
+            }
+          }}
           refreshControl={<RefreshControl refreshing={refreshingBots && (botState?.directoryStatus !== "loading" || Boolean(botState?.cachedBots?.length))} onRefresh={refreshBotsAndDirectory}
             colors={[colors.text]} tintColor={colors.text} />}>
           <BotHomeSection
@@ -756,6 +798,7 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
             onRefresh={refreshBotsAndDirectory}
             onToast={showToast}
             searchQuery={botQuery}
+            organizing={organize}
             compact={frame.landscape}
             groups={groups}
             unread={notifPrefs.unread}
@@ -770,7 +813,13 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
               onPress={() => { Keyboard.dismiss(); navigate({ name: "settings" }); }} />
           </View>}
         </ScrollView>
-        <BotHomeToolbar inputRef={botSearch} query={botQuery} onQueryChange={setBotQuery} onOpenConnections={() => {
+        <BotHomeToolbar bottomInset={insets.bottom} inputRef={botSearch} query={botQuery} onQueryChange={query => {
+          if (!botQuery.trim() && query.trim()) {
+            restoreBotOffset.current = botOffset.current;
+            botList.current?.scrollTo({ y: 0, animated: false });
+          }
+          setBotQuery(query);
+        }} organizing={organize} onOrganize={() => { Keyboard.dismiss(); setOrganize(value => !value); }} onOpenConnections={() => {
           Keyboard.dismiss();
           setConnectionsOpen(true);
         }} />
@@ -793,15 +842,15 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
     </>}
     </HomePane>}
     </HomeSurface>
+    </View>
     <CodexSheet visible={workbenchVisible && computerPicker} title="选择电脑" bottomInset={insets.bottom}
       placement={frame.landscape ? "end" : "bottom"} onClose={closeComputerPicker}>
       {business && ready && !instances.failure && Boolean(available?.length) && (
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.sm, marginHorizontal: metrics.space.xl }}>
-          <ActionButton label="全局收件箱" variant="primary" size="sm" disabled={connectingId !== null}
-            onPress={openGlobalInbox} />
-          <ActionButton label={overviewBusy ? "正在读取任务概览…" : overviewRequest ? "刷新任务概览" : "查看各电脑任务"}
-            size="sm" disabled={overviewBusy || connectingId !== null}
-            onPress={() => setOverviewRequest((request) => request + 1)} />
+          <ActionButton label="全部任务" variant="primary" size="sm" disabled={connectingId !== null}
+            onPress={() => openGlobalInbox()} />
+          <ActionButton label={tasks.busy ? "正在读取任务概览…" : "刷新任务概览"}
+            size="sm" disabled={tasks.busy || connectingId !== null} onPress={tasks.requestRefresh} />
         </View>
       )}
       {[...computers.values()].map(computer => {
@@ -812,7 +861,7 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
           chooseComputer(computer.hostId);
         } : undefined;
         return <ComputerPickerRow key={computer.hostId} title={computer.title} iconKey={computer.iconKey} mode={mode} status={computerStatus(computer).status}
-          summary={instances.denied.has(computer.hostId) ? undefined : overviewLabel(overview.get(computer.hostId))} unread={hostUnreadBadge(computer.hostId)}
+          summary={instances.denied.has(computer.hostId) ? undefined : overviewLabel(tasks.overview.get(computer.hostId))} unread={hostUnreadBadge(computer.hostId)}
           selected={selectedId === computer.hostId} connected={connectedHere && connected}
           onPress={onPress} />;
       })}
@@ -834,43 +883,12 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
           business.disconnect();
         }} />}
     </CodexSheet>
-    <GlobalInboxSheet
-      visible={workbenchVisible && inboxOpen}
-      bottomInset={insets.bottom}
-      hosts={[...computers.values()].map<GlobalInboxHostEntry>((computer) => ({
-        hostId: computer.hostId,
-        title: computer.title,
-        iconKey: computer.iconKey,
-        presence: computerPresence(instances, computer.hostId),
-        canConnect: Boolean(computer.instance && instanceAvailability(computer.instance, accountId).connect),
-        denied: instances.denied.has(computer.hostId),
-      }))}
-      overviews={overview}
-      busy={overviewBusy}
-      ready={ready}
-      openingKey={inboxOpening}
-      onRefresh={() => setOverviewRequest((request) => request + 1)}
-      onClose={closeGlobalInbox}
-      onOpenPending={(item: PlatformHostOverviewPendingItem) =>
-        openFromInbox(
-          {
-            hostId: item.hostId,
-            sessionId: item.sessionId,
-            pending: { kind: item.kind, pendingId: item.pendingId },
-          },
-          `${item.hostId}:${item.kind}:${item.pendingId}`,
-        )
-      }
-      onOpenRunning={(item: PlatformHostOverviewRunningItem) =>
-        openFromInbox(
-          {
-            hostId: item.hostId,
-            sessionId: item.sessionId,
-          },
-          `run:${item.hostId}:${item.sessionId}`,
-        )
-      }
-    />
+    <GlobalInboxSheet key={readerScope} visible={visible && !!center} bottomInset={insets.bottom}
+      leftInset={frame.landscape && computerRailOpen && !showBotHome ? frame.railWidth : 0}
+      botOnly={!hasWorkbench} initialBucket={center?.bucket} initialItemKey={center?.itemKey}
+      offline={phoneOffline} listSyncedAt={summaryProps.listSyncedAt}
+      snapshot={tasks.snapshot} busy={tasks.busy} openingKey={inboxOpening} onDetailChange={tasks.onDetailChange}
+      onOpenItem={openFromInbox} onRefresh={tasks.requestRefresh} onClose={closeGlobalInbox} />
     <Drawer visible={visible && drawer} onClose={() => setDrawer(false)} title="Cetus"
       brand={<Image source={whaleMark} style={{ width: 34, height: 34 }} resizeMode="contain" />}>
       <View style={[styles.accountEntry, { backgroundColor: colors.bgRow, borderColor: colors.border }]}>
@@ -984,8 +1002,8 @@ function overviewLabel(summary: PlatformHostOverview | "loading" | "unavailable"
   if (summary === "loading") return "等待读取任务…";
   if (summary === "unavailable" || (summary.running === undefined && summary.pending === undefined)) return "任务状态未知";
   const at = new Date(summary.checkedAt).toLocaleTimeString();
-  return [summary.running === undefined ? "运行状态未知" : `运行中 ${summary.running}`,
-    summary.pending === undefined ? "待处理状态未知" : `待处理 ${summary.pending}`, `${at} 查询`].join(" · ");
+  const count = (n?: number) => n === undefined || (summary.partial && !n) ? "—" : `${n}${summary.partial ? "+" : ""}`;
+  return [`运行中 ${count(summary.running)}`, `待处理 ${count(summary.pending)}`, `${at} 查询`].join(" · ");
 }
 
 function ComputerPickerRow({ title, iconKey, mode, status, summary, unread, selected, connected, onPress }: {

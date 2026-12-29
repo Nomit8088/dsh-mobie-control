@@ -1,5 +1,17 @@
 # Bridge 开发与配置
 
+## 首页进度和工作区管理
+
+托管工作台通过[协作适配器](../../packages/dsh-mobile-bridge/src/collaboration.ts)读取获权、已加载会话的时间线摘要。协商前提包括独占所有者、可见会话和可用的 Timeline 服务。摘要不唤醒冷会话，不带报告或文件正文。进度和可见性测试见[协作回归](../../packages/dsh-mobile-bridge/test/collaboration.test.mjs)。
+
+工作区沿用 `workspaceRegistry` 的 ID、顺序、环境、归档集和置顶集。RC1 的成员索引及活动钩子不足以证明全区安全。其 `insertBefore`、`rename`、`delete` 没有前置修订参数，桌面写入可在另一次读取后先入队。`archiveAllSessions` 可因活动拒绝整批，单项归档可能触发工作树回收。开发版在这种宿主上提供已知范围的只读预览，未证明安全的成员受保护。
+
+[管理适配器](../../packages/dsh-mobile-bridge/src/workspace-management.ts)定义可选的 `workspaceController.checkedManagementV1`。这是本仓库对上游的接口要求，标准 RC1 尚未提供。接入方须声明支持的动作，`inspect` 同步给出完整范围与逐项状态，`commit` 在宿主真实写入边界执行校验回调并以请求号持久记录结果，`status` 只查原号。需同时覆盖回合、子代理、作业、计划、未决、未知操作和工作树。归档禁止强停及回收工作树，注销只移除登记和默认环境。禁止将先读后写的旧方法包装成条件写。
+
+预览绑定签发时的注册表和管理提供者。Cordis 改换同一服务的追踪代理不影响预览，替换底层服务则需要重新预览。批次执行中发生替换时停止派发，保留未开始的明细。首次确认成功和断线后查证成功都要求原请求号匹配、宿主已提交、归档集中存在该会话且置顶集中没有它。任一证据缺失或矛盾时保留待核实，核对期间被替换的提供者返回的结果也不采信。
+
+[操作账本](../../packages/dsh-mobile-bridge/src/workspace-operations.ts)在 Bridge 数据目录使用 `workspace-operations.sqlite`，操作登记和全体明细先于宿主写入。回退时先停发新写，保留账本、状态读取和原提供者的查证能力。只在一次性目录中运行[工作区回归](../../packages/dsh-mobile-bridge/test/cet084-workspace.test.mjs)，`DSH_INSTALL_DIR` 指向已安装的 RC1 时会用内存注册表额外验证队列行为。实际服务和设备验证另见[现状表](../shared/feature-matrix.md#cet-031-和-cet-084)。
+
 ## 个人工作台的隔离验证
 
 开发中的 CET-078 要求未托管、可核实独占历史的 RC1 实例。单独的测试主目录、profile、工作区、数据目录和临时端口缺一不可。**当前市场中的同版本号不能证明含个人设置。** 先按[市场流程](#原生市场安装与升级)确认构建来源。没有兼容的签名发行物时仅在源码隔离环境验证，不替换现用插件。

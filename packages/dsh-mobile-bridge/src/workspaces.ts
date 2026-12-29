@@ -2,6 +2,7 @@
 import { lstatSync, realpathSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { dirname, isAbsolute, resolve } from "node:path";
+import type { CheckedWorkspaceManagementV1 } from "./workspace-management.ts";
 import {
   BridgeError,
   type SessionSummary,
@@ -54,6 +55,7 @@ export interface WorkspaceRegistryLike {
 
 /** Minimal shape of the `workspaceController` Remote service we consume. */
 export interface WorkspaceControllerLike {
+  readonly checkedManagementV1?: CheckedWorkspaceManagementV1;
   create(request: { path: string }): Promise<{ workspace: { workspaceId: string; path: string; title: string } }>;
   rename?(request: { workspaceId: string; title: string }): Promise<{ workspace: { workspaceId: string; path: string; title: string } }>;
   delete?(request: { workspaceId: string }): Promise<{ deleted: true }>;

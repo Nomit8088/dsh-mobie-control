@@ -117,6 +117,10 @@ export type NotificationNavigationResult =
 export type DshNavigationOutcome =
   | "opened"
   | "pending-settled"
+  | "pending-unknown"
+  | "pending-expired"
+  | "pending-readonly"
+  | "pending-unavailable"
   | "session-missing"
   | "offline-cache"
   | "offline-unavailable"
@@ -179,6 +183,13 @@ export const NOTIFICATION_NAV_MESSAGES = {
   offlineNoCache: "当前离线，暂无可用的本机缓存",
   sharedGroupOffline: "节点离线，暂无法查看协作群",
   accessDenied: "当前无权访问该目标",
+} as const;
+
+export const pendingOpenMessages = {
+  expired: "这笔请求已过期",
+  unavailable: "暂时无法核实原请求",
+  readonly: "当前没有答复权限",
+  unknown: "原请求结果待核实，请勿重复提交",
 } as const;
 
 const DROPPED: NotificationNavigationResult = Object.freeze({ status: "dropped" });
@@ -339,6 +350,16 @@ export async function executeNotificationNavigation(
 
     case "opened":
       return finalize(destination, { status: "opened" }, adapters);
+
+    case "pending-expired":
+    case "pending-unavailable":
+    case "pending-unknown":
+    case "pending-readonly": {
+      const message = outcome === "pending-expired" ? pendingOpenMessages.expired
+        : outcome === "pending-unavailable" ? pendingOpenMessages.unavailable
+        : outcome === "pending-readonly" ? pendingOpenMessages.readonly : pendingOpenMessages.unknown;
+      return finalize(destination, { status: "opened", toast: { text: message, tone: "warn" } }, adapters);
+    }
 
     // Level 2: pending approval/question or confirm card already settled, parent chat still valid.
     case "pending-settled":

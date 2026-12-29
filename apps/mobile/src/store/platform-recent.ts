@@ -16,6 +16,7 @@ const MAX_HOSTS = 6;
 const MAX_RECENT_SESSIONS = 12;
 const MAX_SESSION_ROWS = 80;
 const MAX_WORKSPACES = 32;
+const MAX_RECENT_WORKSPACES = 12;
 const MAX_HISTORIES = 8;
 const MAX_MESSAGES = 60;
 const MAX_TITLE = 160;
@@ -75,8 +76,10 @@ export interface RecentPlatformHost {
   readonly displayName: string;
   readonly sessions: readonly RecentPlatformSession[];
   readonly sessionList: readonly OfflinePlatformSession[] | null;
+  readonly listSyncedAt?: number;
   readonly workspaces: readonly OfflinePlatformWorkspace[] | null;
   readonly preferredWorkspaceId?: string;
+  readonly recentWorkspaces?: readonly { workspaceId: string; selectedAt: number }[];
   readonly listPartial: boolean;
 }
 
@@ -241,12 +244,20 @@ function parseSnapshot(raw: string, owner: SessionOwner): StoredSnapshot | null 
         MAX_SESSION_ROWS, DIRECTORY_BYTES);
       const workspaces = registry && boundedPrefix(registry.slice(0, MAX_WORKSPACES).map(projectWorkspace).filter(item => item !== null),
         MAX_WORKSPACES, WORKSPACE_BYTES);
+      const recentWorkspaces = parsed.version === 2 && Array.isArray(row.recentWorkspaces)
+        ? row.recentWorkspaces.slice(0, MAX_RECENT_WORKSPACES).flatMap(value => {
+          const entry = record(value);
+          return entry && id(entry.workspaceId) && timestamp(entry.selectedAt)
+            ? [{ workspaceId: entry.workspaceId, selectedAt: entry.selectedAt }] : [];
+        }) : [];
       const histories = parsed.version === 2 && Array.isArray(row.histories)
         ? row.histories.slice(0, MAX_HISTORIES).map(projectHistory).filter(item => item !== null) : [];
       const listPartial = parsed.version === 2 && (row.listPartial === true || list?.length !== sessionList?.length
         || registry?.length !== workspaces?.length);
       hosts.push({ hostId: scope.scope.hostId, displayName: clip(row.displayName, MAX_TITLE) || scope.scope.hostId,
         scope: scope.scope, registrationEpoch: row.registrationEpoch, sessions, sessionList, workspaces, histories, listPartial,
+        ...(sessionList && timestamp(row.listSyncedAt) && { listSyncedAt: row.listSyncedAt }),
+        ...(recentWorkspaces.length && { recentWorkspaces }),
         ...(parsed.version === 2 && id(row.preferredWorkspaceId) ? { preferredWorkspaceId: row.preferredWorkspaceId } : {}) });
     }
     return {
@@ -407,6 +418,8 @@ export class PlatformRecentSessions {
       registrationId: scope.registrationId, bindingId: scope.bindingId,
     }, registrationEpoch: registration.epoch, sessions: current?.sessions ?? [], sessionList: current?.sessionList ?? null,
     workspaces: current?.workspaces ?? null, histories: current?.histories ?? [], listPartial: current?.listPartial ?? false,
+      ...(current?.listSyncedAt !== undefined && { listSyncedAt: current.listSyncedAt }),
+      ...(current?.recentWorkspaces && { recentWorkspaces: current.recentWorkspaces }),
       ...(current?.preferredWorkspaceId ? { preferredWorkspaceId: current.preferredWorkspaceId } : {}) };
     const hosts = [host, ...this.state.hosts.filter(item => item.hostId !== scope.hostId)].slice(0, MAX_HOSTS);
     const preferredHostId = preferred ? scope.hostId : hosts.find(item => item.hostId === this.state.preferredHostId)?.hostId ?? null;
@@ -420,12 +433,15 @@ export class PlatformRecentSessions {
     this.commit({ ...this.state, preferredHostId: hostId, autoConnectSuppressed });
   }
 
-  setPreferredWorkspace(scope: PlatformScope, workspaceId: string | null): void {
+  setPreferredWorkspace(scope: PlatformScope, workspaceId: string | null, recordRecent = true): void {
     if (workspaceId !== null && !id(workspaceId)) return;
     this.updateHost(scope, host => {
       const { preferredWorkspaceId, ...rest } = host;
-      if (workspaceId === preferredWorkspaceId) return host;
-      return workspaceId === null ? rest : { ...rest, preferredWorkspaceId: workspaceId };
+      if (workspaceId === null) return rest;
+      if (!recordRecent) return { ...rest, preferredWorkspaceId: workspaceId };
+      const previous = host.recentWorkspaces?.filter(row => row.workspaceId !== workspaceId) ?? [];
+      return { ...rest, preferredWorkspaceId: workspaceId,
+        recentWorkspaces: [{ workspaceId, selectedAt: this.now() }, ...previous].slice(0, MAX_RECENT_WORKSPACES) };
     }, true);
   }
 
@@ -439,9 +455,11 @@ export class PlatformRecentSessions {
 
   /** Only a successful, unfiltered session/list response replaces the cached session directory. */
   reconcileLists(scope: PlatformScope, rows: readonly OfflinePlatformSession[] | null, registry: readonly OfflinePlatformWorkspace[] | null): void {
-    this.updateHost(scope, ({ preferredWorkspaceId, ...host }) => {
-      const preference = preferredWorkspaceId && (registry === null || registry.some(row => row.workspaceId === preferredWorkspaceId))
-        ? { preferredWorkspaceId } : {};
+    this.updateHost(scope, ({ preferredWorkspaceId, recentWorkspaces, ...host }) => {
+      const known = (id: string) => registry === null || registry.some(row => row.workspaceId === id);
+      const selected = recentWorkspaces?.filter(entry => known(entry.workspaceId));
+      const preference = { ...(preferredWorkspaceId && known(preferredWorkspaceId) && { preferredWorkspaceId }),
+        ...(selected?.length && { recentWorkspaces: selected }) };
       const authorized = rows && new Map(rows.map(row => [row.sessionId, projectSession(row)]));
       const workspaces = registry && boundedPrefix(registry.slice(0, MAX_WORKSPACES).map(projectWorkspace).filter(item => item !== null),
         MAX_WORKSPACES, WORKSPACE_BYTES);
@@ -453,7 +471,7 @@ export class PlatformRecentSessions {
         return live ? [{ ...live, openedAt: cached.openedAt }] : [];
       }), MAX_RECENT_SESSIONS, RECENT_BYTES);
       const histories = host.histories.filter(history => authorized.get(history.sessionId) != null);
-      return { ...host, ...preference, workspaces, sessionList, sessions, histories,
+      return { ...host, ...preference, workspaces, sessionList, listSyncedAt: this.now(), sessions, histories,
         listPartial: rows?.length !== sessionList?.length || registry?.length !== workspaces?.length };
     });
   }

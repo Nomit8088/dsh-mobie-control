@@ -118,7 +118,7 @@ import { SessionWindows } from "./platform-business/session-windows.ts";
 import { chatTurnActive, createChatReducer } from "../chat/index.ts";
 import { latestTurnRunning } from "../chat/transcript.ts";
 import type { QueuedMessageView } from "../chat/queue.ts";
-import { classifyApprovalRisk } from "../chat/approval-risk.ts";
+import { hostOverview, overviewProgress, overviewSessions, timelineProgress } from "./host-home-tasks.ts";
 import { encodeReadingPosition, parseReadingPosition, readingPositionKey } from "../chat/reading-position.ts";
 import type { ChatEventMeta, ChatReducer, ChatViewState } from "../contracts/chat.ts";
 import type { PlatformNotificationDestination } from "../contracts/notifications.ts";
@@ -128,6 +128,8 @@ import { businessRecord, PlatformBusinessRpcError, type PlatformBusinessRpcView 
 import { createPlatformNasClient, type PlatformNasStatus } from "../protocol/platform-nas.ts";
 import { PlatformConnections, type PlatformConnection, type PlatformConnectionSubject } from "../transport/platform-connections.ts";
 import { PlatformHostConnector } from "./platform-business/host-connector.ts";
+import { canCheckPendingOperation, pendingOperationResult } from "./pending-operations.ts";
+import { WorkspaceManagement } from "./workspace-management.ts";
 import { applyArchivedFilter, applyArchivedSet } from "../ui/codex/session-organization.ts";
 import { hostAccessDenied, type ComputerAccessCheck } from "./platform-computers.ts";
 import { createPlatformScope, platformFenceMatches, platformScopeKey, platformScopeMatches, type PlatformRuntimeFence, type PlatformScope } from "./platform-scope.ts";
@@ -195,6 +197,7 @@ import {
 import type { ViewerResource } from "../preview/viewer/model.ts";
 
 export { isNonAnswerableSettlement, pendingKey, visiblePlatformSessions };
+export { activeHostOverview, summarizeOverviewPending } from "./host-home-tasks.ts";
 export type {
   PendingReminderClosedMeta,
   PendingSettlementRecord,
@@ -244,8 +247,12 @@ export interface PlatformBusinessOptions extends Options {
   onNotificationSignal?: (event: PlatformNotificationSignalEvent) => void;
 }
 
+type PendingOpen = { pendingSettled?: true; pendingStatus?: "expired" | "unavailable" | "readonly" | "unknown" };
+type PendingTarget = Pick<PendingItem, "kind" | "pendingId" | "interactionKey">;
+type OverviewRequest = { hostId: string; registrationId: string; signal: AbortSignal; expectedBindingId?: string; policyRevision?: number };
+
 export type PlatformNotificationOpenOutcome =
-  | { status: "opened"; active: PlatformBusinessState["active"]; pendingSettled?: boolean }
+  | ({ status: "opened"; active: PlatformBusinessState["active"] } & PendingOpen)
   | { status: "session-deleted"; active: PlatformBusinessState["active"] }
   | { status: "offline" }
   | { status: "denied" }
@@ -261,6 +268,7 @@ export class PlatformBusinessStore {
   private attempt: AbortController | null = null;
   private attemptHostId: string | null = null;
   private readonly overviewControllers = new Set<AbortController>();
+  private readonly retirementListeners = new Set<(hostId: string, sessionId: string) => void>();
   private listeners = new Set<() => void>();
   private listGeneration = 0;
   private historyGeneration = 0;
@@ -273,6 +281,11 @@ export class PlatformBusinessStore {
   private readonly connectionNotifications = new WeakMap<PlatformConnection, ConnectionNotifications>();
   private readonly retiredSessions = new WeakMap<PlatformConnection, Set<string>>();
   private readonly notificationCheckpoints = new Map<string, NotificationCursor>();
+  // Keep decision locks across a temporary disconnect. Only a fresh authorized list may restore them.
+  private readonly pendingChecks = new Map<string, {
+    subject: PlatformConnectionSubject;
+    receipts: PlatformBusinessState["pendingSettlements"];
+  }>();
   private readonly connections: PlatformConnections<Exclude<PlatformBusinessConnectResult, { ok: true }>>;
   private readonly connector: PlatformHostConnector;
   private chatReducer: ChatReducer | null = null;
@@ -292,6 +305,7 @@ export class PlatformBusinessStore {
 
   private readonly options: PlatformBusinessOptions;
   readonly defaultNetwork: PlatformBusinessOptions["defaultNetwork"];
+  readonly workspaceManagement: WorkspaceManagement;
   private readonly newSessionDrafts: NewSessionDrafts;
   private readonly deniedDraftHosts = new Map<string, string>();
 
@@ -318,6 +332,11 @@ export class PlatformBusinessStore {
       },
     });
     this.newSessionDrafts = new NewSessionDrafts(options.newSessionSettings ?? options.settings);
+    this.workspaceManagement = new WorkspaceManagement({
+      active: () => this.active, snapshot: this.getSnapshot, operations: options.workspaceOperations,
+      operationId: () => this.operationId(), now: () => options.account.sampleTrustedTime().now,
+      refresh: () => this.listSessions(), select: id => this.selectWorkspace(id), recent: options.recent,
+    });
   }
 
   readonly getSnapshot = (): PlatformBusinessState => this.state;
@@ -327,6 +346,12 @@ export class PlatformBusinessStore {
     this.listeners.add(listener);
     return () => { this.listeners.delete(listener); };
   };
+
+  // An auxiliary host can lose access without changing the foreground session list.
+  subscribeSessionRetirement(listener: (hostId: string, sessionId: string) => void) {
+    this.retirementListeners.add(listener);
+    return () => { this.retirementListeners.delete(listener); };
+  }
 
   private publish(next: PlatformBusinessState): void {
     const previousUri = this.state.fileBytes?.tempFileUri;
@@ -390,6 +415,7 @@ export class PlatformBusinessStore {
   }
 
   disconnect(): void {
+    this.workspaceManagement.reset();
     this.options.stopDevPreviews?.();
     this.sessionWindows.clear();
     for (const controller of this.overviewControllers) controller.abort();
@@ -404,6 +430,16 @@ export class PlatformBusinessStore {
     this.attempt = null;
     this.attemptHostId = null;
     if (active !== null) {
+      const { connection } = active;
+      if (this.connector.currentSubject(connection.subject)) {
+        const receipts = { ...this.pendingChecks.get(this.checkKey(connection))?.receipts };
+        for (const [key, row] of Object.entries(this.state.pendingSettlements)) {
+          if (!row.sessionId || row.status === "failed" || row.status === "revoked" || row.status === "expired") continue;
+          receipts[key] = isInFlightSettlement(row.status) ? { ...row, status: "closed-unconfirmed",
+            detail: "连接已中断，原操作结果待核实" } : row;
+        }
+        if (Object.keys(receipts).length) this.pendingChecks.set(this.checkKey(connection), { subject: connection.subject, receipts });
+      }
       this.dropFollow(active);
       active.rpc.close();
     }
@@ -422,9 +458,11 @@ export class PlatformBusinessStore {
       this.notificationCheckpoints.delete(this.notificationKey(connection));
       void this.options.notifications?.retire(connection.identity).catch(() => {});
     });
+    for (const [key, saved] of this.pendingChecks) if (matches(saved.subject)) this.pendingChecks.delete(key);
   }
 
   setForeground(foreground: boolean): void {
+    this.workspaceManagement.setForeground(foreground);
     this.connections.setForeground(foreground);
   }
 
@@ -438,10 +476,11 @@ export class PlatformBusinessStore {
     this.disconnect();
     this.connections.invalidate(() => true);
     this.notificationCheckpoints.clear();
+    this.pendingChecks.clear();
   }
 
   async connect(input: { hostId: string; registrationId: string; displayName?: string; signal?: AbortSignal },
-    expected?: { scope?: PlatformScope; isCurrent: () => boolean }): Promise<PlatformBusinessConnectResult> {
+    expected?: { scope?: PlatformScope; expectedBindingId?: string; policyRevision?: number; isCurrent: () => boolean }): Promise<PlatformBusinessConnectResult> {
     this.disconnect();
     const { account } = this.options;
     const session = account.getAuthorizedSession();
@@ -477,7 +516,9 @@ export class PlatformBusinessStore {
       scopeStarted = platformMonotonicNow();
       const connection = result.connection;
       const { identity, context } = connection;
-      if (!stillCurrent() || (expected?.scope && !platformScopeMatches(identity, expected.scope))) return fail("stale-generation");
+      if (!stillCurrent() || (expected?.scope && !platformScopeMatches(identity, expected.scope))
+        || (expected?.expectedBindingId !== undefined && identity.bindingId !== expected.expectedBindingId)
+        || (expected?.policyRevision !== undefined && context.principal.policyRevision !== expected.policyRevision)) return fail("stale-generation");
       const scope = createPlatformScope(identity);
       const committed = await account.acceptScope(scope, { generation, lease: connection.lease,
         signal: controller.signal, retainOtherHost: true });
@@ -496,7 +537,8 @@ export class PlatformBusinessStore {
       else this.options.recent?.forgetHost(scope.hostId);
       this.deniedDraftHosts.delete(subject.hostId);
       this.options.onHostAccessChecked?.({ hostId: subject.hostId, registrationId: subject.registrationId, session, failure: null });
-      this.publish({ ...emptyState, active: identity, mode: context.mode, hostLabel: input.displayName?.trim() || null });
+      this.publish({ ...emptyState, active: identity, policyRevision: context.principal.policyRevision,
+        mode: context.mode, hostLabel: input.displayName?.trim() || null });
       attached = true;
       return { ok: true };
     } catch (error) {
@@ -521,6 +563,8 @@ export class PlatformBusinessStore {
     this.revokeConnections(subject => subject.hostId === result.hostId && subject.registrationId === result.registrationId);
     this.options.recent?.forgetHost(result.hostId);
     this.options.outbox?.forgetHost(result.hostId);
+    void this.options.pendingOperations.forgetHost(result.hostId).catch(() => {});
+    void this.options.workspaceOperations?.forgetHost(result.hostId).catch(() => {});
     this.noteDraftHostDenied(result.hostId);
     this.options.onHostAccessChecked?.(result);
   }
@@ -554,6 +598,8 @@ export class PlatformBusinessStore {
       || (this.attemptHostId && !allowed.has(this.attemptHostId))) this.disconnect();
     this.options.recent?.reconcileHosts(allowedHostIds);
     this.options.outbox?.reconcileHosts(allowedHostIds);
+    void this.options.pendingOperations.reconcileHosts(allowedHostIds).catch(() => {});
+    void this.options.workspaceOperations?.reconcileHosts(allowedHostIds).catch(() => {});
   }
 
   noteDraftHostDenied(hostId: string): void {
@@ -563,9 +609,11 @@ export class PlatformBusinessStore {
     this.publish({ ...this.state });
   }
 
-  /** A short-lived read of another computer's authorized sessions. It never installs a foreground scope. */
-  async readHostOverview(input: { hostId: string; registrationId: string; signal: AbortSignal }): Promise<PlatformHostOverview> {
+  /** The overview holder releases only its own requests, including when the chat shares the socket. */
+  private async readOnHost<T>(input: OverviewRequest, read: (connection: PlatformConnection, rpc: PlatformBusinessRpcView,
+    caps: readonly string[], guard: { signal: AbortSignal; isCurrent(): boolean }) => Promise<T>): Promise<T> {
     const { account } = this.options;
+    const generation = account.currentGeneration();
     const session = account.getAuthorizedSession();
     const subject = this.connector.subject(input.hostId, input.registrationId);
     if (!session || !subject || input.signal.aborted) throw unavailable();
@@ -574,96 +622,30 @@ export class PlatformBusinessStore {
     input.signal.addEventListener("abort", cancel, { once: true });
     const timer = setTimeout(cancel, 15_000);
     this.overviewControllers.add(controller);
-    const retired = new Set<string>();
     let rpc: PlatformBusinessRpcView | undefined;
     try {
-      const result = await this.connections.acquire(subject, { onClosed: cancel, onFrame: frame => {
-        const revoked = parseSessionAccessRevokedFrame(frame);
-        if (revoked) retired.add(revoked.sessionId);
-      } }, controller.signal).ready;
+      const result = await this.connections.acquire(subject, { onClosed: cancel }, controller.signal).ready;
       if (!result.ok) {
         if (!controller.signal.aborted && this.connector.currentSubject(subject)) this.retireDeniedHost({ ...input, session, failure: result });
         throw unavailable();
       }
       const connection = result.connection;
-      const authorized = () => !controller.signal.aborted && connection.isCurrent();
-      if (!authorized() || !connection.context.actions.includes("session.read")) throw unavailable();
+      const authorized = () => !controller.signal.aborted && connection.isCurrent()
+        && platformGenerationMatches(generation, account.currentGeneration());
+      if (!authorized() || !connection.context.actions.includes("session.read")
+        || (input.expectedBindingId !== undefined && input.expectedBindingId !== connection.identity.bindingId)
+        || (input.policyRevision !== undefined && input.policyRevision !== connection.context.principal.policyRevision)) throw unavailable();
       this.options.onHostAccessChecked?.({ hostId: input.hostId, registrationId: input.registrationId, session, failure: null });
       rpc = connection.rpc.view(authorized);
-      const guard = { isCurrent: authorized };
+      const guard = { isCurrent: authorized, signal: controller.signal };
       const host = await rpc.request("host/info", {}, guard);
-      if (!Array.isArray(host?.caps) || !authorized()) throw unavailable();
-      const [sessions, decisions] = await Promise.all([
-        host.caps.includes("session/list") ? rpc.request("session/list", {}, guard).catch(() => null) : null,
-        host.caps.includes("pending/list") ? rpc.request("pending/list", {}, guard).catch(() => null) : null,
-      ]);
+      if (!Array.isArray(host?.caps) || !host.caps.every(cap => typeof cap === "string") || !authorized()) throw unavailable();
+      const value = await read(connection, rpc, host.caps, guard);
       if (!authorized()) throw unavailable();
-      const visible = Array.isArray(sessions?.items) ? sessions.items.map((item) => {
-        const row = businessRecord(item);
-        if (!row) throw badFrame();
-        return sessionSummary(row);
-      }).filter(item => !retired.has(item.sessionId) && !this.retiredOn(connection).has(item.sessionId)) : null;
-      const now = account.sampleTrustedTime().now;
-      const sessionById = visible === null ? null : new Map(visible.map((row) => [row.sessionId, row]));
-      let pending: number | undefined;
-      let pendingItems: PlatformHostOverviewPendingItem[] | undefined;
-      if (sessionById && Array.isArray(decisions?.items)) {
-        const seen = new Set<string>();
-        const items: PlatformHostOverviewPendingItem[] = [];
-        for (const value of decisions.items) {
-          const item = parsePending(value);
-          if (!item || !item.answerable || !sessionById.has(item.sessionId)
-            || (item.expiresAt !== undefined && item.expiresAt <= now)) continue;
-          const key = pendingKey(item);
-          if (seen.has(key)) continue;
-          seen.add(key);
-          const ownerSession = sessionById.get(item.sessionId);
-          const summaryText = summarizeOverviewPending(item);
-          items.push({
-            hostId: input.hostId,
-            sessionId: item.sessionId,
-            ...(ownerSession?.title ? { sessionTitle: ownerSession.title } : {}),
-            ...(item.workspaceId ?? ownerSession?.workspaceId ? { workspaceId: item.workspaceId ?? ownerSession?.workspaceId } : {}),
-            kind: item.kind,
-            pendingId: item.pendingId,
-            summary: summaryText,
-            ...(item.kind === "approval" ? {
-              toolName: item.toolName,
-              risk: classifyApprovalRisk({
-                toolName: item.toolName,
-                commandText: item.commandText,
-                diffText: item.diffText,
-                reason: item.reason,
-                displayReason: item.displayReason,
-              }),
-            } : {}),
-            createdAt: item.createdAt,
-            ...(item.expiresAt === undefined ? {} : { expiresAt: item.expiresAt }),
-          });
-        }
-        items.sort((a, b) => b.createdAt - a.createdAt);
-        pending = items.length;
-        pendingItems = items.slice(0, 50);
-      }
-      const running = visible?.every((item) => item.running !== undefined) ? visible.filter((item) => item.running).length : undefined;
-      const runningSessions: PlatformHostOverviewRunningItem[] | undefined = visible === null ? undefined : visible
-        .filter((item) => item.running === true)
-        .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
-        .slice(0, 20)
-        .map((item) => ({
-          hostId: input.hostId,
-          sessionId: item.sessionId,
-          ...(item.title ? { sessionTitle: item.title } : {}),
-          ...(item.workspaceId ? { workspaceId: item.workspaceId } : {}),
-          ...(item.updatedAt === undefined ? {} : { updatedAt: item.updatedAt }),
-        }));
-      return {
-        checkedAt: Date.now(),
-        ...(running === undefined ? {} : { running }),
-        ...(pending === undefined ? {} : { pending }),
-        ...(pendingItems === undefined ? {} : { pendingItems }),
-        ...(runningSessions === undefined ? {} : { runningSessions }),
-      };
+      return value;
+    } catch (error) {
+      if (controller.signal.aborted) throw unavailable();
+      throw error;
     } finally {
       clearTimeout(timer);
       input.signal.removeEventListener("abort", cancel);
@@ -671,6 +653,38 @@ export class PlatformBusinessStore {
       rpc?.close();
       this.overviewControllers.delete(controller);
     }
+  }
+
+  async readHostOverview(input: OverviewRequest): Promise<PlatformHostOverview> {
+    return this.readOnHost(input, async (connection, rpc, caps, guard) => {
+      const [sessions, decisions, locks] = await Promise.all([
+        overviewSessions(rpc, caps, guard),
+        caps.includes("pending/list") ? rpc.request("pending/list", {}, guard).catch(() => null) : null,
+        this.options.pendingOperations.read(connection, caps).catch(() => null),
+      ]);
+      if (!guard.isCurrent() || !sessions) throw unavailable();
+      const visible = () => sessions.filter(row => !this.retiredOn(connection).has(row.sessionId));
+      const measurements = connection.context.mode === "exclusive"
+        ? await overviewProgress(rpc, caps, visible(), guard).catch(() => []) : [];
+      const active = this.active?.connection === connection ? this.state : undefined;
+      return hostOverview({ hostId: input.hostId, bindingId: connection.identity.bindingId, caps, measurements,
+        policyRevision: connection.context.principal.policyRevision, checkedAt: this.options.account.sampleTrustedTime().now,
+        sessions: visible(), decisions: locks && Array.isArray(decisions?.items) ? decisions.items : undefined,
+        settlements: { ...locks, ...(active?.pendingSettlements ?? this.pendingChecks.get(this.checkKey(connection))?.receipts) },
+        recentTurns: active?.recentTurns ?? this.connectionNotifications.get(connection)?.recentTurns });
+    });
+  }
+
+  async readHostTaskDetail(input: OverviewRequest & { sessionId: string; treeId?: string }): Promise<PlatformHostOverviewRunningItem | undefined> {
+    return this.readOnHost(input, async (connection, rpc, caps, guard) => {
+      const { sessionId, hostId } = input;
+      if (connection.context.mode !== "exclusive" || !caps.includes("session/timeline/get") || this.retiredOn(connection).has(sessionId)) return;
+      const view = await rpc.request("session/timeline/get", { sessionId }, { ...guard, sessionId });
+      if (!guard.isCurrent() || this.retiredOn(connection).has(sessionId)) return;
+      const progress = timelineProgress(sessionId, view);
+      if (!progress || (input.treeId !== undefined && input.treeId !== progress.treeId)) return;
+      return { hostId, ...progress };
+    });
   }
 
   private requireActive(expected?: Active): Active {
@@ -753,6 +767,12 @@ export class PlatformBusinessStore {
     const retired = this.retiredOn(connection);
     if (retired.has(sessionId)) return;
     retired.add(sessionId);
+    for (const listener of this.retirementListeners) listener(connection.identity.hostId, sessionId);
+    void this.options.pendingOperations.retireSession(connection, sessionId).catch(() => {});
+    const notifications = this.connectionNotifications.get(connection);
+    if (notifications?.recentTurns) notifications.recentTurns = notifications.recentTurns.filter(item => item.sessionId !== sessionId);
+    const saved = this.pendingChecks.get(this.checkKey(connection));
+    if (saved) saved.receipts = filterPendingSettlements(saved.receipts, row => row.sessionId !== sessionId);
     const { identity } = connection;
     if (this.active?.connection === connection) this.sessionWindows.remove(sessionId);
     this.compactionAttempts.delete(this.compactionAttemptKey(connection, sessionId));
@@ -817,7 +837,7 @@ export class PlatformBusinessStore {
       if (pending !== null && this.hasSession(active, pending.sessionId)) {
         const key = pendingKey(pending);
         const settlement = this.state.pendingSettlements[key];
-        const nextItem = settlement && isNonAnswerableSettlement(settlement.status)
+        const nextItem = active.pendingStorageUnavailable || (settlement && isNonAnswerableSettlement(settlement.status))
           ? { ...pending, answerable: false }
           : pending;
         this.updatePending(active, key, nextItem);
@@ -825,23 +845,37 @@ export class PlatformBusinessStore {
       return;
     }
     if (frame.t === "interaction/closed" && (frame.kind === "approval" || frame.kind === "question") && typeof frame.pendingId === "string") {
-      const key = pendingKey({ kind: frame.kind, pendingId: frame.pendingId });
-      const existingPending = this.state.pending.find((row) => pendingKey(row) === key);
+      const { kind, pendingId } = frame;
+      const supplied = frame.interactionKey;
+      if ((supplied !== undefined && (typeof supplied !== "string" || !supplied.trim()))
+        || (frame.sessionId !== undefined && (typeof frame.sessionId !== "string" || !frame.sessionId.trim()))) return;
+      // Legacy events carry no sessionId. Only an unambiguous card or receipt can supply it.
+      const matches = [...this.state.pending, ...Object.values(this.state.pendingSettlements)]
+        .filter(row => row.kind === kind && row.pendingId === pendingId && row.sessionId &&
+          (!supplied || !row.interactionKey || row.interactionKey === supplied));
+      const ids = new Set(matches.map(row => row.sessionId));
+      if (!frame.sessionId && ids.size > 1) return;
+      const sessionId = frame.sessionId ?? matches[0]?.sessionId ?? "";
+      if (active.retiredSessions.has(sessionId)) return;
+      const key = pendingKey({ sessionId, kind, pendingId });
+      const existingPending = this.state.pending.find(row => pendingKey(row) === key);
       const existingSettlement = this.state.pendingSettlements[key];
-      const interactionKey = (typeof frame.interactionKey === "string" && frame.interactionKey.trim().length > 0
-        ? frame.interactionKey
-        : undefined) ?? existingPending?.interactionKey ?? existingSettlement?.interactionKey;
-      const frameSessionId = typeof frame.sessionId === "string" && frame.sessionId.trim().length > 0
-        ? frame.sessionId
-        : undefined;
-      // Never fall back to this.state.sessionId: a background session close must not corrupt the open chat.
-      const sessionId = existingPending?.sessionId ?? existingSettlement?.sessionId ?? frameSessionId ?? "";
+      if (existingPending?.interactionKey && existingSettlement?.interactionKey &&
+        existingPending.interactionKey !== existingSettlement.interactionKey) return;
+      const known = existingPending?.interactionKey ?? existingSettlement?.interactionKey;
+      if (supplied && known && supplied !== known) return;
+      const interactionKey = supplied ?? known;
       const mapped = mapInteractionClosedSettlement(frame.reason, frame.external === true);
+      if (existingSettlement?.operationId && ["settled", "external", "expired", "revoked"].includes(mapped.status)) {
+        void this.options.pendingOperations.settle(active.connection, { sessionId, kind, pendingId,
+          operationId: existingSettlement.operationId }).catch(() => {});
+      }
       const updatedAt = typeof frame.at === "number" && Number.isSafeInteger(frame.at)
         ? frame.at
         : this.options.account.sampleTrustedTime().now;
       const record: PendingSettlementRecord = {
         key,
+        ...(existingSettlement?.operationId && { operationId: existingSettlement.operationId }),
         pendingId: frame.pendingId,
         sessionId,
         kind: frame.kind,
@@ -886,6 +920,11 @@ export class PlatformBusinessStore {
     return JSON.stringify([platformScopeKey(identity), subject.loginSessionId, subject.registrationEpoch, subject.deviceKeyFingerprint]);
   }
 
+  private checkKey(connection: PlatformConnection): string {
+    const { policyRevision, authEpoch } = connection.context.principal;
+    return JSON.stringify([this.notificationKey(connection), policyRevision, authEpoch]);
+  }
+
   private notificationState(connection: PlatformConnection): ConnectionNotifications {
     let state = this.connectionNotifications.get(connection);
     if (!state) this.connectionNotifications.set(connection, state = {
@@ -914,7 +953,7 @@ export class PlatformBusinessStore {
       try {
         const event = parsePendingNotificationFrame(frame).event;
         if (event.state === "closed") {
-          const key = pendingKey({ kind: event.kind, pendingId: event.pendingId });
+          const key = pendingKey(event);
           const liveInteractionKey = this.active?.connection === connection
             ? (this.state.pending.find((row) => pendingKey(row) === key)?.interactionKey
               ?? this.state.pendingSettlements[key]?.interactionKey)
@@ -941,6 +980,8 @@ export class PlatformBusinessStore {
       if (active && !this.hasSession(active, event.sessionId) && this.state.sessions !== null) return;
       const previousBoot = state.cursor?.hostBootId;
       if (!this.advanceNotificationCursor(connection, state, event.cursor)) return;
+      const recent = previousBoot === event.cursor.hostBootId ? state.recentTurns ?? [] : [];
+      state.recentTurns = [event, ...recent.filter(item => item.sessionId !== event.sessionId)].slice(0, 50);
       if (active && this.hasSession(active, event.sessionId)) {
         const recentTurns = previousBoot === event.cursor.hostBootId ? this.state.recentTurns : [];
         this.publish({ ...this.state, recentTurns: [event, ...recentTurns.filter(item => item.sessionId !== event.sessionId)].slice(0, 50) });
@@ -1175,8 +1216,9 @@ export class PlatformBusinessStore {
         this.recordNotification(connection, state, { t: "notification/event", event }, false);
       }
       if (checkpoint && (!state.cursor || state.cursor.hostBootId === checkpoint.hostBootId || state.cursor === cursor)) {
-        if (response.reset && state.cursor === cursor && this.active?.connection === connection && this.state.recentTurns.length > 0) {
-          this.publish({ ...this.state, recentTurns: [] });
+        if (response.reset && state.cursor === cursor) {
+          state.recentTurns = [];
+          if (this.active?.connection === connection && this.state.recentTurns.length > 0) this.publish({ ...this.state, recentTurns: [] });
         }
         this.advanceNotificationCursor(connection, state, checkpoint);
       }
@@ -1230,11 +1272,12 @@ export class PlatformBusinessStore {
     const sequence = ++this.listGeneration;
     const selection = this.historyGeneration;
     const requestedFilter = this.state.archivedFilter;
-    const [response, registry] = await Promise.all([
+    const [response, registry, locks] = await Promise.all([
       this.state.caps.includes("session/list")
         ? active.rpc.request("session/list", requestedFilter === "hide" ? {} : { archived: requestedFilter })
         : null,
       this.state.caps.includes(CAP_WORKSPACE_LIST) ? active.rpc.request(CAP_WORKSPACE_LIST, {}) : null,
+      this.options.pendingOperations.read(active.connection, this.state.caps).catch(() => null),
     ]);
     this.requireActive(active);
     if (sequence !== this.listGeneration || (homeOnly && selection !== this.historyGeneration)) return;
@@ -1244,7 +1287,10 @@ export class PlatformBusinessStore {
       const item = businessRecord(row);
       if (typeof item?.workspaceId !== "string" || !item.workspaceId || typeof item.title !== "string" ||
         typeof item.sessionCount !== "number" || !Number.isSafeInteger(item.sessionCount) || item.sessionCount < 0) throw badFrame();
-      return { workspaceId: item.workspaceId, title: item.title, sessionCount: item.sessionCount };
+      if (item.runningCount !== undefined && (typeof item.runningCount !== "number" || !Number.isSafeInteger(item.runningCount)
+        || item.runningCount < 0)) throw badFrame();
+      return { workspaceId: item.workspaceId, title: item.title, sessionCount: item.sessionCount,
+        ...(item.runningCount === undefined ? {} : { runningCount: item.runningCount }) };
     }) ?? null;
     const archivedSessionIds = Array.isArray(registry?.archivedSessionIds) && registry.archivedSessionIds.every((id) => typeof id === "string")
       ? (registry.archivedSessionIds as string[])
@@ -1264,6 +1310,11 @@ export class PlatformBusinessStore {
       this.options.recent?.reconcileLists(active.identity, sessions, workspaces);
     }
     const currentIds = new Set(parsedSessions?.map(({ sessionId }) => sessionId));
+    active.pendingStorageUnavailable = locks === null;
+    const saved = this.pendingChecks.get(this.checkKey(active.connection));
+    const recovered = filterPendingSettlements({ ...locks, ...saved?.receipts }, row => currentIds.has(row.sessionId));
+    if (saved && parsedSessions !== null && requestedFilter !== "only") this.pendingChecks.delete(this.checkKey(active.connection));
+    const settlements = { ...recovered, ...this.state.pendingSettlements };
     this.sessionWindows.retain(currentIds);
     const workspaceId = workspaces?.some((row) => row.workspaceId === this.state.workspaceId) ? this.state.workspaceId : null;
     const selected = this.state.sessionId;
@@ -1280,14 +1331,9 @@ export class PlatformBusinessStore {
             pending: this.state.pending.filter((item) => currentIds.has(item.sessionId)),
             recentTurns: this.state.recentTurns.filter((item) => currentIds.has(item.sessionId)),
           }),
-      ...(requestedFilter === "show"
-        ? {
-            pendingSettlements: filterPendingSettlements(
-              this.state.pendingSettlements,
-              (entry) => entry.sessionId === "" || currentIds.has(entry.sessionId),
-            ),
-          }
-        : {}),
+      pendingSettlements: requestedFilter === "show"
+        ? filterPendingSettlements(settlements, entry => entry.sessionId === "" || currentIds.has(entry.sessionId))
+        : settlements,
     };
     if (archivedSessionIds !== undefined) this.publish({ ...nextState, archivedSessionIds });
     else {
@@ -1575,17 +1621,42 @@ export class PlatformBusinessStore {
     }
   }
 
+  private locatePending(sessionId: string, target?: PendingTarget, interactionKey = target?.interactionKey):
+    { focus: PlatformBusinessState["pendingFocus"]; outcome: PendingOpen } {
+    const missing = (pendingStatus: NonNullable<PendingOpen["pendingStatus"]>) => ({ focus: null, outcome: { pendingStatus } });
+    if (!target && interactionKey === undefined) return { focus: null, outcome: {} };
+    if (!this.state.caps.includes("pending/list") || (interactionKey !== undefined &&
+      (!interactionKey.trim() || !this.state.caps.includes(CAP_PENDING_INTERACTION_KEY)))) return missing("unavailable");
+    if (target?.interactionKey !== undefined && target.interactionKey !== interactionKey) return missing("unknown");
+    const matches = (item: PendingTarget & { sessionId: string }) => item.sessionId === sessionId
+      && (!target || (item.kind === target.kind && item.pendingId === target.pendingId))
+      && (interactionKey === undefined || item.interactionKey === interactionKey);
+    const receipts = Object.values(this.state.pendingSettlements).filter(matches);
+    const items = this.state.pending.filter(matches);
+    if (new Set([...items, ...receipts].map(pendingKey)).size !== 1) return missing("unknown");
+    const status = receipts[0]?.status;
+    if (status === "settled" || status === "external") return { focus: null, outcome: { pendingSettled: true } };
+    const item = items[0];
+    if (status === "expired" || (item?.expiresAt !== undefined && item.expiresAt <= this.options.account.sampleTrustedTime().now)) return missing("expired");
+    if (status === "revoked") return missing("unavailable");
+    if (!item || (status && isNonAnswerableSettlement(status))) return missing("unknown");
+    if (!item.answerable) return missing("readonly");
+    return { focus: { sessionId, kind: item.kind, pendingId: item.pendingId }, outcome: {} };
+  }
+
   async openHostSession(
     input: {
       hostId: string;
       registrationId: string;
       displayName?: string;
       sessionId: string;
-      pending?: { kind: "approval" | "question"; pendingId: string };
+      expectedBindingId?: string;
+      policyRevision?: number;
+      pending?: PendingTarget;
       interactionKey?: string;
     },
     isCurrent: () => boolean,
-  ): Promise<{ ok: true; pendingSettled?: boolean } | { ok: false }> {
+  ): Promise<({ ok: true } & PendingOpen) | { ok: false }> {
     const session = this.options.account.getAuthorizedSession();
     const subject = this.connector.subject(input.hostId, input.registrationId);
     const stillCurrent = () =>
@@ -1606,12 +1677,14 @@ export class PlatformBusinessStore {
       ) {
         const result = await this.connect(
           { hostId: input.hostId, registrationId: input.registrationId, displayName: input.displayName },
-          { isCurrent: stillCurrent },
+          { isCurrent: stillCurrent, expectedBindingId: input.expectedBindingId, policyRevision: input.policyRevision },
         );
         if (!result.ok || !stillCurrent()) return { ok: false };
       }
       const active = this.requireSessionRead();
-      if (active.identity.hostId !== input.hostId || active.identity.registrationId !== input.registrationId) {
+      if (active.identity.hostId !== input.hostId || active.identity.registrationId !== input.registrationId
+        || (input.expectedBindingId !== undefined && input.expectedBindingId !== active.identity.bindingId)
+        || (input.policyRevision !== undefined && input.policyRevision !== active.context.principal.policyRevision)) {
         return { ok: false };
       }
       if (active.retiredSessions.has(input.sessionId)) return { ok: false };
@@ -1622,38 +1695,11 @@ export class PlatformBusinessStore {
       }
       await this.listSessions();
       if (!stillCurrent() || this.active !== active || !this.hasSession(active, input.sessionId)) return { ok: false };
-      let focus: Pick<PendingItem, "sessionId" | "kind" | "pendingId"> | null = null;
-      let pendingSettled = false;
       if (input.pending || input.interactionKey) {
-        await this.refreshPending().catch(() => {});
+        await this.refreshPending();
         if (!stillCurrent() || this.active !== active) return { ok: false };
-        const now = this.options.account.sampleTrustedTime().now;
-        if (input.pending) {
-          const found = this.state.pending.some(
-            (item) =>
-              item.sessionId === input.sessionId &&
-              item.kind === input.pending!.kind &&
-              item.pendingId === input.pending!.pendingId &&
-              item.answerable &&
-              (item.expiresAt === undefined || item.expiresAt > now),
-          );
-          if (found) focus = { ...input.pending, sessionId: input.sessionId };
-          else pendingSettled = true;
-        } else if (input.interactionKey) {
-          // Only match by interactionKey when the host negotiates CAP_PENDING_INTERACTION_KEY.
-          if (this.state.caps.includes(CAP_PENDING_INTERACTION_KEY)) {
-            const found = this.state.pending.find(
-              (item) =>
-                item.sessionId === input.sessionId &&
-                item.interactionKey === input.interactionKey &&
-                item.answerable &&
-                (item.expiresAt === undefined || item.expiresAt > now),
-            );
-            if (found) focus = { kind: found.kind, pendingId: found.pendingId, sessionId: found.sessionId };
-            else pendingSettled = true;
-          }
-        }
       }
+      const { focus } = this.locatePending(input.sessionId, input.pending, input.interactionKey);
       const selectionAttempt = this.historyGeneration + 1;
       await this.openSelection(input.sessionId, () => stillCurrent() && this.active === active, focus);
       if (
@@ -1663,7 +1709,7 @@ export class PlatformBusinessStore {
         this.historyGeneration === selectionAttempt &&
         this.state.sessionId === input.sessionId
       ) {
-        return { ok: true, ...(pendingSettled ? { pendingSettled: true } : {}) };
+        return { ok: true, ...this.locatePending(input.sessionId, input.pending, input.interactionKey).outcome };
       }
       return { ok: false };
     } catch {
@@ -1737,23 +1783,16 @@ export class PlatformBusinessStore {
         if (!selected()) return failNotCurrent();
         if (exactAccess && access.accessRevision !== exactAccess.revision) return { status: "denied" };
       }
-      let focus: PlatformBusinessState["pendingFocus"] = null;
-      let pendingSettled = false;
       if (pending) {
         await this.refreshPending();
         if (!selected()) return failNotCurrent();
-        const now = this.options.account.sampleTrustedTime().now;
-        const found = this.state.pending.some(item => item.sessionId === sessionId && item.kind === pending.kind
-          && item.pendingId === pending.pendingId && item.answerable
-          && (item.expiresAt === undefined || item.expiresAt > now));
-        if (found) focus = { ...pending, sessionId };
-        else pendingSettled = true;
       }
+      const { focus } = this.locatePending(sessionId, pending);
       selectionAttempt = this.historyGeneration + 1;
       await this.openSelection(sessionId, current, focus);
       if (current() && this.hasSession(active, sessionId) && this.historyGeneration === selectionAttempt && this.state.sessionId === sessionId) {
         selectionAttempt = undefined;
-        return { status: "opened", active: active.identity, ...(pendingSettled ? { pendingSettled: true } : {}) };
+        return { status: "opened", active: active.identity, ...this.locatePending(sessionId, pending).outcome };
       }
       return failNotCurrent();
     } catch (error) {
@@ -2525,13 +2564,38 @@ export class PlatformBusinessStore {
     if (sameTurn()) this.applyChat((chat) => chat.noteStopAccepted(), true);
   }
 
+  private async checkPendingOperations(active: Active, snapshot: ReadonlyMap<string, PendingItem>): Promise<void> {
+    if (active.pendingStorageUnavailable || !canCheckPendingOperation(active.connection, this.state.caps)) return;
+    const receipts = Object.values(this.state.pendingSettlements).filter(row => row.operationId &&
+      ["closed-unconfirmed", "queued", "submitted"].includes(row.status) && this.hasSession(active, row.sessionId));
+    // The original id is read-only. Missing, late or mismatched evidence leaves the lock intact.
+    const check = async (row: PendingSettlementRecord) => {
+      const { key, sessionId, operationId } = row;
+      const isCurrent = () => {
+        const card = active.pendingChanges?.get(key) ?? snapshot.get(key);
+        return this.hasSession(active, sessionId) && this.state.pendingSettlements[key] === row
+          && (!card?.interactionKey || card.interactionKey === row.interactionKey);
+      };
+      if (!operationId || !isCurrent()) return;
+      const result = await active.rpc.request("session/operation/get", { operationId }, { sessionId, isCurrent }).catch(() => null);
+      const status = pendingOperationResult(result, row);
+      if (!status || !isCurrent()) return;
+      const receipt: PendingSettlementRecord = { ...row, status, updatedAt: this.options.account.sampleTrustedTime().now,
+        detail: status === "settled" ? "电脑端已确认原操作结算" : "原操作冲突，请在电脑端核实" };
+      this.publish({ ...this.state, pendingSettlements: withPendingSettlement(this.state.pendingSettlements, receipt) });
+    };
+    for (let start = 0; start < receipts.length; start += 4) {
+      await Promise.all(receipts.slice(start, start + 4).map(check));
+    }
+  }
+
   async refreshPending(): Promise<void> {
     const active = this.requireSessionRead();
     if (!this.state.caps.includes("pending/list")) return;
     if (active.pendingSync) return active.pendingSync;
     const changes = new Map<string, PendingItem | null>();
     active.pendingChanges = changes;
-    active.pendingSync = active.rpc.request("pending/list", {}).then((result) => {
+    active.pendingSync = active.rpc.request("pending/list", {}).then(async (result) => {
       this.requireActive(active);
       if (!Array.isArray(result?.items)) throw badFrame();
       const pending = new Map<string, PendingItem>();
@@ -2539,9 +2603,21 @@ export class PlatformBusinessStore {
         const item = parsePending(value);
         if (item !== null) pending.set(pendingKey(item), item);
       }
+      await this.checkPendingOperations(active, pending);
+      this.requireActive(active);
       // Frames observed during the round trip take precedence over the older snapshot.
       for (const [key, item] of changes) {
-        if (item === null) pending.delete(key);
+        if (item === null) {
+          const receipt = this.state.pendingSettlements[key];
+          if (receipt?.sessionId === "") {
+            // Older bridges may send a close before its list resolves, without a session ID.
+            // Invalidate the stale read without attributing a decision to a guessed session.
+            for (const [candidate, row] of pending) {
+              if (row.kind === receipt.kind && row.pendingId === receipt.pendingId &&
+                (!receipt.interactionKey || receipt.interactionKey === row.interactionKey)) pending.delete(candidate);
+            }
+          } else pending.delete(key);
+        }
         else pending.set(key, item);
       }
       const now = this.options.account.sampleTrustedTime().now;
@@ -2554,7 +2630,7 @@ export class PlatformBusinessStore {
         const key = pendingKey(item);
         liveKeys.add(key);
         const settlement = nextSettlements[key];
-        if (settlement && isNonAnswerableSettlement(settlement.status)) {
+        if (active.pendingStorageUnavailable || (settlement && isNonAnswerableSettlement(settlement.status))) {
           nextPending.push({ ...item, answerable: false });
         } else {
           nextPending.push(item);
@@ -2562,6 +2638,9 @@ export class PlatformBusinessStore {
       }
       for (const [key, settlement] of Object.entries(nextSettlements)) {
         if (liveKeys.has(key)) continue;
+        if (settlement.operationId && settlement.status === "settled" && this.hasSession(active, settlement.sessionId)) {
+          void this.options.pendingOperations.settle(active.connection, { ...settlement, operationId: settlement.operationId }).catch(() => {});
+        }
         if (settlement.sessionId !== "" && active.retiredSessions.has(settlement.sessionId)) {
           delete nextSettlements[key];
           settlementsChanged = true;
@@ -2595,7 +2674,8 @@ export class PlatformBusinessStore {
     | { kind: "question"; answers: MethodArgsMap["question/respond"]["answers"] }): Promise<RespondValue> {
     const active = this.requireSessionRead();
     const guard = this.selection(active, sessionId);
-    const key = pendingKey({ kind: answer.kind, pendingId });
+    if (active.pendingStorageUnavailable) throw new PlatformBusinessRpcError("interaction/storage");
+    const key = pendingKey({ sessionId, kind: answer.kind, pendingId });
     const existingSettlement = this.state.pendingSettlements[key];
     if (existingSettlement && isNonAnswerableSettlement(existingSettlement.status)) {
       if (existingSettlement.status === "expired") {
@@ -2657,11 +2737,17 @@ export class PlatformBusinessStore {
       ...this.state,
       pendingSettlements: withPendingSettlement(this.state.pendingSettlements, submittingRecord),
     });
+    let reserved: (PendingSettlementRecord & { operationId: string }) | undefined;
+    let dispatched = false;
     try {
       const operationId = await this.operationId();
       guard.check();
+      await this.options.pendingOperations.reserve(active.connection, submittingRecord, operationId, () =>
+        guard.request.isCurrent() && this.state.pendingSettlements[key] === submittingRecord);
+      reserved = { ...submittingRecord, operationId };
+      guard.check();
       const postOpSettlement = this.state.pendingSettlements[key];
-      if (postOpSettlement?.status !== "submitting") {
+      if (postOpSettlement !== submittingRecord) {
         if (postOpSettlement?.status === "expired") throw new PlatformBusinessRpcError("interaction/expired");
         if (postOpSettlement?.status === "revoked") throw new PlatformBusinessRpcError("interaction/revoked");
         if (postOpSettlement?.status === "closed-unconfirmed") throw new PlatformBusinessRpcError("interaction/unavailable");
@@ -2669,7 +2755,8 @@ export class PlatformBusinessStore {
       }
       const livePending = this.state.pending.find((item) => item.sessionId === sessionId && item.pendingId === pendingId && item.kind === answer.kind);
       const nowAfterOp = this.options.account.sampleTrustedTime().now;
-      if (!livePending) throw new PlatformBusinessRpcError("interaction/conflict");
+      if (!livePending || livePending.interactionKey !== interactionKey || livePending.createdAt !== pending.createdAt
+        || livePending.callId !== pending.callId) throw new PlatformBusinessRpcError("interaction/conflict");
       if (livePending.expiresAt !== undefined && livePending.expiresAt <= nowAfterOp) {
         const expiredRecord: PendingSettlementRecord = {
           key,
@@ -2690,6 +2777,10 @@ export class PlatformBusinessStore {
       }
       if (livePending.answerable !== true) throw denied();
 
+      this.publish({ ...this.state, pendingSettlements: withPendingSettlement(this.state.pendingSettlements, reserved) });
+      guard.check();
+      if (this.state.pendingSettlements[key] !== reserved) throw new PlatformBusinessRpcError("interaction/conflict");
+      dispatched = true;
       const response = await guard.settle(answer.kind === "approval"
         ? active.rpc.request("approval/respond", { sessionId, pendingId, value: answer.value, operationId }, guard.request)
         : active.rpc.request("question/respond", { sessionId, pendingId, answers: answer.answers, operationId }, guard.request));
@@ -2717,6 +2808,7 @@ export class PlatformBusinessStore {
               updatedAt: settledAt,
             });
         this.publish({ ...this.state, pending: nextPending, pendingSettlements: nextSettlements });
+        void this.options.pendingOperations.settle(active.connection, reserved).catch(() => {});
       } else if (currentSettlement?.status === "submitting") {
         const currentCard = this.state.pending.find((row) => pendingKey(row) === key);
         const disabledCard = currentCard ? { ...currentCard, answerable: false } : undefined;
@@ -2729,6 +2821,7 @@ export class PlatformBusinessStore {
           : "已提交，等待电脑端结算确认…";
         const nextSettlements = withPendingSettlement(this.state.pendingSettlements, {
           key,
+          operationId,
           pendingId,
           sessionId,
           kind: answer.kind,
@@ -2741,10 +2834,16 @@ export class PlatformBusinessStore {
       }
       return response;
     } catch (error) {
+      const code = error instanceof PlatformBusinessRpcError ? error.code : undefined;
+      if (reserved && (!dispatched || code === "interaction/expired" || code === "interaction/revoked")) {
+        void this.options.pendingOperations.settle(active.connection, reserved).catch(() => {});
+      }
       if (this.active === active && active.isCurrent() && !active.retiredSessions.has(sessionId)
         && this.state.pendingSettlements[key]?.status === "submitting") {
-        const code = error instanceof PlatformBusinessRpcError ? error.code : undefined;
-        const mapped = mapRespondErrorSettlement(code);
+        const mapped = mapRespondErrorSettlement(code, dispatched);
+        if (mapped.status === "closed-unconfirmed" && !canCheckPendingOperation(active.connection, this.state.caps)) {
+          mapped.detail = "电脑不支持原操作查询，请在电脑端核实，不能重复提交";
+        }
         const failedAt = this.options.account.sampleTrustedTime().now;
         const nextPending = mapped.disable
           ? this.state.pending.map((row) => pendingKey(row) === key ? { ...row, answerable: false } : row)
@@ -2754,6 +2853,7 @@ export class PlatformBusinessStore {
           pending: nextPending,
           pendingSettlements: withPendingSettlement(this.state.pendingSettlements, {
             key,
+            ...(dispatched && reserved && { operationId: reserved.operationId }),
             pendingId,
             sessionId,
             kind: answer.kind,
@@ -3687,7 +3787,7 @@ function withPendingSettlement(
   if (keys.length > MAX_PENDING_SETTLEMENTS) {
     const evictable = keys
       .map((k) => next[k]!)
-      .filter((entry) => entry.key !== record.key && !isInFlightSettlement(entry.status))
+      .filter((entry) => entry.key !== record.key && !isInFlightSettlement(entry.status) && entry.status !== "closed-unconfirmed")
       .sort((a, b) => a.updatedAt - b.updatedAt);
     while (Object.keys(next).length > MAX_PENDING_SETTLEMENTS && evictable.length > 0) {
       const oldest = evictable.shift()!;
@@ -3721,7 +3821,11 @@ function mapInteractionClosedSettlement(
 
 function mapRespondErrorSettlement(
   code: string | undefined,
+  dispatched: boolean,
 ): { status: PendingSettlementStatus; detail: string; refresh: boolean; disable: boolean } {
+  if (code === "interaction/storage") {
+    return { status: "failed", detail: "无法核实本机操作记录，未提交，请检查安全存储", refresh: false, disable: false };
+  }
   if (code === "interaction/conflict" || code === "operation/conflict") {
     return { status: "conflict", detail: "该请求已被处理或发生冲突，已刷新原会话状态", refresh: true, disable: true };
   }
@@ -3734,24 +3838,9 @@ function mapRespondErrorSettlement(
   if (code === "interaction/revoked") {
     return { status: "revoked", detail: "权限已撤销", refresh: true, disable: true };
   }
-  if (code === "operation/unknown") {
+  if (dispatched || code === "operation/unknown" || code === "transport/request-timeout" || code === "transport/request-cancelled"
+    || code === "protocol/bad-frame" || code === "authority/unavailable" || code === "resource/not-found") {
     return { status: "closed-unconfirmed", detail: "结果待核实，未自动重发，请刷新原会话", refresh: false, disable: true };
   }
   return { status: "failed", detail: "提交失败，请核对原会话状态", refresh: false, disable: false };
-}
-
-function summarizeOverviewPending(item: PendingItem): string {
-  const clip = (raw: string): string => {
-    const clean = raw.replace(/\s+/g, " ").trim();
-    return clean.length <= 120 ? clean : `${clean.slice(0, 119)}…`;
-  };
-  if (item.kind === "approval") {
-    const detail = item.commandText?.trim() || item.displayReason?.trim() || item.reason?.trim() || "";
-    return detail ? clip(`${item.toolName}: ${detail}`) : clip(item.toolName || "工具审批");
-  }
-  const first = item.questions[0] as { question?: unknown; header?: unknown } | undefined;
-  const prompt = (typeof first?.question === "string" && first.question.trim()) ||
-    (typeof first?.header === "string" && first.header.trim()) ||
-    "等待回答";
-  return clip(prompt);
 }

@@ -3,6 +3,7 @@ import { randomBytes } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import { EventEmitter, once } from 'node:events';
 import { PlatformBusinessStore } from '../../apps/mobile/src/store/platform-business.ts';
+import { PendingOperations } from '../../apps/mobile/src/store/pending-operations.ts';
 import { Bridge } from '../../packages/dsh-mobile-bridge/src/bridge.ts';
 import { SessionService } from '../../packages/dsh-mobile-bridge/src/sessions.ts';
 import { MobileTransport } from '../../packages/dsh-mobile-bridge/src/transport.ts';
@@ -57,7 +58,14 @@ export function attachPlatformApp(t, { plane, binding, lease, signText, sessionI
   let generation = { bootId: 'platform-app-fixture', connectionGeneration: 0, taskGeneration: 0 };
   const login = { accountId: binding.accountId, deviceId: binding.deviceId,
     deviceKeyFingerprint: binding.deviceKeyFingerprint, loginSessionId: lease.payload.loginSessionId };
+  const operations = new Map();
   const store = new PlatformBusinessStore({
+    pendingOperations: new PendingOperations({
+      keys: async prefix => [...operations.keys()].filter(key => key.startsWith(prefix)),
+      get: async key => operations.get(key) ?? null,
+      set: async (key, value) => { operations.set(key, value); },
+      delete: async key => { operations.delete(key); },
+    }),
     platformId: binding.platformId, platformOrigin: binding.platformOrigin,
     crypto: { randomBytes: async length => randomBytes(length), signText },
     account: {

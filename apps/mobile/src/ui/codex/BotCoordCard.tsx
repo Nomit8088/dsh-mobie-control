@@ -67,7 +67,8 @@ export function renderCoordTimeline({ items, syncedAt, events, truncated }: BotC
   </>;
 }
 
-export function BotCoordCard({ store, snapshot, pending, bottomInset, onOpen, hosts, onOpenTopic, onReviewPending }: {
+export function BotCoordCard({ store, snapshot, pending, bottomInset, onOpen, hosts, onOpenTopic, onReviewPending, focusApproval }: {
+  focusApproval?: (row: BotDispatchPending) => boolean;
   onOpen?: (receipt: BotDshDispatchReceipt) => void; hosts?: ReadonlySet<string> | null;
   onOpenTopic?: (goalId: string) => void;
   onReviewPending?: (confirmId: string) => void;
@@ -78,6 +79,11 @@ export function BotCoordCard({ store, snapshot, pending, bottomInset, onOpen, ho
   const [plans, setPlans] = useState<Record<string, BotCoordResults["bot/coord/plan"]>>({});
   const [planBusy, setPlanBusy] = useState<string | null>(null);
   const [now, setNow] = useState(Date.now);
+  const [focused, setFocused] = useState(false);
+  useEffect(() => {
+    if (focusApproval) { setFocused(true); setOpen(true); }
+  }, [focusApproval]);
+  const visiblePending = focused ? (focusApproval ? pending.filter(focusApproval) : []) : pending;
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   const body = text(fonts.small, { color: colors.text });
@@ -119,14 +125,15 @@ export function BotCoordCard({ store, snapshot, pending, bottomInset, onOpen, ho
     <ActionButton label={display.length > 24 ? display.slice(0, 23).join("") + "…" : label}
       accessibilityLabel={label} size="sm" variant={count ? "primary" : "secondary"}
       style={{ marginHorizontal: metrics.space.lg, marginVertical: metrics.space.xs }}
-      onPress={() => { Keyboard.dismiss(); setOpen(true); if (online) void store.refresh(); }} />
+      onPress={() => { Keyboard.dismiss(); setFocused(false); setOpen(true); if (online) void store.refresh(); }} />
     <CodexSheet visible={open} title="本话题跟进" bottomInset={bottomInset} onClose={() => { setArmed(null); setOpen(false); }}>
       {open && <View style={{ paddingHorizontal: metrics.space.xl, gap: metrics.space.md }}>
         {!online ? <Hint>离线只读，以下是上次核实的记录。</Hint> : null}
         {error ? <Hint accessibilityLiveRegion="polite">{error}</Hint> : null}
         {online ? <ActionButton label={busy ? "核实中…" : "刷新"} disabled={busy} onPress={() => void store.refresh()} /> : null}
         {snapshot.decision ? <Hint accessibilityLiveRegion="polite">普通派发 · {decision[snapshot.decision.state]}</Hint> : null}
-        {pending.map(row => {
+        {focused && !visiblePending.length && !busy && !snapshot.decision && <Hint>当前无法核实原派发，请返回刷新。</Hint>}
+        {visiblePending.map(row => {
           const p = row.preview;
           const expired = now >= row.expiresAt;
           const submit = (approved: boolean) => {
@@ -155,8 +162,8 @@ export function BotCoordCard({ store, snapshot, pending, bottomInset, onOpen, ho
             <ActionButton label="拒绝派发" variant="danger" disabled={disabled || expired} onPress={() => submit(false)} />
           </Card>;
         })}
-        {snapshot.pendingCursor && online ? <ActionButton label="更多待办" disabled={busy} onPress={() => void store.refresh("pending")} /> : null}
-        {goals.map(timeline => <Card key={timeline.goal.goalId}>
+        {!focused && snapshot.pendingCursor && online ? <ActionButton label="更多待办" disabled={busy} onPress={() => void store.refresh("pending")} /> : null}
+        {!focused && goals.map(timeline => <Card key={timeline.goal.goalId}>
           <Text style={title}>{timeline.goal.title}</Text>
           {online && onOpenTopic ? <ActionButton label="查看任务话题" accessibilityLabel={`查看任务话题 ${timeline.goal.title}`}
             onPress={() => { setArmed(null); setOpen(false); onOpenTopic(timeline.goal.goalId); }} /> : null}
@@ -177,8 +184,8 @@ export function BotCoordCard({ store, snapshot, pending, bottomInset, onOpen, ho
             setArmed(null); setOpen(false); onOpen(receipt);
           } : undefined })}
         </Card>)}
-        {snapshot.goalCursor && online ? <ActionButton label="更多跟进" disabled={busy} onPress={() => void store.refresh("goals")} /> : null}
-        {!pending.length && !goals.length && !busy && !error && !snapshot.decision ? <Hint>本话题暂无待办和跟进。</Hint> : null}
+        {!focused && snapshot.goalCursor && online ? <ActionButton label="更多跟进" disabled={busy} onPress={() => void store.refresh("goals")} /> : null}
+        {!focused && !pending.length && !goals.length && !busy && !error && !snapshot.decision ? <Hint>本话题暂无待办和跟进。</Hint> : null}
       </View>}
     </CodexSheet>
   </>;

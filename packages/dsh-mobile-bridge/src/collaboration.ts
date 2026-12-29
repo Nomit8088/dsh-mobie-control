@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import {
   BridgeError, DEFAULT_LIMITS, ERROR_DEFINITIONS, FATAL_CODES, isSessionActivitySendArgs, isSessionTeamUpdateArgs, isSessionTimelineUpdateArgs,
+  CAP_SESSION_TIMELINE_OVERVIEW, isSessionTimelineOverviewArgs, isSessionTimelineOverviewValue, type SessionTimelineOverviewItem,
   isSessionTimelineValue, parseDshTimelineLocateReply, platformCanonicalJson, type SessionActivitySendValue, type SessionTimelineUpdateArgs,
   type SessionTimelineValue, type TimelineAnnotation, type TimelineReport, type TimelineTarget, type TimelineTree,
   type DshTimelineLocateBinding, type DshTimelineLocateReply, type DshTimelineSummary,
@@ -9,7 +10,7 @@ import type { ActivityService, CaptureSubagent } from "./activity.ts";
 import type { SessionControllerLike } from "./sessions.ts";
 import type { WorkspaceRegistryLike } from "./workspaces.ts";
 
-export const collaborationMethods = ["session/timeline/get", "session/timeline/update", "session/team/get", "session/team/update", "session/activity/send"] as const;
+export const collaborationMethods = ["session/timeline/get", CAP_SESSION_TIMELINE_OVERVIEW, "session/timeline/update", "session/team/get", "session/team/update", "session/activity/send"] as const;
 const SAFE_UPSTREAM_CODE = /^[A-Za-z][A-Za-z0-9._-]{0,63}(?:\/[A-Za-z0-9._-]{1,63}){0,2}$/;
 function safeUpstreamCode(error: unknown): string | undefined {
   if (typeof error !== "object" || error === null || Array.isArray(error)) return undefined;
@@ -62,6 +63,7 @@ interface Teams {
 interface RequestScope {
   authorize(): void;
   archived(id: string): boolean;
+  canRead?(sessionId: string): boolean;
   accountId: string;
   signal: AbortSignal;
   captureBlankTeamRead?: () => Promise<void>;
@@ -134,7 +136,7 @@ function snapshot(sessionId: string, view: View, budget: number, notification?: 
   return result;
 }
 
-function timelineSummary(sessionId: string, view: View, taskId: string, attemptId: string, treeId: string): DshTimelineSummary {
+function measureTimeline(sessionId: string, view: View, treeId: string) {
   const tree = view.trees.find(item => item.id === treeId);
   if (!tree) throw new BridgeError("timeline/not-found");
   if (!isSessionTimelineValue({ sessionId, enabled: true, activeTreeId: view.activeTreeId, error: view.error,
@@ -147,15 +149,13 @@ function timelineSummary(sessionId: string, view: View, taskId: string, attemptI
     else children.set(task.parent, [task]);
   }
   const leaves = tasks.filter(task => !children.has(task.id));
-  const completedUnits = leaves.reduce((sum, task) => sum + Math.min(task.done[0], task.done[1]), 0);
-  const totalUnits = leaves.reduce((sum, task) => sum + task.done[1], 0);
   // RC1 measureAll gives a group's share to its children and caps unfinished groups below 100%.
   function measure(siblings: TimelineTree["tasks"]): { progress: number; done: boolean } {
     const largest = siblings.reduce((max, task) => Math.max(max, task.timeShare), 0);
     let total = 0, weighted = 0, done = true;
     for (const task of siblings) {
       const group = children.get(task.id);
-      const child = group ? measure(group) : { done: task.status === "done", progress: task.status === "done" ? 1 : task.done[0] / task.done[1] };
+      const child = group ? measure(group) : { done: task.status === "done", progress: task.status === "done" ? 1 : Math.min(0.9999, task.done[0] / task.done[1]) };
       const weight = task.timeShare / largest;
       weighted += weight * child.progress;
       total += weight;
@@ -165,11 +165,18 @@ function timelineSummary(sessionId: string, view: View, taskId: string, attemptI
   }
   const roots = children.get(null);
   const weightedProgress = roots ? Math.round(measure(roots).progress * 10000) : undefined;
-  const results = leaves.map(task => task.note || task.details).filter(Boolean).slice(-32);
-  const status = leaves.some(task => task.status === "active") ? "active"
+  const status: DshTimelineSummary["status"] = leaves.some(task => task.status === "active") ? "active"
     : leaves.some(task => task.status === "blocked") ? "blocked"
       : leaves.some(task => task.status === "paused") ? "paused"
         : leaves.length > 0 && leaves.every(task => task.status === "done") ? "done" : "pending";
+  return { tree, leaves, weightedProgress, status };
+}
+
+function timelineSummary(sessionId: string, view: View, taskId: string, attemptId: string, treeId: string): DshTimelineSummary {
+  const { tree, leaves, weightedProgress, status } = measureTimeline(sessionId, view, treeId);
+  const completedUnits = leaves.reduce((sum, task) => sum + Math.min(task.done[0], task.done[1]), 0);
+  const totalUnits = leaves.reduce((sum, task) => sum + task.done[1], 0);
+  const results = leaves.map(task => task.note || task.details).filter(Boolean).slice(-32);
   // RC1 allows fractional weights. The canonical data encoder only accepts safe integers as numbers.
   const projected = projectTree(tree);
   const snapshot = { sessionId, activeTreeId: view.activeTreeId, tree: { ...projected,
@@ -217,6 +224,10 @@ export class CollaborationService {
     if (method === "session/team/get" || method === "session/team/update") {
       const teams = this.get("agentTeams") as Teams | undefined;
       return typeof teams?.isEnabled === "function" && (method.endsWith("/get") || typeof teams.setEnabled === "function");
+    }
+    if (method === CAP_SESSION_TIMELINE_OVERVIEW) {
+      const sessions = this.get("sessions") as { get?: unknown } | undefined;
+      return typeof sessions?.get === "function" && this.supports("session/timeline/get");
     }
     const timeline = this.get("timeline") as Timeline | undefined;
     return typeof timeline?.stateOf === "function" && typeof timeline.available === "function" && (method === "session/timeline/get" ||
@@ -299,7 +310,42 @@ export class CollaborationService {
     finally { entry.expires = Date.now() + 60_000; }
   }
 
+  /** Never resolveAgent here. A home read must not resume a cold session. */
+  private async overview(args: Record<string, unknown>, scope: RequestScope) {
+    if (!isSessionTimelineOverviewArgs(args)) throw new BridgeError("protocol/args-invalid");
+    scope.authorize();
+    if (!this.supports(CAP_SESSION_TIMELINE_OVERVIEW)) throw new BridgeError("protocol/unsupported-capability");
+    const visible = await this.controller.list({}, AbortSignal.any([scope.signal, AbortSignal.timeout(5_000)]));
+    scope.authorize();
+    const sessions = this.get("sessions") as { get(id: string): Agent["session"] | undefined };
+    const timeline = this.get("timeline") as Timeline;
+    const items: SessionTimelineOverviewItem[] = [];
+    let remaining = this.budget - 64;
+    for (const sessionId of args.sessionIds) {
+      const row = visible.items.find(item => item.sessionId === sessionId);
+      if (!row || row.blank === true || row.origin === "subagent" || scope.archived(sessionId) || scope.canRead?.(sessionId) !== true) continue;
+      const session = sessions.get(sessionId);
+      if (session?.id !== sessionId || session.header?.origin === "subagent" || !timeline.available(session)) continue;
+      const { view } = timeline.stateOf(session);
+      const treeId = view.activeTreeId;
+      if (!treeId || view.error !== null) continue;
+      const { leaves, weightedProgress, status } = measureTimeline(sessionId, view, treeId);
+      if (status === "done" || weightedProgress === undefined || (status === "active" && row.running !== true)) continue;
+      const step = leaves.find(task => task.status === status)?.title;
+      if (!step) continue;
+      const item = { sessionId, treeId, status, step, progressBps: weightedProgress,
+        completed: leaves.filter(task => task.status === "done").length, total: leaves.length };
+      remaining -= Buffer.byteLength(JSON.stringify(item)) + 1;
+      if (remaining < 0) break;
+      items.push(item);
+    }
+    scope.authorize();
+    if (!isSessionTimelineOverviewValue({ items }, args.sessionIds)) throw new BridgeError("internal/upstream-error");
+    return { items };
+  }
+
   async request(method: string, args: Record<string, unknown>, scope: RequestScope) {
+    if (method === CAP_SESSION_TIMELINE_OVERVIEW) return this.overview(args, scope);
     const { sessionId } = args;
     if (typeof sessionId !== "string" || !sessionId.trim() || sessionId.length > 256 ||
       (method.endsWith("/get") && Object.keys(args).length !== 1) ||

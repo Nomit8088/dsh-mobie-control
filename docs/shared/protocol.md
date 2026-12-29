@@ -1,5 +1,31 @@
 # Bridge 业务与 APK 更新协议
 
+## 首页任务摘要
+
+托管首页沿用当前账号、手机登记、租约、可见会话及话题的读取权限。电脑优先使用 `session/list/page`，未协商才使用 `session/list`，再核对 `pending/list`。不得因权限拒绝改用范围更宽的旧请求。待办键包含电脑绑定、会话、种类和请求号，可用时再核对 `interactionKey`。未查到待办不能证明已结算。回合成功只记录该轮，审批受理、取消、中断和未知都不能证明任务完成。
+
+共享连接协商 `session/access/v1` 或 `session/operation/get` 后，可在重读原会话待办时用 `{operationId}` 查询已登记的审批和提问。要求操作号、会话和交互相符，返回 `committed`、`error` 为空且无消息发送等其他操作的字段值，才确认该笔结算。冲突、无记录、无权或证据不全均不能重发。独占连接不使用这一共享方法。
+
+独占连接另行协商 `session/timeline/overview/get`，同时要求 `session/timeline/get`。请求 `sessionIds` 为 1 至 20 个不同的已获权会话 ID。响应 `items` 只含原集合内可核实的 `sessionId`、`treeId`、`step`、`status`、`progressBps`、`completed` 和 `total`。同级按 `timeShare` 加权并排除退出的项，未完成最多 9999 基点。缺项不推算进度，点详情才按原会话和树复查。参见[进度协议](../../packages/mobile-protocol/src/timeline.ts)和[进度规范](timeline-progress.md)。
+
+Bot 在 `/bot/v1` 分别建立各自的授权读取，按能力使用私聊记录、`bot/dispatch/pending`、`bot/task/list` 及协调话题。跨话题结果不能代表所有 Bot。当前没有账号级一致快照，显示已加载的唯一项及覆盖情况。临时来源不新增代答、代派发或下载方法，原卡重新核验确认标识、工具调用与参数绑定。Gateway 不接收任务正文。
+
+## 工作区管理和归档回执
+
+在托管 `/mobile/v3` 按方法名逐项协商。需要当前独占管理权限、`workspace/list`、`control/catalog` 及相应读写资格。新 App 不把旧 `workspace/rename`、`workspace/remove` 或会话排序当作受保护写入。请求和结果见[严格契约](../../packages/mobile-protocol/src/workspace-management.ts)。
+
+| 方法 | 参数与核对点 |
+| --- | --- |
+| `workspace/management/get` | 按 `workspaceId` 取显示名、完整顺序、目标和顺序修订、动作开关、移除影响与阻断原因 |
+| `workspace/reorder` | 操作号、目标、`orderRevision` 和可选 `beforeWorkspaceId`，省略锚点移至末尾，返回同机完整顺序 |
+| `workspace/rename/checked`、`workspace/remove/checked` | 操作号、目标及 `revision`。改名另收首尾无空白、无控制字符的 1 至 256 个 UTF-16 代码单元。注销不接受路径或删除选项 |
+| `workspace/operation/status` | 只按原目标和 `operationId` 查登记变更，区分完成、失败、运行中和未知 |
+| `workspace/archive/preview` | 按工作区和 `includePinned` 取全区未归档数、候选数及互斥保护原因。`revision` 与管理页使用同一工作区修订。仅完整且可提交时签发短期 `previewId`，单独绑定置顶选项。修订或未归档数与管理页不一致时重新核对 |
+| `workspace/archive/commit` | 原工作区、预览号、修订、置顶选项及操作号。禁止提交成员数组或强停标志 |
+| `workspace/archive/status` | 原目标与操作号，支持 `cursor` 和 `limit`。默认 20、最多 50 条，帧预算可进一步收缩。空记录保持待核实 |
+
+`archived + skipped + failed + unknown + remaining` 必须等于预览未归档数。`skipped` 至少包含预览时的全部保护项，只有所有候选均成功才能返回 `completed`。明细只代表本页。主体、授权代次、底层管理服务或请求内容变化会使旧票据失效。相同操作号和相同意图只返回原状态，异参复用拒绝。逐项登记后在宿主写入边界复验，运行期间只缩小集合。重启不续写。见[保护条件和账本](../bridge/development.md#首页进度和工作区管理)。
+
 ## 个人直连 v1
 
 适用于 CET-078 开发树。定义见[二维码与授权](../../packages/mobile-protocol/src/personal-access.ts)、[握手](../../packages/mobile-protocol/src/personal-handshake.ts)、[业务白名单](../../packages/mobile-protocol/src/personal-rpc.ts)和[签名路径](../../packages/mobile-protocol/src/personal-routes.ts)。Node 侧的[目标](../../packages/mobile-protocol/src/personal-target.ts)、[监听](../../packages/mobile-protocol/src/personal-network.ts)与[账本](../../packages/mobile-protocol/src/personal-store.ts)从独立子路径加载。托管 `/mobile/v3`、`/bot/v1` 和平台更新验签保持原契约。
@@ -897,7 +923,7 @@ Bridge 启动时尝试解析配置的默认工作区。`workspace/list` 只读�
 ```
 
 - 第 4 步按默认环境的主目录匹配注册表。唯一匹配时复核本机单目录与物理身份，无匹配时才尝试 `workspaceController.create({path})` 并核对登记结果。多项匹配、路径替换、目标环境不符或目录不可用时返回 `workspace/default-unavailable`，不自动改选或降级。仅当 `ensureDefaultWorkspace` 为 `true` 时允许补建缺失目录。
-- 仅工作区登记的增删改使用 `workspace/create`、`workspace/rename`、`workspace/remove`。同路径登记有歧义时拒绝创建，改名与移除按 ID 核验回执。移除登记不删除目录或会话历史。
+- 旧登记接口保留 `workspace/create`、`workspace/rename`、`workspace/remove`。同路径登记有歧义时拒绝创建。移除登记不删除目录或会话历史。新手机管理走[条件写与归档回执](#工作区管理和归档回执)。
 - 错误码定义见 §4.3「workspace/」分组（此处不重复列表，避免两处漂移）。
 
 ### 5.10 附件上传与 prompt 引用（S14/S15）

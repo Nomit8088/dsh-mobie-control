@@ -1,12 +1,14 @@
 import { useState, type ReactNode } from "react";
 import { Pressable, StyleSheet, Text, useWindowDimensions, View } from "react-native";
-import type { OfflinePlatformWorkspace } from "../../store/platform-recent.ts";
+import type { OfflinePlatformWorkspace, RecentPlatformHost } from "../../store/platform-recent.ts";
 import { CardIconTile } from "./FileTypeBadge.tsx";
 import type { WorkspaceGroupKind } from "./home-workspace-tree.ts";
-import { AlertCircleIcon, ArchiveIcon, ChatBubbleIcon, ChecklistIcon, ChevronDownIcon, ChevronRightIcon, DotIcon, DraftIcon, FolderIcon, PinIcon, QuestionCircleIcon, SuccessIcon, TimelineIcon } from "./icons.tsx";
+import { AlertCircleIcon, ArchiveIcon, ChatBubbleIcon, ChecklistIcon, CheckIcon, ChevronDownIcon, ChevronRightIcon, DotIcon, DraftIcon, FolderIcon, ListIcon, PinIcon, QuestionCircleIcon, SuccessIcon, TimelineIcon } from "./icons.tsx";
 import { RotatingChevron } from "./Motion.tsx";
 import { text } from "./Primitives.tsx";
 import { CodexSheet, SheetRow } from "./Sheet.tsx";
+import { SearchField } from "./SearchField.tsx";
+import { workspaceChoices } from "./workspace-picker.ts";
 import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
 
 export type SessionRowStateKind = "idle" | "running" | "pending" | "question" | "pinned" | "archived" | "draft" | "success" | "failed";
@@ -21,40 +23,63 @@ export function HomeWorkspacePicker({ title, detail, onPress, disabled = false }
   const fonts = useCodexFonts();
   const { width, fontScale } = useWindowDimensions();
   const [rowWidth, setRowWidth] = useState(width);
-  const showCount = Math.min(width, rowWidth) >= Math.max(360, fonts.body * fontScale * 20);
+  const inlineCount = Math.min(width, rowWidth) >= Math.max(360, fonts.body * fontScale * 20);
   return <Pressable accessibilityRole="button" accessibilityLabel={`选择工作区，${title}，${detail}`}
     onLayout={event => setRowWidth(event.nativeEvent.layout.width)}
     accessibilityState={{ disabled }} disabled={disabled} onPress={onPress}
     style={({ pressed }) => [styles.workspacePicker, {
+      paddingHorizontal: width <= 360 ? metrics.space.lg : metrics.space.xl,
       backgroundColor: pressed ? colors.v2Soft : colors.bg,
       borderBottomColor: colors.border,
       opacity: disabled ? 0.5 : 1,
     }]}>
-    <CardIconTile size={34} style={{ backgroundColor: colors.v2Soft, borderWidth: 0, borderRadius: 10 }}>
-      <FolderIcon size={19} color={colors.textSecondary} />
-    </CardIconTile>
-    <Text numberOfLines={1} ellipsizeMode="middle" style={text(fonts.body, { color: colors.text, weight: "600", flex: 1, minWidth: 0 })}>{title}</Text>
-    {showCount && <Text numberOfLines={1} style={text(fonts.small, { color: colors.textSecondary, maxWidth: "42%" })}>{detail}</Text>}
+    <FolderIcon size={19} color={colors.textSecondary} />
+    <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+      <Text numberOfLines={1} ellipsizeMode="middle" style={text(fonts.body, { color: colors.text, weight: "600" })}>{title}</Text>
+      {!inlineCount && <Text style={text(fonts.tiny, { color: colors.textSecondary })}>{detail}</Text>}
+    </View>
+    {inlineCount && <Text numberOfLines={1} style={text(fonts.small, { color: colors.textSecondary, maxWidth: "42%" })}>{detail}</Text>}
     <ChevronDownIcon size={15} color={colors.textSecondary} />
   </Pressable>;
 }
 
-export function HomeWorkspaceSheet({ workspaces, workspaceId, visible, bottomInset, onClose, onSelect, countLabel }: {
-  workspaces: readonly OfflinePlatformWorkspace[] | null;
+export function HomeWorkspaceSheet({ host, workspaceId, bottomInset, onClose, onSelect, countLabel }: {
+  host: RecentPlatformHost;
   workspaceId: string | null;
-  visible: boolean;
   bottomInset: number;
   onClose: () => void;
   onSelect: (id: string | null) => void;
   countLabel: (workspace: OfflinePlatformWorkspace) => string;
 }) {
-  const total = `${workspaces?.length ?? 0} 个工作区`;
-  return <CodexSheet visible={visible} title="工作区" bottomInset={bottomInset} onClose={onClose}>
-    <SheetRow title="全部工作区" note={total} accessibilityLabel={`全部工作区，${total}`} selected={workspaceId === null} onPress={() => onSelect(null)} />
-    {workspaces?.map(row => {
-      const title = row.title.trim() || row.workspaceId;
+  const colors = useCodexColors();
+  const fonts = useCodexFonts();
+  const [filter, setFilter] = useState<"全部" | "最近">("全部");
+  const [query, setQuery] = useState("");
+  const workspaces = host.workspaces ?? [];
+  const total = `${workspaces.length} 个工作区`;
+  const rows = workspaceChoices(host.hostId, host.displayName, workspaces, [host], filter, query);
+  const all = filter === "全部" && !query.trim();
+  return <CodexSheet visible fullScreen avoidKeyboard title="工作区" bottomInset={bottomInset} onClose={onClose} onBack={onClose}>
+    <View style={{ padding: metrics.space.xl, gap: 8 }}>
+      <SearchField label="搜索工作区" value={query} onChangeText={setQuery} />
+      <View style={{ flexDirection: "row", alignItems: "center" }}>
+        <Text style={text(fonts.body, { flex: 1, color: colors.text, weight: "600" })}>{host.displayName}</Text>
+        {(["全部", "最近"] as const).map(label => <Pressable key={label} accessibilityRole="tab" accessibilityLabel={label}
+          accessibilityState={{ selected: filter === label }} onPress={() => setFilter(label)}
+          style={{ minHeight: 44, minWidth: 48, justifyContent: "center", alignItems: "center" }}>
+          <Text style={text(fonts.small, { color: filter === label ? colors.replyActionInk : colors.textSecondary })}>{label}</Text>
+        </Pressable>)}
+      </View>
+      <Text style={text(fonts.small, { color: colors.v2Amber })}>仅显示这台电脑已缓存的工作区，恢复连接后可核对最新状态。</Text>
+      {!rows.length && !all && <Text style={text(fonts.body, { color: colors.textSecondary })}>没有符合条件的工作区。</Text>}
+    </View>
+    {all && <SheetRow title="全部工作区" note={total} icon={<ListIcon />} accessibilityLabel={`全部工作区，${total}`}
+      selected={workspaceId === null} trailing={workspaceId === null && <CheckIcon color={colors.replyActionInk} />} onPress={() => onSelect(null)} />}
+    {rows.map(row => {
+      const title = (row.title.trim() || row.workspaceId) + (row.duplicate ? ` · ${row.workspaceId}` : "");
       const note = countLabel(row);
-      return <SheetRow key={row.workspaceId} title={title} note={note} accessibilityLabel={`${title}，${note}`}
+      return <SheetRow key={row.workspaceId} title={title} note={note} icon={<FolderIcon />} accessibilityLabel={`${title}，${note}`}
+        trailing={workspaceId === row.workspaceId && <CheckIcon color={colors.replyActionInk} />}
         selected={row.workspaceId === workspaceId} onPress={() => onSelect(row.workspaceId)} />;
     })}
   </CodexSheet>;
@@ -285,7 +310,7 @@ export function HomePinnedBadge() {
 
 const styles = StyleSheet.create({
   workspacePicker: { alignSelf: "stretch", flexDirection: "row", alignItems: "center", gap: 10, minHeight: 50,
-    paddingHorizontal: metrics.space.xl, paddingVertical: metrics.space.sm, borderBottomWidth: StyleSheet.hairlineWidth },
+    paddingVertical: metrics.space.sm, borderBottomWidth: StyleSheet.hairlineWidth },
   heading: { minHeight: 59, marginTop: 5, paddingHorizontal: metrics.space.xl,
     flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: metrics.space.xs },
   headingTitle: { flexDirection: "row", alignItems: "baseline", gap: 6 },

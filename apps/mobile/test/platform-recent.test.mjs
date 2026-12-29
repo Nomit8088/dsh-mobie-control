@@ -83,6 +83,27 @@ async function openCache(storage = memory()) {
   return cache;
 }
 
+test("离线目录只显示实际同步时间，重连和仅更新工作区不推进时间，换绑定不能复用", async () => {
+  const storage = memory();
+  let now = NOW;
+  const cache = new PlatformRecentSessions(storage, () => now);
+  await cache.init(OWNER);
+  cache.confirmRegistration(REGISTRATION);
+  const binding = scope();
+  cache.recordConnection(binding, "Mac", true);
+  assert.equal(cache.getSnapshot().hosts[0].listSyncedAt, undefined);
+  cache.reconcileLists(binding, [], []);
+  now += 60000;
+  cache.recordConnection(binding, "Mac mini", true);
+  cache.reconcileLists(binding, null, []);
+  await setImmediate();
+  const restored = await openCache(storage);
+  assert.equal(restored.getSnapshot().hosts[0].listSyncedAt, NOW);
+  restored.confirmRegistration({ ...REGISTRATION, epoch: REGISTRATION.epoch + 1 });
+  restored.recordConnection(binding, "Mac", true);
+  assert.equal(restored.getSnapshot().hosts[0].listSyncedAt, undefined);
+});
+
 test("a sixth reader evicts the least recently used position and edit, not the last one revisited", async () => {
   const cache = await openCache();
   const binding = scope();
@@ -208,6 +229,42 @@ test("remembers each computer's workspace across cold starts and refreshes", asy
   assert.equal(preference(second.hostId), "W2");
   restored.reconcileLists(second, [], registry.slice(0, 1));
   assert.equal(preference(second.hostId), undefined);
+});
+
+test("CET-084 recent workspace selections survive restart only under the same grant and live registry", async () => {
+  const storage = memory();
+  let now = NOW;
+  const cache = new PlatformRecentSessions(storage, () => ++now);
+  await cache.init(OWNER);
+  cache.confirmRegistration(REGISTRATION);
+  const first = scope(), second = scope(`h_${"e".repeat(32)}`);
+  const registry = Array.from({ length: 13 }, (_, i) => ({ workspaceId: `w${i}`, title: "同名", sessionCount: i }));
+  for (const host of [first, second]) {
+    cache.recordConnection(host, "电脑", true);
+    cache.reconcileLists(host, [], registry);
+  }
+  for (const row of registry) cache.setPreferredWorkspace(first, row.workspaceId);
+  cache.setPreferredWorkspace(second, "w1");
+  const secondSelection = now;
+  cache.setPreferredWorkspace(first, "w1");
+  const firstSelection = now;
+  cache.setPreferredWorkspace(first, "w2", false);
+  cache.setPreferredWorkspace(first, null);
+  cache.setPreferredWorkspace({ ...second, bindingId: first.bindingId }, "w2");
+  cache.recordConnection(first, "改名", true);
+  await setImmediate();
+  const restored = await openCache(storage);
+  const recent = scope => restored.getSnapshot().hosts.find(item => item.hostId === scope.hostId)?.recentWorkspaces;
+  assert.equal(recent(first).length, 12);
+  assert.equal(new Set(recent(first).map(row => row.workspaceId)).size, 12);
+  assert.ok(firstSelection > secondSelection);
+  assert.deepEqual(recent(first)[0], { workspaceId: "w1", selectedAt: firstSelection });
+  assert.deepEqual(recent(second), [{ workspaceId: "w1", selectedAt: secondSelection }]);
+  restored.reconcileLists(first, [], registry.slice(2));
+  assert.equal(recent(first).length, 11);
+  assert.equal(recent(second).length, 1);
+  restored.confirmRegistration({ ...REGISTRATION, epoch: 4 });
+  assert.equal(recent(second), undefined);
 });
 
 test("bounds multibyte lists, recent windows and encrypted record size across computers", async () => {
