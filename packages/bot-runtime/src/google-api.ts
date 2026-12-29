@@ -78,7 +78,7 @@ export function googleScopesForPolicy(policy: BotConnectorPolicy): string[] {
   if (policy.service === "drive") {
     const out: string[] = [];
     const wantsRead = actions.has("search") || actions.has("read");
-    const wantsWrite = actions.has("create_file") || actions.has("update_file");
+    const wantsWrite = actions.has("create_file");
     if (wantsRead && policy.resource.kind === "account") out.push(GOOGLE_SCOPE_DRIVE_READONLY);
     if (wantsWrite || (wantsRead && policy.resource.kind === "selected")) out.push(GOOGLE_SCOPE_DRIVE_FILE);
     return out;
@@ -116,7 +116,6 @@ export function googleGrantedActionsFromScopes(scopes: readonly string[]): Map<B
   }
   if ([...DRIVE_WRITE_SCOPES].some(s => granted.has(s))) {
     drive.add("create_file");
-    drive.add("update_file");
   }
   return new Map<BotGoogleService, Set<string>>([
     ["calendar", calendar],
@@ -155,8 +154,21 @@ const MAX_OAUTH_BYTES = 16 * 1024;
 const MAX_TEXT_BYTES = 16 * 1024;
 const MAX_TITLE_LENGTH = 240;
 const MAX_EXCERPT_LENGTH = 1_000;
+
+export const GOOGLE_CALENDAR_MAX_SUMMARY = 240;
+export const GOOGLE_CALENDAR_MAX_LOCATION = 400;
+export const GOOGLE_CALENDAR_MAX_DESCRIPTION = 4_000;
+export const GOOGLE_CALENDAR_MAX_ATTENDEES = 20;
+export const GOOGLE_GMAIL_MAX_SUBJECT = 240;
+export const GOOGLE_GMAIL_MAX_HEADER = 500;
+export const GOOGLE_GMAIL_MAX_IN_REPLY_TO = 256;
+export const GOOGLE_GMAIL_MAX_BODY_CHARS = 32_768;
+export const GOOGLE_DRIVE_MAX_NAME = 200;
+export const GOOGLE_DRIVE_MAX_CONTENT_CHARS = 32_768;
+export const GOOGLE_DRIVE_CREATE_MIME_TYPES = ["text/plain", "text/markdown", "text/csv", "application/vnd.google-apps.document"] as const;
+
 const EVENT_FIELDS = "id,etag,summary,description,location,start,end,htmlLink,status,updated";
-const EVENT_META_FIELDS = "id,etag,summary,description,location,start,end,organizer,attendees,recurringEventId,recurrence,htmlLink,status,updated";
+const EVENT_META_FIELDS = "id,etag,summary,description,location,start,end,organizer,attendees,attendeesOmitted,recurringEventId,recurrence,extendedProperties,htmlLink,status,updated";
 const FILE_FIELDS = "id,name,description,mimeType,parents,version,modifiedTime,trashed,shared";
 
 export interface GoogleOAuthTokens {
@@ -184,6 +196,7 @@ export interface GoogleCalendarEventMeta {
   readonly hasRecurrence: boolean;
   readonly status?: string;
   readonly updated?: string;
+  readonly cetusWriteId?: string;
   readonly url?: string;
 }
 
@@ -429,8 +442,26 @@ function driveItem(id: string, file: JsonObject, content?: string): GoogleItem {
   };
 }
 
+function requireExactSingleLine(value: string, max: number, allowEmpty = false): string {
+  if (typeof value !== "string" || /[\r\n\0\p{Cc}\p{Cf}\p{Cs}]/u.test(value)) {
+    throw new GoogleApiError("invalid-input");
+  }
+  const trimmed = value.trim();
+  if ((!allowEmpty && !trimmed) || trimmed.length > max) {
+    throw new GoogleApiError("invalid-input");
+  }
+  return trimmed;
+}
+
+function requireExactText(value: string, max: number): string {
+  if (typeof value !== "string" || value.includes("\0") || value.length > max) {
+    throw new GoogleApiError("invalid-input");
+  }
+  return value;
+}
+
 function encodeMimeSubject(subject: string): string {
-  const clean = subject.replace(/[\r\n\0]+/gu, " ").trim().slice(0, 240);
+  const clean = requireExactSingleLine(subject, GOOGLE_GMAIL_MAX_SUBJECT);
   return /^[\x20-\x7e]*$/u.test(clean) ? clean : `=?UTF-8?B?${Buffer.from(clean, "utf8").toString("base64")}?=`;
 }
 
@@ -442,20 +473,23 @@ function buildRawEmail(input: {
   readonly bcc?: string;
   readonly inReplyTo?: string;
 }): string {
-  const cleanLine = (value: string, max: number) => value.replace(/[\r\n\0]+/gu, " ").trim().slice(0, max);
-  const to = cleanLine(input.to, 500);
-  if (!to) throw new GoogleApiError("invalid-input");
+  const to = requireExactSingleLine(input.to, GOOGLE_GMAIL_MAX_HEADER);
+  const cc = input.cc !== undefined && input.cc !== "" ? requireExactSingleLine(input.cc, GOOGLE_GMAIL_MAX_HEADER) : undefined;
+  const bcc = input.bcc !== undefined && input.bcc !== "" ? requireExactSingleLine(input.bcc, GOOGLE_GMAIL_MAX_HEADER) : undefined;
+  const inReplyTo = input.inReplyTo !== undefined && input.inReplyTo !== "" ? requireExactSingleLine(input.inReplyTo, GOOGLE_GMAIL_MAX_IN_REPLY_TO) : undefined;
+  const exactBody = requireExactText(input.body, GOOGLE_GMAIL_MAX_BODY_CHARS);
+  if (!exactBody) throw new GoogleApiError("invalid-input");
   const headers = [
     `To: ${to}`,
-    ...(input.cc ? [`Cc: ${cleanLine(input.cc, 500)}`] : []),
-    ...(input.bcc ? [`Bcc: ${cleanLine(input.bcc, 500)}`] : []),
-    ...(input.inReplyTo ? [`In-Reply-To: ${cleanLine(input.inReplyTo, 256)}`] : []),
+    ...(cc ? [`Cc: ${cc}`] : []),
+    ...(bcc ? [`Bcc: ${bcc}`] : []),
+    ...(inReplyTo ? [`In-Reply-To: ${inReplyTo}`] : []),
     `Subject: ${encodeMimeSubject(input.subject)}`,
     "MIME-Version: 1.0",
     "Content-Type: text/plain; charset=UTF-8",
     "Content-Transfer-Encoding: base64",
   ];
-  const bodyB64 = Buffer.from(input.body.slice(0, MAX_TEXT_BYTES * 2), "utf8").toString("base64");
+  const bodyB64 = Buffer.from(exactBody, "utf8").toString("base64");
   const message = `${headers.join("\r\n")}\r\n\r\n${bodyB64}`;
   return Buffer.from(message, "utf8").toString("base64url");
 }
@@ -467,6 +501,19 @@ function calendarTime(value: string): { date: string } | { dateTime: string } {
     return { dateTime: trimmed };
   }
   throw new GoogleApiError("invalid-input");
+}
+
+/** Calendar stores a zone on each supplied dateTime, never on the event or an all-day date. */
+export function canApplyCalendarTimeZone(input: { timeZone?: string; start?: string; end?: string }): boolean {
+  if (input.timeZone === undefined) return true;
+  const bounds = [input.start, input.end].filter(value => value !== undefined);
+  if (!bounds.length || bounds.some(value => !value.includes("T")) || !atom(input.timeZone, 64)) return false;
+  try {
+    new Intl.DateTimeFormat("en", { timeZone: input.timeZone });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export class GoogleApi {
@@ -537,20 +584,32 @@ export class GoogleApi {
     });
   }
 
-  search(accessToken: string, service: BotGoogleService, query: string, signal?: AbortSignal): Promise<GoogleSearchResult[]> {
+  search(
+    accessToken: string,
+    service: BotGoogleService,
+    query: string,
+    signal?: AbortSignal,
+    options?: { readonly driveAllowedIds?: readonly string[] },
+  ): Promise<GoogleSearchResult[]> {
     return withDeadline(signal, async deadline => {
       if (typeof query !== "string" || query.length > 400 || /[\p{Cc}\p{Cf}\p{Cs}]/u.test(query)) throw new GoogleApiError("invalid-input");
       const phrase = query.trim();
       switch (service) {
         case "gmail": return this.#searchGmail(accessToken, phrase, deadline);
         case "calendar": return this.#searchCalendar(accessToken, phrase, deadline);
-        case "drive": return this.#searchDrive(accessToken, phrase, deadline);
+        case "drive": return this.#searchDrive(accessToken, phrase, deadline, options?.driveAllowedIds);
         default: throw new GoogleApiError("invalid-input");
       }
     });
   }
 
-  read(accessToken: string, service: BotGoogleService, id: string, signal?: AbortSignal): Promise<GoogleItem | null> {
+  read(
+    accessToken: string,
+    service: BotGoogleService,
+    id: string,
+    signal?: AbortSignal,
+    options?: { readonly driveAllowedIds?: readonly string[] },
+  ): Promise<GoogleItem | null> {
     return withDeadline(signal, async deadline => {
       if (!itemId(id)) throw new GoogleApiError("invalid-input");
       switch (service) {
@@ -572,7 +631,7 @@ export class GoogleApi {
           if (event.id !== id) throw new GoogleApiError("invalid-response");
           return event.status === "cancelled" ? null : calendarItem(event);
         }
-        case "drive": return this.#readDrive(accessToken, id, deadline);
+        case "drive": return this.#readDrive(accessToken, id, deadline, options?.driveAllowedIds);
         default: throw new GoogleApiError("invalid-input");
       }
     });
@@ -596,11 +655,11 @@ export class GoogleApi {
       }
       const response = await this.#sendJson("POST", `${GMAIL_MESSAGES}/send`, accessToken, body, deadline);
       const created = await jsonBody(response, MAX_JSON_BYTES);
-      const id = itemId(created.id) ? created.id : "sent";
+      if (!itemId(created.id)) throw new GoogleApiError("invalid-response");
       return {
-        id,
+        id: created.id,
         title: displayText(input.subject, MAX_TITLE_LENGTH) || "Sent Gmail message",
-        url: itemId(created.id) ? `https://mail.google.com/mail/u/0/#all/${created.id}` : undefined,
+        url: `https://mail.google.com/mail/u/0/#all/${created.id}`,
         excerpt: `Sent to ${displayText(input.to, 200)}`,
       };
     });
@@ -623,11 +682,11 @@ export class GoogleApi {
       }
       const response = await this.#sendJson("POST", GMAIL_DRAFTS, accessToken, { message }, deadline);
       const created = await jsonBody(response, MAX_JSON_BYTES);
+      if (!itemId(created.id)) throw new GoogleApiError("invalid-response");
       const msg = object(created.message);
-      const id = itemId(created.id) ? created.id : "draft";
       const msgId = msg && itemId(msg.id) ? msg.id : undefined;
       return {
-        id,
+        id: created.id,
         title: displayText(input.subject, MAX_TITLE_LENGTH) || "Gmail draft",
         url: msgId ? `https://mail.google.com/mail/u/0/#all/${msgId}` : undefined,
         excerpt: `Draft created for ${displayText(input.to, 200)}`,
@@ -650,23 +709,31 @@ export class GoogleApi {
       const start = displayText(startObj?.dateTime ?? startObj?.date, 64);
       const end = displayText(endObj?.dateTime ?? endObj?.date, 64);
       const organizer = object(event.organizer);
-      const attendees = Array.isArray(event.attendees)
-        ? event.attendees.flatMap(item => {
-          const entry = object(item);
-          return typeof entry?.email === "string" ? [displayText(entry.email, 254)] : [];
-        }).slice(0, 50)
-        : [];
+      // This response backs both approval and reconciliation. Never compare a partial guest list
+      // or a shortened, whitespace-normalized display value with the approved data.
+      if (event.attendeesOmitted === true || (event.attendees !== undefined && !Array.isArray(event.attendees))) {
+        throw new GoogleApiError("invalid-response");
+      }
+      const attendees = (event.attendees ?? []).map(item => {
+        const email = object(item)?.email;
+        if (!emailAddress(email)) throw new GoogleApiError("invalid-response");
+        return email;
+      });
       const etag = typeof event.etag === "string" && event.etag.trim() ? event.etag.trim().slice(0, 256) : "";
+      const extPriv = object(object(event.extendedProperties)?.private);
+      const cetusWriteId = typeof extPriv?.cetusWriteId === "string" && extPriv.cetusWriteId.trim()
+        ? extPriv.cetusWriteId.trim().slice(0, 128)
+        : undefined;
       return {
         id,
         etag,
-        summary: displayText(event.summary, MAX_TITLE_LENGTH) || "Calendar event",
-        ...(typeof event.description === "string" ? { description: event.description.slice(0, 4000) } : {}),
-        ...(typeof event.location === "string" ? { location: displayText(event.location, 400) } : {}),
+        summary: typeof event.summary === "string" ? event.summary : "",
+        ...(typeof event.description === "string" ? { description: event.description } : {}),
+        ...(typeof event.location === "string" ? { location: event.location } : {}),
         start,
         end,
-        ...(typeof startObj?.timeZone === "string" ? { startTimeZone: displayText(startObj.timeZone, 100) } : {}),
-        ...(typeof endObj?.timeZone === "string" ? { endTimeZone: displayText(endObj.timeZone, 100) } : {}),
+        ...(typeof startObj?.timeZone === "string" ? { startTimeZone: startObj.timeZone } : {}),
+        ...(typeof endObj?.timeZone === "string" ? { endTimeZone: endObj.timeZone } : {}),
         allDay,
         ...(typeof organizer?.email === "string" ? { organizerEmail: displayText(organizer.email, 254) } : {}),
         attendees,
@@ -674,6 +741,7 @@ export class GoogleApi {
         hasRecurrence: Array.isArray(event.recurrence) && event.recurrence.length > 0,
         ...(typeof event.status === "string" ? { status: displayText(event.status, 64) } : {}),
         ...(typeof event.updated === "string" ? { updated: displayText(event.updated, 64) } : {}),
+        ...(cetusWriteId ? { cetusWriteId } : {}),
         ...(calendarLink(event.htmlLink) ? { url: calendarLink(event.htmlLink) } : {}),
       };
     });
@@ -713,19 +781,30 @@ export class GoogleApi {
     readonly sendUpdates?: "all" | "externalOnly" | "none";
   }, signal?: AbortSignal): Promise<GoogleSearchResult & { readonly etag?: string; readonly updated?: string }> {
     return withDeadline(signal, async deadline => {
-      const summary = displayText(input.summary, MAX_TITLE_LENGTH);
-      if (!summary) throw new GoogleApiError("invalid-input");
+      const summary = requireExactSingleLine(input.summary, GOOGLE_CALENDAR_MAX_SUMMARY);
       if (input.id !== undefined && !/^[a-v0-9]{5,1024}$/.test(input.id)) throw new GoogleApiError("invalid-input");
+      if (!canApplyCalendarTimeZone(input)) throw new GoogleApiError("invalid-input");
       const startObj = calendarTime(input.start);
       const endObj = calendarTime(input.end);
+      const description = input.description !== undefined ? requireExactText(input.description, GOOGLE_CALENDAR_MAX_DESCRIPTION) : undefined;
+      const location = input.location !== undefined ? requireExactSingleLine(input.location, GOOGLE_CALENDAR_MAX_LOCATION, true) : undefined;
+      let attendeesPayload: Array<{ email: string }> | undefined;
+      if (input.attendees !== undefined) {
+        if (input.attendees.length > GOOGLE_CALENDAR_MAX_ATTENDEES) throw new GoogleApiError("invalid-input");
+        attendeesPayload = input.attendees.map(raw => {
+          const clean = raw.trim().toLowerCase();
+          if (!emailAddress(clean)) throw new GoogleApiError("invalid-input");
+          return { email: clean };
+        });
+      }
       const payload: JsonObject = {
         ...(input.id ? { id: input.id } : {}),
         summary,
         start: "dateTime" in startObj && input.timeZone ? { ...startObj, timeZone: input.timeZone } : startObj,
         end: "dateTime" in endObj && input.timeZone ? { ...endObj, timeZone: input.timeZone } : endObj,
-        ...(input.description !== undefined ? { description: input.description.slice(0, 4000) } : {}),
-        ...(input.location !== undefined ? { location: input.location.slice(0, 400) } : {}),
-        ...(input.attendees?.length ? { attendees: input.attendees.slice(0, 20).map(email => ({ email })) } : {}),
+        ...(description !== undefined ? { description } : {}),
+        ...(location !== undefined ? { location } : {}),
+        ...(attendeesPayload && attendeesPayload.length > 0 ? { attendees: attendeesPayload } : {}),
       };
       const url = withParams(CALENDAR_EVENTS, {
         fields: EVENT_FIELDS,
@@ -733,9 +812,11 @@ export class GoogleApi {
       });
       const response = await this.#sendJson("POST", url, accessToken, payload, deadline);
       const event = await jsonBody(response, MAX_JSON_BYTES);
-      const id = itemId(event.id) ? event.id : input.id ?? "event";
+      if (!itemId(event.id) || (input.id !== undefined && event.id !== input.id)) {
+        throw new GoogleApiError("invalid-response");
+      }
       return {
-        id,
+        id: event.id,
         ...(typeof event.etag === "string" ? { etag: event.etag } : {}),
         ...(typeof event.updated === "string" ? { updated: event.updated } : {}),
         ...calendarItem(event),
@@ -746,24 +827,41 @@ export class GoogleApi {
   updateCalendarEvent(accessToken: string, input: {
     readonly id: string;
     readonly ifMatch?: string;
+    readonly writeToken?: string;
     readonly summary?: string;
     readonly start?: string;
     readonly end?: string;
     readonly timeZone?: string;
     readonly description?: string;
     readonly location?: string;
+    readonly attendees?: readonly string[];
     readonly sendUpdates?: "all" | "externalOnly" | "none";
   }, signal?: AbortSignal): Promise<GoogleSearchResult & { readonly etag?: string; readonly updated?: string }> {
     return withDeadline(signal, async deadline => {
       if (!itemId(input.id)) throw new GoogleApiError("invalid-input");
+      if (!canApplyCalendarTimeZone(input)) throw new GoogleApiError("invalid-input");
+      const summary = input.summary !== undefined ? requireExactSingleLine(input.summary, GOOGLE_CALENDAR_MAX_SUMMARY) : undefined;
       const startObj = input.start !== undefined ? calendarTime(input.start) : undefined;
       const endObj = input.end !== undefined ? calendarTime(input.end) : undefined;
+      const description = input.description !== undefined ? requireExactText(input.description, GOOGLE_CALENDAR_MAX_DESCRIPTION) : undefined;
+      const location = input.location !== undefined ? requireExactSingleLine(input.location, GOOGLE_CALENDAR_MAX_LOCATION, true) : undefined;
+      let attendeesPayload: Array<{ email: string }> | undefined;
+      if (input.attendees !== undefined) {
+        if (input.attendees.length > GOOGLE_CALENDAR_MAX_ATTENDEES) throw new GoogleApiError("invalid-input");
+        attendeesPayload = input.attendees.map(raw => {
+          const clean = raw.trim().toLowerCase();
+          if (!emailAddress(clean)) throw new GoogleApiError("invalid-input");
+          return { email: clean };
+        });
+      }
       const payload: JsonObject = {
-        ...(input.summary !== undefined ? { summary: displayText(input.summary, MAX_TITLE_LENGTH) } : {}),
+        ...(summary !== undefined ? { summary } : {}),
         ...(startObj ? { start: "dateTime" in startObj && input.timeZone ? { ...startObj, timeZone: input.timeZone } : startObj } : {}),
         ...(endObj ? { end: "dateTime" in endObj && input.timeZone ? { ...endObj, timeZone: input.timeZone } : endObj } : {}),
-        ...(input.description !== undefined ? { description: input.description.slice(0, 4000) } : {}),
-        ...(input.location !== undefined ? { location: input.location.slice(0, 400) } : {}),
+        ...(description !== undefined ? { description } : {}),
+        ...(location !== undefined ? { location } : {}),
+        ...(attendeesPayload !== undefined ? { attendees: attendeesPayload } : {}),
+        ...(input.writeToken ? { extendedProperties: { private: { cetusWriteId: input.writeToken.slice(0, 128) } } } : {}),
       };
       const url = withParams(`${CALENDAR_EVENTS}/${input.id}`, {
         fields: EVENT_FIELDS,
@@ -771,8 +869,11 @@ export class GoogleApi {
       });
       const response = await this.#sendJson("PATCH", url, accessToken, payload, deadline, input.ifMatch ? { "if-match": input.ifMatch } : undefined);
       const event = await jsonBody(response, MAX_JSON_BYTES);
+      if (event.id !== input.id) {
+        throw new GoogleApiError("invalid-response");
+      }
       return {
-        id: input.id,
+        id: event.id,
         ...(typeof event.etag === "string" ? { etag: event.etag } : {}),
         ...(typeof event.updated === "string" ? { updated: event.updated } : {}),
         ...calendarItem(event),
@@ -785,7 +886,7 @@ export class GoogleApi {
     id: string,
     signal?: AbortSignal,
     options?: { readonly ifMatch?: string; readonly sendUpdates?: "all" | "externalOnly" | "none" },
-  ): Promise<GoogleItem> {
+  ): Promise<GoogleSearchResult> {
     return withDeadline(signal, async deadline => {
       if (!itemId(id)) throw new GoogleApiError("invalid-input");
       if (!bearerToken(accessToken)) throw new GoogleApiError("invalid-input");
@@ -799,9 +900,10 @@ export class GoogleApi {
           ...(options?.ifMatch ? { "if-match": options.ifMatch } : {}),
         },
       }, deadline);
-      if (response.status !== 204 && response.status !== 200) this.#checkResponse(response);
+      this.#checkResponse(response);
       cancelBody(response.body);
-      return { title: "Deleted calendar event", excerpt: `Deleted event ${id}` };
+      if (response.status !== 204 && response.status !== 200) throw new GoogleApiError("invalid-response");
+      return { id, title: "Deleted calendar event", excerpt: `Deleted event ${id}` };
     });
   }
 
@@ -813,14 +915,11 @@ export class GoogleApi {
   }, signal?: AbortSignal): Promise<GoogleSearchResult> {
     return withDeadline(signal, async deadline => {
       if (!bearerToken(accessToken)) throw new GoogleApiError("invalid-input");
-      const name = displayText(input.name, 200);
-      if (!name) throw new GoogleApiError("invalid-input");
+      const name = requireExactSingleLine(input.name, GOOGLE_DRIVE_MAX_NAME);
+      const content = requireExactText(input.content, GOOGLE_DRIVE_MAX_CONTENT_CHARS);
       if (input.parentId !== undefined && !itemId(input.parentId)) throw new GoogleApiError("invalid-input");
-      const targetMime = input.mimeType === "application/vnd.google-apps.document"
-        ? "application/vnd.google-apps.document"
-        : input.mimeType === "text/markdown" || input.mimeType === "text/csv"
-          ? input.mimeType
-          : "text/plain";
+      const targetMime = input.mimeType ?? "text/plain";
+      if (!GOOGLE_DRIVE_CREATE_MIME_TYPES.some(type => type === targetMime)) throw new GoogleApiError("invalid-input");
       const mediaMime = targetMime === "application/vnd.google-apps.document" ? "text/plain" : targetMime;
       const boundary = `cetus_drive_${Date.now().toString(36)}`;
       const metadata = JSON.stringify({
@@ -836,7 +935,7 @@ export class GoogleApi {
         `--${boundary}`,
         `Content-Type: ${mediaMime}; charset=UTF-8`,
         "",
-        input.content.slice(0, MAX_TEXT_BYTES * 2),
+        content,
         `--${boundary}--`,
       ].join("\r\n");
       const url = withParams(DRIVE_UPLOAD_FILES, { uploadType: "multipart", fields: FILE_FIELDS, supportsAllDrives: "true" });
@@ -851,8 +950,8 @@ export class GoogleApi {
       }, deadline);
       this.#checkResponse(response);
       const file = await jsonBody(response, MAX_JSON_BYTES);
-      const id = itemId(file.id) ? file.id : "file";
-      return { id, ...driveItem(id, file, input.content.slice(0, MAX_EXCERPT_LENGTH)) };
+      if (!itemId(file.id)) throw new GoogleApiError("invalid-response");
+      return { id: file.id, ...driveItem(file.id, file, content.slice(0, MAX_EXCERPT_LENGTH)) };
     });
   }
 
@@ -996,10 +1095,29 @@ export class GoogleApi {
       : []);
   }
 
-  async #searchDrive(token: string, query: string, signal: AbortSignal): Promise<GoogleSearchResult[]> {
+  async #searchDrive(
+    token: string,
+    query: string,
+    signal: AbortSignal,
+    allowedIds?: readonly string[],
+  ): Promise<GoogleSearchResult[]> {
+    const allowedSet = allowedIds !== undefined ? new Set(allowedIds.filter(itemId)) : null;
+    if (allowedIds !== undefined && (!allowedSet || allowedSet.size === 0 || allowedSet.size !== allowedIds.length)) {
+      throw new GoogleApiError("forbidden");
+    }
     const term = query.replaceAll("\\", "\\\\").replaceAll("'", "\\'");
+    const clauses = ["trashed = false"];
+    if (allowedSet) {
+      const parentClause = [...allowedSet]
+        .map(id => `'${id.replaceAll("\\", "\\\\").replaceAll("'", "\\'")}' in parents`)
+        .join(" or ");
+      clauses.push(`(${parentClause})`);
+    }
+    if (query) {
+      clauses.push(`(name contains '${term}' or fullText contains '${term}')`);
+    }
     const url = withParams(DRIVE_FILES, {
-      q: query ? `trashed = false and (name contains '${term}' or fullText contains '${term}')` : "trashed = false",
+      q: clauses.join(" and "),
       pageSize: String(MAX_RESULTS),
       fields: `files(${FILE_FIELDS})`,
       orderBy: "modifiedTime desc",
@@ -1007,10 +1125,48 @@ export class GoogleApi {
       includeItemsFromAllDrives: "true",
     });
     const payload = await jsonBody(await this.#get(url, token, signal), MAX_JSON_BYTES);
-    return entries(payload.files).flatMap(file => itemId(file.id) ? [{ id: file.id, ...driveItem(file.id, file) }] : []);
+    const out: GoogleSearchResult[] = [];
+    const seen = new Set<string>();
+    for (const file of entries(payload.files)) {
+      if (!itemId(file.id) || file.trashed === true) continue;
+      if (allowedSet) {
+        const parents = Array.isArray(file.parents) ? file.parents.filter(itemId) : [];
+        if (!allowedSet.has(file.id) && !parents.some(p => allowedSet.has(p))) continue;
+      }
+      if (seen.has(file.id)) continue;
+      seen.add(file.id);
+      out.push({ id: file.id, ...driveItem(file.id, file) });
+    }
+    // If specific file IDs (not just folders) were selected, include matching directly-selected files.
+    if (allowedSet && out.length < MAX_RESULTS) {
+      const lowerQuery = query.toLowerCase();
+      for (const directId of allowedSet) {
+        if (seen.has(directId) || out.length >= MAX_RESULTS) continue;
+        const meta = await this.readDriveFileMeta(token, directId, signal).catch(() => null);
+        if (!meta || meta.trashed || meta.mimeType === "application/vnd.google-apps.folder") continue;
+        if (lowerQuery && !meta.name.toLowerCase().includes(lowerQuery)) continue;
+        seen.add(meta.id);
+        out.push({
+          id: meta.id,
+          title: meta.name,
+          url: `https://drive.google.com/open?id=${meta.id}`,
+          excerpt: "",
+        });
+      }
+    }
+    return out;
   }
 
-  async #readDrive(token: string, id: string, signal: AbortSignal): Promise<GoogleItem | null> {
+  async #readDrive(
+    token: string,
+    id: string,
+    signal: AbortSignal,
+    allowedIds?: readonly string[],
+  ): Promise<GoogleItem | null> {
+    const allowedSet = allowedIds !== undefined ? new Set(allowedIds.filter(itemId)) : null;
+    if (allowedIds !== undefined && (!allowedSet || allowedSet.size === 0 || allowedSet.size !== allowedIds.length)) {
+      throw new GoogleApiError("forbidden");
+    }
     const path = `${DRIVE_FILES}/${id}`;
     const url = withParams(path, { fields: `${FILE_FIELDS},trashed,size,capabilities(canDownload)`, supportsAllDrives: "true" });
     const response = await this.#get(url, token, signal, { missing: true });
@@ -1018,6 +1174,12 @@ export class GoogleApi {
     const file = await jsonBody(response, MAX_JSON_BYTES);
     if (file.id !== id) throw new GoogleApiError("invalid-response");
     if (file.trashed === true) return null;
+    if (allowedSet) {
+      const parents = Array.isArray(file.parents) ? file.parents.filter(itemId) : [];
+      if (!allowedSet.has(id) && !parents.some(p => allowedSet.has(p))) {
+        throw new GoogleApiError("forbidden");
+      }
+    }
     if (object(file.capabilities)?.canDownload === false || file.size === "0") return driveItem(id, file);
     const mime = file.mimeType;
     let media: Response | null;

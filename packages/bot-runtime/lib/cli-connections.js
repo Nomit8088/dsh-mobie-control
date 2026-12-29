@@ -420,6 +420,11 @@ export class BotCliConnections {
             if (!resolved.allowed) {
                 throw new BotError("capability/unavailable", `${connector} ${classified.service}:${classified.action} 不可用 (${resolved.reason})`);
             }
+            if (connector === "github" && resolved.policy.resource.kind === "selected") {
+                if (!classified.resourceId || !resolved.policy.resource.ids.includes(classified.resourceId)) {
+                    throw new BotError("permission/denied", "GitHub 限定仓库模式下必须显式指定允许的仓库（--repo owner/repo）");
+                }
+            }
         }
         else if (!this.isEnabledForBot(session, connector, scene)) {
             throw new BotError("capability/unavailable", `${connector} connector is not connected or disabled for this Bot`);

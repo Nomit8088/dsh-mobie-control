@@ -69,7 +69,8 @@ export const BOT_CONNECTOR_SERVICE_CATALOG = [
         app: "google",
         service: "drive",
         readActions: ["search", "read"],
-        writeActions: ["create_file", "update_file"],
+        // Drive REST API v3 lacks atomic If-Match / version locking on files.update; keep update_file disabled.
+        writeActions: ["create_file"],
         allowedResources: ["account", "selected"],
         defaultResource: "account",
         allowGroupRead: true,

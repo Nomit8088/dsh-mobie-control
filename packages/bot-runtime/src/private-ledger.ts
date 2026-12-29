@@ -411,6 +411,41 @@ export class PrivateLedger {
       return card.confirmId;
     });
   }
+  countPendingConnectorCards(input: {
+    readonly accountId: string;
+    readonly nodeId?: string;
+    readonly target: { readonly app: string; readonly instance: string };
+    readonly service?: string;
+    readonly botId?: string;
+    readonly now?: number;
+  }): number {
+    const now = input.now ?? Date.now();
+    const rows = this.#db.prepare(`
+      SELECT c.body, o.bot_id
+      FROM private_cards c
+      JOIN private_operations o USING(turn_id)
+      WHERE c.phase=-1
+        AND o.account_id=?
+        AND json_extract(c.body,'$.card.decision')='pending'
+        AND json_extract(c.body,'$.card.expiresAt')>?
+        AND json_extract(c.body,'$.connectorBinding') IS NOT NULL
+    `).all(input.accountId, now);
+    let count = 0;
+    for (const row of rows) {
+      if (input.botId && String(row.bot_id) !== input.botId) continue;
+      const stored: Stored = JSON.parse(String(row.body));
+      if (!stored.connectorBinding) continue;
+      try {
+        const binding = JSON.parse(stored.connectorBinding) as { app?: string; instance?: string; service?: string };
+        if (binding.app !== input.target.app || binding.instance !== input.target.instance) continue;
+        if (input.service && input.service !== "*" && binding.service !== input.service) continue;
+        count++;
+      } catch {
+        // Ignore malformed binding
+      }
+    }
+    return count;
+  }
   revokePendingByConnector(
     accountId: string,
     target: { app: string; instance: string },

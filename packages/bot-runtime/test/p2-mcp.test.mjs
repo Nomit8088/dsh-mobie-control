@@ -48,9 +48,21 @@ function fixture(t, onList) {
     },
   }, ledger.mcp, "platform", "https://example.org", () => {}, () => 1_000_000, access);
   t.after(() => { service.close(); ledger.close(); });
-  const create = async (path, name = path) => (await service.request(actor, {
-    action: "create", name, url: `https://example.org/${path}`, authMode: "bearer", bearerToken: "private-token",
-  })).server;
+  const create = async (path, name = path) => {
+    const server = (await service.request(actor, {
+      action: "create", name, url: `https://example.org/${path}`, authMode: "bearer", bearerToken: "private-token",
+    })).server;
+    const prev = await access.rpc(actor, {
+      schemaVersion: 1, action: "preview", target: { app: "mcp", instance: server.serverId }, expectedRevision: 1,
+      change: { kind: "service", policy: { service: "mcp", actions: ["read"], resource: { kind: "account" }, groupRead: false, scheduleRead: false } },
+    });
+    await access.rpc(actor, {
+      schemaVersion: 1, action: "apply", previewId: prev.previewId, expectedRevision: prev.revision, operationId: makeOpId(),
+    });
+    const ready = (await service.request(actor, { action: "list" })).servers.find(s => s.serverId === server.serverId);
+    assert.equal(ready.state, "ready");
+    return ready;
+  };
   const toggle = async ({ serverId }, enabled, targetActor = actor) => {
     const list = await access.rpc(targetActor, { schemaVersion: 1, action: "list", view: "apps" });
     const rev = list.items.find(i => i.target.app === "mcp" && i.target.instance === serverId)?.revision ?? 1;

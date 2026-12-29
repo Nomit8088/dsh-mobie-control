@@ -59,15 +59,24 @@ async function fixture(t, mode, binding = "trusted", { declared = tools, keys = 
     url: binding === "wrongEndpoint" ? `${url}/other` : url, name: "lookup", arguments: keys });
   writeTools.push({ serverId: server.serverId, url, name: "update", command: "更新 Atlas 库存", arguments: [] });
   if (binding === "otherServer") {
-    await service.request(actor, { action: "create", name: "Other", url: `${url}/other`,
+    const other = await service.request(actor, { action: "create", name: "Other", url: `${url}/other`,
       authMode: "bearer", bearerToken: "other-synthetic" });
+    const otherTarget = { app: "mcp", instance: other.server.serverId };
+    const prevOther = await access.rpc(actor, {
+      schemaVersion: 1, action: "preview", target: otherTarget, expectedRevision: 1,
+      change: { kind: "service", policy: { service: "mcp", actions: ["read"], resource: { kind: "account" }, groupRead: false, scheduleRead: false } },
+    });
+    await access.rpc(actor, {
+      schemaVersion: 1, action: "apply", previewId: prevOther.previewId, expectedRevision: prevOther.revision,
+      operationId: `op_${randomBytes(16).toString("base64url")}`,
+    });
   }
-  if (enableWrite) {
+  {
     const target = { app: "mcp", instance: server.serverId };
-    const rev = (await access.rpc(actor, { schemaVersion: 1, action: "list", view: "apps" })).items.find(r => r.target.app === "mcp" && r.target.instance === target.instance).revision;
+    const rev = (await access.rpc(actor, { schemaVersion: 1, action: "list", view: "apps" })).items.find(r => r.target.app === "mcp" && r.target.instance === target.instance)?.revision ?? 1;
     const prev = await access.rpc(actor, {
       schemaVersion: 1, action: "preview", target, expectedRevision: rev,
-      change: { kind: "service", policy: { service: "mcp", actions: ["read", "write"], resource: { kind: "account" }, groupRead: false, scheduleRead: false } },
+      change: { kind: "service", policy: { service: "mcp", actions: enableWrite ? ["read", "write"] : ["read"], resource: { kind: "account" }, groupRead: false, scheduleRead: false } },
     });
     await access.rpc(actor, {
       schemaVersion: 1, action: "apply", previewId: prev.previewId, expectedRevision: prev.revision,

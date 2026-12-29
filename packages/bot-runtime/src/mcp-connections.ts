@@ -278,7 +278,7 @@ export class BotMcpConnections {
           ruleVersion: this.ruleVersionFor(server),
         };
       },
-      checkAuthRequirement: (actor, target, policy) => {
+      checkAuthRequirement: (actor, target, policy, activePolicies) => {
         if (policy.actions.length === 0) return { requiresAuth: false, upstreamAdded: [] };
         const loaded = this.loadServers(this.accountKeyForActor(actor));
         const server = loaded.servers.find(s => s.serverId === target.instance);
@@ -286,6 +286,21 @@ export class BotMcpConnections {
         const currentEpoch = server.accountEpoch === actor.authEpoch.account && server.nodeEpoch === actor.authEpoch.node;
         if (server.authMode === "oauth" && (!currentEpoch || server.state !== "ready")) {
           return { requiresAuth: true, upstreamAdded: [server.oauth?.scope?.trim() || "MCP OAuth 授权"] };
+        }
+        if (server.authMode !== "oauth" && (!activePolicies.has("mcp") || server.state !== "ready")) {
+          if (!currentEpoch) throw new BotError("auth/expired");
+          const { serverId, revision } = server;
+          return {
+            requiresAuth: false, upstreamAdded: [],
+            verifyOnApply: async (session, assertCurrent) => {
+              const key = this.accountKey(session);
+              if (this.loadServers(key).servers.find(s => s.serverId === serverId)?.revision !== revision) {
+                throw new BotError("mcp/connection-conflict");
+              }
+              const tested = await this.probeAndPersistTools(session, key, serverId, assertCurrent);
+              if (tested.state !== "ready") throw new BotError("capability/unavailable");
+            },
+          };
         }
         return { requiresAuth: false, upstreamAdded: [] };
       },
@@ -631,10 +646,34 @@ export class BotMcpConnections {
               try {
                 const res = await withTimeout(MCP_TOOL_TIMEOUT_MS, signal, () => origExecute(inputData, ctx as never));
                 assertCurrent();
+                const isMcpError = Boolean(
+                  res && typeof res === "object"
+                  && ((res as Record<string, unknown>).isError === true
+                    || ((res as Record<string, unknown>).result && typeof (res as Record<string, unknown>).result === "object"
+                      && ((res as Record<string, unknown>).result as Record<string, unknown>).isError === true)),
+                );
+                const bounded = boundJsonOutput(res, MCP_MAX_RESULT_BYTES);
+                if (isMcpError) {
+                  outcome = "failed";
+                  return isReviewedWrite
+                    ? { ok: false, outcome: "failed", reasonCode: "mcp_tool_error", isError: true, result: bounded }
+                    : bounded;
+                }
                 outcome = "allowed";
-                return boundJsonOutput(res, MCP_MAX_RESULT_BYTES);
+                return bounded;
               } catch (error) {
                 if (error instanceof BotError) throw error;
+                const errObj = error && typeof error === "object" ? error as { id?: unknown; code?: unknown; cause?: unknown } : null;
+                const mcpId = String(errObj?.id ?? errObj?.code ?? "");
+                if (isReviewedWrite && mcpId === "MCP_CLIENT_TOOL_EXECUTION_FAILED" && !signal.aborted) {
+                  return {
+                    ok: false,
+                    outcome: "failed",
+                    reasonCode: "mcp_tool_error",
+                    isError: true,
+                    error: sanitizeError(error, `MCP tool ${registeredName} failed`),
+                  };
+                }
                 throw new BotError("search/failed", sanitizeError(error, `MCP tool ${registeredName} failed`));
               } finally {
                 ledger.appendAudit({
@@ -707,7 +746,7 @@ export class BotMcpConnections {
       revision: 1,
       accountEpoch: session.authEpoch.account,
       nodeEpoch: session.authEpoch.node,
-      state: request.authMode === "oauth" ? "needs_auth" : "ready",
+      state: "needs_auth",
       disabledBots: [],
       ...(request.authMode === "bearer" && request.bearerToken ? { bearerToken: request.bearerToken } : {}),
       ...(request.authMode === "headers" && request.headers ? { headers: [...request.headers] } : {}),
@@ -722,21 +761,6 @@ export class BotMcpConnections {
     };
     this.saveServers(key, loaded.row, [...loaded.servers, server]);
 
-    // Auto-probe non-OAuth servers & initialize default read-only service policy so all Bots share read access.
-    if (server.authMode !== "oauth") {
-      this.#access?.ensureDefaultServicePolicy(
-        session,
-        { app: "mcp", instance: serverId },
-        { service: "mcp", actions: ["read"], resource: { kind: "account" }, groupRead: false, scheduleRead: false },
-      );
-      try {
-        const tested = await this.probeAndPersistTools(session, key, serverId);
-        return { action: "create", server: tested };
-      } catch {
-        const latest = this.loadServers(key).servers.find(item => item.serverId === serverId) ?? server;
-        return { action: "create", server: this.toView(latest, session) };
-      }
-    }
     return { action: "create", server: this.toView(server, session) };
   }
 
@@ -762,20 +786,44 @@ export class BotMcpConnections {
       // Atomically invalidate existing authorization and rotate generation before any new probe/use.
       this.#access.handleConfigMutation(session, { app: "mcp", instance: existing.serverId });
     }
-    const resetOAuthTokens = nextAuthMode !== "oauth" || urlChanged || modeChanged || oauthConfigChanged;
+    if (urlChanged || modeChanged || oauthConfigChanged) {
+      // Cancel any in-flight OAuth attempts targeting the previous URL/identity.
+      for (const attempt of this.#attempts.values()) {
+        if (attempt.accountKey === key && attempt.serverId === existing.serverId && attempt.status === "pending") {
+          this.endAttempt(attempt, "cancelled");
+          this.#access?.failAuthOperation(attempt.ownerKey, attempt.changeOperationId, "cancelled");
+        }
+      }
+    }
+    const targetOrModeChanged = urlChanged || modeChanged;
+    const resetOAuthTokens = nextAuthMode !== "oauth" || targetOrModeChanged || oauthConfigChanged;
 
+    // Security invariant (P0 #4): NEVER carry over old Bearer token, custom headers, or OAuth client
+    // credentials/tokens across a URL or authMode change!
+    const nextBearerToken = nextAuthMode === "bearer"
+      ? (targetOrModeChanged ? request.bearerToken : (request.bearerToken ?? existing.bearerToken))
+      : undefined;
+    const nextHeaders = nextAuthMode === "headers"
+      ? (request.headers ? [...request.headers] : (targetOrModeChanged ? undefined : existing.headers))
+      : undefined;
     const nextOAuth: StoredMcpOAuth | undefined = nextAuthMode === "oauth"
       ? {
           ...(resetOAuthTokens ? {} : existing.oauth),
-          clientId: request.oauthClientId ?? existing.oauth?.clientId,
-          clientSecret: request.oauthClientSecret ?? existing.oauth?.clientSecret,
-          scope: request.oauthScope ?? existing.oauth?.scope,
+          ...(targetOrModeChanged
+            ? {
+                ...(request.oauthClientId !== undefined ? { clientId: request.oauthClientId } : {}),
+                ...(request.oauthClientSecret !== undefined ? { clientSecret: request.oauthClientSecret } : {}),
+                ...(request.oauthScope !== undefined ? { scope: request.oauthScope } : {}),
+              }
+            : {
+                clientId: request.oauthClientId ?? existing.oauth?.clientId,
+                clientSecret: request.oauthClientSecret ?? existing.oauth?.clientSecret,
+                scope: request.oauthScope ?? existing.oauth?.scope,
+              }),
         }
       : undefined;
 
-    const nextState: BotMcpConnectionState = nextAuthMode === "oauth"
-      ? (nextOAuth?.accessToken ? "ready" : "needs_auth")
-      : "ready";
+    const nextState = credChanged ? "needs_auth" : existing.state;
 
     const updated: StoredMcpServer = {
       ...existing,
@@ -786,12 +834,12 @@ export class BotMcpConnections {
       accountEpoch: session.authEpoch.account,
       nodeEpoch: session.authEpoch.node,
       state: nextState,
-      bearerToken: nextAuthMode === "bearer" ? (request.bearerToken ?? existing.bearerToken) : undefined,
-      headers: nextAuthMode === "headers" ? (request.headers ? [...request.headers] : existing.headers) : undefined,
+      bearerToken: nextBearerToken,
+      headers: nextHeaders,
       oauth: nextOAuth,
       lastError: undefined,
-      toolCount: urlChanged || modeChanged ? null : existing.toolCount,
-      toolNames: urlChanged || modeChanged ? undefined : existing.toolNames,
+      toolCount: credChanged ? null : existing.toolCount,
+      toolNames: credChanged ? undefined : existing.toolNames,
     };
 
     this.saveServers(key, loaded.row, loaded.servers.map(item => item.serverId === updated.serverId ? updated : item));
@@ -889,14 +937,29 @@ export class BotMcpConnections {
   }
 
   private async testServer(session: BotSessionActor, key: string, serverId: string): Promise<BotMcpServer> {
-    return this.probeAndPersistTools(session, key, serverId);
+    const assertAuthorized = () => {
+      if (!this.#access?.getActivePoliciesForSlot(session, { app: "mcp", instance: serverId }).has("mcp")) {
+        throw new BotError("permission/denied", "请先确认 MCP 访问范围");
+      }
+    };
+    assertAuthorized();
+    return this.probeAndPersistTools(session, key, serverId, assertAuthorized);
   }
 
-  private async probeAndPersistTools(session: BotSessionActor, key: string, serverId: string): Promise<BotMcpServer> {
+  private async probeAndPersistTools(session: BotSessionActor, key: string, serverId: string, checkOperation?: () => void): Promise<BotMcpServer> {
     const loaded = this.loadServers(key);
     const server = loaded.servers.find(item => item.serverId === serverId);
     if (!server) throw new BotError("mcp/connection-conflict", "MCP server not found");
 
+    const assertCurrent = () => {
+      this.assertAccess(session);
+      checkOperation?.();
+      if (server.accountEpoch !== session.authEpoch.account || server.nodeEpoch !== session.authEpoch.node
+        || this.loadServers(key).servers.find(s => s.serverId === serverId)?.revision !== server.revision) {
+        throw new BotError("mcp/connection-conflict");
+      }
+    };
+    assertCurrent();
     const signal = AbortSignal.timeout(MCP_TOOL_TIMEOUT_MS);
     try {
       const headers = await this.resolveAuthHeaders(session, key, server, signal);
@@ -910,14 +973,16 @@ export class BotMcpConnections {
           probe: {
             url: new URL(server.url),
             timeout: MCP_TOOL_TIMEOUT_MS,
-            fetch: this.makeServerFetch(headers),
+            fetch: this.makeServerFetch(headers, assertCurrent),
           },
         },
         timeout: MCP_TOOL_TIMEOUT_MS,
         registerProcessHooks: false,
       });
       try {
-        const rawTools = await client.listTools();
+        const { tools: rawTools, errors } = await client.listToolsWithErrors();
+        assertCurrent();
+        if (Object.keys(errors).length) throw new BotError("capability/unavailable", "MCP 工具列表验证失败，请检查服务地址和凭据");
         const names = Object.keys(rawTools)
           .map(name => name.startsWith("probe_") ? name.slice(6) : name)
           .filter(name => name.length > 0 && name.length <= 128);
@@ -938,6 +1003,7 @@ export class BotMcpConnections {
         await client.disconnect().catch(() => {});
       }
     } catch (error) {
+      assertCurrent();
       const message = sanitizeError(error, "Unable to connect to MCP server");
       const latestLoaded = this.loadServers(key);
       const current = latestLoaded.servers.find(item => item.serverId === serverId);
@@ -1152,10 +1218,12 @@ export class BotMcpConnections {
       return server.bearerToken ? { Authorization: `Bearer ${server.bearerToken}` } : null;
     }
     if (server.authMode === "headers") {
+      if (!server.headers || server.headers.length === 0) return null;
       const out: Record<string, string> = {};
-      for (const entry of server.headers ?? []) out[entry.name] = entry.value;
+      for (const entry of server.headers) out[entry.name] = entry.value;
       return out;
     }
+    if (server.state === "needs_auth") return null;
     const oauth = server.oauth;
     if (!oauth?.accessToken || server.accountEpoch !== session.authEpoch.account || server.nodeEpoch !== session.authEpoch.node) {
       return null;

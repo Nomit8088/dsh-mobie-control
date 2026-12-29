@@ -2949,7 +2949,7 @@ export class BotWssServer {
             : [];
         const driveWriteActions = allowPrivateWrite && session.context.googleConnection && google
             ? google.availableActionsForActor(session, "drive", () => assertAccess("connectors"), "private")
-                .filter((a) => a === "create_file" || a === "update_file")
+                .filter((a) => a === "create_file")
             : [];
         const mailWriteActions = allowPrivateWrite && session.context.mailConnection && mail && mail.isConfigured("qq")
             ? mail.availableActionsForActor(session, "qq", () => assertAccess("connectors"), "private")

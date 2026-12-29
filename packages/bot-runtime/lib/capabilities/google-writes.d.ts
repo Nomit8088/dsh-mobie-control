@@ -5,6 +5,15 @@ import type { BotLedger } from "../ledger.ts";
 import type { BotActorScope } from "../types.ts";
 export declare const CET079_CONNECTOR_WRITE_TOOLS: Set<string>;
 export declare function isCet079ConnectorWriteTool(toolName: string | undefined): boolean;
+/**
+ * Unified business execution outcome classification for ALL CET-079 connector write tools
+ * (Google, QQ Mail, GitHub CLI, Feishu CLI, WeCom CLI, reviewed remote MCP).
+ * Ensures non-zero CLI exit codes, `ok: false`, and MCP `isError: true` are NEVER recorded as `succeeded`.
+ */
+export declare function classifyConnectorWriteResult(result: unknown, toolName?: string): {
+    readonly outcome: "succeeded" | "failed" | "unknown";
+    readonly reasonCode?: string;
+};
 /** Generates a valid Google Calendar event ID (base32hex [a-v0-9], 5-1024 chars). */
 export declare function createDeterministicCalendarEventId(): string;
 export interface ConnectorPreparedApproval {
@@ -78,8 +87,8 @@ export declare function createGoogleGmailWriteTool(params: {
     prepareConnectorApproval: (rawArgs: unknown, toolCallId?: string) => Promise<ConnectorPreparedApproval>;
 }) | null;
 export interface GoogleDriveWriteAdapter {
-    readonly allowedActions: readonly ("create_file" | "update_file")[];
-    readonly resolveSnapshot: (action: "create_file" | "update_file", resourceId?: string, candidateResourceIds?: readonly string[]) => ConnectorExecutionSnapshot;
+    readonly allowedActions: readonly "create_file"[];
+    readonly resolveSnapshot: (action: "create_file", resourceId?: string, candidateResourceIds?: readonly string[]) => ConnectorExecutionSnapshot;
     readonly inspectFile: (fileId: string, signal: AbortSignal) => Promise<GoogleDriveFileMeta | null>;
     readonly executeWrite: (request: BotGoogleToolRequest, options: {
         readonly signal: AbortSignal;
@@ -99,6 +108,12 @@ export declare function createGoogleDriveWriteTool(params: {
     readonly signal: AbortSignal;
     readonly now: () => number;
     readonly driveWrite: GoogleDriveWriteAdapter;
-}): (import("@mastra/core/tools").Tool<Record<string, unknown>, unknown, unknown, unknown, import("@mastra/core/tools").ToolExecutionContext<unknown, unknown, unknown>, "bot_google_drive_write", unknown> & {
+}): (import("@mastra/core/tools").Tool<{
+    action: "create_file";
+    name: string;
+    content: string;
+    mimeType: "text/plain" | "text/markdown" | "text/csv" | "application/vnd.google-apps.document";
+    parentId?: string | undefined;
+}, unknown, unknown, unknown, import("@mastra/core/tools").ToolExecutionContext<unknown, unknown, unknown>, "bot_google_drive_write", unknown> & {
     prepareConnectorApproval: (rawArgs: unknown, toolCallId?: string) => Promise<ConnectorPreparedApproval>;
 }) | null;

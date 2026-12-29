@@ -372,6 +372,7 @@ export function createBotRuntimeServer(options) {
             return out;
         },
         isBotEligible: (accountId, botId) => admission.checkAccountBotAccess(botId, accountId).allowed,
+        countPendingCards: ({ accountId, nodeId, target, service, botId }) => ledger.privateRecords.countPendingConnectorCards({ accountId, nodeId, target, service, botId, now: getTime().now }),
         countKnownSchedules: ({ accountId, botId }) => {
             const fresh = admission.loadFreshPolicy();
             const botIds = botId

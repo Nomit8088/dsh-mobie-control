@@ -1667,12 +1667,26 @@ test("Node-side GitHub CLI and custom remote MCP connectors negotiate capabiliti
   assert.match(toolReplies[0], /octocat\/repo\/issues\/9/);
   assert.equal(ghTerm.sources?.some(s => s.kind === "github" && s.url === "https://github.com/octocat/repo/issues/9"), true);
 
-  // Add custom remote MCP server and execute reviewed read-only tool
+  // Add custom remote MCP server, verify registration alone does NOT grant access (P1-03), then enable read via preview -> apply
   const mcpCreate = await ws.rpc("bot/mcp/connection", { action: "create", name: "Notes", url: mcpUrl, authMode: "bearer", bearerToken: "e2e-mcp-secret" });
   assert.equal(mcpCreate.ok, true, JSON.stringify(mcpCreate));
-  assert.equal(mcpCreate.value.server.state, "ready");
-  assert.equal(mcpCreate.value.server.toolCount, 1);
+  assert.equal(mcpCreate.value.server.state, "needs_auth");
+  assert.equal(mcpCreate.value.server.enabledForBot, false);
+  assert.equal(mcpCreate.value.server.toolCount, null);
   readOnlyTools.push({ serverId: mcpCreate.value.server.serverId, url: mcpUrl, name: "read_note", arguments: ["query"] });
+  const mcpPrev = await ws.rpc("bot/connector/access", {
+    schemaVersion: 1, action: "preview", target: { app: "mcp", instance: mcpCreate.value.server.serverId }, expectedRevision: 1,
+    change: { kind: "service", policy: { service: "mcp", actions: ["read"], resource: { kind: "account" }, groupRead: false, scheduleRead: false } },
+  });
+  assert.equal(mcpPrev.ok, true, JSON.stringify(mcpPrev));
+  const mcpApply = await ws.rpc("bot/connector/access", {
+    schemaVersion: 1, action: "apply", previewId: mcpPrev.value.previewId, expectedRevision: mcpPrev.value.revision,
+    operationId: `op_${randomBytes(16).toString("base64url")}`,
+  });
+  assert.equal(mcpApply.ok, true, JSON.stringify(mcpApply));
+  assert.equal(mcpApply.value.state, "applied");
+  const verifiedMcp = await ws.rpc("bot/mcp/connection", { action: "list" });
+  assert.equal(verifiedMcp.value.servers[0].toolCount, 1);
 
   stage = "mcp";
   const mcpSend = await ws.rpc("bot/turn/send", { requestId: "req_mcp_read", text: "查看 Notes 笔记" });

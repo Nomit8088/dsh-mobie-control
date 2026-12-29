@@ -3311,7 +3311,7 @@ export class BotWssServer {
       : [];
     const driveWriteActions = allowPrivateWrite && session.context.googleConnection && google
       ? google.availableActionsForActor(session, "drive", () => assertAccess("connectors"), "private")
-          .filter((a): a is "create_file" | "update_file" => a === "create_file" || a === "update_file")
+          .filter((a): a is "create_file" => a === "create_file")
       : [];
     const mailWriteActions = allowPrivateWrite && session.context.mailConnection && mail && mail.isConfigured("qq")
       ? mail.availableActionsForActor(session, "qq", () => assertAccess("connectors"), "private")
@@ -3394,7 +3394,7 @@ export class BotWssServer {
         ...(driveWriteActions.length ? {
           driveWrite: {
             allowedActions: driveWriteActions,
-            resolveSnapshot: (action: "create_file" | "update_file", resourceId?: string, candidateResourceIds?: readonly string[]) =>
+            resolveSnapshot: (action: "create_file", resourceId?: string, candidateResourceIds?: readonly string[]) =>
               google.resolveSnapshotForActor(session, "drive", action, () => assertAccess("connectors"), resourceId, "private", undefined, candidateResourceIds),
             inspectFile: (fileId: string, signal: AbortSignal) =>
               google.inspectDriveFile(session, fileId, () => assertAccess("connectors"), { signal }),

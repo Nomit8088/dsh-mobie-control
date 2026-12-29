@@ -108,6 +108,17 @@ export declare class PrivateLedger {
     liveExecution(turnId: string, call: string, state: "running" | "succeeded" | "failed" | "unknown" | "not_executed", now: number, reasonCode?: string): boolean;
     /** Atomic outbound send-right claim right before a single external connector write. */
     claimLiveOutbound(turnId: string, call: string, now: number, reconcileData?: Record<string, unknown>): string;
+    countPendingConnectorCards(input: {
+        readonly accountId: string;
+        readonly nodeId?: string;
+        readonly target: {
+            readonly app: string;
+            readonly instance: string;
+        };
+        readonly service?: string;
+        readonly botId?: string;
+        readonly now?: number;
+    }): number;
     revokePendingByConnector(accountId: string, target: {
         app: string;
         instance: string;

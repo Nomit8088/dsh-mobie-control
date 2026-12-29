@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { Alert, AppState, Image, Linking, Text, TextInput, View } from "react-native";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AppState, Image, Linking, Text, TextInput, View } from "react-native";
 import {
   BotError,
   isCliQrPng,
@@ -15,13 +15,19 @@ import {
   type BotConnectorTarget,
   type BotContextV1,
 } from "@dsh-mobile/protocol";
-import { listAllAccessRows, previewAndApplyConnectorChange } from "../store/bot-connector-access.ts";
+import { applyConfirmedPreview, ConnectorOpStorageError, deletePendingConnectorOp, resolveSlotRevision } from "../store/bot-connector-access.ts";
 import type { PluginClipboard } from "../contracts/plugin-interactions.ts";
 import type { BotStore } from "../store/bot-store.ts";
 import { ActionButton, Card, Hint, text } from "../ui/codex/Primitives.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
 import { usePlatformAction } from "../ui/codex/usePlatformAction.ts";
 import type { ConnectionBotTarget } from "./bot-connector-types.ts";
+import {
+  ConnectorAccessManager,
+  ConnectorPendingOpBanner,
+  ConnectorPreviewCard,
+  type ConnectorPreviewBundle,
+} from "./ConnectorAccessPanel.tsx";
 import {
   ConnectorCardRow,
   ConnectorDetailHero,
@@ -82,13 +88,14 @@ const attemptNotices: Record<BotCliAttemptState, string> = {
   cancelled: "已取消本次授权。",
 };
 
-type Attempt = { id: string; scope: string; connector: BotCliConnector; challenge: BotCliChallenge };
+type Attempt = { id: string; scope: string; connector: BotCliConnector; challenge: BotCliChallenge; changeOperationId?: string };
 type ConnectionView =
   | { state: "loading" }
   | { state: "ready"; connection: BotCliConnection | null }
   | { state: "error"; message: string };
 
 function cliError(error: unknown, fallback: string) {
+  if (error instanceof ConnectorOpStorageError) return error.message;
   if (error instanceof BotError) {
     if (error.code === "protocol/unknown-method" || error.code === "capability/unavailable") {
       return "当前服务节点尚未启用此连接器，或当前账号未开启连接器权限。";
@@ -189,9 +196,19 @@ function CliConnectionPage({ store, context, botName, connector, isCurrent, clip
   const [view, setView] = useState<ConnectionView>({ state: "loading" });
   const [patOpen, setPatOpen] = useState(false);
   const [patInput, setPatInput] = useState("");
+  const [localNotice, setLocalNotice] = useState<string | null>(null);
+  const [accessRefreshTick, setAccessRefreshTick] = useState(0);
+  const [pendingAction, setPendingAction] = useState<
+    | { kind: "login"; preview: ConnectorPreviewBundle }
+    | { kind: "pat"; token: string; preview: ConnectorPreviewBundle }
+    | { kind: "disconnect"; preview: ConnectorPreviewBundle }
+    | { kind: "restore"; preview: ConnectorPreviewBundle }
+    | null
+  >(null);
   const [foregroundPass, setForegroundPass] = useState(0);
   const handledPass = useRef(-1);
   const mounted = useRef(false);
+  const accessTarget = useMemo<BotConnectorTarget>(() => ({ app: connector, instance: "default" }), [connector]);
   useEffect(() => {
     mounted.current = true;
     return () => { mounted.current = false; };
@@ -227,7 +244,17 @@ function CliConnectionPage({ store, context, botName, connector, isCurrent, clip
         const result = await request({ action, attemptId: attempt.id }, signal);
         if (!result || !("state" in result)) return;
         if (result.state === "pending") return attemptNotices.pending;
+        if (attempt.changeOperationId) {
+          await deletePendingConnectorOp(
+            store.getConnectorOpStorage?.(),
+            context.accountId,
+            context.nodeId,
+            accessTarget,
+            attempt.changeOperationId,
+          );
+        }
         setAttempt(null);
+        setAccessRefreshTick(t => t + 1);
         const latest = await readView(signal);
         if (result.state === "connected" && latest?.state === "reauthorize") {
           return "飞书应用已创建，请点击下方按钮继续完成个人账号授权。";
@@ -272,26 +299,36 @@ function CliConnectionPage({ store, context, botName, connector, isCurrent, clip
 
   function startLogin() {
     if (attempt) return;
+    setLocalNotice(null);
     run(async signal => {
       try {
-        const target: BotConnectorTarget = { app: connector, instance: "default" };
-        const rows = await listAllAccessRows(store, context, { view: "apps" }, signal);
-        const rev = rows.find(r => r.target.app === connector)?.revision ?? 1;
-        const { applied } = await previewAndApplyConnectorChange(store, context, {
-          target,
+        const rev = await resolveSlotRevision(store, context, accessTarget, signal);
+        const prev = await store.connectorAccess(context, {
+          schemaVersion: 1,
+          action: "preview",
+          target: accessTarget,
           expectedRevision: rev,
           change: { kind: "service", policy: defaultReadPolicyForCli() },
         }, signal);
-        if (!current(signal)) return;
-        if (applied.state === "applied") {
-          await readView(signal);
-          return `${meta.title} 权限已更新。`;
-        }
-        const result = await request({ action: "start", connector, changeOperationId: applied.operationId }, signal);
+        if (!current(signal) || prev.action !== "preview") return;
+        setPendingAction({
+          kind: "login",
+          preview: { response: prev, label: `${connection ? "重新授权" : "连接"} ${meta.title}（默认只读）` },
+        });
+      } catch (error) {
+        if (current(signal)) return cliError(error, `无法生成 ${meta.title} 授权预览，请重试。`);
+      }
+    });
+  }
+
+  function startChallengeWithOperation(operationId: string) {
+    run(async signal => {
+      try {
+        const result = await request({ action: "start", connector, changeOperationId: operationId }, signal);
         if (result?.action !== "start" || !current(signal)) return;
         const bad = validateChallenge(connector, result.challenge);
         if (bad) return bad;
-        setAttempt({ id: result.attemptId, connector, challenge: result.challenge });
+        setAttempt({ id: result.attemptId, connector, challenge: result.challenge, changeOperationId: operationId });
         if (result.challenge.kind === "url" && AppState.currentState === "active") {
           try {
             await Linking.openURL(result.challenge.url);
@@ -329,57 +366,130 @@ function CliConnectionPage({ store, context, botName, connector, isCurrent, clip
   function submitPat() {
     const token = patInput.trim();
     if (connector !== "github" || !token) return;
+    setLocalNotice(null);
     run(async signal => {
       try {
-        const target: BotConnectorTarget = { app: "github", instance: "default" };
-        const rows = await listAllAccessRows(store, context, { view: "apps" }, signal);
-        const rev = rows.find(r => r.target.app === "github")?.revision ?? 1;
-        const { applied } = await previewAndApplyConnectorChange(store, context, {
-          target,
+        const rev = await resolveSlotRevision(store, context, accessTarget, signal);
+        const prev = await store.connectorAccess(context, {
+          schemaVersion: 1,
+          action: "preview",
+          target: accessTarget,
           expectedRevision: rev,
           change: { kind: "service", policy: defaultReadPolicyForCli() },
         }, signal);
-        if (!current(signal)) return;
-        const result = await request({ action: "token", connector: "github", token, changeOperationId: applied.operationId }, signal);
-        if (result?.action !== "token" || !current(signal)) return;
-        setPatInput("");
-        setPatOpen(false);
-        setAttempt(null);
-        setView({ state: "ready", connection: result.connection });
-        return "GitHub Token 登录成功（默认只读），未单独关闭的 Bot 均可查看。";
+        if (!current(signal) || prev.action !== "preview") return;
+        setPendingAction({
+          kind: "pat",
+          token,
+          preview: { response: prev, label: "使用 Personal Access Token 连接 GitHub（默认只读）" },
+        });
       } catch (error) {
-        if (current(signal)) return cliError(error, "Token 登录失败，请确认格式和权限后重试。");
+        if (current(signal)) return cliError(error, "无法生成 GitHub Token 登录预览，请刷新重试。");
       }
     });
   }
 
-  function confirmDisconnect(connection: BotCliConnection) {
-    Alert.alert(`断开 ${meta.title}？`, `将删除当前账号的 ${meta.title} 登录状态，你的所有 Bot 都将停止访问 ${meta.title}（保留单 Bot 例外）。`, [
-      { text: "取消", style: "cancel" },
-      {
-        text: "断开",
-        style: "destructive",
-        onPress: () => {
-          run(async signal => {
-            try {
-              const target: BotConnectorTarget = { app: connector, instance: "default" };
-              const rows = await listAllAccessRows(store, context, { view: "apps" }, signal);
-              const rev = rows.find(r => r.target.app === connector)?.revision ?? connection.revision;
-              await previewAndApplyConnectorChange(store, context, {
-                target,
-                expectedRevision: rev,
-                change: { kind: "disconnect" },
-              }, signal);
-              if (!current(signal)) return;
-              setView({ state: "ready", connection: null });
-              return `已断开 ${meta.title} 连接。`;
-            } catch (error) {
-              if (current(signal)) setView({ state: "error", message: cliError(error, `断开 ${meta.title} 失败，请刷新核对。`) });
-            }
-          });
-        },
-      },
-    ]);
+  function requestDisconnectPreview() {
+    setLocalNotice(null);
+    run(async signal => {
+      try {
+        const rev = await resolveSlotRevision(store, context, accessTarget, signal);
+        const prev = await store.connectorAccess(context, {
+          schemaVersion: 1,
+          action: "preview",
+          target: accessTarget,
+          expectedRevision: rev,
+          change: { kind: "disconnect" },
+        }, signal);
+        if (!current(signal) || prev.action !== "preview") return;
+        setPendingAction({
+          kind: "disconnect",
+          preview: { response: prev, label: `断开 ${meta.title} 连接`, dangerous: true },
+        });
+      } catch (error) {
+        if (current(signal)) return cliError(error, `无法生成断开 ${meta.title} 的预览，请刷新重试。`);
+      }
+    });
+  }
+
+  function requestRestoreBotPreview() {
+    setLocalNotice(null);
+    run(async signal => {
+      try {
+        const rev = await resolveSlotRevision(store, context, accessTarget, signal);
+        const prev = await store.connectorAccess(context, {
+          schemaVersion: 1,
+          action: "preview",
+          target: accessTarget,
+          expectedRevision: rev,
+          change: { kind: "exception", service: "*", botId: context.botId, blocked: false },
+        }, signal);
+        if (!current(signal) || prev.action !== "preview") return;
+        setPendingAction({
+          kind: "restore",
+          preview: { response: prev, label: `恢复 ${botName ?? "此 Bot"} 访问 ${meta.title}` },
+        });
+      } catch (error) {
+        if (current(signal)) return cliError(error, "无法生成恢复访问预览，请刷新核对。");
+      }
+    });
+  }
+
+  function confirmPendingAction() {
+    if (!pendingAction) return;
+    const action = pendingAction;
+    setLocalNotice(null);
+    run(async signal => {
+      try {
+        const { operationId, applied } = await applyConfirmedPreview(store, context, {
+          target: accessTarget,
+          preview: action.preview.response,
+          label: action.preview.label,
+        }, signal);
+        if (!current(signal)) return;
+        setPendingAction(null);
+        setAccessRefreshTick(t => t + 1);
+        if (action.kind === "disconnect") {
+          setView({ state: "ready", connection: null });
+          return `已断开 ${meta.title} 连接。`;
+        }
+        if (action.kind === "restore") {
+          await readView(signal);
+          return `已恢复 ${botName ?? "此 Bot"} 对 ${meta.title} 的访问。`;
+        }
+        if (action.kind === "pat") {
+          const result = await request({ action: "token", connector: "github", token: action.token, changeOperationId: operationId }, signal);
+          if (result?.action !== "token" || !current(signal)) return;
+          await deletePendingConnectorOp(store.getConnectorOpStorage?.(), context.accountId, context.nodeId, accessTarget, operationId);
+          setPatInput("");
+          setPatOpen(false);
+          setAttempt(null);
+          setView({ state: "ready", connection: result.connection });
+          setAccessRefreshTick(t => t + 1);
+          return "GitHub Token 登录成功（默认只读），未单独关闭的 Bot 均可查看。";
+        }
+        if (applied.state === "applied") {
+          await readView(signal);
+          return `${meta.title} 权限已更新。`;
+        }
+        const result = await request({ action: "start", connector, changeOperationId: operationId }, signal);
+        if (result?.action !== "start" || !current(signal)) return;
+        const bad = validateChallenge(connector, result.challenge);
+        if (bad) return bad;
+        setAttempt({ id: result.attemptId, connector, challenge: result.challenge, changeOperationId: operationId });
+        if (result.challenge.kind === "url" && AppState.currentState === "active") {
+          try {
+            await Linking.openURL(result.challenge.url);
+          } catch {
+            if (current(signal)) return "无法打开授权页面，请手动点击页面中的打开按钮或扫描二维码。";
+          }
+        }
+      } catch (error) {
+        setPendingAction(null);
+        setAccessRefreshTick(t => t + 1);
+        if (current(signal)) return cliError(error, `${action.preview.label} 失败，如遇网络中断可点核实原操作。`);
+      }
+    });
   }
 
   const connection = view.state === "ready" ? view.connection : null;
@@ -410,7 +520,7 @@ function CliConnectionPage({ store, context, botName, connector, isCurrent, clip
         statusTone={heroStatus.tone}
       />
 
-      {notice ? <Hint accessibilityLiveRegion="polite">{notice}</Hint> : null}
+      {localNotice || notice ? <Hint accessibilityLiveRegion="polite">{localNotice || notice}</Hint> : null}
 
       {attempt ? (
         <ConnectorInfoCard title="等待授权完成">
@@ -476,30 +586,65 @@ function CliConnectionPage({ store, context, botName, connector, isCurrent, clip
             />
           </ConnectorInfoCard>
 
-          {disabledForBot ? <ActionButton label={`恢复 ${botName} 访问 ${meta.title}`} disabled={busy || !!attempt}
-            onPress={() => run(async signal => {
-              try {
-                const target: BotConnectorTarget = { app: connector, instance: "default" };
-                const rows = await listAllAccessRows(store, context, { view: "apps" }, signal);
-                const rev = rows.find(r => r.target.app === connector)?.revision ?? connection.revision;
-                await previewAndApplyConnectorChange(store, context, {
-                  target,
-                  expectedRevision: rev,
-                  change: { kind: "exception", service: "*", botId: context.botId, blocked: false },
-                }, signal);
-                if (current(signal)) await readView(signal);
-              } catch (error) {
-                if (current(signal)) return cliError(error, "无法恢复访问，请刷新核对。");
+          {pendingAction ? (
+            <ConnectorPreviewCard
+              preview={pendingAction.preview}
+              busy={busy}
+              confirmLabel={
+                pendingAction.kind === "disconnect"
+                  ? `确认断开 ${meta.title}`
+                  : pendingAction.kind === "restore"
+                    ? "确认恢复访问"
+                    : "确认并继续授权"
               }
-            })} /> : null}
-          <ActionButton
-            label={connection ? meta.reconnect : meta.connect}
-            variant={connected ? "secondary" : "primary"}
-            disabled={busy || !!attempt}
-            onPress={startLogin}
-          />
+              onConfirm={confirmPendingAction}
+              onCancel={() => setPendingAction(null)}
+            />
+          ) : null}
 
-          {connector === "github" ? (
+          {!pendingAction && !connection ? (
+            <ConnectorPendingOpBanner
+              store={store}
+              context={context}
+              target={accessTarget}
+              disabled={busy || !!attempt}
+              refreshTick={accessRefreshTick}
+              onResolved={() => { refresh(); setAccessRefreshTick(t => t + 1); }}
+              onNotice={msg => setLocalNotice(msg)}
+            />
+          ) : null}
+
+          {!pendingAction && connection ? (
+            <ConnectorAccessManager
+              store={store}
+              context={context}
+              target={accessTarget}
+              currentBotId={context.botId}
+              disabled={busy || !!attempt}
+              refreshTick={accessRefreshTick}
+              onNeedsAuth={opId => startChallengeWithOperation(opId)}
+              onApplied={() => { refresh(); setAccessRefreshTick(t => t + 1); }}
+              onNotice={msg => setLocalNotice(msg)}
+            />
+          ) : null}
+
+          {!pendingAction && disabledForBot ? (
+            <ActionButton
+              label={`恢复 ${botName} 访问 ${meta.title}`}
+              disabled={busy || !!attempt}
+              onPress={requestRestoreBotPreview}
+            />
+          ) : null}
+          {!pendingAction ? (
+            <ActionButton
+              label={connection ? meta.reconnect : meta.connect}
+              variant={connected ? "secondary" : "primary"}
+              disabled={busy || !!attempt}
+              onPress={startLogin}
+            />
+          ) : null}
+
+          {!pendingAction && connector === "github" ? (
             <ConnectorInfoCard
               title="使用 Personal Access Token（可选）"
               hint="适合自动化账号或无浏览器环境，Token 会按账号加密保存。"
@@ -543,12 +688,12 @@ function CliConnectionPage({ store, context, botName, connector, isCurrent, clip
             </ConnectorInfoCard>
           ) : null}
 
-          {connection ? (
+          {!pendingAction && connection ? (
             <ActionButton
               label={meta.disconnect}
               variant="danger"
               disabled={busy || !!attempt}
-              onPress={() => confirmDisconnect(connection)}
+              onPress={requestDisconnectPreview}
             />
           ) : null}
         </>

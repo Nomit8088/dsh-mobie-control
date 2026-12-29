@@ -84,6 +84,8 @@ export declare class ConnectorAccessStore {
         readonly replayed: boolean;
         readonly row: ConnectorChangeRow;
     };
+    /** An explicit cancel can arrive before apply. An empty digest never matches a real preview. */
+    cancelIfMissing(ownerKey: string, operationId: string, now: number): ConnectorChangeRow;
     commitServicePolicy(input: {
         ownerKey: string;
         app: BotConnectorApp;

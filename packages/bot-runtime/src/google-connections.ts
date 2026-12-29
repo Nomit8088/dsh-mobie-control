@@ -127,12 +127,14 @@ export type BotGoogleToolRequest =
       readonly service: "calendar";
       readonly id: string;
       readonly ifMatch?: string;
+      readonly writeToken?: string;
       readonly summary?: string;
       readonly start?: string;
       readonly end?: string;
       readonly timeZone?: string;
       readonly description?: string;
       readonly location?: string;
+      readonly attendees?: readonly string[];
       readonly sendUpdates?: "all" | "externalOnly" | "none";
     }
   | {
@@ -839,6 +841,10 @@ export class BotGoogleConnections {
     if (options.readOnlyOnly && !readOnly) {
       throw new BotError("permission/denied", "Only Google search and read are available in read-only mode");
     }
+    // P0 #3: Google Drive API v3 files.update lacks atomic If-Match / version locking; keep update_file disabled.
+    if (request.service === "drive" && request.action === "update_file") {
+      throw new BotError("capability/unavailable", "Google Drive API v3 不支持原子版本锁，已禁用覆盖更新动作以防并发覆盖");
+    }
     if (!readOnly && !options.approvedSnapshot) {
       throw new BotError("permission/denied", "Google write actions require a verified single-use approval snapshot");
     }
@@ -880,12 +886,18 @@ export class BotGoogleConnections {
     let { row, record, resolved } = checkGrant();
     const initialSnapshot = options.approvedSnapshot ?? resolved.snapshot;
 
-    // For Drive with selected resource scope, enforce ID/parentId scope before read/write!
-    if (request.service === "drive" && resolved.policy.resource.kind === "selected") {
-      const allowedIds = new Set(resolved.policy.resource.ids);
-      if (request.action === "read" || request.action === "update_file") {
+    // P0 #1: For Drive with selected resource scope, enforce ID/parentId scope on search, read, and create_file!
+    const driveAllowedIds = request.service === "drive" && resolved.policy.resource.kind === "selected"
+      ? resolved.policy.resource.ids
+      : undefined;
+    if (driveAllowedIds !== undefined) {
+      if (driveAllowedIds.length === 0) {
+        throw new BotError("permission/denied", "Drive selected resource scope is empty");
+      }
+      const allowedIds = new Set(driveAllowedIds);
+      if (request.action === "read") {
         const meta = await this.inspectDriveFile(actor, request.id, assertAccess, { signal, spaceGate: options.spaceGate });
-        if (!meta || (!allowedIds.has(meta.id) && !meta.parents.some(p => allowedIds.has(p)))) {
+        if (!meta || meta.trashed || (!allowedIds.has(meta.id) && !meta.parents.some(p => allowedIds.has(p)))) {
           throw new BotError("permission/denied", "Drive file is outside allowed resource scope");
         }
       } else if (request.action === "create_file") {
@@ -907,8 +919,20 @@ export class BotGoogleConnections {
 
     const invoke = () => {
       switch (request.action) {
-        case "search": return this.#api.search(record.accessToken, request.service, request.query, signal);
-        case "read": return this.#api.read(record.accessToken, request.service, request.id, signal);
+        case "search": return this.#api.search(
+          record.accessToken,
+          request.service,
+          request.query,
+          signal,
+          driveAllowedIds ? { driveAllowedIds } : undefined,
+        );
+        case "read": return this.#api.read(
+          record.accessToken,
+          request.service,
+          request.id,
+          signal,
+          driveAllowedIds ? { driveAllowedIds } : undefined,
+        );
         case "send": return this.#api.sendMail(record.accessToken, request, signal);
         case "create_draft": return this.#api.createDraft(record.accessToken, request, signal);
         case "create_event": return this.#api.createCalendarEvent(record.accessToken, request, signal);
@@ -918,7 +942,6 @@ export class BotGoogleConnections {
           sendUpdates: request.sendUpdates,
         });
         case "create_file": return this.#api.createDriveFile(record.accessToken, request, signal);
-        case "update_file": return this.#api.updateDriveFile(record.accessToken, request, signal);
       }
     };
 

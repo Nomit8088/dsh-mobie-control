@@ -25,6 +25,8 @@ export interface ConnectorAdapterSlotStatus {
 export interface ConnectorAdapterAuthRequirement {
     readonly requiresAuth: boolean;
     readonly upstreamAdded: readonly string[];
+    /** Verification using already supplied credentials, deferred until explicit confirmation. */
+    readonly verifyOnApply?: (session: BotSessionActor, assertCurrent: () => void) => Promise<void>;
 }
 export interface ConnectorAccessAdapter {
     readonly app: BotConnectorApp;
@@ -146,8 +148,6 @@ export declare class ConnectorAccessService {
     /** Called by adapters when an upstream token refresh narrows scopes. */
     handleUpstreamScopeShrink(actor: Pick<BotConnectorActor, "nodeId" | "accountId">, target: BotConnectorTarget, allowedActionsByService: ReadonlyMap<string, ReadonlySet<string>>): void;
     /** Called by MCP adapter when server URL/identity/credentials change. */
-    /** Initializes a default read-only service policy for non-OAuth slots created directly (e.g. Bearer/Headers/None MCP). */
-    ensureDefaultServicePolicy(actor: Pick<BotConnectorActor, "nodeId" | "accountId">, target: BotConnectorTarget, policy: BotConnectorPolicy): void;
     handleConfigMutation(actor: Pick<BotConnectorActor, "nodeId" | "accountId">, target: BotConnectorTarget): {
         revision: number;
         generation: string;

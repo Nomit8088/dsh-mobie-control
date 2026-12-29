@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Alert, AppState, Linking, ScrollView, Text, TextInput, View } from "react-native";
+import { AppState, Linking, ScrollView, Text, TextInput, View } from "react-native";
 import {
   BOT_MCP_MAX_HEADERS,
   BotError,
   isBotMcpAuthorizationUrl,
   isBotMcpServerUrl,
+  type BotConnectorTarget,
   type BotContextV1,
   type BotMcpAttemptState,
   type BotMcpAuthMode,
@@ -12,13 +13,18 @@ import {
   type BotMcpHeaderEntry,
   type BotMcpServer,
 } from "@dsh-mobile/protocol";
-import { previewAndApplyConnectorChange } from "../store/bot-connector-access.ts";
+import { applyConfirmedPreview, ConnectorOpStorageError, deletePendingConnectorOp, resolveSlotRevision } from "../store/bot-connector-access.ts";
 import type { BotStore } from "../store/bot-store.ts";
 import { ConnectorIcon } from "../ui/codex/ConnectorIcon.tsx";
 import { ActionButton, Card, Hint, Pill, text } from "../ui/codex/Primitives.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
 import { usePlatformAction } from "../ui/codex/usePlatformAction.ts";
 import type { ConnectionBotTarget } from "./bot-connector-types.ts";
+import {
+  ConnectorAccessManager,
+  ConnectorPreviewCard,
+  type ConnectorPreviewBundle,
+} from "./ConnectorAccessPanel.tsx";
 import { findMcpPresetByUrl } from "./mcp-presets.ts";
 import {
   ConnectorCardRow,
@@ -52,6 +58,11 @@ const stateTones: Record<BotMcpServer["state"], ConnectorBadgeTone> = {
   error: "warn",
 };
 
+function connectionLabel(server: BotMcpServer) {
+  if (server.authMode !== "oauth" && server.state === "needs_auth") return "已登记 · 待开启权限";
+  return stateLabels[server.state];
+}
+
 const attemptNotices: Record<BotMcpAttemptState, string> = {
   pending: "尚未完成授权。请在浏览器确认后返回检查。",
   connected: "MCP OAuth 授权已完成，已自动同步工具列表并启用。",
@@ -60,7 +71,7 @@ const attemptNotices: Record<BotMcpAttemptState, string> = {
   cancelled: "已取消本次授权。",
 };
 
-type OAuthAttempt = { id: string; serverId: string; scope: string };
+type OAuthAttempt = { id: string; serverId: string; scope: string; changeOperationId?: string };
 type ListView =
   | { state: "loading" }
   | { state: "ready"; servers: readonly BotMcpServer[] }
@@ -72,6 +83,7 @@ type Mode =
   | { kind: "form"; editing: BotMcpServer | null };
 
 function mcpError(error: unknown, fallback: string) {
+  if (error instanceof ConnectorOpStorageError) return error.message;
   if (error instanceof BotError) {
     if (error.code === "protocol/unknown-method" || error.code === "capability/unavailable") {
       return "当前服务节点尚未开启自定义 MCP，或当前账号未开启连接器权限。";
@@ -158,6 +170,14 @@ function McpConnectionPage({ store, context, oauthEnabled, maxServers, isCurrent
   const { busy, notice, run } = usePlatformAction(context);
   const [view, setView] = useState<ListView>({ state: "loading" });
   const [mode, setMode] = useState<Mode>({ kind: "list" });
+  const [localNotice, setLocalNotice] = useState<string | null>(null);
+  const [accessRefreshTick, setAccessRefreshTick] = useState(0);
+  const [pendingAction, setPendingAction] = useState<
+    | { kind: "oauth"; server: BotMcpServer; preview: ConnectorPreviewBundle }
+    | { kind: "enable_read"; server: BotMcpServer; preview: ConnectorPreviewBundle }
+    | { kind: "delete"; server: BotMcpServer; preview: ConnectorPreviewBundle }
+    | null
+  >(null);
   const [foregroundPass, setForegroundPass] = useState(0);
   const handledPass = useRef(-1);
   const mounted = useRef(false);
@@ -205,7 +225,17 @@ function McpConnectionPage({ store, context, oauthEnabled, maxServers, isCurrent
         const result = await request({ action, attemptId: attempt.id }, signal);
         if (!result || !("state" in result)) return;
         if (result.state === "pending") return attemptNotices.pending;
+        if (attempt.changeOperationId) {
+          await deletePendingConnectorOp(
+            store.getConnectorOpStorage?.(),
+            context.accountId,
+            context.nodeId,
+            { app: "mcp", instance: attempt.serverId },
+            attempt.changeOperationId,
+          );
+        }
         setAttempt(null);
+        setAccessRefreshTick(t => t + 1);
         await readList(signal);
         return attemptNotices[result.state];
       } catch (error) {
@@ -239,6 +269,10 @@ function McpConnectionPage({ store, context, oauthEnabled, maxServers, isCurrent
   const activeServer = mode.kind === "detail" ? servers.find(item => item.serverId === mode.serverId) ?? null : null;
 
   function goBack() {
+    if (pendingAction) {
+      setPendingAction(null);
+      return;
+    }
     if (mode.kind === "form") {
       setMode(mode.editing ? { kind: "detail", serverId: mode.editing.serverId } : { kind: "list" });
       return;
@@ -252,27 +286,43 @@ function McpConnectionPage({ store, context, oauthEnabled, maxServers, isCurrent
 
   function startOAuth(server: BotMcpServer) {
     if (attempt) return;
+    setLocalNotice(null);
     run(async signal => {
       try {
-        const { applied } = await previewAndApplyConnectorChange(
-          store,
-          context,
-          {
-            target: { app: "mcp", instance: server.serverId },
-            expectedRevision: Math.max(1, server.revision),
-            change: { kind: "service", policy: { service: "mcp", actions: ["read"], resource: { kind: "account" }, groupRead: false, scheduleRead: false } },
-          },
-          signal,
-        );
+        const target: BotConnectorTarget = { app: "mcp", instance: server.serverId };
+        const expectedRevision = await resolveSlotRevision(store, context, target, signal);
+        const prev = await store.connectorAccess(context, {
+          schemaVersion: 1,
+          action: "preview",
+          target,
+          expectedRevision,
+          change: { kind: "service", policy: { service: "mcp", actions: ["read"], resource: { kind: "account" }, groupRead: false, scheduleRead: false } },
+        }, signal);
+        if (!current(signal) || prev.action !== "preview") return;
+        setPendingAction({
+          kind: "oauth",
+          server,
+          preview: { response: prev, label: `授权远程 MCP「${server.name}」（默认只读）` },
+        });
+      } catch (error) {
+        if (current(signal)) return mcpError(error, "无法生成 MCP OAuth 授权预览，请刷新重试。");
+      }
+    });
+  }
+
+  function startOAuthWithOperation(server: BotMcpServer, operationId: string) {
+    if (attempt) return;
+    run(async signal => {
+      try {
         const result = await request({
           action: "oauth_start",
           serverId: server.serverId,
           revision: server.revision,
-          changeOperationId: applied.operationId,
+          changeOperationId: operationId,
         }, signal);
         if (result?.action !== "oauth_start" || !current(signal)) return;
         if (!isBotMcpAuthorizationUrl(result.authorizationUrl)) return "节点返回的 OAuth 授权链接无效。";
-        setAttempt({ id: result.attemptId, serverId: server.serverId });
+        setAttempt({ id: result.attemptId, serverId: server.serverId, changeOperationId: operationId });
         if (AppState.currentState !== "active") return "请在 Cetus 前台重试授权。";
         try {
           await Linking.openURL(result.authorizationUrl);
@@ -302,37 +352,108 @@ function McpConnectionPage({ store, context, oauthEnabled, maxServers, isCurrent
   }
 
   function confirmDelete(server: BotMcpServer) {
-    Alert.alert(`删除「${server.name}」？`, "删除后该 MCP 服务及其凭据将从当前账号移除，所有 Bot 将不再调用其工具。", [
-      { text: "取消", style: "cancel" },
-      {
-        text: "删除",
-        style: "destructive",
-        onPress: () => {
-          run(async signal => {
-            try {
-              await previewAndApplyConnectorChange(
-                store,
-                context,
-                {
-                  target: { app: "mcp", instance: server.serverId },
-                  expectedRevision: Math.max(1, server.revision),
-                  change: { kind: "disconnect" },
-                },
-                signal,
-              );
-              if (!current(signal)) return;
-              setView(prev => prev.state === "ready"
-                ? { state: "ready", servers: prev.servers.filter(item => item.serverId !== server.serverId) }
-                : prev);
-              setMode({ kind: "list" });
-              return `已删除 ${server.name}。`;
-            } catch (error) {
-              if (current(signal)) return mcpError(error, "删除失败，请刷新核对。");
-            }
-          });
-        },
-      },
-    ]);
+    setLocalNotice(null);
+    run(async signal => {
+      try {
+        const target: BotConnectorTarget = { app: "mcp", instance: server.serverId };
+        const expectedRevision = await resolveSlotRevision(store, context, target, signal);
+        const prev = await store.connectorAccess(context, {
+          schemaVersion: 1,
+          action: "preview",
+          target,
+          expectedRevision,
+          change: { kind: "disconnect" },
+        }, signal);
+        if (!current(signal) || prev.action !== "preview") return;
+        setPendingAction({
+          kind: "delete",
+          server,
+          preview: { response: prev, label: `删除远程 MCP「${server.name}」`, dangerous: true },
+        });
+      } catch (error) {
+        if (current(signal)) return mcpError(error, "无法生成删除预览，请刷新核对。");
+      }
+    });
+  }
+
+  function requestEnableReadPreview(server: BotMcpServer) {
+    setLocalNotice(null);
+    run(async signal => {
+      try {
+        const target: BotConnectorTarget = { app: "mcp", instance: server.serverId };
+        const expectedRevision = await resolveSlotRevision(store, context, target, signal);
+        const prev = await store.connectorAccess(context, {
+          schemaVersion: 1,
+          action: "preview",
+          target,
+          expectedRevision,
+          change: { kind: "service", policy: { service: "mcp", actions: ["read"], resource: { kind: "account" }, groupRead: false, scheduleRead: false } },
+        }, signal);
+        if (!current(signal) || prev.action !== "preview") return;
+        setPendingAction({
+          kind: "enable_read",
+          server,
+          preview: { response: prev, label: `开启远程 MCP「${server.name}」只读权限` },
+        });
+      } catch (error) {
+        if (current(signal)) return mcpError(error, "无法生成 MCP 权限预览，请刷新重试。");
+      }
+    });
+  }
+
+  function confirmPendingAction() {
+    if (!pendingAction) return;
+    const action = pendingAction;
+    const target: BotConnectorTarget = { app: "mcp", instance: action.server.serverId };
+    setLocalNotice(null);
+    run(async signal => {
+      try {
+        const { operationId, applied } = await applyConfirmedPreview(store, context, {
+          target,
+          preview: action.preview.response,
+          label: action.preview.label,
+        }, signal);
+        if (!current(signal)) return;
+        setPendingAction(null);
+        setAccessRefreshTick(t => t + 1);
+        if (applied.state !== "applied" && !(action.kind === "oauth" && applied.state === "needs_auth")) {
+          await readList(signal);
+          return applied.state === "pending" || applied.state === "unknown"
+            ? "请核实原操作结果，暂时不要重新提交。"
+            : "权限变更未生效，请检查服务地址和凭据后重新预览。";
+        }
+        if (action.kind === "delete") {
+          setView(prev => prev.state === "ready"
+            ? { state: "ready", servers: prev.servers.filter(item => item.serverId !== action.server.serverId) }
+            : prev);
+          setMode({ kind: "list" });
+          return `已删除 ${action.server.name}。`;
+        }
+        if (action.kind === "enable_read" || applied.state === "applied") {
+          await readList(signal);
+          return `已为「${action.server.name}」开启只读权限，未单独关闭的 Bot 均可使用。`;
+        }
+        const result = await request({
+          action: "oauth_start",
+          serverId: action.server.serverId,
+          revision: action.server.revision,
+          changeOperationId: operationId,
+        }, signal);
+        if (result?.action !== "oauth_start" || !current(signal)) return;
+        if (!isBotMcpAuthorizationUrl(result.authorizationUrl)) return "节点返回的 OAuth 授权链接无效。";
+        setAttempt({ id: result.attemptId, serverId: action.server.serverId, changeOperationId: operationId });
+        if (AppState.currentState !== "active") return "请在 Cetus 前台重试授权。";
+        try {
+          await Linking.openURL(result.authorizationUrl);
+        } catch {
+          if (current(signal)) return "无法打开浏览器，请取消本次授权后重试。";
+        }
+      } catch (error) {
+        setPendingAction(null);
+        setAccessRefreshTick(t => t + 1);
+        if (current(signal)) return mcpError(error, `${action.preview.label} 失败，如遇网络中断可点核实原操作。`);
+      }
+    });
   }
 
   function submitForm(payload: {
@@ -381,8 +502,28 @@ function McpConnectionPage({ store, context, oauthEnabled, maxServers, isCurrent
         if (saved.authMode === "oauth" && saved.state === "needs_auth" && oauthEnabled) {
           return "已保存服务配置，请点击下方「前往授权登录」完成 OAuth 登录。";
         }
+        // P1-03: non-OAuth MCP creation only registers config; require explicit permission preview/apply before Bots can call it.
+        if ((!payload.editing || saved.state === "needs_auth") && saved.authMode !== "oauth" && store.isCurrentConnectorAccess(context)) {
+          const target: BotConnectorTarget = { app: "mcp", instance: saved.serverId };
+          const expectedRevision = await resolveSlotRevision(store, context, target, signal);
+          const prev = await store.connectorAccess(context, {
+            schemaVersion: 1,
+            action: "preview",
+            target,
+            expectedRevision,
+            change: { kind: "service", policy: { service: "mcp", actions: ["read"], resource: { kind: "account" }, groupRead: false, scheduleRead: false } },
+          }, signal);
+          if (current(signal) && prev.action === "preview") {
+            setPendingAction({
+              kind: "enable_read",
+              server: saved,
+              preview: { response: prev, label: `开启远程 MCP「${saved.name}」只读权限` },
+            });
+            return `已登记「${saved.name}」，请先确认下方权限预览后才会对 Bot 生效。`;
+          }
+        }
         if (saved.state === "ready") {
-          return `已连接「${saved.name}」，发现 ${saved.toolCount ?? 0} 个工具并已对全部 Bot 启用。`;
+          return `已保存「${saved.name}」配置${saved.toolCount !== null ? `（已发现 ${saved.toolCount} 个工具）` : ""}。`;
         }
         return saved.lastError ? `已保存，但连接测试未通过：${saved.lastError}` : "已保存服务配置。";
       } catch (error) {
@@ -405,7 +546,23 @@ function McpConnectionPage({ store, context, oauthEnabled, maxServers, isCurrent
       onRefresh={mode.kind !== "form" ? refresh : undefined}
       trailing={mode.kind !== "form" ? <ConnectorHeaderPill label={view.state === "error" ? "重试" : "刷新"} disabled={busy} onPress={refresh} /> : null}
     >
-      {notice ? <Hint accessibilityLiveRegion="polite">{notice}</Hint> : null}
+      {localNotice || notice ? <Hint accessibilityLiveRegion="polite">{localNotice || notice}</Hint> : null}
+
+      {pendingAction ? (
+        <ConnectorPreviewCard
+          preview={pendingAction.preview}
+          busy={busy}
+          confirmLabel={
+            pendingAction.kind === "delete"
+              ? `确认删除 ${pendingAction.server.name}`
+              : pendingAction.kind === "enable_read"
+                ? "确认变更"
+                : "确认并前往授权"
+          }
+          onConfirm={confirmPendingAction}
+          onCancel={() => setPendingAction(null)}
+        />
+      ) : null}
 
       {attempt ? (
         <ConnectorInfoCard title="等待 MCP OAuth 授权">
@@ -415,20 +572,27 @@ function McpConnectionPage({ store, context, oauthEnabled, maxServers, isCurrent
         </ConnectorInfoCard>
       ) : null}
 
-      {mode.kind === "form" ? (
+      {!pendingAction && mode.kind === "form" ? (
         <McpServerForm
           editing={mode.editing}
           oauthEnabled={oauthEnabled}
           busy={busy || !!attempt}
           onSubmit={submitForm}
         />
-      ) : mode.kind === "detail" ? (
+      ) : !pendingAction && mode.kind === "detail" ? (
         activeServer ? (
           <McpServerDetail
+            store={store}
+            context={context}
             server={activeServer}
             oauthEnabled={oauthEnabled}
             busy={busy || !!attempt}
+            accessRefreshTick={accessRefreshTick}
             onOAuthStart={() => startOAuth(activeServer)}
+            onEnableRead={() => requestEnableReadPreview(activeServer)}
+            onNeedsAuth={opId => startOAuthWithOperation(activeServer, opId)}
+            onAccessApplied={() => { refresh(); setAccessRefreshTick(t => t + 1); }}
+            onNotice={msg => setLocalNotice(msg)}
             onTest={() => testServer(activeServer)}
             onEdit={() => setMode({ kind: "form", editing: activeServer })}
             onDelete={() => confirmDelete(activeServer)}
@@ -436,7 +600,7 @@ function McpConnectionPage({ store, context, oauthEnabled, maxServers, isCurrent
         ) : (
           <Hint accessibilityLiveRegion="polite">{view.state === "error" ? view.message : view.state === "loading" ? "正在核实 MCP 服务…" : "最新列表中没有该 MCP 服务，请返回列表核对。"}</Hint>
         )
-      ) : (
+      ) : !pendingAction ? (
         <>
           <ConnectorDetailHero
             icon="mcp"
@@ -462,7 +626,7 @@ function McpConnectionPage({ store, context, oauthEnabled, maxServers, isCurrent
                     leading={<ConnectorIcon kind={findMcpPresetByUrl(server.url)?.icon ?? "mcp"} size={36} />}
                     label={server.name}
                     subtitle={`${hostSummary(server.url)}${server.toolCount !== null ? ` · ${server.toolCount} 个工具` : ""}`}
-                    value={<ConnectorStatusBadge label={stateLabels[server.state]} tone={stateTones[server.state]} />}
+                    value={<ConnectorStatusBadge label={connectionLabel(server)} tone={stateTones[server.state]} />}
                     onPress={() => setMode({ kind: "detail", serverId: server.serverId })}
                   />
                 )) : (
@@ -482,16 +646,38 @@ function McpConnectionPage({ store, context, oauthEnabled, maxServers, isCurrent
             </>
           ) : null}
         </>
-      )}
+      ) : null}
     </ConnectorPage>
   );
 }
 
-function McpServerDetail({ server, oauthEnabled, busy, onOAuthStart, onTest, onEdit, onDelete }: {
+function McpServerDetail({
+  store,
+  context,
+  server,
+  oauthEnabled,
+  busy,
+  accessRefreshTick,
+  onOAuthStart,
+  onEnableRead,
+  onNeedsAuth,
+  onAccessApplied,
+  onNotice,
+  onTest,
+  onEdit,
+  onDelete,
+}: {
+  store: BotStore;
+  context: BotContextV1;
   server: BotMcpServer;
   oauthEnabled: boolean;
   busy: boolean;
+  accessRefreshTick: number;
   onOAuthStart: () => void;
+  onEnableRead: () => void;
+  onNeedsAuth: (operationId: string) => void;
+  onAccessApplied: () => void;
+  onNotice: (message: string) => void;
   onTest: () => void;
   onEdit: () => void;
   onDelete: () => void;
@@ -504,15 +690,36 @@ function McpServerDetail({ server, oauthEnabled, busy, onOAuthStart, onTest, onE
         icon={iconKind}
         title={server.name}
         subtitle={server.url}
-        statusLabel={server.state === "ready" ? "已就绪 · 全部 Bot 可用" : stateLabels[server.state]}
-        statusTone={stateTones[server.state]}
+        statusLabel={server.state === "ready" ? (server.enabledForBot ? "已就绪 · 当前 Bot 可用" : "已连接 · 当前 Bot 未开启") : connectionLabel(server)}
+        statusTone={server.state === "ready" && !server.enabledForBot ? "idle" : stateTones[server.state]}
       />
 
-      <ConnectorInfoCard title="服务状态" hint="账号级共享：就绪后当前账号下的所有 Bot 自动调用此 MCP 工具。">
+      <ConnectorInfoCard title="服务状态" hint="账号级共享：开启权限后当前账号下未单独关闭的 Bot 自动可用。">
         <ConnectorCardRow label="名称" value={server.name} />
         <ConnectorCardRow label="鉴权方式" divider value={authLabel} />
-        <ConnectorCardRow label="连接状态" divider value={stateLabels[server.state]} subtitle={server.lastError ?? undefined} />
+        <ConnectorCardRow label="连接状态" divider value={connectionLabel(server)} subtitle={server.lastError ?? undefined} />
       </ConnectorInfoCard>
+
+      {server.authMode !== "oauth" && (server.state === "needs_auth" || server.state === "error" || (server.state === "ready" && !server.enabledForBot)) ? (
+        <ActionButton
+          label="开启只读权限"
+          variant="primary"
+          disabled={busy}
+          onPress={onEnableRead}
+        />
+      ) : null}
+
+      <ConnectorAccessManager
+        store={store}
+        context={context}
+        target={{ app: "mcp", instance: server.serverId }}
+        currentBotId={context.botId}
+        disabled={busy}
+        refreshTick={accessRefreshTick}
+        onNeedsAuth={opId => onNeedsAuth(opId)}
+        onApplied={onAccessApplied}
+        onNotice={onNotice}
+      />
 
       {server.authMode === "oauth" ? (
         <ActionButton
@@ -530,7 +737,7 @@ function McpServerDetail({ server, oauthEnabled, busy, onOAuthStart, onTest, onE
       <ActionButton
         label="测试连接并刷新工具"
         variant={server.authMode === "oauth" ? "secondary" : "primary"}
-        disabled={busy}
+        disabled={busy || server.state === "needs_auth"}
         onPress={onTest}
       />
 

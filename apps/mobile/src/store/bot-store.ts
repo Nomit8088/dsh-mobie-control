@@ -4855,6 +4855,10 @@ export class BotStore {
     return () => { this.connectorChangedListeners.delete(listener); };
   }
 
+  getConnectorOpStorage(): Pick<KeyValueStore, "get" | "set" | "delete"> | undefined {
+    return this.options.personalStorage;
+  }
+
   isCurrentConnectorAccess(context: BotContextV1): boolean {
     return this.connection?.context === context
       && !context.multiUserGroups
@@ -4887,7 +4891,8 @@ export class BotStore {
     }
     assertCurrent();
     const result = parseBotConnectorAccessResponse(raw);
-    if (!result || result.action !== parsed.action) {
+    if (!result || result.action !== parsed.action
+      || ("operationId" in parsed && (!("operationId" in result) || result.operationId !== parsed.operationId))) {
       throw new BotError("protocol/bad-frame", "Invalid connector access response");
     }
     return result;

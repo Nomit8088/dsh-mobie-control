@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { Alert, Pressable, Text, TextInput, View } from "react-native";
+import { Pressable, Text, TextInput, View } from "react-native";
 import {
   BotError,
   isBotMailAddress,
@@ -8,12 +8,23 @@ import {
   type BotMailConnection,
   type BotMailConnectionRequest,
 } from "@dsh-mobile/protocol";
-import { listAllAccessRows, previewAndApplyConnectorChange } from "../store/bot-connector-access.ts";
+import {
+  applyConfirmedPreview,
+  ConnectorOpStorageError,
+  deletePendingConnectorOp,
+  resolveSlotRevision,
+} from "../store/bot-connector-access.ts";
 import type { BotStore } from "../store/bot-store.ts";
 import { ActionButton, Hint, text } from "../ui/codex/Primitives.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
 import { usePlatformAction } from "../ui/codex/usePlatformAction.ts";
 import type { ConnectionBotTarget } from "./bot-connector-types.ts";
+import {
+  ConnectorAccessManager,
+  ConnectorPendingOpBanner,
+  ConnectorPreviewCard,
+  type ConnectorPreviewBundle,
+} from "./ConnectorAccessPanel.tsx";
 import {
   ConnectorCardRow,
   ConnectorDetailHero,
@@ -30,6 +41,7 @@ type ViewState =
   | { state: "error"; message: string };
 
 function mailError(error: unknown, fallback: string): string {
+  if (error instanceof ConnectorOpStorageError) return error.message;
   if (error instanceof BotError) {
     if (error.code === "protocol/unknown-method" || error.code === "capability/unavailable") {
       return "当前服务节点尚未启用 QQ 邮箱连接器，或当前账号未开启连接器权限。";
@@ -106,6 +118,11 @@ function ConnectedMailScreen({ store, context, isCurrent, onClose }: {
   const [emailInput, setEmailInput] = useState("");
   const [authCodeInput, setAuthCodeInput] = useState("");
   const [showCode, setShowCode] = useState(false);
+  const [pendingAction, setPendingAction] = useState<
+    | { readonly kind: "connect"; readonly email: string; readonly authCode: string; readonly preview: ConnectorPreviewBundle }
+    | { readonly kind: "disconnect"; readonly preview: ConnectorPreviewBundle }
+    | null
+  >(null);
   const { busy, notice: actionNotice, run } = usePlatformAction(context);
 
   const stillCurrent = useCallback(
@@ -173,9 +190,10 @@ function ConnectedMailScreen({ store, context, isCurrent, onClose }: {
     run(async signal => {
       try {
         const target: BotConnectorTarget = { app: "qq", instance: "default" };
-        const rows = await listAllAccessRows(store, context, { view: "apps" }, signal);
-        const rev = rows.find(r => r.target.app === "qq" && r.service === "mail")?.revision ?? 1;
-        const { applied } = await previewAndApplyConnectorChange(store, context, {
+        const rev = await resolveSlotRevision(store, context, target, signal);
+        const prev = await store.connectorAccess(context, {
+          schemaVersion: 1,
+          action: "preview",
           target,
           expectedRevision: rev,
           change: {
@@ -190,21 +208,62 @@ function ConnectedMailScreen({ store, context, isCurrent, onClose }: {
             },
           },
         }, signal);
+        if (!stillCurrent() || prev.action !== "preview") return;
+        setPendingAction({
+          kind: "connect",
+          email: cleanEmail,
+          authCode: cleanCode,
+          preview: { response: prev, label: `连接 QQ 邮箱 ${cleanEmail}（默认只读）` },
+        });
+      } catch (err) {
+        return mailError(err, "无法生成 QQ 邮箱连接预览，请刷新重试。");
+      }
+    });
+  };
+
+  const confirmPendingAction = () => {
+    if (!pendingAction) return;
+    const action = pendingAction;
+    setLocalNotice(null);
+    run(async signal => {
+      const target: BotConnectorTarget = { app: "qq", instance: "default" };
+      try {
+        const { operationId, applied } = await applyConfirmedPreview(store, context, {
+          target,
+          preview: action.preview.response,
+          label: action.preview.label,
+        }, signal);
         if (!stillCurrent()) return;
+        setPendingAction(null);
+        if (action.kind === "disconnect") {
+          setView({ state: "ready", connection: null });
+          setEditing(false);
+          setAuthCodeInput("");
+          return "已断开 QQ 邮箱连接并清除保存的授权码。";
+        }
+        if (applied.state === "applied") {
+          setRefreshTick(t => t + 1);
+          setAuthCodeInput("");
+          setEditing(false);
+          return "QQ 邮箱权限已更新。";
+        }
         const res = await callMail({
           action: "connect",
           provider: "qq",
-          email: cleanEmail,
-          authCode: cleanCode,
-          changeOperationId: applied.operationId,
+          email: action.email,
+          authCode: action.authCode,
+          changeOperationId: operationId,
         }, signal);
         if (!stillCurrent() || res.action !== "connect") return;
+        await deletePendingConnectorOp(store.getConnectorOpStorage?.(), context.accountId, context.nodeId, target, operationId);
         setView({ state: "ready", connection: res.connection });
         setAuthCodeInput("");
         setEditing(false);
         return "QQ 邮箱已验证并连接（默认只读），账号下未单独关闭的 Bot 均可查看邮件。";
       } catch (err) {
-        return mailError(err, "验证 QQ 邮箱失败，请检查账号和授权码。");
+        setPendingAction(null);
+        setRefreshTick(t => t + 1);
+        return mailError(err, action.kind === "disconnect" ? "断开 QQ 邮箱失败，如遇网络中断可点核实原操作。" : "验证 QQ 邮箱失败，请检查账号和授权码。");
       }
     });
   };
@@ -225,39 +284,27 @@ function ConnectedMailScreen({ store, context, isCurrent, onClose }: {
 
   const handleDisconnect = () => {
     if (!connection) return;
-    Alert.alert(
-      "断开 QQ 邮箱？",
-      `断开后将立即从节点删除 ${connection.email} 的加密授权码，全部 Bot 将无法继续访问你的 QQ 邮箱。`,
-      [
-        { text: "取消", style: "cancel" },
-        {
-          text: "断开连接",
-          style: "destructive",
-          onPress: () => {
-            setLocalNotice(null);
-            run(async signal => {
-              try {
-                const target: BotConnectorTarget = { app: "qq", instance: "default" };
-                const rows = await listAllAccessRows(store, context, { view: "apps" }, signal);
-                const rev = rows.find(r => r.target.app === "qq" && r.service === "mail")?.revision ?? connection.revision;
-                await previewAndApplyConnectorChange(store, context, {
-                  target,
-                  expectedRevision: rev,
-                  change: { kind: "disconnect" },
-                }, signal);
-                if (!stillCurrent()) return;
-                setView({ state: "ready", connection: null });
-                setEditing(false);
-                setAuthCodeInput("");
-                return "已断开 QQ 邮箱连接并清除保存的授权码。";
-              } catch (err) {
-                return mailError(err, "断开 QQ 邮箱失败。");
-              }
-            });
-          },
-        },
-      ],
-    );
+    setLocalNotice(null);
+    run(async signal => {
+      try {
+        const target: BotConnectorTarget = { app: "qq", instance: "default" };
+        const rev = await resolveSlotRevision(store, context, target, signal);
+        const prev = await store.connectorAccess(context, {
+          schemaVersion: 1,
+          action: "preview",
+          target,
+          expectedRevision: rev,
+          change: { kind: "disconnect" },
+        }, signal);
+        if (!stillCurrent() || prev.action !== "preview") return;
+        setPendingAction({
+          kind: "disconnect",
+          preview: { response: prev, label: `断开 QQ 邮箱 ${connection.email}`, dangerous: true },
+        });
+      } catch (err) {
+        return mailError(err, "无法生成断开预览，请刷新重试。");
+      }
+    });
   };
 
   const inputStyle = {
@@ -396,7 +443,42 @@ function ConnectedMailScreen({ store, context, isCurrent, onClose }: {
         </ConnectorInfoCard>
       ) : null}
 
-      {view.state === "ready" && connection && !editing ? (
+      {pendingAction ? (
+        <ConnectorPreviewCard
+          preview={pendingAction.preview}
+          busy={busy}
+          confirmLabel={pendingAction.kind === "disconnect" ? "确认断开 QQ 邮箱" : "确认并验证连接"}
+          onConfirm={confirmPendingAction}
+          onCancel={() => setPendingAction(null)}
+        />
+      ) : null}
+
+      {!pendingAction && view.state === "ready" && !connection ? (
+        <ConnectorPendingOpBanner
+          store={store}
+          context={context}
+          target={{ app: "qq", instance: "default" }}
+          disabled={busy}
+          refreshTick={refreshTick}
+          onResolved={() => setRefreshTick(t => t + 1)}
+          onNotice={msg => setLocalNotice(msg)}
+        />
+      ) : null}
+
+      {!pendingAction && view.state === "ready" && connection ? (
+        <ConnectorAccessManager
+          store={store}
+          context={context}
+          target={{ app: "qq", instance: "default" }}
+          currentBotId={context.botId}
+          disabled={busy}
+          refreshTick={refreshTick}
+          onApplied={() => setRefreshTick(t => t + 1)}
+          onNotice={msg => setLocalNotice(msg)}
+        />
+      ) : null}
+
+      {!pendingAction && view.state === "ready" && connection && !editing ? (
         <View style={{ gap: metrics.space.sm }}>
           <ActionButton
             label={busy ? "正在验证…" : "测试连接"}

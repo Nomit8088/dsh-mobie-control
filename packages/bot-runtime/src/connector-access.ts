@@ -77,6 +77,8 @@ export interface ConnectorAdapterSlotStatus {
 export interface ConnectorAdapterAuthRequirement {
   readonly requiresAuth: boolean;
   readonly upstreamAdded: readonly string[];
+  /** Verification using already supplied credentials, deferred until explicit confirmation. */
+  readonly verifyOnApply?: (session: BotSessionActor, assertCurrent: () => void) => Promise<void>;
 }
 
 export interface ConnectorAccessAdapter {
@@ -154,6 +156,7 @@ interface PendingPreview {
     ? R extends { action: "preview"; change: infer C } ? C : never
     : never;
   readonly requiresAuth: boolean;
+  readonly verifyOnApply?: ConnectorAdapterAuthRequirement["verifyOnApply"];
   readonly digest: string;
   consumed: boolean;
 }
@@ -531,31 +534,6 @@ export class ConnectorAccessService {
   }
 
   /** Called by MCP adapter when server URL/identity/credentials change. */
-  /** Initializes a default read-only service policy for non-OAuth slots created directly (e.g. Bearer/Headers/None MCP). */
-  ensureDefaultServicePolicy(
-    actor: Pick<BotConnectorActor, "nodeId" | "accountId">,
-    target: BotConnectorTarget,
-    policy: BotConnectorPolicy,
-  ): void {
-    const ownerKey = this.ownerKey(actor);
-    const slotKey = connectorSlotKey(ownerKey, target.app, target.instance);
-    const existing = this.options.store.getService(target.app, slotKey, policy.service);
-    if (existing.state === "ok") return;
-    const rev = this.options.store.currentRevision(slotKey);
-    const now = this.options.now();
-    this.options.store.commitServicePolicy({
-      ownerKey,
-      app: target.app,
-      instance: target.instance,
-      operationId: `op_${randomBytes(16).toString("base64url")}`,
-      digest: connectorChangeDigest({ init: target, policy }),
-      expectedRevision: rev,
-      policy,
-      newGeneration: newConnectorGeneration(),
-      now,
-    });
-  }
-
   handleConfigMutation(
     actor: Pick<BotConnectorActor, "nodeId" | "accountId">,
     target: BotConnectorTarget,
@@ -953,6 +931,7 @@ export class ConnectorAccessService {
     let before: BotConnectorChangeSnapshot;
     let after: BotConnectorChangeSnapshot;
     let requiresAuth = false;
+    let verifyOnApply: ConnectorAdapterAuthRequirement["verifyOnApply"];
     let upstreamAdded: readonly string[] = [];
     let following = 0;
     let excluded = 0;
@@ -985,6 +964,7 @@ export class ConnectorAccessService {
         const activePolicies = this.getActivePoliciesForSlot(session, req.target);
         const authReq = adapter.checkAuthRequirement(session, req.target, req.change.policy, activePolicies, req.change.email);
         requiresAuth = authReq.requiresAuth;
+        verifyOnApply = authReq.verifyOnApply;
         upstreamAdded = [...new Set(authReq.upstreamAdded)];
       }
     } else if (req.change.kind === "exception") {
@@ -1056,6 +1036,7 @@ export class ConnectorAccessService {
       expiresAt,
       change: req.change,
       requiresAuth,
+      verifyOnApply,
       digest,
       consumed: false,
     });
@@ -1175,7 +1156,7 @@ export class ConnectorAccessService {
     }
 
     // Service policy change
-    if (preview.requiresAuth) {
+    if (preview.requiresAuth || preview.verifyOnApply) {
       if (this.#pendingAuth.size >= MAX_INFLIGHT_AUTH) {
         throw new BotError("transport/rate-limited", "too many pending connector authorization changes");
       }
@@ -1184,7 +1165,7 @@ export class ConnectorAccessService {
         operationId: req.operationId,
         slotKey,
         digest: preview.digest,
-        state: "needs_auth",
+        state: preview.verifyOnApply ? "pending" : "needs_auth",
         expiresAt: preview.expiresAt,
         now,
       });
@@ -1201,6 +1182,26 @@ export class ConnectorAccessService {
           expiresAt: preview.expiresAt,
           activeAttemptId: null,
         });
+        if (preview.verifyOnApply) {
+          // Record the operation before discovery. A replay only observes its state, and
+          // cancellation or a concurrent config change invalidates the in-flight draft.
+          const assertCurrent = () => { this.claimAuthOperation(session, req.operationId, preview.target); };
+          try {
+            await preview.verifyOnApply(session, assertCurrent);
+            assertCurrent();
+            const verified = this.#adapters.get(preview.target.app)?.getSlotStatus(session, preview.target);
+            if (verified?.connection !== "connected") throw new BotError("capability/unavailable");
+            this.completeAuthOperation({
+              ownerKey, accountId: session.accountId, nodeId: session.nodeId, operationId: req.operationId,
+              target: preview.target, grantedActionsByService: verified.grantedActionsByService,
+            });
+          } catch (error) {
+            this.failAuthOperation(ownerKey, req.operationId, "failed", error instanceof BotError ? error.code : "capability/unavailable");
+          }
+          const settled = this.options.store.getChange(ownerKey, req.operationId);
+          if (!settled) throw new BotError("internal/error");
+          return toOperationResponse("apply", settled) as Extract<BotConnectorAccessResponse, { action: "apply" }>;
+        }
       }
       return toOperationResponse("apply", pending.row) as Extract<BotConnectorAccessResponse, { action: "apply" }>;
     }
@@ -1246,10 +1247,7 @@ export class ConnectorAccessService {
     now: number,
   ): BotConnectorAccessResponse {
     const ownerKey = this.ownerKey(session);
-    const row = this.options.store.getChange(ownerKey, operationId);
-    if (!row) {
-      return { schemaVersion: 1, action: "cancel", operationId, state: "unknown" };
-    }
+    const row = this.options.store.cancelIfMissing(ownerKey, operationId, now);
     if (row.state === "needs_auth" || row.state === "pending") {
       this.failAuthOperation(ownerKey, operationId, "cancelled");
       const updated = this.options.store.getChange(ownerKey, operationId);

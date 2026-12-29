@@ -180,6 +180,7 @@ export class BotMailConnections {
             throw new BotError("turn/cancelled");
         this.ensureProvider(request.provider);
         const scene = options.scene ?? (options.readOnlyOnly ? "schedule" : "private");
+        let selectedFolders;
         if (this.#access) {
             if (!isBotMailReadOnlyAction(request.action) && !options.approvedSnapshot) {
                 throw new BotError("permission/denied", "QQ Mail write actions require a verified single-use approval snapshot");
@@ -187,17 +188,31 @@ export class BotMailConnections {
             if (options.approvedSnapshot && !this.#access.matchesSnapshot(actor, options.approvedSnapshot, request.action, options.resourceId, options.spaceGate)) {
                 throw new BotError("capability/unavailable", "QQ Mail authorization snapshot is no longer valid");
             }
+            const effectiveFolder = "folder" in request && request.folder ? request.folder : "INBOX";
+            const resourceIdForCheck = options.resourceId
+                ?? (request.action === "list_folders" || request.action === "send" || request.action === "create_draft"
+                    ? undefined
+                    : effectiveFolder);
             const resolved = this.#access.resolve({
                 actor,
                 target: QQ_MAIL_DEFAULT_TARGET,
                 service: "mail",
                 action: request.action,
-                resourceId: options.resourceId,
+                resourceId: resourceIdForCheck,
                 scene,
                 spaceGate: options.spaceGate,
             });
             if (!resolved.allowed) {
                 throw new BotError("capability/unavailable", `QQ Mail ${request.action} is unavailable (${resolved.reason})`);
+            }
+            if (resolved.policy.resource.kind === "selected") {
+                selectedFolders = resolved.policy.resource.ids;
+                if (selectedFolders.length === 0) {
+                    throw new BotError("permission/denied", "QQ Mail selected folder scope is empty");
+                }
+                if (resourceIdForCheck !== undefined && !selectedFolders.includes(resourceIdForCheck)) {
+                    throw new BotError("permission/denied", `QQ Mail folder "${resourceIdForCheck}" is outside selected scope`);
+                }
             }
         }
         const key = this.accountKey(actor);
@@ -224,8 +239,13 @@ export class BotMailConnections {
         const creds = { provider: entry.provider, email: entry.email, authCode: entry.authCode };
         const invoke = async () => {
             switch (request.action) {
-                case "list_folders":
-                    return { action: "list_folders", folders: await this.#client.listFolders(creds, signal) };
+                case "list_folders": {
+                    const folders = await this.#client.listFolders(creds, signal);
+                    return {
+                        action: "list_folders",
+                        folders: selectedFolders ? folders.filter(f => selectedFolders.includes(f.name)) : folders,
+                    };
+                }
                 case "list":
                     return {
                         action: "list",

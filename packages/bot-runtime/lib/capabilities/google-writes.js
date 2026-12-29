@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { createTool } from "@mastra/core/tools";
 import { BotError } from "@dsh-mobile/protocol";
 import { z } from "zod";
-import { GoogleApiError } from "../google-api.js";
+import { canApplyCalendarTimeZone, GOOGLE_CALENDAR_MAX_ATTENDEES, GOOGLE_CALENDAR_MAX_DESCRIPTION, GOOGLE_CALENDAR_MAX_LOCATION, GOOGLE_CALENDAR_MAX_SUMMARY, GOOGLE_DRIVE_CREATE_MIME_TYPES, GOOGLE_DRIVE_MAX_CONTENT_CHARS, GOOGLE_DRIVE_MAX_NAME, GOOGLE_GMAIL_MAX_BODY_CHARS, GOOGLE_GMAIL_MAX_HEADER, GOOGLE_GMAIL_MAX_IN_REPLY_TO, GOOGLE_GMAIL_MAX_SUBJECT, GoogleApiError, } from "../google-api.js";
 import { digestApproval } from "../pending-action.js";
 export const CET079_CONNECTOR_WRITE_TOOLS = new Set([
     "bot_google_calendar_write",
@@ -17,6 +17,63 @@ export function isCet079ConnectorWriteTool(toolName) {
     if (!toolName)
         return false;
     return CET079_CONNECTOR_WRITE_TOOLS.has(toolName) || toolName.startsWith("mcp_");
+}
+/**
+ * Unified business execution outcome classification for ALL CET-079 connector write tools
+ * (Google, QQ Mail, GitHub CLI, Feishu CLI, WeCom CLI, reviewed remote MCP).
+ * Ensures non-zero CLI exit codes, `ok: false`, and MCP `isError: true` are NEVER recorded as `succeeded`.
+ */
+export function classifyConnectorWriteResult(result, toolName) {
+    const missing = { outcome: "unknown", reasonCode: "missing_receipt" };
+    if (!result || typeof result !== "object" || Array.isArray(result))
+        return missing;
+    const rec = result;
+    const reasonCode = typeof rec.reasonCode === "string" && rec.reasonCode.trim()
+        ? rec.reasonCode.trim().slice(0, 64)
+        : undefined;
+    const nested = rec.result && typeof rec.result === "object" ? rec.result : undefined;
+    if (rec.isError === true || nested?.isError === true) {
+        return { outcome: "failed", reasonCode: reasonCode ?? "mcp_tool_error" };
+    }
+    if (rec.outcome === "failed" || rec.outcome === "unknown") {
+        return reasonCode ? { outcome: rec.outcome, reasonCode } : { outcome: rec.outcome };
+    }
+    if (rec.ok === false) {
+        if (rec.unknown === true)
+            return { outcome: "unknown", reasonCode: reasonCode ?? "result_unknown" };
+        return {
+            outcome: "failed",
+            reasonCode: reasonCode ?? (typeof rec.exitCode === "number" ? `cli_exit_${rec.exitCode}` : "tool_failed"),
+        };
+    }
+    if (typeof rec.exitCode === "number" && rec.exitCode !== 0) {
+        return { outcome: "failed", reasonCode: reasonCode ?? `cli_exit_${rec.exitCode}` };
+    }
+    const success = { outcome: "succeeded" };
+    const nonempty = (value) => typeof value === "string" && value.trim().length > 0;
+    if (toolName?.startsWith("mcp_") || (!toolName && "content" in rec)) {
+        // Only a successful protocol response with a nonempty result counts. Remote
+        // tool output cannot supply a local CLI outcome or a Google receipt.
+        const content = Array.isArray(rec.content) && rec.content.some(item => item && typeof item === "object"
+            && (nonempty(item.text) || nonempty(item.data) || nonempty(item.resource?.uri)));
+        const structured = rec.structuredContent && typeof rec.structuredContent === "object"
+            && Object.keys(rec.structuredContent).length > 0;
+        return rec.isError === false && (content || structured) ? success : missing;
+    }
+    if (rec.ok !== true)
+        return missing;
+    if (rec.outcome === "succeeded" && rec.exitCode === 0)
+        return success;
+    if (Array.isArray(rec.items) && rec.items.length === 1 && nonempty(rec.items[0]?.id))
+        return success;
+    if (nested?.action === "send" && typeof nested.accepted === "number" && nested.accepted > 0)
+        return success;
+    if (nested?.action === "create_draft" && nonempty(nested.folder))
+        return success;
+    if ((nested?.action === "mark_read" || nested?.action === "mark_unread") && nested.ok === true
+        && typeof nested.uid === "number" && nested.uid > 0)
+        return success;
+    return missing;
 }
 const BASE32HEX = "0123456789abcdefghijklmnopqrstuv";
 /** Generates a valid Google Calendar event ID (base32hex [a-v0-9], 5-1024 chars). */
@@ -61,18 +118,24 @@ function sendUpdatesLabel(value) {
         return "将向外部参会人发送通知邮件";
     return "不发送外部通知邮件（sendUpdates=none）";
 }
+const SINGLE_LINE_DISALLOWED_RE = /[\r\n\0\p{Cc}\p{Cf}\p{Cs}]/u;
+const singleLineString = (min, max) => z.string().trim().min(min).max(max).refine(v => !SINGLE_LINE_DISALLOWED_RE.test(v), "不能包含换行或控制字符");
+const safeMultilineString = (min, max) => z.string().min(min).max(max).refine(v => !v.includes("\0"), "不能包含空字符");
 const sendUpdatesSchema = z.enum(["all", "externalOnly", "none"]).default("none");
-const attendeesSchema = z.array(z.string().trim().regex(EMAIL_RE).max(254)).max(50).optional();
+const attendeesSchema = z
+    .array(z.string().trim().toLowerCase().regex(EMAIL_RE).max(254))
+    .max(GOOGLE_CALENDAR_MAX_ATTENDEES)
+    .optional();
 const eventIdSchema = z.string().trim().min(5).max(512).regex(/^[A-Za-z0-9_-]+$/);
 const createEventSchema = z.strictObject({
     action: z.literal("create_event"),
     calendarId: z.literal("primary").default("primary"),
-    summary: z.string().trim().min(1).max(300),
+    summary: singleLineString(1, GOOGLE_CALENDAR_MAX_SUMMARY),
     start: z.string().trim().min(1).max(64),
     end: z.string().trim().min(1).max(64),
-    timeZone: z.string().trim().min(1).max(64).optional(),
-    description: z.string().trim().max(4000).optional(),
-    location: z.string().trim().max(500).optional(),
+    timeZone: singleLineString(1, 64).optional(),
+    description: safeMultilineString(0, GOOGLE_CALENDAR_MAX_DESCRIPTION).optional(),
+    location: singleLineString(0, GOOGLE_CALENDAR_MAX_LOCATION).optional(),
     attendees: attendeesSchema,
     sendUpdates: sendUpdatesSchema,
 });
@@ -80,12 +143,12 @@ const updateEventSchema = z.strictObject({
     action: z.literal("update_event"),
     calendarId: z.literal("primary").default("primary"),
     eventId: eventIdSchema,
-    summary: z.string().trim().min(1).max(300).optional(),
+    summary: singleLineString(1, GOOGLE_CALENDAR_MAX_SUMMARY).optional(),
     start: z.string().trim().min(1).max(64).optional(),
     end: z.string().trim().min(1).max(64).optional(),
-    timeZone: z.string().trim().min(1).max(64).optional(),
-    description: z.string().trim().max(4000).optional(),
-    location: z.string().trim().max(500).optional(),
+    timeZone: singleLineString(1, 64).optional(),
+    description: safeMultilineString(0, GOOGLE_CALENDAR_MAX_DESCRIPTION).optional(),
+    location: singleLineString(0, GOOGLE_CALENDAR_MAX_LOCATION).optional(),
     attendees: attendeesSchema,
     sendUpdates: sendUpdatesSchema,
 });
@@ -121,6 +184,9 @@ export function createGoogleCalendarWriteTool(params) {
         if (!calendarWrite.allowedActions.includes(args.action)) {
             throw new BotError("permission/denied", `当前策略不允许执行 ${args.action}`);
         }
+        if (args.action !== "delete_event" && !canApplyCalendarTimeZone(args)) {
+            throw new BotError("protocol/args-invalid", "请为需要设置时区的开始或结束时间提供具体日期时间和有效时区，全天日程不设置时区");
+        }
         const snapshot = calendarWrite.resolveSnapshot(args.action);
         const argsDigest = digestApproval(args);
         if (args.action === "create_event") {
@@ -148,6 +214,10 @@ export function createGoogleCalendarWriteTool(params) {
                 expectedSummary: args.summary,
                 expectedStart: args.start,
                 expectedEnd: args.end,
+                ...(args.timeZone !== undefined ? { expectedTimeZone: args.timeZone } : {}),
+                ...(args.location !== undefined ? { expectedLocation: args.location } : {}),
+                ...(args.description !== undefined ? { expectedDescription: args.description } : {}),
+                expectedAttendees: [...attendees],
             };
             const preview = {
                 动作: "创建主日历日程",
@@ -212,11 +282,13 @@ export function createGoogleCalendarWriteTool(params) {
                 parseTimeBounds(nextStart, nextEnd);
             const nextSummary = args.summary ?? meta.summary;
             const nextAttendees = args.attendees ?? meta.attendees;
+            const writeToken = `wt_${randomBytes(16).toString("base64url")}`;
             const request = {
                 service: "calendar",
                 action: "update_event",
                 id: meta.id,
                 ifMatch: meta.etag,
+                writeToken,
                 ...(args.summary !== undefined ? { summary: args.summary } : {}),
                 ...(args.start !== undefined ? { start: args.start } : {}),
                 ...(args.end !== undefined ? { end: args.end } : {}),
@@ -231,9 +303,14 @@ export function createGoogleCalendarWriteTool(params) {
                 calendarId: "primary",
                 eventId: meta.id,
                 beforeEtag: meta.etag,
+                writeToken,
                 expectedSummary: nextSummary,
                 ...(args.start !== undefined ? { expectedStart: args.start } : {}),
                 ...(args.end !== undefined ? { expectedEnd: args.end } : {}),
+                ...(args.timeZone !== undefined ? { expectedTimeZone: args.timeZone } : {}),
+                ...(args.location !== undefined ? { expectedLocation: args.location } : {}),
+                ...(args.description !== undefined ? { expectedDescription: args.description } : {}),
+                expectedAttendees: [...nextAttendees],
             };
             const preview = {
                 动作: "修改主日历日程",
@@ -244,12 +321,15 @@ export function createGoogleCalendarWriteTool(params) {
                 修改后标题: nextSummary,
                 修改前时间: `${meta.start} ~ ${meta.end}`,
                 修改后时间: `${nextStart} ~ ${nextEnd}`,
-                ...(args.timeZone || meta.startTimeZone ? { 时区: args.timeZone ?? meta.startTimeZone } : {}),
+                ...(meta.startTimeZone ? { 原开始时区: meta.startTimeZone } : {}),
+                ...(meta.endTimeZone ? { 原结束时区: meta.endTimeZone } : {}),
+                ...(args.timeZone && args.start ? { 修改后开始时区: args.timeZone } : {}),
+                ...(args.timeZone && args.end ? { 修改后结束时区: args.timeZone } : {}),
                 ...(meta.organizerEmail ? { 组织者: meta.organizerEmail } : {}),
                 参会人: nextAttendees.length ? nextAttendees.join(", ") : "无",
                 通知影响: sendUpdatesLabel(sendUpdates),
-                ...(args.location !== undefined ? { 修改后地点: args.location } : {}),
-                ...(args.description !== undefined ? { 修改后说明: args.description } : {}),
+                ...(args.location === "" ? { 地点变更: "清空原地点" } : args.location ? { 修改后地点: args.location } : {}),
+                ...(args.description === "" ? { 说明变更: "清空原说明" } : args.description ? { 修改后说明: args.description } : {}),
             };
             const approval = {
                 title: "确认修改主日历日程",
@@ -386,13 +466,13 @@ export function createGoogleCalendarWriteTool(params) {
     });
 }
 const gmailCommonFields = {
-    to: z.string().trim().min(3).max(500),
-    cc: z.string().trim().max(500).optional(),
-    bcc: z.string().trim().max(500).optional(),
-    subject: z.string().trim().min(1).max(300),
-    body: z.string().min(1).max(32_000),
-    threadId: z.string().trim().min(1).max(128).optional(),
-    inReplyTo: z.string().trim().min(1).max(256).optional(),
+    to: singleLineString(3, GOOGLE_GMAIL_MAX_HEADER),
+    cc: singleLineString(1, GOOGLE_GMAIL_MAX_HEADER).optional(),
+    bcc: singleLineString(1, GOOGLE_GMAIL_MAX_HEADER).optional(),
+    subject: singleLineString(1, GOOGLE_GMAIL_MAX_SUBJECT),
+    body: safeMultilineString(1, GOOGLE_GMAIL_MAX_BODY_CHARS),
+    threadId: singleLineString(1, 128).optional(),
+    inReplyTo: singleLineString(1, GOOGLE_GMAIL_MAX_IN_REPLY_TO).optional(),
 };
 const gmailCreateDraftSchema = z.strictObject({
     action: z.literal("create_draft"),
@@ -511,132 +591,63 @@ export function createGoogleGmailWriteTool(params) {
 }
 const driveCreateFileSchema = z.strictObject({
     action: z.literal("create_file"),
-    name: z.string().trim().min(1).max(255),
-    content: z.string().max(64_000),
-    mimeType: z.string().trim().min(3).max(128).optional(),
-    parentId: z.string().trim().min(1).max(256).optional(),
-});
-const driveUpdateFileSchema = z.strictObject({
-    action: z.literal("update_file"),
-    fileId: z.string().trim().min(1).max(256),
-    content: z.string().max(64_000),
-    mimeType: z.string().trim().min(3).max(128).optional(),
+    name: singleLineString(1, GOOGLE_DRIVE_MAX_NAME),
+    content: safeMultilineString(0, GOOGLE_DRIVE_MAX_CONTENT_CHARS),
+    mimeType: z.enum(GOOGLE_DRIVE_CREATE_MIME_TYPES).default("text/plain"),
+    parentId: singleLineString(1, 256).optional(),
 });
 export function createGoogleDriveWriteTool(params) {
     const { scope, ledger, signal, now, driveWrite } = params;
-    const branches = [];
-    if (driveWrite.allowedActions.includes("create_file"))
-        branches.push(driveCreateFileSchema);
-    if (driveWrite.allowedActions.includes("update_file"))
-        branches.push(driveUpdateFileSchema);
-    if (branches.length === 0)
+    if (!driveWrite.allowedActions.includes("create_file"))
         return null;
-    const inputSchema = branches.length === 1
-        ? branches[0]
-        : z.discriminatedUnion("action", branches);
+    const inputSchema = driveCreateFileSchema;
     const preparedByCallId = new Map();
     const preparedByDigest = new Map();
     async function prepareApproval(rawArgs, toolCallId) {
         signal.throwIfAborted();
         const parsed = inputSchema.safeParse(rawArgs);
         if (!parsed.success)
-            throw new BotError("protocol/args-invalid", "Google Drive 写入参数不完整或无效");
+            throw new BotError("protocol/args-invalid", "Google Drive 写入参数不完整或无效（当前仅支持新建文件 create_file）");
         const args = parsed.data;
         if (!driveWrite.allowedActions.includes(args.action)) {
             throw new BotError("permission/denied", `当前 Drive 策略不允许 ${args.action}`);
         }
         const argsDigest = digestApproval(args);
-        if (args.action === "create_file") {
-            const snapshot = driveWrite.resolveSnapshot("create_file", args.parentId);
-            const request = {
-                service: "drive",
-                action: "create_file",
-                name: args.name,
-                content: args.content,
-                ...(args.mimeType ? { mimeType: args.mimeType } : {}),
-                ...(args.parentId ? { parentId: args.parentId } : {}),
-            };
-            const approval = {
-                title: "确认创建 Google Drive 文件",
-                summary: `在 Google Drive 创建文件「${args.name}」`,
-                target: `Google Drive · ${args.name}${args.parentId ? ` (目录 ${args.parentId})` : ""}`,
-                impact: "将在已授权的 Google Drive 范围内新建文件。",
-                risk: "文件创建后可能随目标目录的共享设置对协作者可见。",
-                preview: {
-                    动作: "创建 Drive 文件",
-                    文件名: args.name,
-                    ...(args.parentId ? { 父目录ID: args.parentId } : {}),
-                    ...(args.mimeType ? { 类型: args.mimeType } : {}),
-                    内容: args.content,
-                },
-                binding: { service: "drive", action: "create_file", name: args.name, parentId: args.parentId ?? null },
-                connectorBinding: {
-                    kind: "google_drive",
-                    app: "google",
-                    instance: "default",
-                    service: "drive",
-                    action: "create_file",
-                    ...(args.parentId ? { resourceId: args.parentId } : {}),
-                    snapshot,
-                    reconcile: { action: "create_file", expectedName: args.name },
-                },
-            };
-            const entry = { argsDigest, request, snapshot, resourceId: args.parentId, approval };
-            if (toolCallId)
-                preparedByCallId.set(toolCallId, entry);
-            preparedByDigest.set(argsDigest, entry);
-            return approval;
-        }
-        // update_file: inspect metadata first (also enforces selected resource scope!)
-        const meta = await driveWrite.inspectFile(args.fileId, signal);
-        if (!meta)
-            throw new BotError("protocol/args-invalid", "找不到目标 Drive 文件或文件超出授权范围");
-        const candidateIds = [meta.id, ...meta.parents];
-        const snapshot = driveWrite.resolveSnapshot("update_file", meta.id, candidateIds);
-        const matchedResourceId = snapshot.resource.kind === "selected"
-            ? candidateIds.find(cid => snapshot.resource.kind === "selected" && snapshot.resource.ids.includes(cid)) ?? meta.id
-            : meta.id;
+        const snapshot = driveWrite.resolveSnapshot("create_file", args.parentId);
         const request = {
             service: "drive",
-            action: "update_file",
-            id: meta.id,
+            action: "create_file",
+            name: args.name,
             content: args.content,
-            ...(args.mimeType !== undefined ? { mimeType: args.mimeType } : {}),
-        };
-        const reconcile = {
-            action: "update_file",
-            fileId: meta.id,
-            beforeVersion: meta.version,
-            beforeModifiedTime: meta.modifiedTime,
-            expectedName: meta.name,
+            mimeType: args.mimeType,
+            ...(args.parentId ? { parentId: args.parentId } : {}),
         };
         const approval = {
-            title: "确认更新 Google Drive 文件",
-            summary: `更新 Drive 文件「${meta.name}」(${meta.id})`,
-            target: `Google Drive · ${meta.name} (${meta.id})`,
-            impact: "将覆盖或更新已授权范围内该文件的内容。",
-            risk: "覆盖文件内容可能影响其他协作者；写入仅执行一次。",
+            title: "确认创建 Google Drive 文件",
+            summary: `在 Google Drive 创建文件「${args.name}」`,
+            target: `Google Drive · ${args.name}${args.parentId ? ` (目录 ${args.parentId})` : ""}`,
+            impact: "将在已授权的 Google Drive 范围内新建文件。",
+            risk: "文件创建后可能随目标目录的共享设置对协作者可见。",
             preview: {
-                动作: "更新 Drive 文件",
-                文件ID: meta.id,
-                原文件名: meta.name,
-                ...(meta.version ? { 原版本: meta.version } : {}),
-                ...(meta.modifiedTime ? { 原修改时间: meta.modifiedTime } : {}),
-                新内容: args.content,
+                动作: "创建 Drive 文件",
+                文件名: args.name,
+                ...(args.parentId ? { 父目录ID: args.parentId } : {}),
+                类型: args.mimeType,
+                内容: args.content,
             },
-            binding: { service: "drive", action: "update_file", fileId: meta.id, version: meta.version ?? null },
+            binding: { service: "drive", action: "create_file", name: args.name, parentId: args.parentId ?? null },
             connectorBinding: {
                 kind: "google_drive",
                 app: "google",
                 instance: "default",
                 service: "drive",
-                action: "update_file",
-                resourceId: matchedResourceId,
+                action: "create_file",
+                ...(args.parentId ? { resourceId: args.parentId } : {}),
                 snapshot,
-                reconcile,
+                reconcile: { action: "create_file", expectedName: args.name },
             },
         };
-        const entry = { argsDigest, request, snapshot, resourceId: matchedResourceId, approval };
+        const entry = { argsDigest, request, snapshot, resourceId: args.parentId, approval };
         if (toolCallId)
             preparedByCallId.set(toolCallId, entry);
         preparedByDigest.set(argsDigest, entry);

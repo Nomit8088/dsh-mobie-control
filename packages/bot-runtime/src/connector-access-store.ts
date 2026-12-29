@@ -385,6 +385,20 @@ export class ConnectorAccessStore {
     });
   }
 
+  /** An explicit cancel can arrive before apply. An empty digest never matches a real preview. */
+  cancelIfMissing(ownerKey: string, operationId: string, now: number): ConnectorChangeRow {
+    return this.#atomic(() => {
+      const prior = this.getChange(ownerKey, operationId);
+      if (prior) return prior;
+      const row: ConnectorChangeRow = {
+        ownerKey, operationId, slotKey: "", digest: "", state: "cancelled",
+        revision: null, code: null, expiresAt: null, updatedAt: now,
+      };
+      this.upsertChangeInTx(row);
+      return row;
+    });
+  }
+
   commitServicePolicy(input: {
     ownerKey: string;
     app: BotConnectorApp;

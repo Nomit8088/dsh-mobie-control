@@ -70,6 +70,7 @@ import type { BotSandboxFs } from "../capabilities/sandbox-fs.ts";
 import { createConnectorTools } from "./connector-tools.ts";
 import {
   CET079_CONNECTOR_WRITE_TOOLS,
+  classifyConnectorWriteResult,
   isCet079ConnectorWriteTool,
   type ConnectorOutboundClaimContext,
   type ConnectorPreparedApproval,
@@ -2190,7 +2191,8 @@ export class MastraEngine implements BotEngine {
                 if (!claimed) {
                   records.liveExecution(privateTurnId!, callId!, "not_executed", this.#now());
                 } else {
-                  records.liveExecution(privateTurnId!, callId!, "succeeded", this.#now());
+                  const classified = classifyConnectorWriteResult(result, key);
+                  records.liveExecution(privateTurnId!, callId!, classified.outcome, this.#now(), classified.reasonCode);
                 }
                 if (permission || groupContext) {
                   signal.throwIfAborted();
@@ -2201,10 +2203,12 @@ export class MastraEngine implements BotEngine {
                 if (!claimed) {
                   records.liveExecution(privateTurnId!, callId!, "not_executed", this.#now(), "pre_outbound_aborted");
                 } else {
-                  const failed = error instanceof BotError && [
+                  const errCode = error && typeof error === "object" && "code" in error ? String((error as { code?: unknown }).code) : undefined;
+                  const failed = (error instanceof BotError && [
                     "connector/conflict", "connector/auth-failed", "protocol/args-invalid",
-                  ].includes(error.code);
-                  records.liveExecution(privateTurnId!, callId!, failed ? "failed" : "unknown", this.#now(), failed ? error.code : undefined);
+                  ].includes(error.code))
+                    || (errCode !== undefined && ["precondition-failed", "forbidden", "not-found", "invalid-input"].includes(errCode));
+                  records.liveExecution(privateTurnId!, callId!, failed ? "failed" : "unknown", this.#now(), failed ? errCode : undefined);
                 }
                 throw error;
               }

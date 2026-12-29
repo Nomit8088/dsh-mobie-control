@@ -2017,13 +2017,16 @@ App 使用现有 `bot/model/set` 写入选择。节点用当前模型目录校�
 | --- | --- | --- |
 | `bot/connector/access` (`list`) | App → 节点 | 双向查询：`view: "apps"` 按应用/服务列出账号策略与第三方实际授权摘要；`view: "bot"` 按 `botId` 查询该 Bot 对各应用服务的有效权限与关闭来源；`view: "members"` 按 `target + service` 反查全部符合条件 Bot 的访问资格与有效动作。支持游标分页与单页体积上限。 |
 | `bot/connector/access` (`preview`) | App → 节点 | 变更前只读预览（`change.kind`: `service` / `exception` / `disconnect`），绑定 `expectedRevision`，返回一次性 `previewId`、前后差异、受影响 Bot 数、保留例外数与是否需要第三方授权（`requiresAuth`）。修订不匹配返回 `connector/conflict`。 |
-| `bot/connector/access` (`apply`) | App → 节点 | 消费一次性 `previewId` 并绑定幂等 `operationId` 与 `expectedRevision`。无需第三方授权时原子落库并推进修订；需要第三方授权时返回 `state: "needs_auth"`，由对应认证入口携带 `changeOperationId` 完成后才生效。 |
-| `bot/connector/access` (`status` / `cancel`) | App → 节点 | 按 `operationId` 只读核对变更状态（`applied` / `needs_auth` / `pending` / `failed` / `cancelled` / `expired` / `unknown`）或取消未完成的授权变更。 |
+| `bot/connector/access` (`apply`) | App → 节点 | 消费一次性 `previewId`，绑定 `operationId` 与 `expectedRevision`。纯本地变更直接提交。需登录时返回 `needs_auth`，由认证入口携带 `changeOperationId` 继续。静态 MCP 的首次验证和重新验证由节点在确认后执行，期间为 `pending`，验证成功才提交策略。重复提交同号只读取原结果。 |
+| `bot/connector/access` (`status` / `cancel`) | App → 节点 | 按 `operationId` 核对原结果或取消未完成的权限变更。未收到过该号时，查询返回 `unknown`，明确取消则记录 `cancelled`，拒绝迟到的同号提交。取消不撤销已生效结果。 |
 | `bot/connector/changed` | 节点 → App | 授权策略、单 Bot 例外、断开或上游实际范围变化后推送 `{ target, revision, generation }`。App 按单调修订刷新连接器视图与私聊待办，不自动重放待审批写入。 |
 
-- **认证入口绑定**：`bot/google/connection`（`start`）、`bot/mail/connection`（`connect`）、`bot/cli/connection`（`start` / `token`）与 `bot/mcp/connection`（`oauth_start`）均强制绑定 `changeOperationId`，不再提供绕过统一权限层的旧版 `grant`、`toggle`、`disconnect` 或 `delete` 动作。
-- **单 Bot 例外持久化**：`exception` 支持按整应用（`service: "*"`）或具体服务关闭单只 Bot，写入不可自动清除的例外记录；后续扩权、重连、重启与 `botGrantEpoch` 变化均不得清空。
-- **写入审批与查证**：连接器写入复用 `bot/v1/private-approval` 私聊审批卡，强制 `allowTurnGrant: false` 且拒绝通过 `bot/confirm/respond` 绕过；终态分开表达 `approved` / `running` / `succeeded` / `not_executed` / `failed` / `unknown`，结果未知时经 `bot/private/card` 触发纯只读查证，严禁自动重发。
+- **认证入口绑定**：`bot/google/connection`（`start`）、`bot/mail/connection`（`connect`）、`bot/cli/connection`（`start` / `token`）与 `bot/mcp/connection`（`oauth_start`）均强制绑定 `changeOperationId`，不再提供绕过统一权限层的旧版 `grant`、`toggle`、`disconnect` 或 `delete` 动作。静态/非 OAuth 远程 MCP（`bearer` / `headers` / `none`）新建仅登记配置，不自动授予 `read` 权限（`enabledForBot=false`），须经 `bot/connector/access` 预览确认后才对 Bot 生效；App 发起任何 `bot/connector/access` 预览/提交一律使用 `connector_access` 修订号，并在 `apply` 前按 `(accountId, nodeId, target)` 持久化未决 `operationId`（持久化失败直接阻止出站；未决期间阻断重复 `apply`；仅按匹配 `operationId` 清理，遇网络异常或进程重启仅核实原操作）。
+- **服务目录与受限动作**：Google Drive 仅开放 `search` / `read` / `create_file`（因 Drive API v3 缺少原子 `If-Match` 版本锁，`update_file` 保持禁用）；QQ 邮箱 `delete` 与企业微信写入动作继续保持禁用。Google 日历/Gmail/Drive 写入在审批前按统一长度与参会人上限严格校验（日历标题 ≤240、地点 ≤400、说明 ≤4000、参会人 ≤20；Gmail 主题 ≤240、正文 ≤32768；Drive 文件名 ≤200、正文 ≤32768），禁止审批后静默截断或遗漏字段（含参会人替换与清空 `[]`）。`preview` 必返回变更前后快照、`affected.pendingCards`（由私聊账本实时统计）及第三方授权差异，客户端均须经用户查看后显式确认再调用 `apply`。
+- **单 Bot 例外持久化**：`exception` 支持按整应用（`service: "*"`）或具体服务关闭单只 Bot，写入不可自动清除的例外记录；后续扩权、重连、重启与 `botGrantEpoch` 变化均不得清空。客户端完整区分正常、仅服务关闭（`service`）、仅应用关闭（`app`）与双重关闭（`both`），恢复整应用时保留既有单服务关闭例外。
+- **审批内容**。日历时区只作用于本次提供的具体起止时间，全天日期或未提供时间的修改不能携带时区。地点与说明清空在详情中单独标明。Drive 创建仅接受纯文本、Markdown、CSV 与 Google 文档，省略类型时预览和出站都用 `text/plain`。
+- **写入回执**。连接器写入复用 `bot/v1/private-approval` 私聊审批卡，强制 `allowTurnGrant: false`，拒绝通过 `bot/confirm/respond` 绕过。GitHub 按仓库及 Issue/PR 类型核对创建链接，评论还核对目标编号和评论锚点。飞书按动作分别核对消息或日程 ID。空响应、截断回执、目标不匹配和网络中断保持 `unknown`，明确失败记 `failed`。
+- **只读查证**。通过 `bot/private/card` 核对原操作。日历创建核对预分配 ID，更新核对本次 `extendedProperties.private.cetusWriteId` 与 ETag 变化。逐端核对已批准的时区和时间，同时核对完整参会人集合（包括空集合）和相关字段。缺乏唯一证据的 Drive、QQ 邮箱及删除后的 404 保持 `unknown`。撤权后不再查证，绝不自动重发。
 
 ### Phase 2 应用连接器扩展
 

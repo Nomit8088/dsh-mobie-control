@@ -250,8 +250,8 @@ function projectServiceTool(id: string, tool: any, text = "", write = false) {
     if (requested === "calendar") {
       allowed.push(remove ? "delete_event" : update ? "update_event" : "create_event");
       if (!remove) keys.push("summary", "start", "end", "description", "location", "attendees");
-    } else if (requested === "drive" && !remove) {
-      allowed.push(update ? "update_file" : "create_file");
+    } else if (requested === "drive" && !remove && !update) {
+      allowed.push("create_file");
       keys.push("name", "content", "mimeType", "parentId");
     } else if (!google || requested === "gmail") {
       if (!google && remove) allowed.push("delete");
@@ -291,19 +291,31 @@ function readOnlyConnectorTool(id: string, tool: any) {
   return undefined;
 }
 
+const CONNECTOR_WRITE_VERB_RE = /发送|发一封|创建|新建|删除|更新|标记|写入|修改|改动|改到|改为|改成|改期|调整|推迟|提前|顺延|延后|挪到|移到|重设|改时间|变更|\b(send|create|delete|update|edit|modify|reschedule|move)\b/iu;
+
 function connectorTools(tools: Tools, text: string, discovery: boolean, service = connectorOf(text)) {
   const out: Tools = {};
+  const clean = instructionOf(text);
   const write = !discovery && !negated.test(text) && !readRequest.test(text) && !advice.test(text)
-    && !/先讨论|暂不|只读|[?？]|是否|如果|示例|解释|翻译/u.test(text)
-    && text.split(/[，,。；;\n]|然后|接着|随后|顺便/u).some(part => connectorOf(part) === service
-      && !/派发|工作区|会话|定时任务/u.test(part) && /发送|发一封|创建|新建|删除|更新|标记|写入|\b(send|create|delete|update)\b/iu.test(part));
+    && !pendingConsent(text)
+    && !/先讨论|暂不|只读|[?？]|是否|能否|可否|吗|如果|假如|假设|评估|风险|示例|举例|解释|翻译/u.test(text)
+    && clean.split(/[，,。；;\n]|然后|接着|随后|顺便/u).some(part => connectorOf(part) === service
+      && !/派发|工作区|会话|定时任务/u.test(part) && CONNECTOR_WRITE_VERB_RE.test(part));
+  const googleSub = service === "google"
+    ? (/日历|日程|calendar/iu.test(clean) ? "calendar" : /gmail/iu.test(clean) ? "gmail" : /云盘|drive/iu.test(clean) ? "drive" : undefined)
+    : undefined;
   for (const [id, tool] of Object.entries(tools)) {
     if (id !== `bot_${service}` && !id.startsWith(`bot_${service}_`)) continue;
     if (id === "bot_google_workspace" || id === "bot_mail") {
       const projected = projectServiceTool(id, tool, text, false);
       if (projected) out[id] = projected;
-    } else if (id === "bot_google_calendar_write" || id === "bot_google_gmail_write" || id === "bot_google_drive_write"
-      || id === "bot_mail_write" || id === "bot_github_write" || id === "bot_feishu_write") {
+    } else if (id === "bot_google_calendar_write") {
+      if (write && (!googleSub || googleSub === "calendar")) out[id] = tool;
+    } else if (id === "bot_google_gmail_write") {
+      if (write && (!googleSub || googleSub === "gmail")) out[id] = tool;
+    } else if (id === "bot_google_drive_write") {
+      if (write && (!googleSub || googleSub === "drive")) out[id] = tool;
+    } else if (id === "bot_mail_write" || id === "bot_github_write" || id === "bot_feishu_write") {
       if (write) out[id] = tool;
     } else if (id.endsWith("_read")) out[id] = tool;
     else {

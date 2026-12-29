@@ -20,7 +20,7 @@ import { MAC_BROWSER_CONFIRM, browserOutcome } from "../capabilities/mac-browser
 import { createPersonalAgentTools, createTurnMemoryEventCollector, } from "../capabilities/memory.js";
 import { assembleBotTools, assertNoForbiddenTools, } from "../capabilities/registry.js";
 import { createConnectorTools } from "./connector-tools.js";
-import { CET079_CONNECTOR_WRITE_TOOLS, isCet079ConnectorWriteTool, } from "../capabilities/google-writes.js";
+import { CET079_CONNECTOR_WRITE_TOOLS, classifyConnectorWriteResult, isCet079ConnectorWriteTool, } from "../capabilities/google-writes.js";
 import { createContextAccess, projectGroupContext } from "./context-access.js";
 import { ActionTools } from "./action-tools.js";
 import { BotSchedules } from "./schedules.js";
@@ -1866,7 +1866,8 @@ export class MastraEngine {
                                     records.liveExecution(privateTurnId, callId, "not_executed", this.#now());
                                 }
                                 else {
-                                    records.liveExecution(privateTurnId, callId, "succeeded", this.#now());
+                                    const classified = classifyConnectorWriteResult(result, key);
+                                    records.liveExecution(privateTurnId, callId, classified.outcome, this.#now(), classified.reasonCode);
                                 }
                                 if (permission || groupContext) {
                                     signal.throwIfAborted();
@@ -1879,10 +1880,12 @@ export class MastraEngine {
                                     records.liveExecution(privateTurnId, callId, "not_executed", this.#now(), "pre_outbound_aborted");
                                 }
                                 else {
-                                    const failed = error instanceof BotError && [
+                                    const errCode = error && typeof error === "object" && "code" in error ? String(error.code) : undefined;
+                                    const failed = (error instanceof BotError && [
                                         "connector/conflict", "connector/auth-failed", "protocol/args-invalid",
-                                    ].includes(error.code);
-                                    records.liveExecution(privateTurnId, callId, failed ? "failed" : "unknown", this.#now(), failed ? error.code : undefined);
+                                    ].includes(error.code))
+                                        || (errCode !== undefined && ["precondition-failed", "forbidden", "not-found", "invalid-input"].includes(errCode));
+                                    records.liveExecution(privateTurnId, callId, failed ? "failed" : "unknown", this.#now(), failed ? errCode : undefined);
                                 }
                                 throw error;
                             }

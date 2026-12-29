@@ -175,7 +175,7 @@ export function turnIntent(text, discovery = false) {
         return "external";
     if (progressQuestion.test(text) || (text.includes("任务") && confirmationQuestion.test(text)))
         return "progress";
-    if (connectorOf(text) && (read || write || /^(?:发送|删除|更新|发一封)/u.test(text)))
+    if (connectorOf(text) && (read || write || /^(?:发送|删除|更新|发一封|修改|改动|改期|调整|推迟|提前|挪到|移到|把|将)/u.test(text)))
         return "connector";
     if (/定时|提醒|计划任务|schedule|create daily|记忆|记住|忘掉|知识库|技能|skill|联网|网上|网页|https?:\/\/|web search|浏览器|browser/iu.test(text)
         && (read || write || /记住|提醒我|忘掉|联网|暂停|删除|取消/u.test(text)))

@@ -195,6 +195,26 @@ async function connectCalendarReadOnly(h, sessionA, expectedRev = 1, opTag = "ca
   return status.revision;
 }
 
+test("cancel before a lost apply arrives releases the client and rejects the late operation", async () => {
+  const h = createHarness();
+  try {
+    const session = makeSession({ botId: "bot_A" });
+    const op = { schemaVersion: 1, operationId: opId("late") };
+    const preview = await h.access.rpc(session, {
+      schemaVersion: 1, action: "preview", target: GOOGLE_DEFAULT_TARGET, expectedRevision: 1,
+      change: { kind: "service", policy: { service: "calendar", actions: ["read"], resource: { kind: "primary" }, groupRead: false, scheduleRead: false } },
+    });
+    assert.equal((await h.access.rpc(session, { ...op, action: "status" })).state, "unknown");
+    assert.equal((await h.access.rpc(session, { ...op, action: "cancel" })).state, "cancelled");
+    assert.equal((await h.access.rpc(session, { ...op, action: "status" })).state, "cancelled");
+    await assert.rejects(h.access.rpc(session, { ...op, action: "apply", previewId: preview.previewId, expectedRevision: 1 }), { code: "connector/conflict" });
+    const other = makeSession({ botId: "bot_A", accountId: "acc_2" });
+    assert.equal((await h.access.rpc(other, { ...op, action: "status" })).state, "unknown");
+    await connectCalendarReadOnly(h, session, 1, "normal");
+    assert.equal((await h.access.rpc(session, { ...op, operationId: opId("normal"), action: "cancel" })).state, "applied");
+  } finally { h.ledger.close(); }
+});
+
 test("G01/G02/G03: minimal primary calendar connect shares A/B and new C, isolates accounts/nodes, zero unauthorized calls", async () => {
   const h = createHarness();
   try {

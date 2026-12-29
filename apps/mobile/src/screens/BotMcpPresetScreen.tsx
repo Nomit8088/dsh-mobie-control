@@ -1,19 +1,25 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Alert, AppState, Linking, Text, View } from "react-native";
+import { AppState, Linking, Text, View } from "react-native";
 import {
   BotError,
   isBotMcpAuthorizationUrl,
+  type BotConnectorTarget,
   type BotContextV1,
   type BotMcpAttemptState,
   type BotMcpConnectionRequest,
   type BotMcpServer,
 } from "@dsh-mobile/protocol";
-import { previewAndApplyConnectorChange } from "../store/bot-connector-access.ts";
+import { applyConfirmedPreview, ConnectorOpStorageError, deletePendingConnectorOp, resolveSlotRevision } from "../store/bot-connector-access.ts";
 import type { BotStore } from "../store/bot-store.ts";
 import { ActionButton, Hint, Pill, text } from "../ui/codex/Primitives.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
 import { usePlatformAction } from "../ui/codex/usePlatformAction.ts";
 import type { ConnectionBotTarget } from "./bot-connector-types.ts";
+import {
+  ConnectorAccessManager,
+  ConnectorPreviewCard,
+  type ConnectorPreviewBundle,
+} from "./ConnectorAccessPanel.tsx";
 import {
   ConnectorCardRow,
   ConnectorDetailHero,
@@ -38,9 +44,10 @@ type ListView =
   | { state: "ready"; server: BotMcpServer | null }
   | { state: "error"; message: string };
 
-type OAuthAttempt = { id: string; serverId: string; scope: string };
+type OAuthAttempt = { id: string; serverId: string; scope: string; changeOperationId?: string };
 
 function presetError(error: unknown, fallback: string): string {
+  if (error instanceof ConnectorOpStorageError) return error.message;
   if (error instanceof BotError) {
     if (error.code === "protocol/unknown-method" || error.code === "capability/unavailable") {
       return "当前服务节点尚未开启远程 MCP，或当前账号未开启连接器权限。";
@@ -125,6 +132,12 @@ function ConnectedPresetScreen({ store, context, scope, oauthEnabled, preset, is
   const [attempt, setAttempt] = useState<OAuthAttempt | null>(null);
   const [localNotice, setLocalNotice] = useState<string | null>(null);
   const [refreshTick, setRefreshTick] = useState(0);
+  const [pendingAction, setPendingAction] = useState<
+    | { kind: "oauth"; server: BotMcpServer; preview: ConnectorPreviewBundle }
+    | { kind: "enable_read"; server: BotMcpServer; preview: ConnectorPreviewBundle }
+    | { kind: "disconnect"; server: BotMcpServer; preview: ConnectorPreviewBundle }
+    | null
+  >(null);
   const { busy, notice: actionNotice, run } = usePlatformAction(context);
   const presetNormalized = normalizeMcpUrl(preset.url);
   const checkingRef = useRef(false);
@@ -164,6 +177,15 @@ function ConnectedPresetScreen({ store, context, scope, oauthEnabled, preset, is
       const res = await callMcp({ action: "oauth_status", attemptId: currentAttempt.id });
       if (!stillCurrent() || res.action !== "oauth_status") return;
       if (res.state !== "pending") {
+        if (currentAttempt.changeOperationId) {
+          await deletePendingConnectorOp(
+            store.getConnectorOpStorage?.(),
+            context.accountId,
+            context.nodeId,
+            { app: "mcp", instance: currentAttempt.serverId },
+            currentAttempt.changeOperationId,
+          );
+        }
         setAttempt(null);
         setLocalNotice(attemptNotices[res.state]);
         setRefreshTick(t => t + 1);
@@ -197,17 +219,35 @@ function ConnectedPresetScreen({ store, context, scope, oauthEnabled, preset, is
     run(async signal => {
       try {
         if (preset.authMode === "none") {
-          const res = await callMcp({
-            action: "create",
-            name: preset.name,
-            url: preset.url,
-            authMode: "none",
+          let targetServer = server;
+          if (!targetServer) {
+            const res = await callMcp({
+              action: "create",
+              name: preset.name,
+              url: preset.url,
+              authMode: "none",
+            }, signal);
+            if (!stillCurrent() || res.action !== "create") return;
+            targetServer = res.server;
+            setView({ state: "ready", server: targetServer });
+          }
+          // P1-03: registration alone must NOT grant Bot access — always preview & confirm `read` policy!
+          const target: BotConnectorTarget = { app: "mcp", instance: targetServer.serverId };
+          const expectedRevision = await resolveSlotRevision(store, context, target, signal);
+          const prev = await store.connectorAccess(context, {
+            schemaVersion: 1,
+            action: "preview",
+            target,
+            expectedRevision,
+            change: { kind: "service", policy: { service: "mcp", actions: ["read"], resource: { kind: "account" }, groupRead: false, scheduleRead: false } },
           }, signal);
-          if (!stillCurrent() || res.action !== "create") return;
-          setView({ state: "ready", server: res.server });
-          return res.server.state === "ready"
-            ? `${preset.name} 已连接${res.server.toolCount !== null ? `，已同步 ${res.server.toolCount} 个工具` : ""}。`
-            : res.server.lastError || `已添加 ${preset.name}，请点下方「测试并刷新工具」复查连接。`;
+          if (!stillCurrent() || prev.action !== "preview") return;
+          setPendingAction({
+            kind: "enable_read",
+            server: targetServer,
+            preview: { response: prev, label: `开启 ${preset.name} 只读权限` },
+          });
+          return `已登记 ${preset.name}，请核对下方权限预览并确认后才会对 Bot 生效。`;
         }
         if (!oauthEnabled) {
           return "当前 Bot 节点尚未配置公网 HTTPS 回调域名，无法发起 OAuth 登录。";
@@ -224,31 +264,96 @@ function ConnectedPresetScreen({ store, context, scope, oauthEnabled, preset, is
           targetServer = created.server;
           setView({ state: "ready", server: targetServer });
         }
-        const { applied } = await previewAndApplyConnectorChange(
-          store,
-          context,
-          {
-            target: { app: "mcp", instance: targetServer.serverId },
-            expectedRevision: Math.max(1, targetServer.revision),
-            change: { kind: "service", policy: { service: "mcp", actions: ["read"], resource: { kind: "account" }, groupRead: false, scheduleRead: false } },
-          },
-          signal,
-        );
+        const target: BotConnectorTarget = { app: "mcp", instance: targetServer.serverId };
+        const expectedRevision = await resolveSlotRevision(store, context, target, signal);
+        const prev = await store.connectorAccess(context, {
+          schemaVersion: 1,
+          action: "preview",
+          target,
+          expectedRevision,
+          change: { kind: "service", policy: { service: "mcp", actions: ["read"], resource: { kind: "account" }, groupRead: false, scheduleRead: false } },
+        }, signal);
+        if (!stillCurrent() || prev.action !== "preview") return;
+        setPendingAction({
+          kind: "oauth",
+          server: targetServer,
+          preview: { response: prev, label: `授权 ${preset.name}（默认只读）` },
+        });
+      } catch (err) {
+        return presetError(err, `连接 ${preset.name} 失败，请稍后重试。`);
+      }
+    });
+  };
+
+  const startPresetOAuthWithOperation = (targetServer: BotMcpServer, operationId: string) => {
+    setLocalNotice(null);
+    run(async signal => {
+      try {
         const startRes = await callMcp({
           action: "oauth_start",
           serverId: targetServer.serverId,
           revision: targetServer.revision,
-          changeOperationId: applied.operationId,
+          changeOperationId: operationId,
         }, signal);
         if (!stillCurrent() || startRes.action !== "oauth_start") return;
         if (!isBotMcpAuthorizationUrl(startRes.authorizationUrl)) {
           return "服务端返回的授权地址无效。";
         }
-        setAttempt({ id: startRes.attemptId, serverId: targetServer.serverId, scope });
+        setAttempt({ id: startRes.attemptId, serverId: targetServer.serverId, scope, changeOperationId: operationId });
         await Linking.openURL(startRes.authorizationUrl);
         return `请在浏览器中完成 ${preset.name} 账号授权，完成后返回此页面将自动同步工具。`;
       } catch (err) {
-        return presetError(err, `连接 ${preset.name} 失败，请稍后重试。`);
+        return presetError(err, `发起 ${preset.name} 授权失败，请稍后重试。`);
+      }
+    });
+  };
+
+  const confirmPendingAction = () => {
+    if (!pendingAction) return;
+    const action = pendingAction;
+    const target: BotConnectorTarget = { app: "mcp", instance: action.server.serverId };
+    setLocalNotice(null);
+    run(async signal => {
+      try {
+        const { operationId, applied } = await applyConfirmedPreview(store, context, {
+          target,
+          preview: action.preview.response,
+          label: action.preview.label,
+        }, signal);
+        if (!stillCurrent()) return;
+        setPendingAction(null);
+        if (applied.state !== "applied" && !(action.kind === "oauth" && applied.state === "needs_auth")) {
+          setRefreshTick(t => t + 1);
+          return applied.state === "pending" || applied.state === "unknown"
+            ? "请核实原操作结果，暂时不要重新提交。"
+            : "权限变更未生效，请检查服务连接后重新预览。";
+        }
+        if (action.kind === "disconnect") {
+          setAttempt(null);
+          setView({ state: "ready", server: null });
+          return `已断开 ${preset.name} 连接。`;
+        }
+        if (action.kind === "enable_read" || applied.state === "applied") {
+          setRefreshTick(t => t + 1);
+          return `${preset.name} 只读权限已生效，未单独关闭的 Bot 均可使用。`;
+        }
+        const startRes = await callMcp({
+          action: "oauth_start",
+          serverId: action.server.serverId,
+          revision: action.server.revision,
+          changeOperationId: operationId,
+        }, signal);
+        if (!stillCurrent() || startRes.action !== "oauth_start") return;
+        if (!isBotMcpAuthorizationUrl(startRes.authorizationUrl)) {
+          return "服务端返回的授权地址无效。";
+        }
+        setAttempt({ id: startRes.attemptId, serverId: action.server.serverId, scope, changeOperationId: operationId });
+        await Linking.openURL(startRes.authorizationUrl);
+        return `请在浏览器中完成 ${preset.name} 账号授权，完成后返回此页面将自动同步工具。`;
+      } catch (err) {
+        setPendingAction(null);
+        setRefreshTick(t => t + 1);
+        return presetError(err, `${action.preview.label} 失败，如遇网络中断可点核实原操作。`);
       }
     });
   };
@@ -278,7 +383,17 @@ function ConnectedPresetScreen({ store, context, scope, oauthEnabled, preset, is
       try {
         await callMcp({ action: "oauth_cancel", attemptId: current.id }, signal);
         if (!stillCurrent()) return;
+        if (current.changeOperationId) {
+          await deletePendingConnectorOp(
+            store.getConnectorOpStorage?.(),
+            context.accountId,
+            context.nodeId,
+            { app: "mcp", instance: current.serverId },
+            current.changeOperationId,
+          );
+        }
         setAttempt(null);
+        setRefreshTick(t => t + 1);
         return "已取消本次授权。";
       } catch (err) {
         return presetError(err, "取消授权失败。");
@@ -288,40 +403,28 @@ function ConnectedPresetScreen({ store, context, scope, oauthEnabled, preset, is
 
   const handleDisconnect = () => {
     if (!server) return;
-    Alert.alert(
-      `断开 ${preset.name}？`,
-      `断开后将清除 ${preset.name} 的连接配置与授权令牌，当前账号下全部 Bot 将不再挂载其工具。`,
-      [
-        { text: "取消", style: "cancel" },
-        {
-          text: "断开连接",
-          style: "destructive",
-          onPress: () => {
-            setLocalNotice(null);
-            run(async signal => {
-              try {
-                await previewAndApplyConnectorChange(
-                  store,
-                  context,
-                  {
-                    target: { app: "mcp", instance: server.serverId },
-                    expectedRevision: Math.max(1, server.revision),
-                    change: { kind: "disconnect" },
-                  },
-                  signal,
-                );
-                if (!stillCurrent()) return;
-                setAttempt(null);
-                setView({ state: "ready", server: null });
-                return `已断开 ${preset.name} 连接。`;
-              } catch (err) {
-                return presetError(err, `断开 ${preset.name} 失败。`);
-              }
-            });
-          },
-        },
-      ],
-    );
+    setLocalNotice(null);
+    run(async signal => {
+      try {
+        const target: BotConnectorTarget = { app: "mcp", instance: server.serverId };
+        const expectedRevision = await resolveSlotRevision(store, context, target, signal);
+        const prev = await store.connectorAccess(context, {
+          schemaVersion: 1,
+          action: "preview",
+          target,
+          expectedRevision,
+          change: { kind: "disconnect" },
+        }, signal);
+        if (!stillCurrent() || prev.action !== "preview") return;
+        setPendingAction({
+          kind: "disconnect",
+          server,
+          preview: { response: prev, label: `断开 ${preset.name}`, dangerous: true },
+        });
+      } catch (err) {
+        return presetError(err, `无法生成断开 ${preset.name} 的预览，请刷新重试。`);
+      }
+    });
   };
 
   const heroStatusLabel = view.state === "loading"
@@ -333,9 +436,9 @@ function ConnectedPresetScreen({ store, context, scope, oauthEnabled, preset, is
         : !server
           ? (preset.authMode === "none" ? "免登录 · 一键即用" : "未连接")
           : server.state === "ready"
-            ? "已连接 · 全部 Bot 共享"
+            ? (server.enabledForBot ? "已连接 · 当前 Bot 可用" : "已连接 · 当前 Bot 未开启")
             : server.state === "needs_auth"
-              ? "待授权登录"
+              ? (preset.authMode === "none" ? "已登记 · 待开启权限" : "待授权登录")
               : server.state === "error" ? "连接异常" : "需重新授权";
 
   const heroStatusTone: ConnectorBadgeTone = view.state === "error"
@@ -347,7 +450,7 @@ function ConnectedPresetScreen({ store, context, scope, oauthEnabled, preset, is
         : "idle";
 
   const toolNames = server?.toolNames ?? [];
-  const needsAuthAction = !server || server.state === "needs_auth" || server.state === "reauthorize" || (preset.authMode === "oauth" && server.state === "error");
+  const needsAuthAction = !server || (preset.authMode === "oauth" && server.state !== "ready");
 
   return (
     <ConnectorPage
@@ -430,7 +533,37 @@ function ConnectedPresetScreen({ store, context, scope, oauthEnabled, preset, is
         </ConnectorInfoCard>
       ) : null}
 
-      {view.state === "ready" ? (
+      {pendingAction ? (
+        <ConnectorPreviewCard
+          preview={pendingAction.preview}
+          busy={busy}
+          confirmLabel={
+            pendingAction.kind === "disconnect"
+              ? `确认断开 ${preset.name}`
+              : pendingAction.kind === "enable_read"
+                ? "确认变更"
+                : "确认并前往授权"
+          }
+          onConfirm={confirmPendingAction}
+          onCancel={() => setPendingAction(null)}
+        />
+      ) : null}
+
+      {!pendingAction && view.state === "ready" && server ? (
+        <ConnectorAccessManager
+          store={store}
+          context={context}
+          target={{ app: "mcp", instance: server.serverId }}
+          currentBotId={context.botId}
+          disabled={busy || !!attempt}
+          refreshTick={refreshTick}
+          onNeedsAuth={opId => startPresetOAuthWithOperation(server, opId)}
+          onApplied={() => setRefreshTick(t => t + 1)}
+          onNotice={msg => setLocalNotice(msg)}
+        />
+      ) : null}
+
+      {!pendingAction && view.state === "ready" ? (
         <View style={{ gap: metrics.space.sm }}>
           {attempt ? (
             <>
@@ -467,10 +600,18 @@ function ConnectedPresetScreen({ store, context, scope, oauthEnabled, preset, is
 
           {!attempt && server ? (
             <>
+              {preset.authMode === "none" && !server.enabledForBot ? (
+                <ActionButton
+                  label="开启只读权限"
+                  variant="primary"
+                  disabled={busy}
+                  onPress={handleConnect}
+                />
+              ) : null}
               <ActionButton
                 label={busy ? "正在测试…" : "测试并刷新工具"}
                 variant={server.state === "ready" ? "primary" : "secondary"}
-                disabled={busy}
+                disabled={busy || server.state === "needs_auth"}
                 onPress={handleTest}
               />
               {preset.authMode === "oauth" && server.state === "ready" && oauthEnabled ? (

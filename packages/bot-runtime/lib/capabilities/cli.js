@@ -103,6 +103,64 @@ export function createCliConnectorTools(params) {
     }
     return tools;
 }
+const CLI_UNCERTAIN_NETWORK_RE = /ETIMEDOUT|ECONNRESET|ECONNABORTED|EPIPE|ENETUNREACH|timed\s*out|timeout|connection\s+reset|unexpected\s+eof|socket\s+hang\s+up|broken\s+pipe/iu;
+function hasGitHubWriteReceipt(args, stdout) {
+    // gh writes a single URL on stdout. The extracted display URLs lose comment fragments.
+    const match = /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/(issues|pull)\/([1-9]\d*)(?:#issuecomment-([1-9]\d*))?$/u.exec(stdout.trim());
+    if (!match || match[1].toLowerCase() !== args.repo.toLowerCase())
+        return false;
+    const isPr = args.action === "create_pr" || args.action === "comment_pr";
+    if (match[2] !== (isPr ? "pull" : "issues"))
+        return false;
+    return "number" in args ? match[3] === String(args.number) && !!match[4] : !match[4];
+}
+function classifyFeishuStdoutReceipt(args, stdout) {
+    let parsed;
+    try {
+        parsed = JSON.parse(stdout);
+    }
+    catch {
+        return "unknown";
+    }
+    const record = (v) => v && typeof v === "object" && !Array.isArray(v) ? v : undefined;
+    const obj = record(parsed);
+    if (!obj)
+        return "unknown";
+    if (obj.ok === false || (typeof obj.code === "number" && obj.code !== 0))
+        return "failed";
+    if ((obj.code !== undefined && obj.code !== 0 && obj.code !== "0") || (obj.ok !== undefined && obj.ok !== true))
+        return "unknown";
+    const data = obj.data === undefined ? obj : record(obj.data);
+    if (!data)
+        return "unknown";
+    if (args.action === "im_send") {
+        if (data.receive_id !== undefined && data.receive_id !== args.receiveId)
+            return "unknown";
+        if (args.receiveId.startsWith("oc_") && data.chat_id !== undefined && data.chat_id !== args.receiveId)
+            return "unknown";
+        return typeof data.message_id === "string" && /^om_[A-Za-z0-9][\w-]*$/u.test(data.message_id) ? "succeeded" : "unknown";
+    }
+    const eventId = data.event === undefined ? data.event_id : record(data.event)?.event_id;
+    return typeof eventId === "string" && /^(?!o[mcu]_)[A-Za-z0-9][A-Za-z0-9-]*_[A-Za-z0-9][\w-]*$/u.test(eventId) ? "succeeded" : "unknown";
+}
+function classifyCliWriteOutcome(args, input) {
+    if (input.exitCode === 0) {
+        if (input.truncated)
+            return { ok: false, outcome: "unknown", reasonCode: "cli_truncated_receipt" };
+        const receipt = "repo" in args
+            ? (hasGitHubWriteReceipt(args, input.stdout) ? "succeeded" : "unknown")
+            : classifyFeishuStdoutReceipt(args, input.stdout);
+        if (receipt === "succeeded")
+            return { ok: true, outcome: "succeeded" };
+        if (receipt === "failed")
+            return { ok: false, outcome: "failed", reasonCode: "cli_api_error" };
+        return { ok: false, outcome: "unknown", reasonCode: "cli_missing_receipt" };
+    }
+    if (input.exitCode === null || input.exitCode === undefined || CLI_UNCERTAIN_NETWORK_RE.test(input.stderr)) {
+        return { ok: false, outcome: "unknown", reasonCode: "cli_result_unknown" };
+    }
+    return { ok: false, outcome: "failed", reasonCode: `cli_exit_${input.exitCode}` };
+}
 const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const ghCreateIssueSchema = z.strictObject({
     action: z.literal("create_issue"),
@@ -238,12 +296,19 @@ export function createGitHubWriteTool(params) {
                 approvedSnapshot: prepared.snapshot,
                 beforeOutbound: () => claimOutbound(prepared.approval.connectorBinding.reconcile),
             });
+            const classified = classifyCliWriteOutcome(parsed.data, res);
             ledger.appendAudit({
                 at: now(), event: "capability.github.write",
                 nodeId: scope.nodeId, botId: scope.botId, accountId: scope.accountId,
-                subject: prepared.approval.connectorBinding.action, outcome: res.exitCode === 0 ? "ok" : "error",
+                subject: prepared.approval.connectorBinding.action, outcome: classified.ok ? "ok" : "error",
             });
-            return { ok: res.exitCode === 0, exitCode: res.exitCode, stdout: res.stdout, stderr: res.stderr, urls: [...res.urls] };
+            return {
+                ...classified,
+                exitCode: res.exitCode,
+                stdout: res.stdout,
+                stderr: res.stderr,
+                urls: [...res.urls],
+            };
         },
     });
     return Object.assign(tool, { prepareConnectorApproval: prepareApproval });
@@ -340,12 +405,19 @@ export function createFeishuWriteTool(params) {
                 approvedSnapshot: prepared.snapshot,
                 beforeOutbound: () => claimOutbound(prepared.approval.connectorBinding.reconcile),
             });
+            const classified = classifyCliWriteOutcome(parsed.data, res);
             ledger.appendAudit({
                 at: now(), event: "capability.feishu.write",
                 nodeId: scope.nodeId, botId: scope.botId, accountId: scope.accountId,
-                subject: prepared.approval.connectorBinding.action, outcome: res.exitCode === 0 ? "ok" : "error",
+                subject: prepared.approval.connectorBinding.action, outcome: classified.ok ? "ok" : "error",
             });
-            return { ok: res.exitCode === 0, exitCode: res.exitCode, stdout: res.stdout, stderr: res.stderr, urls: [...res.urls] };
+            return {
+                ...classified,
+                exitCode: res.exitCode,
+                stdout: res.stdout,
+                stderr: res.stderr,
+                urls: [...res.urls],
+            };
         },
     });
     return Object.assign(tool, { prepareConnectorApproval: prepareApproval });

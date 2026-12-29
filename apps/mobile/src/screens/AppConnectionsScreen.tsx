@@ -15,7 +15,7 @@ import {
   type BotMcpServer,
   type BotObsidianConnection,
 } from "@dsh-mobile/protocol";
-import { listAllAccessRows } from "../store/bot-connector-access.ts";
+import { formatPolicySummary, formatServiceLabel, listAllAccessRows } from "../store/bot-connector-access.ts";
 
 import type { PlatformAccountClient } from "../agent/platform-account.ts";
 import type { PlatformSessionRecord } from "../contracts/platform-session.ts";
@@ -47,7 +47,7 @@ import { BotGoogleConnectionScreen } from "./BotGoogleConnectionScreen.tsx";
 import { BotMailConnectionScreen } from "./BotMailConnectionScreen.tsx";
 import { BotMcpConnectionScreen } from "./BotMcpConnectionScreen.tsx";
 import { BotMcpPresetScreen } from "./BotMcpPresetScreen.tsx";
-import { ConnectorHeaderPill, ConnectorInfoCard, ConnectorPage } from "./connector-ui.tsx";
+import { ConnectorCardRow, ConnectorHeaderPill, ConnectorInfoCard, ConnectorPage, ConnectorStatusBadge } from "./connector-ui.tsx";
 import {
   MCP_PRESETS,
   findMcpPresetById,
@@ -137,7 +137,7 @@ const BUILTIN_APPS: readonly BuiltinAppEntry[] = [
     service: "drive",
     icon: "google-drive",
     title: "Google Drive",
-    subtitle: "搜索、读取、创建与更新云端文件",
+    subtitle: "搜索、读取与创建云端文件",
     group: "办公效率",
     keywords: "google drive 云盘 云端硬盘 文档 文件",
   },
@@ -177,7 +177,7 @@ const BUILTIN_APPS: readonly BuiltinAppEntry[] = [
     connector: "wecom",
     icon: "wecom",
     title: "企业微信",
-    subtitle: "读写文档、日程与企业协同数据",
+    subtitle: "受控搜索与查看云文档",
     group: "办公效率",
     keywords: "wecom 企业微信 企微 文档 日程 协同",
   },
@@ -869,7 +869,48 @@ function ConnectorHubScreen({ store, target, hasBotTarget, dshDirectory, onRefre
 
           {failed ? <Hint accessibilityLiveRegion="polite">部分连接状态读取失败。可在应用行重试，或下拉刷新全部。上次核实的状态仅供参考。</Hint> : null}
           {hasBotTarget && target && current && store?.isCurrentConnectorAccess?.(context) ? (
-            <Hint>{`正在查看「${target.displayName}」的可用应用（同一账号同托管节点共享；可进入具体应用单独关闭此 Bot，或在账号级调整权限）。`}</Hint>
+            <>
+              <Hint>{`正在查看「${target.displayName}」的可用应用（同一账号同托管节点共享；可进入具体应用单独关闭此 Bot，或在账号级调整权限）。`}</Hint>
+              {summary.reads.access?.state === "ready" && summary.access.length > 0 && category === "all" && !query.trim() ? (
+                <ConnectorInfoCard
+                  title={`「${target.displayName}」当前有效权限`}
+                  hint="按此 Bot 视角实时汇总；点按任意条目可进入对应应用调整权限或单独关闭此 Bot。"
+                >
+                  {summary.access.map((row, idx) => {
+                    const screenId: BotConnectorScreenId = row.target.app === "google"
+                      ? (row.service === "gmail" ? "gmail" : row.service === "drive" ? "google-drive" : "google-calendar")
+                      : row.target.app === "qq" ? "mail"
+                        : row.target.app === "mcp" ? "mcp"
+                          : row.target.app;
+                    const label = row.target.app === "mcp"
+                      ? `MCP · ${row.instanceLabel ?? row.target.instance}`
+                      : formatServiceLabel(row.service);
+                    const blocked = row.blocked === true;
+                    const effectiveCount = row.effectiveActions ? row.effectiveActions.length : row.policy.actions.length;
+                    const badgeLabel = row.connection === "disconnected"
+                      ? "未连接"
+                      : row.connection === "reauthorize"
+                        ? "需重授权"
+                        : blocked
+                          ? (row.blockedBy === "app" ? "此 Bot 已关闭整应用" : "此 Bot 已关闭")
+                          : formatPolicySummary(row.policy);
+                    const tone = row.connection === "connected" && !blocked && effectiveCount > 0
+                      ? "connected" as const
+                      : row.connection === "reauthorize" ? "warn" as const : "idle" as const;
+                    return (
+                      <ConnectorCardRow
+                        key={`${row.target.app}:${row.target.instance}:${row.service}`}
+                        divider={idx > 0}
+                        label={label}
+                        subtitle={row.accountLabel ?? undefined}
+                        value={<ConnectorStatusBadge label={badgeLabel} tone={tone} />}
+                        onPress={() => openConnector(screenId)}
+                      />
+                    );
+                  })}
+                </ConnectorInfoCard>
+              ) : null}
+            </>
           ) : null}
           {hasBotTarget && current && store && context.managedSkillSpaceId && category === "all" && !query.trim() ? (
             <BotManagedSkills store={store} context={context} refreshTick={refreshTick} />

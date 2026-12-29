@@ -133,9 +133,19 @@ test("custom remote MCP supports Bearer/headers auth, mounts read & write tools 
     bearerToken: "secret-mcp-token",
   });
   assert.equal(created.action, "create");
-  assert.equal(created.server.state, "ready");
-  assert.equal(created.server.toolCount, 2);
-  assert.equal(created.server.enabledForBot, true);
+  assert.equal(created.server.state, "needs_auth");
+  assert.equal(created.server.toolCount, null);
+  // P1-03: registration alone must NOT grant Bot access before explicit preview + apply
+  assert.equal(created.server.enabledForBot, false);
+
+  const target = { app: "mcp", instance: created.server.serverId };
+  const pEnable = await access.rpc(account, {
+    schemaVersion: 1, action: "preview", target, expectedRevision: 1,
+    change: { kind: "service", policy: { service: "mcp", actions: ["read"], resource: { kind: "account" }, groupRead: false, scheduleRead: false } },
+  });
+  await access.rpc(account, {
+    schemaVersion: 1, action: "apply", previewId: pEnable.previewId, expectedRevision: pEnable.revision, operationId: makeOpId(),
+  });
 
   // Encrypted at rest in ledger.sqlite
   const row = ledger.mcp.get(JSON.stringify(["platform", "https://cetus.example", "node", "alice"]));
@@ -146,6 +156,8 @@ test("custom remote MCP supports Bearer/headers auth, mounts read & write tools 
   assert.deepEqual(otherAccountList.servers, []);
   const secondBotList = await service.request(otherBot, { action: "list" });
   assert.equal(secondBotList.servers.length, 1);
+  assert.equal(secondBotList.servers[0].state, "ready");
+  assert.equal(secondBotList.servers[0].toolCount, 2);
   assert.equal(secondBotList.servers[0].enabledForBot, true);
 
   // Mounts BOTH read and write tools with requireApproval = false
@@ -162,7 +174,6 @@ test("custom remote MCP supports Bearer/headers auth, mounts read & write tools 
   }
 
   // Per-Bot exception disables only `account` (first Bot), leaving `otherBot` enabled
-  const target = { app: "mcp", instance: created.server.serverId };
   const initialRev = (await access.rpc(account, { schemaVersion: 1, action: "list", view: "apps" })).items.find(r => r.target.app === "mcp" && r.target.instance === target.instance).revision;
   const pBlock = await access.rpc(account, {
     schemaVersion: 1, action: "preview", target, expectedRevision: initialRev,

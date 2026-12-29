@@ -295,6 +295,20 @@ export class ConnectorAccessStore {
             return { replayed: false, row };
         });
     }
+    /** An explicit cancel can arrive before apply. An empty digest never matches a real preview. */
+    cancelIfMissing(ownerKey, operationId, now) {
+        return this.#atomic(() => {
+            const prior = this.getChange(ownerKey, operationId);
+            if (prior)
+                return prior;
+            const row = {
+                ownerKey, operationId, slotKey: "", digest: "", state: "cancelled",
+                revision: null, code: null, expiresAt: null, updatedAt: now,
+            };
+            this.upsertChangeInTx(row);
+            return row;
+        });
+    }
     commitServicePolicy(input) {
         if (!isBotConnectorPolicyForApp(input.app, input.policy)) {
             throw new BotError("protocol/args-invalid", "invalid connector service policy");

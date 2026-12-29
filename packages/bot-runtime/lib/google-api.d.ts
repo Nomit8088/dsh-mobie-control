@@ -10,6 +10,17 @@ export declare function googleScopesForPolicy(policy: BotConnectorPolicy): strin
 export declare function googleGrantedActionsFromScopes(scopes: readonly string[]): Map<BotGoogleService, Set<string>>;
 export declare function googleScopeShortLabel(scope: string): string;
 export declare function googleScopeLabels(scopes: readonly string[]): string[];
+export declare const GOOGLE_CALENDAR_MAX_SUMMARY = 240;
+export declare const GOOGLE_CALENDAR_MAX_LOCATION = 400;
+export declare const GOOGLE_CALENDAR_MAX_DESCRIPTION = 4000;
+export declare const GOOGLE_CALENDAR_MAX_ATTENDEES = 20;
+export declare const GOOGLE_GMAIL_MAX_SUBJECT = 240;
+export declare const GOOGLE_GMAIL_MAX_HEADER = 500;
+export declare const GOOGLE_GMAIL_MAX_IN_REPLY_TO = 256;
+export declare const GOOGLE_GMAIL_MAX_BODY_CHARS = 32768;
+export declare const GOOGLE_DRIVE_MAX_NAME = 200;
+export declare const GOOGLE_DRIVE_MAX_CONTENT_CHARS = 32768;
+export declare const GOOGLE_DRIVE_CREATE_MIME_TYPES: readonly ["text/plain", "text/markdown", "text/csv", "application/vnd.google-apps.document"];
 export interface GoogleOAuthTokens {
     accessToken: string;
     refreshToken?: string;
@@ -34,6 +45,7 @@ export interface GoogleCalendarEventMeta {
     readonly hasRecurrence: boolean;
     readonly status?: string;
     readonly updated?: string;
+    readonly cetusWriteId?: string;
     readonly url?: string;
 }
 export interface GoogleDriveFileMeta {
@@ -76,6 +88,12 @@ type GoogleConfig = {
     clientSecret: string;
     redirectUri: string;
 };
+/** Calendar stores a zone on each supplied dateTime, never on the event or an all-day date. */
+export declare function canApplyCalendarTimeZone(input: {
+    timeZone?: string;
+    start?: string;
+    end?: string;
+}): boolean;
 export declare class GoogleApi {
     #private;
     constructor(config: GoogleConfig, fetcher?: typeof fetch);
@@ -86,8 +104,12 @@ export declare class GoogleApi {
         subject: string;
         email: string;
     }>;
-    search(accessToken: string, service: BotGoogleService, query: string, signal?: AbortSignal): Promise<GoogleSearchResult[]>;
-    read(accessToken: string, service: BotGoogleService, id: string, signal?: AbortSignal): Promise<GoogleItem | null>;
+    search(accessToken: string, service: BotGoogleService, query: string, signal?: AbortSignal, options?: {
+        readonly driveAllowedIds?: readonly string[];
+    }): Promise<GoogleSearchResult[]>;
+    read(accessToken: string, service: BotGoogleService, id: string, signal?: AbortSignal, options?: {
+        readonly driveAllowedIds?: readonly string[];
+    }): Promise<GoogleItem | null>;
     sendMail(accessToken: string, input: {
         readonly to: string;
         readonly subject: string;
@@ -124,12 +146,14 @@ export declare class GoogleApi {
     updateCalendarEvent(accessToken: string, input: {
         readonly id: string;
         readonly ifMatch?: string;
+        readonly writeToken?: string;
         readonly summary?: string;
         readonly start?: string;
         readonly end?: string;
         readonly timeZone?: string;
         readonly description?: string;
         readonly location?: string;
+        readonly attendees?: readonly string[];
         readonly sendUpdates?: "all" | "externalOnly" | "none";
     }, signal?: AbortSignal): Promise<GoogleSearchResult & {
         readonly etag?: string;
@@ -138,7 +162,7 @@ export declare class GoogleApi {
     deleteCalendarEvent(accessToken: string, id: string, signal?: AbortSignal, options?: {
         readonly ifMatch?: string;
         readonly sendUpdates?: "all" | "externalOnly" | "none";
-    }): Promise<GoogleItem>;
+    }): Promise<GoogleSearchResult>;
     createDriveFile(accessToken: string, input: {
         readonly name: string;
         readonly content: string;

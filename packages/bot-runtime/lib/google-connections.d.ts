@@ -60,12 +60,14 @@ export type BotGoogleToolRequest = {
     readonly service: "calendar";
     readonly id: string;
     readonly ifMatch?: string;
+    readonly writeToken?: string;
     readonly summary?: string;
     readonly start?: string;
     readonly end?: string;
     readonly timeZone?: string;
     readonly description?: string;
     readonly location?: string;
+    readonly attendees?: readonly string[];
     readonly sendUpdates?: "all" | "externalOnly" | "none";
 } | {
     readonly action: "delete_event";

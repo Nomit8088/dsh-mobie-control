@@ -11,6 +11,17 @@ export interface PrivateConnectorReconcileDeps {
 
 export type ConnectorReconcileOutcome = "succeeded" | "unknown" | "revoked";
 
+function sameAttendeeList(actual: readonly string[], expected: readonly string[]): boolean {
+  const norm = (list: readonly string[]) => [...new Set(list.map(e => e.trim().toLowerCase()).filter(Boolean))].sort();
+  const a = norm(actual);
+  const b = norm(expected);
+  return a.length === b.length && a.every((v, idx) => v === b[idx]);
+}
+
+function readStringArray(value: unknown): readonly string[] | undefined {
+  return Array.isArray(value) && value.every(v => typeof v === "string") ? value : undefined;
+}
+
 export function parseConnectorWriteBinding(raw: string | undefined): ConnectorWriteCardBinding | null {
   if (!raw) return null;
   try {
@@ -72,17 +83,38 @@ export async function reconcileConnectorWrite(
         signal,
         approvedSnapshot: binding.snapshot,
       });
-      if (!meta) return "unknown";
+      if (!meta || meta.id !== eventId) return "unknown";
+
+      const expectedAttendees = readStringArray(rec.expectedAttendees);
+      if (expectedAttendees !== undefined) {
+        if (!sameAttendeeList(meta.attendees, expectedAttendees)) return "unknown";
+      } else if (action === "create_event" || rec.expectedAttendees !== undefined) {
+        return "unknown";
+      }
+      if (rec.expectedTimeZone !== undefined) {
+        // A PATCH applies the zone to the explicitly supplied bounds only. Both must match
+        // when both were approved, even if their UTC offsets happen to be identical.
+        if (typeof rec.expectedTimeZone !== "string" || !rec.expectedTimeZone
+          || (!rec.expectedStart && !rec.expectedEnd)
+          || (rec.expectedStart && meta.startTimeZone !== rec.expectedTimeZone)
+          || (rec.expectedEnd && meta.endTimeZone !== rec.expectedTimeZone)) return "unknown";
+      }
+      if ((rec.expectedLocation !== undefined && (meta.location ?? "") !== rec.expectedLocation)
+        || (rec.expectedDescription !== undefined && (meta.description ?? "") !== rec.expectedDescription)) return "unknown";
 
       if (action === "create_event") {
+        // Only a freshly generated per-operation deterministic cetus* eventId uniquely proves THIS create succeeded.
+        if (!/^cetus[a-v0-9]{20,}$/u.test(eventId)) return "unknown";
         const expectedSummary = typeof rec.expectedSummary === "string" ? rec.expectedSummary : undefined;
         const expectedStart = typeof rec.expectedStart === "string" ? rec.expectedStart : undefined;
         const expectedEnd = typeof rec.expectedEnd === "string" ? rec.expectedEnd : undefined;
         if (
-          meta.id === eventId
-          && (!expectedSummary || meta.summary === expectedSummary)
-          && (!expectedStart || meta.start === expectedStart)
-          && (!expectedEnd || meta.end === expectedEnd)
+          expectedSummary
+          && expectedStart
+          && expectedEnd
+          && meta.summary === expectedSummary
+          && meta.start === expectedStart
+          && meta.end === expectedEnd
         ) {
           return "succeeded";
         }
@@ -90,13 +122,18 @@ export async function reconcileConnectorWrite(
       }
 
       if (action === "update_event") {
+        // NEVER rely on ETag, updated time, or field equality alone (another user may have edited the event).
+        // Require our unique per-operation private marker (`extendedProperties.private.cetusWriteId`) AND
+        // verify EVERY changed field recorded in the approval binding (including attendees / empty attendees!).
         const beforeEtag = typeof rec.beforeEtag === "string" ? rec.beforeEtag : undefined;
+        const writeToken = typeof rec.writeToken === "string" ? rec.writeToken : undefined;
         const expectedSummary = typeof rec.expectedSummary === "string" ? rec.expectedSummary : undefined;
         const expectedStart = typeof rec.expectedStart === "string" ? rec.expectedStart : undefined;
         const expectedEnd = typeof rec.expectedEnd === "string" ? rec.expectedEnd : undefined;
         if (
-          meta.id === eventId
-          && beforeEtag
+          beforeEtag
+          && writeToken && writeToken.length >= 16
+          && meta.cetusWriteId === writeToken
           && meta.etag !== beforeEtag
           && (!expectedSummary || meta.summary === expectedSummary)
           && (!expectedStart || meta.start === expectedStart)
@@ -112,59 +149,21 @@ export async function reconcileConnectorWrite(
   }
 
   // Gmail reconciliation: NEVER escalate scope to read if gmail.readonly wasn't granted.
-  // Without an exact upstream receipt or verified read-only match, keep `unknown`.
+  // Without an exact upstream receipt or unique per-operation proof, keep `unknown`.
   if (binding.kind === "google_gmail") {
     return "unknown";
   }
 
-  // Google Drive update reconciliation via pure-read file metadata (version / modifiedTime).
-  if (binding.kind === "google_drive" && deps.google) {
-    const rec = binding.reconcile;
-    const action = typeof rec.action === "string" ? rec.action : binding.action;
-    const fileId = typeof rec.fileId === "string" ? rec.fileId : undefined;
-    const beforeVersion = typeof rec.beforeVersion === "string" ? rec.beforeVersion : undefined;
-    const beforeModifiedTime = typeof rec.beforeModifiedTime === "string" ? rec.beforeModifiedTime : undefined;
-    if (action !== "update_file" || !fileId) return "unknown";
-    try {
-      const meta = await deps.google.inspectDriveFile(actor, fileId, assertAccess, { signal });
-      if (!meta) return "unknown";
-      const versionChanged = (beforeVersion && meta.version && meta.version !== beforeVersion)
-        || (beforeModifiedTime && meta.modifiedTime && meta.modifiedTime !== beforeModifiedTime);
-      const expectedName = typeof rec.expectedName === "string" ? rec.expectedName : undefined;
-      if (versionChanged && (!expectedName || meta.name === expectedName)) {
-        return "succeeded";
-      }
-      return "unknown";
-    } catch {
-      return "unknown";
-    }
+  // Google Drive reconciliation: NEVER infer success from version, modifiedTime, or name changes alone.
+  // Without unique per-operation cryptographic proof persisted atomically, keep `unknown`.
+  if (binding.kind === "google_drive") {
+    return "unknown";
   }
 
-  // QQ Mail pure-read reconciliation (EXAMINE + BODY.PEEK):
-  // - mark_read / mark_unread verify folder + UIDVALIDITY + UID + \Seen flag
-  // - send stays `unknown` when SMTP response was lost (NEVER auto-resends!)
-  if (binding.kind === "qq_mail" && deps.mail) {
-    const rec = binding.reconcile;
-    const action = typeof rec.action === "string" ? rec.action : binding.action;
-    if (action !== "mark_read" && action !== "mark_unread") return "unknown";
-    const uid = typeof rec.uid === "number" ? rec.uid : undefined;
-    const folder = typeof rec.folder === "string" ? rec.folder : undefined;
-    const expectedUidValidity = typeof rec.uidValidity === "number" ? rec.uidValidity : undefined;
-    if (!uid) return "unknown";
-    try {
-      const res = await deps.mail.executeForActor(
-        actor,
-        { action: "read", provider: "qq", uid, ...(folder ? { folder } : {}) },
-        assertAccess,
-        { signal, readOnlyOnly: true, scene: "private" },
-      );
-      if (res.action !== "read") return "unknown";
-      if (expectedUidValidity !== undefined && res.message.uidValidity !== expectedUidValidity) return "unknown";
-      const expectedUnseen = action === "mark_unread";
-      return res.message.unseen === expectedUnseen ? "succeeded" : "unknown";
-    } catch {
-      return "unknown";
-    }
+  // QQ Mail reconciliation: IMAP \Seen flag or folder state can be changed by other mail clients,
+  // and SMTP has no idempotent unique receipt. Without unique per-operation proof, keep `unknown`.
+  if (binding.kind === "qq_mail") {
+    return "unknown";
   }
 
   return "unknown";

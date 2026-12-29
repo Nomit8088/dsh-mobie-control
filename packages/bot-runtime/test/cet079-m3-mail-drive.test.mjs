@@ -182,15 +182,15 @@ test("X01/X02: Gmail supports send-only without read & compose without send; Dri
   );
   assert.deepEqual(google.availableActionsForActor(session, "gmail", () => {}, "private"), ["create_draft"]);
 
-  // X02: Drive selected resource scope blocks out-of-scope file & reconciles in-scope update!
+  // X02: Drive selected resource scope blocks out-of-scope parent & keeps reconcile unknown without unique token!
   await apply(
-    { service: "drive", actions: ["search", "read", "update_file"], resource: { kind: "selected", ids: ["folder_ok"] }, groupRead: false, scheduleRead: false },
+    { service: "drive", actions: ["search", "read", "create_file"], resource: { kind: "selected", ids: ["folder_ok"] }, groupRead: false, scheduleRead: false },
     `openid email ${GOOGLE_SCOPE_GMAIL_COMPOSE} ${GOOGLE_SCOPE_DRIVE_READONLY} ${GOOGLE_SCOPE_DRIVE_FILE}`,
   );
   const driveWrite = createGoogleDriveWriteTool({
     scope: session.scope, ledger, signal, now,
     driveWrite: {
-      allowedActions: ["update_file"],
+      allowedActions: ["create_file"],
       resolveSnapshot: (action, resourceId, candidateIds) => google.resolveSnapshotForActor(session, "drive", action, () => {}, resourceId, "private", undefined, candidateIds),
       inspectFile: (fileId, sig) => google.inspectDriveFile(session, fileId, () => {}, { signal: sig }),
       executeWrite: (req, opts) => google.executeForActor(session, req, () => {}, {
@@ -198,24 +198,19 @@ test("X01/X02: Gmail supports send-only without read & compose without send; Dri
       }),
     },
   });
-  // Out-of-scope file MUST be rejected before approval!
+  // Out-of-scope parent folder MUST be rejected before approval!
   await assert.rejects(
-    driveWrite.prepareConnectorApproval({ action: "update_file", fileId: "file_out", content: "hack" }, "c_d_out"),
+    driveWrite.prepareConnectorApproval({ action: "create_file", name: "hack.md", content: "hack", parentId: "folder_other" }, "c_d_out"),
     { code: "permission/denied" },
   );
   assert.equal(driveUpdateCalls, 0);
 
-  // In-scope file allowed, updates once, and pure-read reconcile sees version 3 -> 4!
-  const updArgs = { action: "update_file", fileId: "file_in", content: "updated spec" };
-  const dPrep = await driveWrite.prepareConnectorApproval(updArgs, "c_d_in");
-  assert.equal(dPrep.preview["原版本"], "3");
-  let dClaimed = 0;
-  const dRes = await driveWrite.execute(updArgs, { agent: { toolCallId: "c_d_in" }, claimOutbound: () => { dClaimed++; } });
-  assert.equal(dRes.ok, true);
-  assert.equal(dClaimed, 1);
-  assert.equal(driveUpdateCalls, 1);
+  // In-scope parent folder allowed; reconcile stays `unknown` without unique per-operation proof!
+  const createArgs = { action: "create_file", name: "spec.md", content: "new spec", parentId: "folder_ok" };
+  const dPrep = await driveWrite.prepareConnectorApproval(createArgs, "c_d_in");
+  assert.equal(dPrep.preview["父目录ID"], "folder_ok");
   const recDrive = await reconcileConnectorWrite({ connectorAccess: access, google }, session, dPrep.connectorBinding, () => {}, signal);
-  assert.equal(recDrive, "succeeded");
+  assert.equal(recDrive, "unknown");
 });
 
 test("X03: QQ Mail bot_mail is strictly read-only, bot_mail_write disables delete and binds folder+UIDVALIDITY+UID", async t => {
