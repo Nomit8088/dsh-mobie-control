@@ -1,6 +1,30 @@
 # 功能现状与环境依赖
 
+## 工作台新建会话与 Agent Team 首发
+
+2026-12-29，基于 `889e63a9`。实装 Bridge 2.1.0 和修复前源码在隔离测试中都把首轮前的空白主会话排除在 Team 检查之外，显式开关时首发中断。修复需升级 Bridge，手机界面和恢复操作需升级 App。尚未发布或安装。
+
+本轮工作台与应用连接在 macOS、Node 24.22.3、pnpm 11.7.0 和 Chromium Headless Shell 1255 下验证。`pnpm verify` 完成四包编译、两组类型检查、十组测试（8135 项中 8102 通过、33 条件跳过、0 失败）、文档和发布元数据检查。`pnpm --filter @dsh-mobile/mobile export:android` 完成 1505 个模块的 JS 导出。另在安装版 RC1 的环境与沙箱检查开启时通过 82 项定向测试。跳过项包括需要宿主或私网监听的集成、真实样本、额外渲染依赖、Android 签名工具、Windows 和 Caddy 的用例。本轮没有构建签名 APK、安装或部署。
+
+| 事项 | 已有证据 | 待现场核实 |
+| --- | --- | --- |
+| CET-015、CET-081 | [App 与 Bridge 串联测试](../../apps/mobile/test/platform-new-session-team-integration.test.mjs)使用模拟 RC1 宿主，覆盖跟随默认、显式开关、附件和拒绝。配合[权限边界](../../packages/dsh-mobile-bridge/test/collaboration.test.mjs)和[恢复测试](../../apps/mobile/test/platform-new-session.test.mjs)核对本机普通主会话、读写顺序、原会话复用与不自动发送。 | 已安装 RC1 的环境与沙箱检查单独通过。仍需真实电脑和手机联调，含断线、相同草稿重试和附件一次送达。 |
+| CET-082 | [组件测试](../../apps/mobile/test/new-session-layout.test.mjs)在模拟窄屏和大字环境检查键盘展开、长文、模型与发送栏、图片预览、移除和上传失败恢复。 | Android 中文输入法、横竖屏切换、光标可见性、灰色转圈、慢网重试和 TalkBack。 |
+
 ## CET-079 应用权限与写入确认
+
+### 当前账号共享与工具目录
+
+同一账号的托管 Bot 使用[同一绑定节点](../../packages/gateway/test/cet028-bots.test.mjs)。升级后旧单 Bot 关闭项失效，升级前核对[服务范围与备份](../../deploy/bot-runtime/README.md#节点侧应用连接器与自定义远程-mcp)。App、Bot Runtime 和内部协议配套升级。
+
+整仓验证后追加了[个人群聊 WebSocket 回归](../../packages/bot-runtime/test/transport-e2e.test.mjs)。修复前，私聊可读但未开放群读的服务仍出现在群聊。现在分别验证关闭、开启、撤销群读时的路由和工具列表，群内不会挂载 MCP 写工具。GitLab、Obsidian 等独立连接器仍按原规则处理。重新编译 Bot Runtime 后，`pnpm typecheck`、`pnpm test:bot`（2460 通过、3 跳过、0 失败）及 `pnpm test:personal`（33 通过、2 跳过、0 失败）通过。以上复测与整仓统计有重叠。
+
+| 事项 | 已有证据 | 待现场核实 |
+| --- | --- | --- |
+| CET-079 | [授权与隔离](../../packages/bot-runtime/test/cet079-m1-access.test.mjs)、[存量例外迁移](../../packages/bot-runtime/test/connector-access-store.test.mjs)、[多实例连接](../../packages/bot-runtime/test/phase2-app-connections.test.mjs)和[MCP 动作](../../packages/bot-runtime/test/p2-mcp-actions.test.mjs)覆盖账号共享、旧请求拒绝、旧审批失效、读写策略与撤权。 | 真实第三方 OAuth、邮箱、CLI 和 MCP，双机并发确认、写后断网、撤权和节点重启。 |
+| CET-083 | [界面](../../apps/mobile/test/ui.app-connections.test.mjs)、[手机握手](../../apps/mobile/test/bot-connection-and-store.test.mjs)与[节点回环](../../packages/bot-runtime/test/transport-e2e.test.mjs)核对 66 项样本、旧端 64 个名称和缺项提示，支持按中文及原名搜索。[多服务测试](../../packages/bot-runtime/test/p2-mcp.test.mjs)核对帧预算和无额外请求。 | 真实 Notion 登录、旧缓存刷新、亮暗主题、长标识和搜索。发现的工具须另行满足节点审核和账号授权。 |
+
+### 原版验证记录（单 Bot 关闭已由账号共享取代）
 
 2026-12-29，以 `3b823e47a1679ee3cf1eca6f11975577cfeaf7dd` 为基线验证工作区中的权限与写入确认变更。App、Bot Runtime 和内部协议包同步使用。未发布、未部署。
 
@@ -356,7 +380,7 @@ P4～P8 已合入，见[当前进度](../开发设计/Cetus多端智能调度与
 | 托管实例与 `mobile/v3` | App 登录后优先经 `POST /api/v1/business-connect` 单次持钥请求获取绑定、短期租约与在线状态（遇旧版 Gateway 自动降级为并发 `/business-bindings` + `/business-leases`）并接入 `/mobile/v3`（已完全移除废弃的 `mobile/v2` 链路）。生产固定 owner 验证宿主 provider、物理历史域、认领和当前 checkpoint；共享及模式转换受完整协调门控约束。[平台协议](platform.md) |
 | Android 交互反馈 | 工作台待处理折叠和排序、聊天进度与摘要、转轮标记、面板拖动和文件预览转场已接入。已验证 Android JS 导出、原生模块调试单测与 ARM64 Debug 构建。键盘跟随、预测返回、触感、读屏与流畅度待真机验收。[界面规范](../app/ui-style.md) · [设备回归](../app/development.md#验证范围) |
 | Android 首页与会话窗口 | 曾连接电脑的有效登录可直接进入首页，连接恢复与前台探活异步/事件驱动执行。首页按工作区层级树查看在线及本机加密缓存会话、待处理事项和会话搜索，并提供跨电脑「全局收件箱」前台按需聚合待审批/待回答卡片与运行中会话一键直达。离线缓存会话支持向本机加密离线待发队列写入、编辑和删除消息，恢复实时连接后在输入区上方以确认条显式人工确认发送（严禁自动重放）。会话时间线提供富 Markdown、行内折叠工具、命令结果、实时思考、「记录转轮」与悬浮定位钮，顶栏使用带状态环的助手头像，输入区提供模型、思考强度、权限预设、拍照、相册、文件、`@` 引用、`/` 命令与技能，以及排队和介入。组件统一定型为 `ui/codex` 风格。[App 使用](../app/usage.md#实例会话与文件托管首页) |
-| [工作台会话协作](../app/usage.md#任务进度和会话活动) | 已接入加权任务进度、分层报告图与子报告、讨论及控制请求、会话详情中的 Agent Team（含错误分类与回读对账，CET-14）、新建会话草稿三态 Team 首发前预设（CET-15）、独立子代理会话和任务输出页。新接口限独占实例所有者，不改 `session/create` 线协议。隔离单测已覆盖错误细分、协商交集、应用回读顺序与失败重试不重发；真实 DSH 与 Android 联调待验收，重点核对旧端降级、权限撤销、暂停生效、团队模式读回与报错码、新建会话 Team 首发、子代理唤醒、回执丢失及窄屏图表。 |
+| [工作台会话协作](../app/usage.md#任务进度和会话活动) | 已接入加权任务进度、分层报告图与子报告、讨论及控制请求、会话详情中的 Agent Team（含错误分类与回读对账，CET-14）、新建会话草稿三态 Team 首发前预设及空白主会话授权核对（CET-015、CET-081）、独立子代理会话和任务输出页。新接口限独占实例所有者，不改 `session/create` 线协议。隔离单测已覆盖错误细分、协商交集、应用回读顺序与失败重试不重发；真实 DSH 与 Android 联调待验收，重点核对旧端降级、权限撤销、暂停生效、团队模式读回与报错码、新建会话 Team 首发、子代理唤醒、回执丢失及窄屏图表。 |
 | Bot 任务进度事实来源 | 仅在宿主提供 Timeline 且满足相应授权时，工作台 `session/timeline/get` 和独立 `session/timeline/summary` 才可读取时间线。本次 [RC1 实装](#bridge-宿主适配-cet-076)没有该服务。`bot/v1/coord-view` 只表示 Runtime 协调账本，当前没有通过 Bridge 暴露 Timeline revision、宿主 ETA、`timeline_pull`、watch 或事件游标。summary handler 已 fail-closed 要求 Timeline capability、lease/policy scope digest、workspace owner 和可信 projection verifier。缺少真实 verifier 时保持拒绝，整体保持 `review-required`。详见[时间线进度规范](timeline-progress.md)。 |
 | Android 会话面板、压缩与回合 diff | 外观支持独立开关，关闭时入口移至右上角会话详情。顶部卡片显示时间线或原计划与待办，以及会话活动。`/compact` 使用独立长操作时限，回合文件变更使用 `workspace/changes` 和原生快照；协商 `workspace/git-diff` / `workspace/tree` 后在会话详情开放工作区累计 Git Diff（复用 `TurnDiffModal` 高亮、横屏与行引用）及只读文件树与代码预览（复用 `DeliverablePreviewModal`）。具备宿主能力时支持从已验证回合结束事件分叉。[App 使用](../app/usage.md#实例会话与文件托管首页) |
 | Android 手机横屏 | 支持隐藏顶部状态栏、电脑侧栏收起、紧凑聊天和右侧详情、Bots 顶部置顶区，以及设置首页的响应式入口布局。目标设备上的正反横屏、刘海和系统导航样式、软键盘与横屏可读高度待验。[手机横屏](../app/usage.md#手机横屏) |
@@ -474,7 +498,7 @@ Stage 1–4 代码与自动化门禁均已接入工作区（基于 `1af8523` 叠
 | 真实网络与 GitLab | 从目标运行容器访问真实 GitLab，核对公网 HTTPS/443、获准的内网 DNS/端口与证书、实际令牌权限、读取与审批后写入。 |
 | 真实 CTeam | 获取目标部署的正式接口契约，按真实映射验证令牌、`userId`、工作项搜索、编号匹配与 UUID 详情。仓库夹具使用模拟路由与响应。 |
 | Obsidian 实际仓库 | 在包含 291 个文件的实际 Vault 上核对 HTTPS Git 初次同步、笔记读写、Skills 导入、同步冲突保留与恢复。 |
-| Android 真机 | 核对 GitLab 多实例、CTeam 的按权显隐、Obsidian 连接/同步/写入策略、单 Bot 开关和确认卡片。 |
+| Android 真机 | 核对 GitLab 多实例、CTeam 的按权显隐、Obsidian 连接/同步/写入策略、账号共享和确认卡片。 |
 | 真实定时触发与推送 | 在目标环境验收只读数据汇总、授权和共享日配额，并从真实 FCM 或已配置 Webhook 核验零正文提醒及点击定位。 |
 
 ## V1 Bot 与双形态 App 验收状态（2026-12-01）

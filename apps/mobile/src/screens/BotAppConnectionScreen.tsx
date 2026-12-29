@@ -11,7 +11,6 @@ import {
   type BotObsidianWritePolicy,
 } from "@dsh-mobile/protocol";
 import { humanizeBotRpcError, type BotAppConnector, type BotStore } from "../store/bot-store.ts";
-import { CodexSwitch } from "../ui/codex/Controls.tsx";
 import { ActionButton, Hint, text } from "../ui/codex/Primitives.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
 import { usePlatformAction } from "../ui/codex/usePlatformAction.ts";
@@ -22,7 +21,7 @@ type ConnectedProps = {
   store: BotStore;
   context: BotContextV1;
   isCurrent: () => boolean;
-  botName?: string;
+  hasBotTarget: boolean;
   onClose: () => void;
 };
 
@@ -40,7 +39,7 @@ export function BotAppConnectionScreen({ kind, context, store, ...props }: Omit<
     return (
       <ConnectorPage title={service.title} onBack={props.onClose}>
         <ConnectorDetailHero icon={kind} title={service.title} subtitle={service.subtitle} statusLabel={context ? "暂不可用" : "离线"} />
-        <Hint>{context ? "当前 Bot 的节点或账号尚未开放此连接器。" : "请返回连接应用列表并同步账号服务。"}</Hint>
+        <Hint>{context ? "当前节点或账号尚未开放此连接器。" : "请返回连接应用列表并同步账号服务。"}</Hint>
       </ConnectorPage>
     );
   }
@@ -71,7 +70,7 @@ function useConnectionAction(kind: BotAppConnector, { store, context, isCurrent 
 }
 
 function GitLabScreen(props: ConnectedProps) {
-  const { store, context, botName, onClose } = props;
+  const { store, context, onClose } = props;
   const { busy, notice, current, perform } = useConnectionAction("gitlab", props);
   const [connections, setConnections] = useState<readonly BotGitLabConnection[] | null>(null);
   const [editing, setEditing] = useState<BotGitLabConnection | "new" | null>(null);
@@ -111,14 +110,12 @@ function GitLabScreen(props: ConnectedProps) {
     });
   };
 
-  const change = (connection: BotGitLabConnection, action: "test" | "toggle" | "disconnect", botEnabled = false) => {
+  const change = (connection: BotGitLabConnection, action: "test" | "disconnect") => {
     const { instanceId, revision } = connection;
     perform("GitLab 操作未完成，请刷新后查看连接状态。", async signal => {
       const result = await store.gitlabConnection(context, action === "test"
         ? { action, instanceId }
-        : action === "disconnect"
-          ? { action, instanceId, revision }
-          : { action, instanceId, revision, botEnabled }, signal);
+        : { action, instanceId, revision }, signal);
       if (signal.aborted || !current() || !("connection" in result)) return;
       const feedback = connectionFeedback(action, result.connection);
       if (action === "test") return feedback;
@@ -127,15 +124,14 @@ function GitLabScreen(props: ConnectedProps) {
   };
 
   return (
-    <ConnectionPage kind="gitlab" ready={connections !== null} {...{ busy, notice, refresh, onClose }}>
+    <ConnectionPage kind="gitlab" ready={connections !== null} {...{ context, busy, notice, refresh, onClose }}>
       {connections?.map(connection => (
         <ConnectionCard
           key={connection.instanceId}
           title={connection.alias ?? connection.baseUrl}
           subtitle={connection.alias ? connection.baseUrl : undefined}
-          {...{ connection, botName }} busy={busy || editing !== null}
+          connection={connection} busy={busy || editing !== null}
           onTest={() => change(connection, "test")}
-          onToggle={value => change(connection, "toggle", value)}
           onReconnect={() => setEditing(connection)}
           onDisconnect={() => confirmDisconnect("gitlab", () => change(connection, "disconnect"))}
         />
@@ -171,7 +167,7 @@ function GitLabForm({ connection, busy, onSubmit, onCancel }: {
 }
 
 function SingletonConnectionScreen({ kind, ...props }: ConnectedProps & { kind: "cteam" | "obsidian" }) {
-  const { store, context, botName, onClose } = props;
+  const { store, context, hasBotTarget, onClose } = props;
   const { busy, notice, current, perform } = useConnectionAction(kind, props);
   const [connection, setConnection] = useState<BotCTeamConnection | BotObsidianConnection | null>();
   const [editing, setEditing] = useState(false);
@@ -185,10 +181,10 @@ function SingletonConnectionScreen({ kind, ...props }: ConnectedProps & { kind: 
   }, [context, current, kind, perform, store]);
   useEffect(refresh, [refresh]);
 
-  const change = (action: "test" | "toggle" | "disconnect", botEnabled = false) => {
+  const change = (action: "test" | "disconnect") => {
     if (!connection) return;
     const { revision } = connection;
-    const request = action === "test" ? { action } : action === "disconnect" ? { action, revision } : { action, revision, botEnabled };
+    const request = action === "test" ? { action } : { action, revision };
     perform("操作未完成，请刷新后查看连接状态。", async signal => {
       const result = kind === "cteam"
         ? await store.cteamConnection(context, request, signal)
@@ -221,7 +217,7 @@ function SingletonConnectionScreen({ kind, ...props }: ConnectedProps & { kind: 
   };
 
   const obsidian = connection && "remoteUrl" in connection ? connection : null;
-  const existingVaultOnly = kind === "obsidian" && botName !== undefined && store.knowledge?.getSnapshot().hub;
+  const existingVaultOnly = kind === "obsidian" && hasBotTarget && store.knowledge?.getSnapshot().hub;
   const cteam = connection && "userId" in connection ? connection : null;
   const showForm = connection === null || editing;
   const sync = () => perform("Obsidian 同步未完成。", async signal => {
@@ -242,7 +238,7 @@ function SingletonConnectionScreen({ kind, ...props }: ConnectedProps & { kind: 
   };
 
   return (
-    <ConnectionPage kind={kind} ready={connection !== undefined} {...{ busy, notice, refresh, onClose }}>
+    <ConnectionPage kind={kind} ready={connection !== undefined} {...{ context, busy, notice, refresh, onClose }}>
       {existingVaultOnly ? (
         <Hint>这里管理账号共享的 Vault 和 Skills。要为一个 Bot 接入多个仓库，请在该 Bot 的「连接应用」中打开「知识库」。</Hint>
       ) : null}
@@ -250,9 +246,8 @@ function SingletonConnectionScreen({ kind, ...props }: ConnectedProps & { kind: 
         <ConnectionCard
           title={cteam ? "CTeam 账号" : "Obsidian 仓库"}
           subtitle={cteam?.userId ?? obsidian?.remoteUrl}
-          {...{ connection, botName }} busy={busy || editing}
+          connection={connection} busy={busy || editing}
           onTest={() => change("test")}
-          onToggle={value => change("toggle", value)}
           onReconnect={() => setEditing(true)}
           onDisconnect={() => confirmDisconnect(kind, () => change("disconnect"))}
         >
@@ -339,7 +334,8 @@ function WritePolicyOptions({ value, onChange, disabled }: {
   );
 }
 
-function ConnectionPage({ kind, ready, busy, notice, refresh, onClose, children }: {
+function ConnectionPage({ context, kind, ready, busy, notice, refresh, onClose, children }: {
+  context: BotContextV1;
   kind: BotAppConnector;
   ready: boolean;
   busy: boolean;
@@ -353,7 +349,7 @@ function ConnectionPage({ kind, ready, busy, notice, refresh, onClose, children 
   const fonts = useCodexFonts();
   return (
     <ConnectorPage title={service.title} onBack={onClose} onRefresh={refresh} refreshing={busy && !ready}>
-      <ConnectorDetailHero icon={kind} title={service.title} subtitle={service.subtitle} />
+      <ConnectorDetailHero icon={kind} title={service.title} subtitle={service.subtitle} sharingContext={context} />
       {notice || busy ? (
         <Text accessibilityLiveRegion="polite" style={text(fonts.small, { color: colors.textSecondary })}>
           {busy ? "正在处理…" : notice}
@@ -365,14 +361,12 @@ function ConnectionPage({ kind, ready, busy, notice, refresh, onClose, children 
   );
 }
 
-function ConnectionCard({ title, subtitle, connection, botName, busy, onTest, onToggle, onReconnect, onDisconnect, children }: {
+function ConnectionCard({ title, subtitle, connection, busy, onTest, onReconnect, onDisconnect, children }: {
   title: string;
   subtitle?: string;
   connection: Connection;
-  botName?: string;
   busy: boolean;
   onTest: () => void;
-  onToggle: (enabled: boolean) => void;
   onReconnect: () => void;
   onDisconnect: () => void;
   children?: ReactNode;
@@ -383,11 +377,6 @@ function ConnectionCard({ title, subtitle, connection, botName, busy, onTest, on
       <ConnectorCardRow label={title} subtitle={subtitle}
         value={<ConnectorStatusBadge label={connected ? "已连接" : "需重新授权"} tone={connected ? "connected" : "warn"} />} />
       {children}
-      {botName ? (
-        <ConnectorCardRow label="允许此 Bot 使用" subtitle={botName} divider value={
-          <CodexSwitch accessibilityLabel="允许此 Bot 使用" disabled={busy || !connected} value={connection.botEnabled} onValueChange={onToggle} />
-        } />
-      ) : null}
       <View style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.sm, padding: metrics.space.md }}>
         <ActionButton label="测试连接" size="sm" disabled={busy} onPress={onTest} />
         <ActionButton label="重新授权" size="sm" disabled={busy} onPress={onReconnect} />
@@ -445,18 +434,17 @@ export function ConnectionInput({ label, value, onChangeText, maxLength, disable
 
 function confirmDisconnect(kind: BotAppConnector, onPress: () => void) {
   const message = kind === "obsidian"
-    ? "断开后将删除节点上的仓库副本、未同步的笔记修改及从仓库导入的 Skills。"
-    : "断开后，当前账号在此节点的 Bot 将失去该连接的访问权限。";
+    ? "此节点上本账号的所有 Bot 将失去访问权限。断开后将删除节点上的仓库副本、未同步的笔记修改及从仓库导入的 Skills。"
+    : "断开后，当前账号在此节点的所有 Bot 将失去该连接的访问权限。";
   Alert.alert(`断开 ${BOT_APP_CONNECTOR_CATALOG[kind].title}？`, message, [
     { text: "取消", style: "cancel" }, { text: "断开连接", style: "destructive", onPress },
   ]);
 }
 
-function connectionFeedback(action: "connect" | "test" | "toggle" | "disconnect", connection: Connection | null): string {
+function connectionFeedback(action: "connect" | "test" | "disconnect", connection: Connection | null): string {
   if (action === "disconnect") return connection ? "断开操作未完成，请刷新后查看。" : "已断开连接。";
   if (!connection) return "当前未连接。";
   if (connection.state === "reauthorize") return "连接需要重新授权。";
   if (action === "test") return "连接测试通过。";
-  if (action === "toggle") return connection.botEnabled ? "已允许此 Bot 使用。" : "已关闭此 Bot 的访问。";
   return "已连接。";
 }

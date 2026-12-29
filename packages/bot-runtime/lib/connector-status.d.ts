@@ -1,10 +1,11 @@
 import { type BotAccountPermissions } from "@dsh-mobile/protocol";
 import type { BotSessionActor } from "./admission.ts";
 import type { BotCliConnections } from "./cli-connections.ts";
+import type { ConnectorScene } from "./connector-access.ts";
 import type { BotGoogleConnections } from "./google-connections.ts";
 import type { BotMailConnections } from "./mail-connections.ts";
 import type { BotMcpConnections } from "./mcp-connections.ts";
-export type BotConnectorLiveState = "connected" | "disabled_for_bot" | "available_unconnected";
+export type BotConnectorLiveState = "connected" | "disabled_for_bot" | "restricted" | "available_unconnected";
 export interface BotConnectorStatusItem {
     readonly id: string;
     readonly label: string;
@@ -15,6 +16,7 @@ export interface BotConnectorStatusItem {
 export interface BotConnectorStatusContext {
     readonly session: BotSessionActor;
     readonly livePermissions: BotAccountPermissions;
+    readonly scene?: ConnectorScene;
 }
 /**
  * Reserved Phase 2 extension hook: external connectors (e.g. Obsidian Vault, NAS,

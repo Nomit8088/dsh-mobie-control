@@ -46,7 +46,7 @@ const CONNECTOR_META = {
     connect: "连接 GitHub",
     reconnect: "重新授权 GitHub",
     disconnect: "断开 GitHub 连接",
-    accountHint: "使用设备码或 Personal Access Token 登录。凭据按当前账号加密保存，全部 Bot 自动共享。",
+    accountHint: "使用设备码或 Personal Access Token 登录。凭据按当前账号加密保存。",
     unavailableHint: "当前服务节点未启用 GitHub CLI，请联系节点管理员或升级节点版本。",
   },
   feishu: {
@@ -56,17 +56,17 @@ const CONNECTOR_META = {
     connect: "连接飞书",
     reconnect: "继续 / 重新授权飞书",
     disconnect: "断开飞书连接",
-    accountHint: "授权链接与二维码只在此页面展示，不会写入聊天记录。授权完成后账号下全部 Bot 自动可用。",
+    accountHint: "授权链接与二维码只在此页面展示，不会写入聊天记录。",
     unavailableHint: "当前服务节点尚未安装飞书 CLI（lark-cli），请联系节点管理员启用。",
   },
   wecom: {
     title: "企业微信",
-    subtitle: "读写在线文档、日程、会议与企业协同数据",
+    subtitle: "受控搜索与查看云文档",
     accountTitle: "企业微信账号",
     connect: "连接企业微信",
     reconnect: "重新扫码登录",
     disconnect: "断开企业微信连接",
-    accountHint: "使用企业微信扫描页面二维码即可完成绑定。凭据按账号隔离保存，全部 Bot 自动可用。",
+    accountHint: "使用企业微信扫描页面二维码即可完成绑定。凭据按账号隔离保存。",
     unavailableHint: "当前服务节点尚未安装企业微信 CLI（wecom-cli），请联系节点管理员启用。",
   },
 } as const satisfies Record<BotCliConnector, {
@@ -82,7 +82,7 @@ const CONNECTOR_META = {
 
 const attemptNotices: Record<BotCliAttemptState, string> = {
   pending: "尚未完成授权。请在浏览器或对应客户端确认后返回检查。",
-  connected: "授权已完成，当前账号下全部 Bot 已自动生效。",
+  connected: "授权已完成，服务权限已更新。",
   failed: "授权未完成，请重新连接。",
   expired: "授权请求已过期，请重新发起连接。",
   cancelled: "已取消本次授权。",
@@ -123,10 +123,9 @@ function validateChallenge(connector: BotCliConnector, challenge: BotCliChalleng
   return null;
 }
 
-export function BotCliConnectionScreen({ store, target, botName, connector, isCurrent, clipboard, onClose }: {
+export function BotCliConnectionScreen({ store, target, connector, isCurrent, clipboard, onClose }: {
   store: BotStore | null;
   target: ConnectionBotTarget;
-  botName?: string;
   connector: BotCliConnector;
   isCurrent: () => boolean;
   clipboard?: PluginClipboard;
@@ -146,7 +145,6 @@ export function BotCliConnectionScreen({ store, target, botName, connector, isCu
         key={`${context.leaseId}:${connector}`}
         store={store}
         context={context}
-        botName={botName}
         connector={connector}
         isCurrent={isCurrent}
         clipboard={clipboard}
@@ -178,10 +176,9 @@ export function BotCliConnectionScreen({ store, target, botName, connector, isCu
   );
 }
 
-function CliConnectionPage({ store, context, botName, connector, isCurrent, clipboard, attempt, setAttempt, onClose }: {
+function CliConnectionPage({ store, context, connector, isCurrent, clipboard, attempt, setAttempt, onClose }: {
   store: BotStore;
   context: BotContextV1;
-  botName?: string;
   connector: BotCliConnector;
   isCurrent: () => boolean;
   clipboard?: PluginClipboard;
@@ -202,7 +199,6 @@ function CliConnectionPage({ store, context, botName, connector, isCurrent, clip
     | { kind: "login"; preview: ConnectorPreviewBundle }
     | { kind: "pat"; token: string; preview: ConnectorPreviewBundle }
     | { kind: "disconnect"; preview: ConnectorPreviewBundle }
-    | { kind: "restore"; preview: ConnectorPreviewBundle }
     | null
   >(null);
   const [foregroundPass, setForegroundPass] = useState(0);
@@ -412,29 +408,6 @@ function CliConnectionPage({ store, context, botName, connector, isCurrent, clip
     });
   }
 
-  function requestRestoreBotPreview() {
-    setLocalNotice(null);
-    run(async signal => {
-      try {
-        const rev = await resolveSlotRevision(store, context, accessTarget, signal);
-        const prev = await store.connectorAccess(context, {
-          schemaVersion: 1,
-          action: "preview",
-          target: accessTarget,
-          expectedRevision: rev,
-          change: { kind: "exception", service: "*", botId: context.botId, blocked: false },
-        }, signal);
-        if (!current(signal) || prev.action !== "preview") return;
-        setPendingAction({
-          kind: "restore",
-          preview: { response: prev, label: `恢复 ${botName ?? "此 Bot"} 访问 ${meta.title}` },
-        });
-      } catch (error) {
-        if (current(signal)) return cliError(error, "无法生成恢复访问预览，请刷新核对。");
-      }
-    });
-  }
-
   function confirmPendingAction() {
     if (!pendingAction) return;
     const action = pendingAction;
@@ -449,13 +422,17 @@ function CliConnectionPage({ store, context, botName, connector, isCurrent, clip
         if (!current(signal)) return;
         setPendingAction(null);
         setAccessRefreshTick(t => t + 1);
+        if (applied.state !== "applied" && !(action.kind !== "disconnect" && applied.state === "needs_auth")) {
+          return applied.state === "pending" || applied.state === "unknown"
+            ? "权限变更结果待核实，请查询原操作。" : "权限变更未生效，请刷新核对。";
+        }
         if (action.kind === "disconnect") {
           setView({ state: "ready", connection: null });
           return `已断开 ${meta.title} 连接。`;
         }
-        if (action.kind === "restore") {
+        if (applied.state === "applied") {
           await readView(signal);
-          return `已恢复 ${botName ?? "此 Bot"} 对 ${meta.title} 的访问。`;
+          return `${meta.title} 权限已更新。`;
         }
         if (action.kind === "pat") {
           const result = await request({ action: "token", connector: "github", token: action.token, changeOperationId: operationId }, signal);
@@ -466,11 +443,7 @@ function CliConnectionPage({ store, context, botName, connector, isCurrent, clip
           setAttempt(null);
           setView({ state: "ready", connection: result.connection });
           setAccessRefreshTick(t => t + 1);
-          return "GitHub Token 登录成功（默认只读），未单独关闭的 Bot 均可查看。";
-        }
-        if (applied.state === "applied") {
-          await readView(signal);
-          return `${meta.title} 权限已更新。`;
+          return "GitHub Token 登录成功（默认只读）。";
         }
         const result = await request({ action: "start", connector, changeOperationId: operationId }, signal);
         if (result?.action !== "start" || !current(signal)) return;
@@ -494,14 +467,13 @@ function CliConnectionPage({ store, context, botName, connector, isCurrent, clip
 
   const connection = view.state === "ready" ? view.connection : null;
   const connected = connection?.state === "connected";
-  const disabledForBot = botName && connected && !connection.enabledForBot;
   const heroStatus = view.state === "loading"
     ? { label: "同步中…", tone: "muted" as const }
     : view.state === "error" ? { label: "读取失败", tone: "warn" as const }
     : !connection
       ? { label: "未连接", tone: "idle" as const }
       : connected
-        ? { label: disabledForBot ? "已连接 · 此 Bot 未启用" : "已连接", tone: "connected" as const }
+        ? { label: "已连接", tone: "connected" as const }
         : { label: "待完成授权", tone: "warn" as const };
 
   return (
@@ -518,6 +490,7 @@ function CliConnectionPage({ store, context, botName, connector, isCurrent, clip
         subtitle={meta.subtitle}
         statusLabel={heroStatus.label}
         statusTone={heroStatus.tone}
+        sharingContext={context}
       />
 
       {localNotice || notice ? <Hint accessibilityLiveRegion="polite">{localNotice || notice}</Hint> : null}
@@ -574,10 +547,10 @@ function CliConnectionPage({ store, context, botName, connector, isCurrent, clip
 
       {view.state === "ready" ? (
         <>
-          <ConnectorInfoCard title={meta.accountTitle} hint={disabledForBot ? `启用后，${botName} 可以使用此账号的 ${meta.title} 连接。` : meta.accountHint}>
+          <ConnectorInfoCard title={meta.accountTitle} hint={meta.accountHint}>
             <ConnectorCardRow
               label={connection?.label ?? "未连接"}
-              subtitle={connection ? (connected ? "账号已连接" : "完成授权后将自动生效") : "连接后即可在全部 Bot 对话中使用"}
+              subtitle={connection ? (connected ? "账号已连接" : "完成授权后将自动生效") : "连接前请核实账号权限范围"}
               value={
                 connection ? (
                   <ConnectorStatusBadge label={connected ? "已连接" : "需授权"} tone={connected ? "connected" : "warn"} />
@@ -588,15 +561,10 @@ function CliConnectionPage({ store, context, botName, connector, isCurrent, clip
 
           {pendingAction ? (
             <ConnectorPreviewCard
+              context={context}
               preview={pendingAction.preview}
               busy={busy}
-              confirmLabel={
-                pendingAction.kind === "disconnect"
-                  ? `确认断开 ${meta.title}`
-                  : pendingAction.kind === "restore"
-                    ? "确认恢复访问"
-                    : "确认并继续授权"
-              }
+              confirmLabel={pendingAction.kind === "disconnect" ? `确认断开 ${meta.title}` : "确认并继续授权"}
               onConfirm={confirmPendingAction}
               onCancel={() => setPendingAction(null)}
             />
@@ -619,7 +587,6 @@ function CliConnectionPage({ store, context, botName, connector, isCurrent, clip
               store={store}
               context={context}
               target={accessTarget}
-              currentBotId={context.botId}
               disabled={busy || !!attempt}
               refreshTick={accessRefreshTick}
               onNeedsAuth={opId => startChallengeWithOperation(opId)}
@@ -628,13 +595,6 @@ function CliConnectionPage({ store, context, botName, connector, isCurrent, clip
             />
           ) : null}
 
-          {!pendingAction && disabledForBot ? (
-            <ActionButton
-              label={`恢复 ${botName} 访问 ${meta.title}`}
-              disabled={busy || !!attempt}
-              onPress={requestRestoreBotPreview}
-            />
-          ) : null}
           {!pendingAction ? (
             <ActionButton
               label={connection ? meta.reconnect : meta.connect}

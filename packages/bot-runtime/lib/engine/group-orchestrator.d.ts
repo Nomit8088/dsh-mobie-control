@@ -36,7 +36,7 @@ export interface GroupSpeakerAccess extends GroupRouteBot {
     readonly actor: BotSessionActor;
     readonly avatar?: string;
 }
-type TurnTools = Pick<BotSendTurnInput, "google" | "cli" | "mail" | "loadUserMcpTools" | "appConnectorActor" | "connectorStatuses" | "dshSession" | "skillPermissionContext">;
+type TurnTools = Pick<BotSendTurnInput, "google" | "cli" | "mail" | "listUserMcpServers" | "loadUserMcpTools" | "appConnectorActor" | "connectorStatuses" | "dshSession" | "skillPermissionContext">;
 interface GroupOrchestratorOptions {
     readonly store: BotGroupStore;
     readonly engine: BotEngine;

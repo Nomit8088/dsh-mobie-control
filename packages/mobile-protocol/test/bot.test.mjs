@@ -1570,6 +1570,14 @@ test("custom remote MCP connector contracts validate HTTPS URLs, auth modes, cha
   };
   assert.deepEqual(parseBotMcpConnectionResponse({ action: "create", server }), { action: "create", server });
   assert.equal(parseBotMcpConnectionResponse({ action: "create", server: { ...server, bearerToken: "leaked" } }), null);
+  const list = toolNames => ({ action: "list", servers: [{ ...server, state: "ready", toolCount: 66, toolNames }] });
+  const names = Array.from({ length: 66 }, (_, i) => `notion-tool-${i}`);
+  assert.equal(parseBotMcpConnectionResponse(list(names)), null);
+  assert.deepEqual(parseBotMcpConnectionResponse(list(names), true), list(names));
+  assert.deepEqual(parseBotMcpConnectionResponse(list(names.slice(0, 64))), list(names.slice(0, 64)));
+  for (const invalid of [["  "], ["a\nb"], Array(1025).fill("x")]) {
+    assert.equal(parseBotMcpConnectionResponse(list(invalid), true), null);
+  }
 });
 
 test("mail connector contracts validate QQ Mail connect with changeOperationId, view/test and reject legacy disconnect", () => {

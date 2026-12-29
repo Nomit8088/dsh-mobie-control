@@ -4,7 +4,6 @@ const EMPTY = {
     label: "",
     accountEpoch: 0,
     connected: false,
-    disabledBots: [],
 };
 export class BotCliStore {
     db;
@@ -17,10 +16,11 @@ export class BotCliStore {
       account_epoch INTEGER NOT NULL,
       connected INTEGER NOT NULL CHECK (connected IN (0, 1)),
       disabled_bots_json TEXT NOT NULL
-    ) STRICT`);
+    ) STRICT;
+    UPDATE cli_connections SET disabled_bots_json = '[]', revision = revision + 1 WHERE disabled_bots_json <> '[]'`);
     }
     get(accountKey) {
-        const row = this.db.prepare(`SELECT revision, label, account_epoch, connected, disabled_bots_json
+        const row = this.db.prepare(`SELECT revision, label, account_epoch, connected
       FROM cli_connections WHERE account_key = ?`).get(accountKey);
         if (!row)
             return EMPTY;
@@ -29,19 +29,17 @@ export class BotCliStore {
             label: row.label,
             accountEpoch: row.account_epoch,
             connected: row.connected === 1,
-            disabledBots: JSON.parse(row.disabled_bots_json),
         };
     }
     write(accountKey, expected, next) {
-        const disabled = JSON.stringify(next.disabledBots);
         const connected = Number(next.connected);
         const result = expected.revision === 0
             ? this.db.prepare(`INSERT OR IGNORE INTO cli_connections
           (account_key, revision, label, account_epoch, connected, disabled_bots_json)
-          VALUES (?, ?, ?, ?, ?, ?)`).run(accountKey, next.revision, next.label, next.accountEpoch, connected, disabled)
+          VALUES (?, ?, ?, ?, ?, '[]')`).run(accountKey, next.revision, next.label, next.accountEpoch, connected)
             : this.db.prepare(`UPDATE cli_connections
-          SET revision = ?, label = ?, account_epoch = ?, connected = ?, disabled_bots_json = ?
-          WHERE account_key = ? AND revision = ?`).run(next.revision, next.label, next.accountEpoch, connected, disabled, accountKey, expected.revision);
+          SET revision = ?, label = ?, account_epoch = ?, connected = ?, disabled_bots_json = '[]'
+          WHERE account_key = ? AND revision = ?`).run(next.revision, next.label, next.accountEpoch, connected, accountKey, expected.revision);
         if (result.changes !== 1)
             throw new BotError("cli/connection-conflict");
     }

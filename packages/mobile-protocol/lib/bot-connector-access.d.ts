@@ -1,5 +1,6 @@
 import { type BotErrorCode } from "./bot-contracts.ts";
 export declare const BOT_CAP_CONNECTOR_ACCESS: "bot/v1/connector-access";
+export declare const BOT_CAP_ACCOUNT_CONNECTORS: "bot/v1/account-connectors";
 export declare const BOT_CONNECTOR_ACCESS_DEFAULT_LIMIT = 20;
 export declare const BOT_CONNECTOR_ACCESS_MAX_LIMIT = 50;
 export declare const BOT_CONNECTOR_ACCESS_PAGE_BYTES: number;

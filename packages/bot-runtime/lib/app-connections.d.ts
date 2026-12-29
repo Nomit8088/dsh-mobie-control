@@ -12,9 +12,7 @@ interface StoredConnection {
     readonly accountEpoch: number;
     readonly nodeEpoch: number;
     readonly token: string;
-    readonly disabledBots: readonly string[];
     readonly generation?: string;
-    readonly botGenerations?: Readonly<Record<string, string>>;
     readonly intranet: boolean;
 }
 type StoredObsidian = StoredConnection & Pick<BotObsidianConnection, "remoteUrl" | "branch" | "notesSubdir" | "skillsSubdir" | "writePolicy">;
@@ -173,7 +171,6 @@ export declare class BotAppConnections {
         entries?: undefined;
     }>;
     writeVault(actor: AppConnectorAccess, args: ObsidianWrite, revision: number, approvalRequired: boolean, signal: AbortSignal): Promise<import("./obsidian-vault.ts").ObsidianVaultReceipt>;
-    /** Account CAS revisions also change when a different Bot toggles access. Bind turns only to effective grants. */
     turnVersion(actor: AppConnectorAccess, kinds?: readonly BotAppConnector[]): string;
     private connectionState;
     status(actor: AppConnectorAccess, kind: BotAppConnector): BotConnectorStatusItem | undefined;

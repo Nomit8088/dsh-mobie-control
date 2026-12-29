@@ -328,7 +328,7 @@ test("GitLab approval rejects tampering, cross-card access and changed grants wi
     assert.throws(() => adapter.details({ ...ctx, actor: other }, sealed), { code: "permission/denied" });
     assert.equal(await execute(sealed, { ...ctx, actor: other }), "not_executed");
   }
-  await service.gitlab(actor, { action: "toggle", instanceId: connection.instanceId, revision: connection.revision, botEnabled: false });
+  await service.gitlab({ ...actor, botId: "other" }, { action: "disconnect", instanceId: connection.instanceId, revision: connection.revision });
   assert.equal(adapter.canSee(actor, sealed), false);
   assert.equal(await execute(sealed), "not_executed");
   assert.equal(state.calls.length, count);

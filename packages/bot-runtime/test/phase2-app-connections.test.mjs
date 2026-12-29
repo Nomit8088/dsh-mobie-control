@@ -201,12 +201,10 @@ test("GitLab connection rows are encrypted, account isolated, revision fenced, a
   assert.equal(readFileSync(fx.path).includes(Buffer.from(gitlabToken)), false);
   assert.deepEqual((await fx.service.gitlab(otherBot, { action: "list" })).connections, [connection]);
   const { instanceId, revision } = connection;
-  const { connection: disabled } = await fx.service.gitlab(actor, { action: "toggle", instanceId, revision, botEnabled: false });
-  assert.equal(disabled.botEnabled, false);
-  assert.equal(fx.service.status(actor, "gitlab").status, "disabled_for_bot");
+  await assert.rejects(fx.service.gitlab(actor, { action: "toggle", instanceId, revision, botEnabled: false }), { code: "capability/unavailable" });
+  assert.equal(fx.stored("gitlab_connections").revision, revision);
+  assert.equal(fx.service.status(actor, "gitlab").status, "connected");
   assert.equal(fx.service.status(otherBot, "gitlab").status, "connected");
-  await assert.rejects(fx.service.useGitlab(actor, projectAction, signal), { code: "connector/not-connected" });
-  await assert.rejects(fx.service.gitlab(otherBot, { action: "disconnect", instanceId, revision }), { code: "connector/conflict" });
 
   for (const field of ["account", "node"]) {
     const changed = { ...otherBot, authEpoch: { ...version, [field]: version[field] + 1 } };
@@ -219,7 +217,8 @@ test("GitLab connection rows are encrypted, account isolated, revision fenced, a
   assert.equal((await fx.service.useGitlab(otherBot, projectAction, signal)).items[0].id, 17);
   const { connection: rotated } = await fx.service.gitlab(actor, { ...gitlabConnect, accessToken: "rotated-fixture-token" });
   assert.equal(rotated.instanceId, instanceId);
-  assert.equal(rotated.botEnabled, false);
+  assert.equal(rotated.botEnabled, true);
+  await assert.rejects(fx.service.gitlab(otherBot, { action: "disconnect", instanceId, revision }), { code: "connector/conflict" });
   assert.equal((await fx.service.gitlab(otherBot, { action: "test", instanceId })).connection.botEnabled, true);
   assert.equal(mock.calls.at(-1).headers["private-token"], "rotated-fixture-token");
   assert.notEqual(fx.stored("gitlab_connections").sealed, row.sealed);
@@ -247,12 +246,45 @@ test("CTeam connection, tools and calls require enterprise and approved intranet
   assert.equal(tools(ordinary).bot_cteam_read, undefined);
   assert.equal(tools(otherAccount).bot_cteam_read, undefined);
   assert.equal(tools(otherBot).bot_cteam_read.id, "bot_cteam_read");
-  const { connection: disabled } = await service.cteam(actor, { action: "toggle", revision: connection.revision, botEnabled: false });
-  assert.equal(disabled.botEnabled, false);
-  assert.equal(tools(actor).bot_cteam_read, undefined);
-  await assert.rejects(service.useCteam(actor, searchAction, signal), { code: "connector/not-connected" });
+  await assert.rejects(service.cteam(actor, { action: "toggle", revision: connection.revision, botEnabled: false }), { code: "capability/unavailable" });
+  assert.equal(tools(actor).bot_cteam_read.id, "bot_cteam_read");
   const result = await service.useCteam(otherBot, searchAction, signal);
   assert.equal(result.items[0].code, mockItem.code);
+});
+
+test("legacy encrypted GitLab, CTeam and Obsidian grants migrate once without replaying old permissions", async t => {
+  const fx = await fixture(t);
+  const { actor, otherBot } = fx;
+  const scope = JSON.stringify([platformId, platformOrigin, nodeId]);
+  const legacy = { token: gitlabToken, accountEpoch: version.account, nodeEpoch: version.node,
+    intranet: false, disabledBots: [actor.botId], botGenerations: { [actor.botId]: "legacy" }, generation: "previous" };
+  const records = {
+    gitlab: [{ ...legacy, instanceId: "a".repeat(32), baseUrl: gitlabUrl, alias: null }],
+    cteam: { ...legacy, baseUrl: cteamUrl, userId },
+    obsidian: { ...legacy, remoteUrl: "https://example.test/vault.git", branch: "main", notesSubdir: null, skillsSubdir: null, writePolicy: "always_ask" },
+  };
+  for (const [kind, value] of Object.entries(records)) fx.cleanupStore.write(kind, actor.accountId, scope, key, 0, value);
+  const service = new BotAppConnections({ ...fx.config, obsidian: { enabled: true } }, fx.cleanupStore, {}, 10, key, fx.mock.network);
+  t.after(() => service.close());
+  for (const kind of Object.keys(records)) {
+    assert.throws(() => fx.cleanupStore.read(kind, actor.accountId, scope, Buffer.alloc(32)), { code: "connector/not-connected" });
+    assert.equal(fx.stored(`${kind}_connections`).revision, 1);
+    const instanceId = records.gitlab[0].instanceId;
+    const view = async actor => (await service[kind](actor, { action: "view", instanceId })).connection;
+    assert.equal((await view(actor)).botEnabled, true);
+    assert.equal((await view(otherBot)).botEnabled, true);
+    assert.equal((await view(otherBot)).revision, 2);
+    await assert.rejects(service[kind](actor, { action: "toggle", instanceId, revision: 2, botEnabled: true }), { code: "capability/unavailable" });
+    const { value, revision } = fx.cleanupStore.read(kind, actor.accountId, scope, key);
+    assert.equal(revision, 2);
+    const item = Array.isArray(value) ? value[0] : value;
+    assert.equal(item.token, gitlabToken);
+    assert.equal(item.disabledBots, undefined);
+    assert.equal(item.botGenerations, undefined);
+    assert.notEqual(item.generation, "previous");
+    if (kind === "obsidian") assert.equal(item.writePolicy, "always_ask");
+  }
+  assert.deepEqual(fx.mock.calls, []);
 });
 
 test("disconnect fences an in-flight GitLab result and clears the account credential", { timeout: 6_000 }, async t => {
@@ -480,6 +512,9 @@ test("WebSocket negotiates CTeam only for enterprise grants and rejects a live R
   assert.equal(connected.ok, true, JSON.stringify(connected));
   assert.equal(connected.value.connection.userId, userId);
   assert.doesNotMatch(JSON.stringify(connected), /cteam-secret/);
+  const toggle = await enterprise.rpc(cteamMethod, { action: "toggle", revision: connected.value.connection.revision, botEnabled: false });
+  assert.equal(toggle.error.code, "capability/unavailable");
+  assert.deepEqual((await enterprise.rpc(cteamMethod, { action: "view" })).value.connection, connected.value.connection);
   assert.deepEqual((await enterprise.rpc("bot/skill/list", {})).value.skills.map(skill => skill.slug), ["enterprise-task"]);
   const legacy = await connectClient(t, url, makeClient(), [BOT_CAP_CORE, BOT_CAP_SKILLS]);
   assert.equal(legacy.context.cteamConnection, undefined);

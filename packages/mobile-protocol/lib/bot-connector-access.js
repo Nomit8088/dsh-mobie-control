@@ -7,6 +7,7 @@ import { platformParseData } from "./platform-data.js";
 import { isPlatformBase64url, platformExact, platformInteger } from "./platform.js";
 import { utf8 } from "./util.js";
 export const BOT_CAP_CONNECTOR_ACCESS = "bot/v1/connector-access";
+export const BOT_CAP_ACCOUNT_CONNECTORS = "bot/v1/account-connectors";
 export const BOT_CONNECTOR_ACCESS_DEFAULT_LIMIT = 20;
 export const BOT_CONNECTOR_ACCESS_MAX_LIMIT = 50;
 export const BOT_CONNECTOR_ACCESS_PAGE_BYTES = 224 * 1024;

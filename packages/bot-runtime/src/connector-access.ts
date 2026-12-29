@@ -6,7 +6,6 @@ import {
   BotError,
   botCanonicalJson,
   getBotConnectorServiceSpec,
-  isBotConnectorPolicyForApp,
   isBotMailAddress,
   listBotConnectorServiceSpecs,
   parseBotConnectorAccessRequest,
@@ -17,12 +16,11 @@ import {
   type BotConnectorAccessResponse,
   type BotConnectorAccessRow,
   type BotConnectorApp,
-  type BotConnectorBlockedBy,
   type BotConnectorChangedFrame,
+  type BotConnectorChangeRequest,
   type BotConnectorChangeSnapshot,
   type BotConnectorConnectionState,
   type BotConnectorMemberRow,
-  type BotConnectorOperationResult,
   type BotConnectorPolicy,
   type BotConnectorResource,
   type BotConnectorTarget,
@@ -105,8 +103,7 @@ export interface ConnectorExecutionSnapshot {
   readonly service: string;
   readonly serviceRev: number;
   readonly botId: string;
-  readonly appExceptionRev: number;
-  readonly serviceExceptionRev: number;
+  readonly authorizationScope: "account";
   readonly accountEpoch: number;
   readonly nodeEpoch: number;
   readonly botGrantEpoch: number;
@@ -127,8 +124,6 @@ export type ConnectorResolveResult =
   | {
       readonly allowed: false;
       readonly reason: BotConnectorAccessReason;
-      readonly blocked: boolean;
-      readonly blockedBy?: BotConnectorBlockedBy;
       readonly effectiveActions: readonly string[];
     };
 
@@ -152,9 +147,7 @@ interface PendingPreview {
   readonly target: BotConnectorTarget;
   readonly revision: number;
   readonly expiresAt: number;
-  readonly change: BotConnectorAccessRequest extends infer R
-    ? R extends { action: "preview"; change: infer C } ? C : never
-    : never;
+  readonly change: Exclude<BotConnectorChangeRequest, { kind: "exception" }>;
   readonly requiresAuth: boolean;
   readonly verifyOnApply?: ConnectorAdapterAuthRequirement["verifyOnApply"];
   readonly digest: string;
@@ -321,72 +314,56 @@ export class ConnectorAccessService {
     readonly scene: ConnectorScene;
     readonly spaceGate?: SpaceToolGate;
     readonly permissions?: BotAccountPermissions;
-    readonly skipEligibilityCheck?: boolean;
   }): ConnectorResolveResult {
     const { actor, target, service, action, resourceId, scene, spaceGate } = input;
-    if (scene === "multi_account_group" || scene === "personal_direct" || scene === "unknown") {
-      return { allowed: false, reason: "restricted", blocked: false, effectiveActions: [] };
+    if (scene !== "private" && scene !== "personal_group" && scene !== "schedule") {
+      return { allowed: false, reason: "restricted", effectiveActions: [] };
     }
     const spec = getBotConnectorServiceSpec(target.app, service);
     if (!spec) {
-      return { allowed: false, reason: "unavailable", blocked: false, effectiveActions: [] };
+      return { allowed: false, reason: "unavailable", effectiveActions: [] };
     }
-    if (input.permissions && !input.permissions.connectors) {
-      return { allowed: false, reason: "restricted", blocked: false, effectiveActions: [] };
-    }
-    if (!input.skipEligibilityCheck && !this.options.isBotEligible(actor.accountId, actor.botId)) {
-      return { allowed: false, reason: "restricted", blocked: false, effectiveActions: [] };
+    if ((input.permissions && !input.permissions.connectors) || !this.options.isBotEligible(actor.accountId, actor.botId)) {
+      return { allowed: false, reason: "restricted", effectiveActions: [] };
     }
 
     const adapter = this.#adapters.get(target.app);
     const status = adapter?.getSlotStatus(actor, target) ?? null;
     if (!adapter || !status || !status.configured) {
-      return { allowed: false, reason: "unavailable", blocked: false, effectiveActions: [] };
+      return { allowed: false, reason: "unavailable", effectiveActions: [] };
     }
 
     const ownerKey = this.ownerKey(actor);
     const slotKey = connectorSlotKey(ownerKey, target.app, target.instance);
     const slot = this.options.store.getSlot(slotKey);
-    const appEx = this.options.store.getException(slotKey, "*", actor.botId);
-    const svcEx = this.options.store.getException(slotKey, service, actor.botId);
-    const appBlocked = appEx?.blocked === true;
-    const svcBlocked = svcEx?.blocked === true;
-    const blocked = appBlocked || svcBlocked;
-    const blockedBy: BotConnectorBlockedBy | undefined = appBlocked && svcBlocked
-      ? "both"
-      : appBlocked ? "app" : svcBlocked ? "service" : undefined;
 
     if (status.connection === "reauthorize") {
-      return { allowed: false, reason: "reauthorize", blocked, ...(blockedBy ? { blockedBy } : {}), effectiveActions: [] };
+      return { allowed: false, reason: "reauthorize", effectiveActions: [] };
     }
     if (status.connection !== "connected") {
-      return { allowed: false, reason: "disabled", blocked, ...(blockedBy ? { blockedBy } : {}), effectiveActions: [] };
+      return { allowed: false, reason: "disabled", effectiveActions: [] };
     }
 
     const svcLookup = this.options.store.getService(target.app, slotKey, service);
     if (!slot || svcLookup.state !== "ok") {
       // Legacy credentials without a verified CET-079 policy row never auto-grant access.
       const reason: BotConnectorAccessReason = svcLookup.state === "corrupted" || !slot ? "reauthorize" : "disabled";
-      return { allowed: false, reason, blocked, ...(blockedBy ? { blockedBy } : {}), effectiveActions: [] };
+      return { allowed: false, reason, effectiveActions: [] };
     }
     if (svcLookup.record.generation !== slot.generation || (status.generation && status.generation !== slot.generation)) {
-      return { allowed: false, reason: "reauthorize", blocked, ...(blockedBy ? { blockedBy } : {}), effectiveActions: [] };
+      return { allowed: false, reason: "reauthorize", effectiveActions: [] };
     }
 
     const policy = svcLookup.record.policy;
     if (policy.actions.length === 0) {
-      return { allowed: false, reason: "disabled", blocked, ...(blockedBy ? { blockedBy } : {}), effectiveActions: [] };
-    }
-
-    if (blocked) {
-      return { allowed: false, reason: "blocked", blocked: true, blockedBy, effectiveActions: [] };
+      return { allowed: false, reason: "disabled", effectiveActions: [] };
     }
 
     // Space intersection
     const spaceKind = spaceConnectorForApp(target.app);
     if (spaceGate) {
       if (spaceGate.spaceId === null || !spaceGate.mounts(spaceKind)) {
-        return { allowed: false, reason: "restricted", blocked: false, effectiveActions: [] };
+        return { allowed: false, reason: "restricted", effectiveActions: [] };
       }
     }
 
@@ -397,12 +374,12 @@ export class ConnectorAccessService {
     // Scene narrowing
     if (scene === "personal_group") {
       if (!policy.groupRead) {
-        return { allowed: false, reason: "restricted", blocked: false, effectiveActions: [] };
+        return { allowed: false, reason: "restricted", effectiveActions: [] };
       }
       effective = effective.filter(a => spec.readActions.includes(a));
     } else if (scene === "schedule") {
       if (!policy.scheduleRead || !spec.allowScheduleRead) {
-        return { allowed: false, reason: "restricted", blocked: false, effectiveActions: [] };
+        return { allowed: false, reason: "restricted", effectiveActions: [] };
       }
       effective = effective.filter(a => spec.readActions.includes(a));
     } else if (spaceGate && !spaceGate.write(spaceKind)) {
@@ -410,20 +387,20 @@ export class ConnectorAccessService {
     }
 
     if (effective.length === 0) {
-      return { allowed: false, reason: "reauthorize", blocked: false, effectiveActions: [] };
+      return { allowed: false, reason: "reauthorize", effectiveActions: [] };
     }
 
     if (action !== undefined && !effective.includes(action)) {
-      return { allowed: false, reason: "restricted", blocked: false, effectiveActions: effective };
+      return { allowed: false, reason: "restricted", effectiveActions: effective };
     }
 
     // Resource constraint check
     if (resourceId !== undefined) {
       if (policy.resource.kind === "primary" && resourceId !== "primary") {
-        return { allowed: false, reason: "restricted", blocked: false, effectiveActions: effective };
+        return { allowed: false, reason: "restricted", effectiveActions: effective };
       }
       if (policy.resource.kind === "selected" && !policy.resource.ids.includes(resourceId)) {
-        return { allowed: false, reason: "restricted", blocked: false, effectiveActions: effective };
+        return { allowed: false, reason: "restricted", effectiveActions: effective };
       }
     }
 
@@ -442,8 +419,7 @@ export class ConnectorAccessService {
         service,
         serviceRev: svcLookup.record.rev,
         botId: actor.botId,
-        appExceptionRev: appEx?.rev ?? 0,
-        serviceExceptionRev: svcEx?.rev ?? 0,
+        authorizationScope: "account",
         accountEpoch: actor.authEpoch.account,
         nodeEpoch: actor.authEpoch.node,
         botGrantEpoch: actor.authEpoch.botGrant,
@@ -463,7 +439,8 @@ export class ConnectorAccessService {
     resourceId?: string,
     spaceGate?: SpaceToolGate,
   ): boolean {
-    if (actor.botId !== snapshot.botId) return false;
+    // A pre-migration approval may predate a now-removed revocation, even at exception revision zero.
+    if (snapshot.authorizationScope !== "account" || actor.botId !== snapshot.botId) return false;
     if (actor.authEpoch.account !== snapshot.accountEpoch || actor.authEpoch.node !== snapshot.nodeEpoch || actor.authEpoch.botGrant !== snapshot.botGrantEpoch) {
       return false;
     }
@@ -482,8 +459,6 @@ export class ConnectorAccessService {
       && current.slotKey === snapshot.slotKey
       && current.generation === snapshot.generation
       && current.serviceRev === snapshot.serviceRev
-      && current.appExceptionRev === snapshot.appExceptionRev
-      && current.serviceExceptionRev === snapshot.serviceExceptionRev
       && current.spaceId === snapshot.spaceId
       && current.ruleVersion === snapshot.ruleVersion
       && botCanonicalJson(current.resource) === botCanonicalJson(snapshot.resource);
@@ -495,15 +470,12 @@ export class ConnectorAccessService {
     const slotKey = connectorSlotKey(ownerKey, target.app, target.instance);
     const slot = this.options.store.getSlot(slotKey);
     const svc = this.options.store.getService(target.app, slotKey, service);
-    const appEx = this.options.store.getException(slotKey, "*", actor.botId);
-    const svcEx = this.options.store.getException(slotKey, service, actor.botId);
     const status = this.#adapters.get(target.app)?.getSlotStatus(actor, target);
     return JSON.stringify([
       slotKey,
       slot?.generation ?? "",
       svc.state === "ok" ? svc.record.rev : 0,
-      appEx?.rev ?? 0,
-      svcEx?.rev ?? 0,
+      actor.botId,
       actor.authEpoch.account,
       actor.authEpoch.node,
       actor.authEpoch.botGrant,
@@ -762,39 +734,16 @@ export class ConnectorAccessService {
         connection: slotStatus.connection, bots: bots.map(b => b.botId),
       })).digest("hex");
 
-      const allMembers: BotConnectorMemberRow[] = bots.map(bot => {
-        const actor: BotConnectorActor = {
-          nodeId: session.nodeId,
-          botId: bot.botId,
-          accountId: session.accountId,
-          authEpoch: session.authEpoch,
-        };
-        const resolved = this.resolve({
-          actor,
-          target: req.target,
-          service: req.service,
-          scene: "private",
-          permissions,
-          skipEligibilityCheck: true,
-        });
-        if (resolved.allowed) {
-          return {
-            botId: bot.botId,
-            displayName: bot.displayName,
-            blocked: false,
-            effectiveActions: [...resolved.effectiveActions],
-            reason: "ok",
-          };
-        }
-        return {
-          botId: bot.botId,
-          displayName: bot.displayName,
-          blocked: resolved.blocked,
-          ...(resolved.blocked && resolved.blockedBy ? { blockedBy: resolved.blockedBy } : {}),
-          effectiveActions: [...resolved.effectiveActions],
-          reason: resolved.reason,
-        };
+      const resolved = this.resolve({
+        actor: session, target: req.target, service: req.service, scene: "private", permissions,
       });
+      const allMembers: BotConnectorMemberRow[] = bots.map(bot => ({
+        botId: bot.botId,
+        displayName: bot.displayName,
+        blocked: false,
+        effectiveActions: [...resolved.effectiveActions],
+        reason: resolved.allowed ? "ok" : resolved.reason,
+      }));
 
       const { page, nextCursor } = paginateItems(allMembers, snapshotRevision, req.cursor, limit, row => row.botId);
       return {
@@ -840,15 +789,6 @@ export class ConnectorAccessService {
               ? "reauthorize"
               : slotStatus.connection;
 
-          let following = 0;
-          let excluded = 0;
-          for (const bot of bots) {
-            const appBlocked = this.options.store.getException(slotKey, "*", bot.botId)?.blocked === true;
-            const svcBlocked = this.options.store.getException(slotKey, spec.service, bot.botId)?.blocked === true;
-            if (appBlocked || svcBlocked) excluded++;
-            else following++;
-          }
-
           const baseRow: BotConnectorAccessRow = {
             target,
             service: spec.service,
@@ -856,32 +796,24 @@ export class ConnectorAccessService {
             revision,
             upstream: slotStatus.upstream,
             policy: validPolicy,
-            following,
-            excluded,
+            following: bots.length,
+            excluded: 0,
             ...(slotStatus.accountLabel ? { accountLabel: slotStatus.accountLabel } : {}),
             ...(slotStatus.instanceLabel ? { instanceLabel: slotStatus.instanceLabel } : {}),
           };
 
           if (req.view === "bot") {
-            const botActor: BotConnectorActor = {
-              nodeId: session.nodeId,
-              botId: req.botId,
-              accountId: session.accountId,
-              authEpoch: session.authEpoch,
-            };
             const resolved = this.resolve({
-              actor: botActor,
+              actor: session,
               target,
               service: spec.service,
               scene: "private",
               permissions,
-              skipEligibilityCheck: true,
             });
             allRows.push({
               ...baseRow,
               botId: req.botId,
-              blocked: resolved.allowed ? false : resolved.blocked,
-              ...(!resolved.allowed && resolved.blocked && resolved.blockedBy ? { blockedBy: resolved.blockedBy } : {}),
+              blocked: false,
               effectiveActions: [...resolved.effectiveActions],
               reason: resolved.allowed ? "ok" : resolved.reason,
             });
@@ -915,6 +847,9 @@ export class ConnectorAccessService {
     req: Extract<BotConnectorAccessRequest, { action: "preview" }>,
     now: number,
   ): Extract<BotConnectorAccessResponse, { action: "preview" }> {
+    if (req.change.kind === "exception") {
+      throw new BotError("capability/unavailable", "Connector permissions apply to the entire account");
+    }
     const adapter = this.#adapters.get(req.target.app);
     const slotStatus = adapter?.getSlotStatus(session, req.target);
     if (!adapter || !slotStatus || !slotStatus.configured) {
@@ -933,10 +868,7 @@ export class ConnectorAccessService {
     let requiresAuth = false;
     let verifyOnApply: ConnectorAdapterAuthRequirement["verifyOnApply"];
     let upstreamAdded: readonly string[] = [];
-    let following = 0;
-    let excluded = 0;
     let affectedService: string | undefined;
-    let affectedBotId: string | undefined;
 
     if (req.change.kind === "service") {
       if (req.target.app === "qq" && slotStatus.connection !== "connected" && req.change.policy.actions.length > 0) {
@@ -953,13 +885,6 @@ export class ConnectorAccessService {
       after = { kind: "service", policy: req.change.policy };
       affectedService = req.change.policy.service;
 
-      for (const bot of bots) {
-        const appBlocked = this.options.store.getException(slotKey, "*", bot.botId)?.blocked === true;
-        const svcBlocked = this.options.store.getException(slotKey, req.change.policy.service, bot.botId)?.blocked === true;
-        if (appBlocked || svcBlocked) excluded++;
-        else following++;
-      }
-
       if (req.change.policy.actions.length > 0) {
         const activePolicies = this.getActivePoliciesForSlot(session, req.target);
         const authReq = adapter.checkAuthRequirement(session, req.target, req.change.policy, activePolicies, req.change.email);
@@ -967,38 +892,10 @@ export class ConnectorAccessService {
         verifyOnApply = authReq.verifyOnApply;
         upstreamAdded = [...new Set(authReq.upstreamAdded)];
       }
-    } else if (req.change.kind === "exception") {
-      if (!this.options.isBotEligible(session.accountId, req.change.botId)) {
-        throw new BotError("permission/denied", "target Bot is not authorized for this account");
-      }
-      const existing = this.options.store.getException(slotKey, req.change.service, req.change.botId);
-      const currentlyBlocked = existing?.blocked === true;
-      before = { kind: "exception", service: req.change.service, botId: req.change.botId, blocked: currentlyBlocked };
-      after = { kind: "exception", service: req.change.service, botId: req.change.botId, blocked: req.change.blocked };
-      affectedBotId = req.change.botId;
-      affectedService = req.change.service === "*" ? undefined : req.change.service;
-      for (const bot of bots) {
-        const isTarget = bot.botId === req.change.botId;
-        const appBlocked = req.change.service === "*" && isTarget
-          ? req.change.blocked
-          : this.options.store.getException(slotKey, "*", bot.botId)?.blocked === true;
-        const svcBlocked = req.change.service !== "*" && isTarget
-          ? req.change.blocked
-          : req.change.service !== "*"
-            ? this.options.store.getException(slotKey, req.change.service, bot.botId)?.blocked === true
-            : false;
-        if (appBlocked || svcBlocked) excluded++;
-        else following++;
-      }
     } else {
       const connected = slotStatus.connection !== "disconnected";
       before = { connected };
       after = { connected: false };
-      for (const bot of bots) {
-        const appBlocked = this.options.store.getException(slotKey, "*", bot.botId)?.blocked === true;
-        if (appBlocked) excluded++;
-        else following++;
-      }
     }
 
     const pendingCards = this.options.countPendingCards?.({
@@ -1006,12 +903,10 @@ export class ConnectorAccessService {
       nodeId: session.nodeId,
       target: req.target,
       service: affectedService,
-      botId: affectedBotId,
     }) ?? 0;
     const scheduleStats = this.options.countKnownSchedules?.({
       accountId: session.accountId,
       nodeId: session.nodeId,
-      botId: affectedBotId,
     }) ?? { count: 0, morePossible: false };
 
     const expiresAt = Math.min(now + PREVIEW_TTL_MS, session.leaseExpiresAt, session.loginAbsoluteExpiresAt);
@@ -1050,8 +945,8 @@ export class ConnectorAccessService {
       before,
       after,
       affected: {
-        following,
-        excluded,
+        following: bots.length,
+        excluded: 0,
         pendingCards,
         knownSchedules: scheduleStats.count,
         morePossible: scheduleStats.morePossible,
@@ -1124,34 +1019,6 @@ export class ConnectorAccessService {
         disconnected: true,
       });
       this.emitChanged(session.accountId, session.nodeId, preview.target, committed.revision);
-      return toOperationResponse("apply", committed.row) as Extract<BotConnectorAccessResponse, { action: "apply" }>;
-    }
-
-    if (preview.change.kind === "exception") {
-      const committed = this.options.store.commitException({
-        ownerKey,
-        app: preview.target.app,
-        instance: preview.target.instance,
-        operationId: req.operationId,
-        digest: preview.digest,
-        expectedRevision: req.expectedRevision,
-        service: preview.change.service,
-        botId: preview.change.botId,
-        blocked: preview.change.blocked,
-        now,
-      });
-      if (committed.changed) {
-        if (preview.change.blocked) {
-          this.options.onRevoked?.({
-            accountId: session.accountId,
-            nodeId: session.nodeId,
-            target: preview.target,
-            service: preview.change.service === "*" ? undefined : preview.change.service,
-            botId: preview.change.botId,
-          });
-        }
-        this.emitChanged(session.accountId, session.nodeId, preview.target, committed.revision);
-      }
       return toOperationResponse("apply", committed.row) as Extract<BotConnectorAccessResponse, { action: "apply" }>;
     }
 

@@ -45,6 +45,8 @@ Bridge `2.1.0` 仅适配 DSH `0.4.0-rc.1`，要求 Node.js `^24.22.3 || >=26.13.
 
 ## 工作台会话协作
 
+RC1 在首轮 `turn/start` 前保持 `blank: true`。新建会话已经取得 ID，此时仅 `session/team/get` 与 `session/team/update` 可对未归档的本机普通主会话执行。先核对本机环境，解析后比对已挂载的 Agent、Session 与 `subagents.rootOf`，写入后再核对。列表、时间线与子代理消息仍过滤空白会话。通过[首发串联回归](../../apps/mobile/test/platform-new-session-team-integration.test.mjs)验证开启、关闭、默认与拒绝后的附件投递顺序。
+
 [协作适配器](../../packages/dsh-mobile-bridge/src/collaboration.ts)通过 `sessionController` 核对主会话，再按需使用宿主 `timeline` 和 `agentTeams`。按实际服务方法分别开放[五项可选能力](../shared/protocol.md#工作台会话协作)，只允许[独占实例所有者](../shared/security.md#工作台会话协作授权)。缺少 Timeline 时隐藏对应入口，团队开关仍针对当前根会话。时间线快照优先保留完整当前树，不能容纳时返回帧超限，避免截断子任务改变权重。讨论和报告优先保留近期记录。
 
 时间线留言使用操作 ID 标识讨论，按需通过主会话 `prompt` 通知智能体。测试要分开模拟保存成功、通知未知和请求生效。Team 写入后读取宿主值；若 `setEnabled` 抛错，适配器会尝试回读 `isEnabled`，以结构化 `details`（`reason`、`observedEnabled`、`requestedEnabled` 及安全 `upstreamCode`）区分宿主拒绝、请求中断与「状态已变更但持久化失败」并记录脱敏日志。`authorize()` 区分 `not-exclusive`、`not-owner`、`missing-permission`（`permission/denied`）与 `not-negotiated`、`service-unavailable`（`protocol/unsupported-capability`），`host/info` 对协作能力取「握手已协商 ∩ 当前仍可用」。[子代理投递](../../packages/dsh-mobile-bridge/src/activity.ts)使用 `prompt` 的用户身份和 `steer` 投递，需验证跨树、归档祖先、不可接续、重复请求和授权撤销。回执未知时核对宿主记录，禁止自动重发。

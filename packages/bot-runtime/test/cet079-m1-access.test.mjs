@@ -302,7 +302,7 @@ test("G01/G02/G03: minimal primary calendar connect shares A/B and new C, isolat
   }
 });
 
-test("G04/G05/G06/G07: Bot B exception persists across expand/reconnect/epoch, app-wide block dominates, two-way views match, refresh narrows without widening", async () => {
+test("G04/G05/G06/G07: every eligible Bot follows the account, legacy overrides fail, refresh only narrows", async () => {
   const h = createHarness();
   try {
     const sessionA = makeSession({ botId: "bot_A" });
@@ -312,33 +312,36 @@ test("G04/G05/G06/G07: Bot B exception persists across expand/reconnect/epoch, a
 
     let rev = await connectCalendarReadOnly(h, sessionA, 1, "init");
 
-    // G04: Block bot_B on calendar
-    const pBlock = await h.access.rpc(sessionA, {
-      schemaVersion: 1, action: "preview", target: GOOGLE_DEFAULT_TARGET, expectedRevision: rev,
-      change: { kind: "exception", service: "calendar", botId: "bot_B", blocked: true },
-    });
-    const aBlock = await h.access.rpc(sessionA, {
-      schemaVersion: 1, action: "apply", previewId: pBlock.previewId, expectedRevision: rev, operationId: opId("blkB"),
-    });
-    rev = aBlock.revision;
+    for (const service of ["calendar", "*"]) {
+      for (const blocked of [true, false]) {
+        await assert.rejects(h.access.rpc(sessionA, {
+          schemaVersion: 1, action: "preview", target: GOOGLE_DEFAULT_TARGET, expectedRevision: rev,
+          change: { kind: "exception", service, botId: "bot_B", blocked },
+        }), { code: "capability/unavailable" });
+      }
+    }
 
     // Two-way consistency: members view & bot view agree
     const members = await h.access.rpc(sessionA, {
       schemaVersion: 1, action: "list", view: "members", target: GOOGLE_DEFAULT_TARGET, service: "calendar",
     });
     const memberB = members.items.find(m => m.botId === "bot_B");
-    assert.equal(memberB.blocked, true);
-    assert.equal(memberB.blockedBy, "service");
-    assert.deepEqual(memberB.effectiveActions, []);
-    assert.equal(memberB.reason, "blocked");
+    assert.equal(memberB.blocked, false);
+    assert.equal(memberB.blockedBy, undefined);
+    assert.deepEqual(memberB.effectiveActions, ["search", "read"]);
+    assert.equal(memberB.reason, "ok");
 
     const botBView = await h.access.rpc(sessionA, { schemaVersion: 1, action: "list", view: "bot", botId: "bot_B" });
     const botBCal = botBView.items.find(r => r.target.app === "google" && r.service === "calendar");
-    assert.equal(botBCal.blocked, true);
-    assert.equal(botBCal.blockedBy, "service");
-    assert.equal(botBCal.reason, "blocked");
+    assert.equal(botBCal.blocked, false);
+    assert.equal(botBCal.blockedBy, undefined);
+    assert.equal(botBCal.reason, "ok");
+    assert.equal(botBCal.following, 3);
+    assert.equal(botBCal.excluded, 0);
+    assert.deepEqual(botBCal.effectiveActions, memberB.effectiveActions);
+    await assert.rejects(h.access.rpc(sessionA, { schemaVersion: 1, action: "list", view: "bot", botId: "bot_unknown" }), { code: "permission/denied" });
 
-    // Expand calendar to create_event/update_event -> B stays blocked even with updated botGrant epoch!
+    // Expansion is account-wide, while execution snapshots remain bound to the original Bot and grant.
     const pExpand = await h.access.rpc(sessionA, {
       schemaVersion: 1, action: "preview", target: GOOGLE_DEFAULT_TARGET, expectedRevision: rev,
       change: {
@@ -346,8 +349,8 @@ test("G04/G05/G06/G07: Bot B exception persists across expand/reconnect/epoch, a
         policy: { service: "calendar", actions: ["search", "read", "create_event", "update_event"], resource: { kind: "primary" }, groupRead: false, scheduleRead: false },
       },
     });
-    assert.equal(pExpand.affected.following, 2);
-    assert.equal(pExpand.affected.excluded, 1);
+    assert.equal(pExpand.affected.following, 3);
+    assert.equal(pExpand.affected.excluded, 0);
     assert.equal(pExpand.requiresAuth, true);
     assert.deepEqual(pExpand.upstreamAdded, ["calendar.events.owned"]);
     await h.access.rpc(sessionA, { schemaVersion: 1, action: "apply", previewId: pExpand.previewId, expectedRevision: rev, operationId: opId("exp1") });
@@ -360,45 +363,34 @@ test("G04/G05/G06/G07: Bot B exception persists across expand/reconnect/epoch, a
     rev = (await h.access.rpc(sessionA, { schemaVersion: 1, action: "status", operationId: opId("exp1") })).revision;
 
     const sessionBNewEpoch = makeSession({ botId: "bot_B", authEpoch: { account: 1, node: 1, registration: 1, botGrant: 99 } });
-    assert.deepEqual(h.google.availableServices(sessionBNewEpoch), []);
+    assert.deepEqual(h.google.availableServices(sessionBNewEpoch), ["calendar"]);
     assert.deepEqual(h.google.availableActionsForActor(sessionA, "calendar", () => {}), ["search", "read", "create_event", "update_event"]);
     assert.deepEqual(h.google.availableActionsForActor(sessionC, "calendar", () => {}), ["search", "read", "create_event", "update_event"]);
 
-    // G05: App-wide block "*" on B overrides single-service restore!
-    const pAppBlock = await h.access.rpc(sessionA, {
-      schemaVersion: 1, action: "preview", target: GOOGLE_DEFAULT_TARGET, expectedRevision: rev,
-      change: { kind: "exception", service: "*", botId: "bot_B", blocked: true },
-    });
-    rev = (await h.access.rpc(sessionA, {
-      schemaVersion: 1, action: "apply", previewId: pAppBlock.previewId, expectedRevision: rev, operationId: opId("appBlkB"),
-    })).revision;
-    // Restore calendar service exception on B -> still blocked by app!
-    const pUnblockCal = await h.access.rpc(sessionA, {
-      schemaVersion: 1, action: "preview", target: GOOGLE_DEFAULT_TARGET, expectedRevision: rev,
-      change: { kind: "exception", service: "calendar", botId: "bot_B", blocked: false },
-    });
-    rev = (await h.access.rpc(sessionA, {
-      schemaVersion: 1, action: "apply", previewId: pUnblockCal.previewId, expectedRevision: rev, operationId: opId("unblkCalB"),
-    })).revision;
-    const mAfter = (await h.access.rpc(sessionA, {
-      schemaVersion: 1, action: "list", view: "members", target: GOOGLE_DEFAULT_TARGET, service: "calendar",
-    })).items.find(m => m.botId === "bot_B");
-    assert.equal(mAfter.blocked, true);
-    assert.equal(mAfter.blockedBy, "app");
+    const snap = h.google.resolveSnapshotForActor(sessionB, "calendar", "create_event", () => {}, "primary");
+    assert.equal(h.access.matchesSnapshot(sessionB, snap, "create_event"), true);
+    assert.equal(h.access.matchesSnapshot(sessionBNewEpoch, snap, "create_event"), false);
+    assert.equal(h.access.matchesSnapshot(sessionA, snap, "create_event"), false);
+    const { authorizationScope, ...legacy } = snap;
+    assert.equal(authorizationScope, "account");
+    assert.equal(h.access.matchesSnapshot(sessionB, { ...legacy, appExceptionRev: 0, serviceExceptionRev: 0 }, "create_event"), false);
 
     // G06: Stale concurrent preview rejected after another device changes revision
     const pPhone1 = await h.access.rpc(sessionA, {
       schemaVersion: 1, action: "preview", target: GOOGLE_DEFAULT_TARGET, expectedRevision: rev,
-      change: { kind: "exception", service: "*", botId: "bot_B", blocked: false },
+      change: { kind: "disconnect" },
     });
-    const pPhone2 = await h.access.rpc(sessionA, {
+    assert.equal(pPhone1.affected.following, 3);
+    assert.equal(pPhone1.affected.excluded, 0);
+    const pPhone2 = await h.access.rpc(sessionC, {
       schemaVersion: 1, action: "preview", target: GOOGLE_DEFAULT_TARGET, expectedRevision: rev,
       change: { kind: "service", policy: { service: "calendar", actions: ["search", "read"], resource: { kind: "primary" }, groupRead: false, scheduleRead: false } },
     });
-    const applied2 = await h.access.rpc(sessionA, {
+    const applied2 = await h.access.rpc(sessionC, {
       schemaVersion: 1, action: "apply", previewId: pPhone2.previewId, expectedRevision: rev, operationId: opId("phone2"),
     });
     assert.equal(applied2.state, "applied");
+    assert.equal(h.access.matchesSnapshot(sessionB, snap, "create_event"), false);
     rev = applied2.revision;
     await assert.rejects(
       () => h.access.rpc(sessionA, { schemaVersion: 1, action: "apply", previewId: pPhone1.previewId, expectedRevision: rev - 1, operationId: opId("phone1") }),

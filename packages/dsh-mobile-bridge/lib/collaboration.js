@@ -306,8 +306,20 @@ export class CollaborationService {
         try {
             const visible = await this.controller.list({}, AbortSignal.any([scope.signal, AbortSignal.timeout(5_000)]));
             authorize();
-            if (!visible.items.some(item => item.sessionId === sessionId && item.origin !== "subagent" && item.blank !== true))
+            const row = visible.items.find(item => item.sessionId === sessionId);
+            const isTeam = method === "session/team/get" || method === "session/team/update";
+            if (!row || row.origin === "subagent")
                 throw new BridgeError("session/not-found");
+            // RC1 keeps a newly created root blank through team/mode, until its first turn/start.
+            const blank = row.blank === true;
+            if (blank && (!isTeam || row.origin !== undefined))
+                throw new BridgeError("session/not-found");
+            if (blank && method === "session/team/get") {
+                if (!scope.captureBlankTeamRead)
+                    throw new BridgeError("permission/denied");
+                await scope.captureBlankTeamRead();
+                authorize();
+            }
             if (method === "session/activity/send" && isSessionActivitySendArgs(args)) {
                 const check = () => {
                     authorize();
@@ -322,7 +334,19 @@ export class CollaborationService {
             const agent = "agent" in resolved ? resolved.agent : undefined;
             if (agent?.session?.id !== sessionId)
                 throw new BridgeError("session/not-found");
-            if (method === "session/team/get" || method === "session/team/update") {
+            if (isTeam) {
+                // resolveAgent may resume a cold session. Only its exact live root can own this setting.
+                const checkRoot = () => {
+                    if (!blank)
+                        return;
+                    const agents = this.get("agents");
+                    const sessions = this.get("sessions");
+                    const subagents = this.get("subagents");
+                    if (agent.id !== sessionId || agents?.get(sessionId) !== agent || sessions?.get(sessionId) !== agent.session ||
+                        agent.session.header.origin !== undefined || subagents?.rootOf(agent) !== agent)
+                        throw new BridgeError("session/not-found");
+                };
+                checkRoot();
                 const team = this.get("agentTeams");
                 if (method === "session/team/update" && isSessionTeamUpdateArgs(args)) {
                     await this.once(scope.accountId, method, args, async () => {
@@ -330,6 +354,8 @@ export class CollaborationService {
                             await team.setEnabled(agent, args.enabled, scope.signal);
                         }
                         catch (error) {
+                            authorize();
+                            checkRoot();
                             let observedEnabled;
                             try {
                                 const current = team.isEnabled(agent);
@@ -343,6 +369,7 @@ export class CollaborationService {
                         }
                     });
                     authorize();
+                    checkRoot();
                 }
                 const enabled = team.isEnabled(agent);
                 if (typeof enabled !== "boolean") {

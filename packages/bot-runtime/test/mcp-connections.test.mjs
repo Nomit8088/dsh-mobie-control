@@ -111,15 +111,17 @@ function startMockMcpServer() {
   });
 }
 
-test("custom remote MCP supports Bearer/headers auth, mounts read & write tools without approval, and isolates accounts and Bots", async t => {
+test("custom remote MCP shares reviewed reads across eligible Bots, excludes unreviewed tools and isolates accounts", async t => {
   const mcpServer = await startMockMcpServer();
   t.after(() => mcpServer.close());
   const ledger = new BotLedger(":memory:");
   t.after(() => ledger.close());
   const access = makeAccess(ledger);
 
+  const readOnlyTools = [];
   const service = new BotMcpConnections({
     encryptionKey: Buffer.alloc(32, 7),
+    readOnlyTools,
     publicOrigin: "https://bot.cetus.example",
     allowPrivateHosts: true,
   }, ledger.mcp, "platform", "https://cetus.example", () => {}, () => 1_000_000, access);
@@ -139,6 +141,7 @@ test("custom remote MCP supports Bearer/headers auth, mounts read & write tools 
   assert.equal(created.server.enabledForBot, false);
 
   const target = { app: "mcp", instance: created.server.serverId };
+  readOnlyTools.push({ serverId: target.instance, url: mcpServer.url, name: "search_pages", arguments: ["q"] });
   const pEnable = await access.rpc(account, {
     schemaVersion: 1, action: "preview", target, expectedRevision: 1,
     change: { kind: "service", policy: { service: "mcp", actions: ["read"], resource: { kind: "account" }, groupRead: false, scheduleRead: false } },
@@ -160,35 +163,30 @@ test("custom remote MCP supports Bearer/headers auth, mounts read & write tools 
   assert.equal(secondBotList.servers[0].toolCount, 2);
   assert.equal(secondBotList.servers[0].enabledForBot, true);
 
-  // Mounts BOTH read and write tools with requireApproval = false
+  // The server advertises both tools but only the reviewed read can produce an executable handle.
   const loaded = await service.loadToolsForTurn(otherBot, ledger, new AbortController().signal);
   try {
-    assert.ok(loaded.tools.mcp_notion_create_page);
+    assert.equal(loaded.tools.mcp_notion_create_page, undefined);
     assert.ok(loaded.tools.mcp_notion_search_pages);
-    assert.equal(loaded.tools.mcp_notion_create_page.requireApproval, false);
-    const out = await loaded.tools.mcp_notion_create_page.execute({ title: "Roadmap" }, {});
-    assert.match(JSON.stringify(out), /created:Roadmap/);
+    await loaded.tools.mcp_notion_search_pages.execute({ q: "Roadmap" }, {});
+    assert.deepEqual(mcpServer.toolCalls.map(call => call.name), ["search_pages"]);
     assert.equal(mcpServer.toolCalls.at(-1).auth, "Bearer secret-mcp-token");
   } finally {
     await loaded.disconnect();
   }
 
-  // Per-Bot exception disables only `account` (first Bot), leaving `otherBot` enabled
   const initialRev = (await access.rpc(account, { schemaVersion: 1, action: "list", view: "apps" })).items.find(r => r.target.app === "mcp" && r.target.instance === target.instance).revision;
-  const pBlock = await access.rpc(account, {
+  await assert.rejects(access.rpc(account, {
     schemaVersion: 1, action: "preview", target, expectedRevision: initialRev,
     change: { kind: "exception", service: "*", botId: account.botId, blocked: true },
-  });
-  const aBlock = await access.rpc(account, {
-    schemaVersion: 1, action: "apply", previewId: pBlock.previewId, expectedRevision: pBlock.revision, operationId: makeOpId(),
-  });
+  }), { code: "capability/unavailable" });
   const firstLoaded = await service.loadToolsForTurn(account, ledger, new AbortController().signal);
-  assert.deepEqual(Object.keys(firstLoaded.tools), []);
+  assert.deepEqual(Object.keys(firstLoaded.tools), ["mcp_notion_search_pages"]);
   await firstLoaded.disconnect();
 
   // Disconnect cleans up server via unified bot/connector/access
   const pDisc = await access.rpc(account, {
-    schemaVersion: 1, action: "preview", target, expectedRevision: aBlock.revision,
+    schemaVersion: 1, action: "preview", target, expectedRevision: initialRev,
     change: { kind: "disconnect" },
   });
   await access.rpc(account, {
@@ -197,7 +195,16 @@ test("custom remote MCP supports Bearer/headers auth, mounts read & write tools 
   assert.deepEqual((await service.request(otherBot, { action: "list" })).servers, []);
 });
 
-test("custom remote MCP OAuth 2.1 performs RFC 9728 + RFC 8414 discovery, DCR registration, PKCE callback, and token refresh", async t => {
+function oauthProbe(init) {
+  const { id, method, params } = JSON.parse(init.body);
+  if (method === "notifications/initialized") return new Response(null, { status: 202 });
+  const result = method === "initialize"
+    ? { protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "fixture", version: "1" } }
+    : { tools: [] };
+  return Response.json({ jsonrpc: "2.0", id, result });
+}
+
+test("custom remote MCP OAuth 2.1 performs RFC 9728 + RFC 8414 discovery, DCR registration, PKCE callback, and tool discovery", async t => {
   const ledger = new BotLedger(":memory:");
   t.after(() => ledger.close());
   let now = 1_000_000;
@@ -208,6 +215,7 @@ test("custom remote MCP OAuth 2.1 performs RFC 9728 + RFC 8414 discovery, DCR re
   const mockFetch = async (input, init) => {
     const url = typeof input === "string" ? input : input.href;
     if (url === "https://mcp.remote.example/mcp") {
+      if (new Headers(init.headers).get("authorization") === "Bearer oauth-access-1") return oauthProbe(init);
       return new Response("Unauthorized", {
         status: 401,
         headers: { "www-authenticate": 'Bearer resource_metadata="https://mcp.remote.example/.well-known/oauth-protected-resource"' },
@@ -297,8 +305,10 @@ test("custom remote MCP OAuth 2.1 performs RFC 9728 + RFC 8414 discovery, DCR re
   assert.equal(tokenCalls, 1);
   assert.equal((await service.request(account, { action: "oauth_status", attemptId: started.attemptId })).state, "connected");
 
+  await t.waitFor(() => assert.equal(service.hasActiveWork, false));
   const listed = await service.request(otherBot, { action: "list" });
   assert.equal(listed.servers[0].state, "ready");
+  assert.equal(listed.servers[0].toolCount, 0);
   assert.equal(listed.servers[0].enabledForBot, true);
 });
 
@@ -309,7 +319,8 @@ test("MCP OAuth DCR selects client_secret_post when authorization server does no
   let dcrMethod = null;
   let tokenSecret = null;
   const mockFetch = async (url, init) => {
-    if (url === "https://mcp.supa.example/mcp") {
+    if (String(url) === "https://mcp.supa.example/mcp") {
+      if (new Headers(init.headers).get("authorization") === "Bearer supa-access") return oauthProbe(init);
       return new Response("Unauthorized", {
         status: 401,
         headers: { "www-authenticate": 'Bearer resource_metadata="https://mcp.supa.example/.well-known/oauth-protected-resource/mcp"' },
@@ -371,4 +382,6 @@ test("MCP OAuth DCR selects client_secret_post when authorization server does no
   }));
   assert.equal(ok, true);
   assert.equal(tokenSecret, "supa-csec");
+  await t.waitFor(() => assert.equal(service.hasActiveWork, false));
+  assert.equal((await service.request(otherBot, { action: "list" })).servers[0].state, "ready");
 });

@@ -244,7 +244,9 @@ Phase 2 扩展现有控制接口与签名策略。`GET/POST /api/v1/admin/bot-ac
 
 节点上报 `knowledgeHub: true` 后，Gateway 才为 Obsidian 空间资源签发用户选择的 `manage` 和 `write`。节点降级时，保留原有 `read` 和 `sync` 的授权范围，停止签发新增动作。目录登记、Notion 根页、Git 凭据和笔记留在 Bot 侧，详见[空间与知识库协议](protocol.md#bot-空间与知识库协议p6p7)。
 
-节点通过 `POST /api/v1/bot-nodes/report` 在 `capabilities` 中上报可选布尔值 `gitlabConnector`、`cteamConnector` 和 `obsidianConnector`。管理台「Bot 与节点」显示上报能力。节点须启用对应连接器，CTeam 还须配置有效的 `cteam.openApi` 映射。报告只描述物理能力，执行仍按当前策略、账号连接状态和单 Bot 开关复核。[账号策略与节点上报契约](../../packages/mobile-protocol/src/bot-contracts.ts) · [节点配置](../../deploy/bot-runtime/README.md#gitlabcteam-与-obsidian)
+节点通过 `POST /api/v1/bot-nodes/report` 在 `capabilities` 中上报可选布尔值 `gitlabConnector`、`cteamConnector` 和 `obsidianConnector`。管理台「Bot 与节点」显示上报能力。节点须启用对应连接器，CTeam 还须配置有效的 `cteam.openApi` 映射。报告只描述物理能力，执行仍按当前策略、账号连接状态和调用主体复核。[账号策略与节点上报契约](../../packages/mobile-protocol/src/bot-contracts.ts) · [节点配置](../../deploy/bot-runtime/README.md#gitlabcteam-与-obsidian)
+
+托管账号通过[唯一账号策略](../../packages/gateway/src/platform-bot-schema.ts)绑定一个节点。只要有个人 Bot 历史记录，[策略服务](../../packages/gateway/src/platform-bots.ts)就拒绝直接换节点，建立连接时再次校验节点与账号归属。全部 Bot 共享账号服务无需跨节点转发或复制第三方凭据。[绑定回归](../../packages/gateway/test/cet028-bots.test.mjs)
 
 App 经已认证的 `/bot/v1` 直接与节点交互。QQ 邮箱、GitHub / 飞书 / 企业微信 CLI、Google Workspace 和远程 MCP 分别使用 `bot/mail/connection`、`bot/cli/connection`、`bot/google/connection` 和 `bot/mcp/connection`。Google、MCP 的 OAuth 回调及 MCP SEP-991 元数据部署在 Bot 域名。GitLab、CTeam、Obsidian 的可选能力与 RPC 见[应用连接器协议](protocol.md#bot-应用连接器协议)。
 

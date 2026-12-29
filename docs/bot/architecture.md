@@ -695,15 +695,15 @@ M4 全部 6 项核心交付（Android 原生 `PublicWssTransport` 与 `bpe_`/`bp
 
 ### 11.1 节点侧 CLI 连接器（GitHub / 飞书 / 企业微信）
 
-应用连接器的凭据和执行均留在 Bot 节点。Gateway 下发账号级 `accountPolicy.permissions.connectors` 总开关和可选企业、内网权限，并展示节点上报的能力。以下四节覆盖现有 CLI、Google、远程 MCP 和 QQ 邮箱，GitLab、CTeam、Obsidian 与定时任务见 [Phase 2](#13-phase-2-应用连接器与无人值守任务)。
+应用连接器的凭据和执行均留在 Bot 节点。Gateway 下发账号级 `accountPolicy.permissions.connectors` 总开关和可选企业、内网权限，并展示节点上报的能力。[账号授权](../shared/protocol.md#cet-079-统一应用权限与授权变更)按同账号现有和新建的所有个人 Bot 共享。Gateway 将账号绑定到一个节点，已有个人 Bot 历史时不能直接换节点，凭据无需跨节点复制。升级前须[核对旧关闭记录失效的影响](../../deploy/bot-runtime/README.md#节点侧应用连接器与自定义远程-mcp)。以下四节覆盖现有 CLI、Google、远程 MCP 和 QQ 邮箱，GitLab、CTeam、Obsidian 与定时任务见 [Phase 2](#13-phase-2-应用连接器与无人值守任务)。
 
 ```text
 Cetus App ── /bot/v1 (bot/cli/connection) ──→ Bot Runtime CLI 连接服务 ──→ gh / lark-cli / wecom-cli
                                               ├── 账号级登录目录 <dataDir>/accounts/<accountId>/cli-auth/<connector>
-                                              └── 账本 cli_connections（账号连接 + 逐 Bot 停用列表）
+                                              └── 账本 cli_connections（账号连接与修订）
 ```
 
-- **统一权限层（CET-079）**：App 与节点协商 `bot/v1/connector-access` 与 `bot/v1/cli-connectors`，经 `bot/connector/access`（`list` / `preview` / `apply` / `status` / `cancel`）统一管理服务策略、单 Bot 例外（持久保留，扩权/重连/重启/授权代次变化不自动清除）与账号级断开；`bot/cli/connection` 仅承担只读视图与绑定 `changeOperationId` 的认证启动/状态/取消，登录先在隔离 staging 目录核验再原子切换至账号目录。[统一权限契约](../../packages/mobile-protocol/src/bot-connector-access.ts) · [CLI 契约](../../packages/mobile-protocol/src/bot-cli-connectors.ts) · [连接服务](../../packages/bot-runtime/src/cli-connections.ts) · [权限裁决](../../packages/bot-runtime/src/connector-access.ts)
+- **统一权限层（CET-079）**：App 与节点协商 `bot/v1/connector-access` 与 `bot/v1/cli-connectors`，经 `bot/connector/access`（`list` / `preview` / `apply` / `status` / `cancel`）统一管理账号服务策略与断开。`bot/cli/connection` 仅承担只读视图与绑定 `changeOperationId` 的认证启动/状态/取消，登录先在隔离 staging 目录核验再原子切换至账号目录。[统一权限契约](../../packages/mobile-protocol/src/bot-connector-access.ts) · [CLI 契约](../../packages/mobile-protocol/src/bot-cli-connectors.ts) · [连接服务](../../packages/bot-runtime/src/cli-connections.ts) · [权限裁决](../../packages/bot-runtime/src/connector-access.ts)
 - **GitHub（`gh` CLI）**：支持 GitHub OAuth Device Flow（`gh auth login -h github.com -p https --web --insecure-storage`，向 App 返回 8 位设备码与 `https://github.com/login/device`）及可选 Personal Access Token（`--with-token` via stdin）。只读工具 `bot_github_cli` 仅放行受控只读查询子命令（阻断通用 `api`、`workflow`、`run`、`release`、`gist`、`project`）；写入动作经独立审批工具 `bot_github_write`（如 `create_issue`、`comment_issue`、`create_pr`、`comment_pr`，校验仓库白名单）在私聊确认卡逐次确认并原子认领出站。
 - **飞书与企业微信（`lark-cli` / `wecom-cli`）**：飞书支持设备码/授权链接与二维码登录（含零配置个人应用初始化与配置继承），只读工具 `bot_feishu_cli` 仅放行用户身份只读命令（拒绝切换 `--as` 至非 `user` 身份），写入经 `bot_feishu_write` 逐次确认；企业微信支持扫码登录，当前仅开放受控只读 `doc search`（`bot_wecom_cli`），所有写动作保持禁用。
 - **安全护栏**：所有 CLI 均经无 shell `execFile` 直接调用配置绝对路径二进制；命令分类器拦截 `auth`/`config`/`extension`/`alias`/`secret`/`ssh-key`/`gpg-key` 子命令及本地文件读取/外传参数（如 `--body-file`、`-F`、`--input`、`--output`、含路径片段的参数），输出统一做令牌脱敏与 256 KiB 截断。
@@ -712,21 +712,21 @@ Cetus App ── /bot/v1 (bot/cli/connection) ──→ Bot Runtime CLI 连接�
 
 Bot 节点使用自备的 Google Cloud Web OAuth 应用，按用户实际选择的服务与动作动态计算最小 OAuth Scope（首次连接默认仅申请主日历只读 `calendar.readonly`，不同时申请 Gmail、Drive 或日历写入）。App 在已认证的 `/bot/v1` 连接上先经 `bot/connector/access` 完成预览与提交，再调用携带 `changeOperationId` 的 `bot/google/connection`（`start`）；浏览器回调 `GET /oauth/google/callback` 在同一节点校验一次性 `state`、PKCE S256 与实际返回 scope，令牌刷新亦持续核实上游是否缩权。[共享契约](../../packages/mobile-protocol/src/bot-google.ts) · [节点配置](../../deploy/bot-runtime/README.md#节点侧应用连接器与自定义远程-mcp)
 
-Google 访问令牌、刷新令牌及 `connector_slots` / `connector_service` / `connector_exception` / `connector_change` 记录以 AES-256-GCM 加密保存在节点 `ledger.sqlite`。账号连接一次后，同账号同节点所有符合条件的现有及新建 Bot 默认共享已开放服务，支持按整应用或单服务永久关闭单只 Bot。交互回合按 `ConnectorAccessService.resolve` 实时裁决装配：只读工具 `bot_google_workspace` 严格只读（零写动作）；写入拆分为独立审批工具 `bot_google_calendar_write`（创建/修改/删除主日历日程，含确定性 ID、`If-Match`/412 冲突保护、重复系列保护与 `sendUpdates` 预览）、`bot_google_gmail_write`（草稿/发送拆分，支持只发不读）与 `bot_google_drive_write`（校验选定资源/父目录与版本），均默认关闭，开启后须本人逐次确认并在最终出站前经 `claimLiveOutbound` 原子消费；结果未知时经 [private-connectors.ts](../../packages/bot-runtime/src/private-connectors.ts) 纯只读查证原操作（删除 404 不误判成功，撤权后零上游调用）。[节点连接服务](../../packages/bot-runtime/src/google-connections.ts) · [Google API 适配器](../../packages/bot-runtime/src/google-api.ts) · [Google 写工具](../../packages/bot-runtime/src/capabilities/google-writes.ts)
+Google 访问令牌、刷新令牌与服务策略加密保存于节点。`connector_slots` 记录配置修订和授权代次，`connector_service` 保存加密策略，`connector_change` 记录操作状态。启动时在同一事务中推进受影响的设置修订并移除旧 `connector_exception` 表。所有符合条件的 Bot 共享账号已开放的服务。交互回合按 `ConnectorAccessService.resolve` 实时裁决装配：只读工具 `bot_google_workspace` 严格只读（零写动作）；写入拆分为独立审批工具 `bot_google_calendar_write`（创建/修改/删除主日历日程，含确定性 ID、`If-Match`/412 冲突保护、重复系列保护与 `sendUpdates` 预览）、`bot_google_gmail_write`（草稿/发送拆分，支持只发不读）与 `bot_google_drive_write`（校验选定资源/父目录与版本），均默认关闭，开启后须本人逐次确认并在最终出站前经 `claimLiveOutbound` 原子消费；结果未知时经 [private-connectors.ts](../../packages/bot-runtime/src/private-connectors.ts) 纯只读查证原操作（删除 404 不误判成功，撤权后零上游调用）。[节点连接服务](../../packages/bot-runtime/src/google-connections.ts) · [Google API 适配器](../../packages/bot-runtime/src/google-api.ts) · [Google 写工具](../../packages/bot-runtime/src/capabilities/google-writes.ts)
 
 ### 11.3 自定义远程 MCP（OAuth 2.1 / Bearer / Headers）
 
-App 与节点协商 `bot/v1/connector-access`、`bot/v1/mcp-connections` 与握手上下文中的 `mcpConnections: { enabled, oauthEnabled, maxServers }`，通过 `bot/mcp/connection` 管理当前账号在节点上的自定义远程 HTTPS MCP 服务（默认单账号最多 16 个），并通过 `bot/connector/access` 统一管理服务策略（`service: "mcp"`）、单 Bot 例外与断开。[共享契约](../../packages/mobile-protocol/src/bot-mcp.ts) · [MCP 连接服务](../../packages/bot-runtime/src/mcp-connections.ts)
+App 与节点协商 `bot/v1/connector-access`、`bot/v1/mcp-connections` 与握手上下文中的 `mcpConnections: { enabled, oauthEnabled, maxServers }`，通过 `bot/mcp/connection` 管理当前账号在节点上的自定义远程 HTTPS MCP 服务（默认单账号最多 16 个），并通过 `bot/connector/access` 统一管理服务策略（`service: "mcp"`）与账号级断开。[共享契约](../../packages/mobile-protocol/src/bot-mcp.ts) · [MCP 连接服务](../../packages/bot-runtime/src/mcp-connections.ts)
 
 - **静态鉴权** 支持 `none`、`bearer` 和 `headers`，最多 8 个静态请求头，禁止覆盖 `Host`、`Connection` 等传输头。新建和更换凭据后状态为 `needs_auth`。登记只做地址安全校验并保存配置。本人确认 `apply` 后节点先登记 `pending`，再验证远端工具列表。每次请求前检查会话与修订，取消、过期、凭据变更或验证失败均不能激活权限。成功后才提交服务策略和授权回执。手动测试要求已有生效策略。
 - **OAuth 2.1** 绑定 `changeOperationId`，使用 PKCE S256、RFC 9728 受保护资源发现、RFC 8414 授权服务器元数据发现、RFC 7591 动态客户端注册和 SEP-991 Client ID Metadata Document。节点按 `token_endpoint_auth_methods_supported` 协商 `none` 或 `client_secret_post`，处理 `GET /oauth/mcp/callback` 回调并合并并发刷新。App 内置 Notion、Atlassian、Linear、Vercel、Cloudflare、Sentry、Supabase、Context7 与 DeepWiki 9 项官方远程 MCP 预设。
-- **工具挂载与安全边界**。配置、令牌与请求头以 AES-256-GCM 加密保存在 `ledger.sqlite`，账号下所有符合条件的 Bot 共享已开放权限并受单 Bot 例外约束。所有出站 HTTP/MCP 请求均强制公网 HTTPS 并经过反 SSRF/DNS 校验；服务 URL、身份或凭据变更触发 `handleConfigMutation` 立即轮转代次并作废旧快照。单个来源离线时隔离故障。
+- **工具挂载与安全边界**。配置、令牌与请求头以 AES-256-GCM 加密保存在 `ledger.sqlite`，账号下所有符合条件的 Bot 共享已开放权限。工具目录仅展示发现结果。运行时按本地审核规则与实际授权分别装配读写动作，授权修订变化后旧工具失效。所有出站 HTTP/MCP 请求均强制公网 HTTPS 并经过反 SSRF/DNS 校验；服务 URL、身份或凭据变更触发 `handleConfigMutation` 立即轮转代次并作废旧快照。单个来源离线时隔离故障。
 - **升级前核对动作与写入确认**。节点管理员按服务实际契约审查单用途工具，在 Runtime 本地配置 `p2.mcp.readOnlyTools` 数组（`serverId`、`url`、`name`、必填字符串参数名列表 `arguments`）。写工具使用 `p2.mcp.writeTools`（另需 `command` 完整匹配当轮明确写指令），在 CET-079 下统一默认关闭，须用户主动开放 `mcp:write` 策略，并在每次出站前经私聊审批卡逐次人工确认、原子认领出站并复核 `ruleVersion` 与授权快照。不要在规则中填写凭据、敏感正文或带令牌的地址。公共搜索独立管理。
 - **兼容限制**。未配置、绑定不符、参数含选择器或嵌套结构、读写混用的工具不交给聊天模型。连接管理与目录展示继续可用。服务端名称、描述和只读声明不能授予权限。变更服务实现时应重新核实工具语义，删除再创建连接后须按新 ID 重绑。静态、动态、发现补载与旧适配器均执行同一限制，模型生成的查询只能在原请求范围内筛选读取来源。见[实际连接回归](../../packages/bot-runtime/test/p2-mcp-actions.test.mjs)。
 
 ### 11.4 邮箱连接器（QQ 邮箱 IMAP / SMTP）
 
-App 与节点协商 `bot/v1/connector-access`、`bot/v1/mail-connection` 与握手上下文中的 `mailConnection: { providers: ["qq"] }`，通过 `bot/connector/access` 管理策略、例外与断开，经 `bot/mail/connection` 执行 `list`/`view`/`connect`（绑定 `changeOperationId`）/`test`。[共享契约](../../packages/mobile-protocol/src/bot-mail.ts) · [邮箱客户端](../../packages/bot-runtime/src/mail-client.ts) · [连接服务](../../packages/bot-runtime/src/mail-connections.ts)
+App 与节点协商 `bot/v1/connector-access`、`bot/v1/mail-connection` 与握手上下文中的 `mailConnection: { providers: ["qq"] }`，通过 `bot/connector/access` 管理账号策略与断开，经 `bot/mail/connection` 执行 `list`/`view`/`connect`（绑定 `changeOperationId`）/`test`。[共享契约](../../packages/mobile-protocol/src/bot-mail.ts) · [邮箱客户端](../../packages/bot-runtime/src/mail-client.ts) · [连接服务](../../packages/bot-runtime/src/mail-connections.ts)
 
 - **零外部依赖 TLS 直连与防 SSRF**：服务端地址由内置提供方表固定锁定为 `imap.qq.com:993` 与 `smtp.qq.com:465`（TLS ≥ 1.2），不接受用户输入主机/端口；支持 Modified UTF-7 文件夹名、RFC 2047、GB18030/UTF-8 MIME 解析、中文搜索本地标题回退、SMTP `AUTH LOGIN` 与单行 CRLF 注入拦截。
 - **账号级加密存储与读写拆分**：用户提交邮箱与 16 位授权码后先实连 IMAP 验证，通过才以 AES-256-GCM 加密写入 `ledger.sqlite`（`mail_connections` 表）。只读工具 `bot_mail` 强制使用 `EXAMINE` + `BODY.PEEK`（不改变未读标记）；写操作拆分为独立审批工具 `bot_mail_write`（`create_draft`、`mark_read`、`mark_unread`、`send`，其中已读/未读强绑定 `folder + UIDVALIDITY + uid` 并支持纯只读核实），默认关闭且每次逐次确认，`delete` 动作保持禁用。
@@ -844,7 +844,7 @@ Phase 2 基于 Phase 1 提交 `200f7ab` 演进，Gateway SQLite schema 为 17，
 
 ### 13.1 节点侧应用连接
 
-GitLab、CTeam 和 Obsidian 按账号保存连接，连接成功后默认对该账号在本节点的 Bot 开启，可通过单 Bot 开关收窄。节点以 AES-256-GCM 将连接配置和令牌保存至 `ledger.sqlite`，关联平台、节点、账号、连接器类型及修订。Bot 工具挂载要求连接有效、该 Bot 已启用且当前策略允许。节点在操作前后重查权限与连接修订。管理请求经已认证 `/bot/v1` 发送，响应只返回连接视图。权限和上报见[平台协议](../shared/platform.md#应用连接器与节点边界)，握手字段与 RPC 见[业务协议](../shared/protocol.md#bot-应用连接器协议)。
+GitLab、CTeam 和 Obsidian 按账号保存连接，连接成功后由账号下所有符合条件的 Bot 共享。节点以 AES-256-GCM 将连接配置和令牌保存至 `ledger.sqlite`，关联平台、节点、账号、连接器类型及修订。Bot 工具挂载要求连接有效、Bot 仍有使用资格且当前策略允许。节点在操作前后重查权限与连接修订。管理请求经已认证 `/bot/v1` 发送，响应只返回连接视图。权限和上报见[平台协议](../shared/platform.md#应用连接器与节点边界)，握手字段与 RPC 见[业务协议](../shared/protocol.md#bot-应用连接器协议)。
 
 | 应用 | 交互回合 |
 | --- | --- |
@@ -894,7 +894,7 @@ Vault 副本按账号隔离。节点在连接、按需读取或手动同步时�
 
 ### 13.3 无人值守定时任务
 
-任务唤醒前复核账号、节点和 Bot 授权、话题归属与日配额，从账号白名单选用当前模型。模型仅装配当前任务获准的基础只读工具和显式允许的连接器读工具。原有公开搜索、网页读取与受控只读浏览器按各自权限保留。对已授权、已连接且为当前 Bot 开启的应用，只开放 Google Workspace 搜索/读取、QQ 邮箱文件夹和邮件列表/搜索/读取、GitLab、CTeam 与 Obsidian 的只读工具。Obsidian 读取可拉取快进更新到节点副本。任务零挂载第三方 CLI、平台预配或用户自定义 MCP、Mac 电脑控制、连接器写操作与审批型下载等工具。交互与定时任务共用账号 UTC 日配额，推送继续只发送脱敏的零正文投递信息。[任务运行与工具装配](../../packages/bot-runtime/src/engine/mastra-engine.ts) · [安全边界](../shared/security.md#phase-2-连接器出站与无人值守边界)
+任务唤醒前复核账号、节点和 Bot 授权、话题归属与日配额，从账号白名单选用当前模型。模型仅装配当前任务获准的基础只读工具和显式允许的连接器读工具。原有公开搜索、网页读取与受控只读浏览器按各自权限保留。对账号连接有效且允许任务读取的应用，只开放 Google Workspace 搜索/读取、QQ 邮箱文件夹和邮件列表/搜索/读取、GitLab、CTeam 与 Obsidian 的只读工具。Obsidian 读取可拉取快进更新到节点副本。任务零挂载第三方 CLI、平台预配或用户自定义 MCP、Mac 电脑控制、连接器写操作与审批型下载等工具。交互与定时任务共用账号 UTC 日配额，推送继续只发送脱敏的零正文投递信息。[任务运行与工具装配](../../packages/bot-runtime/src/engine/mastra-engine.ts) · [安全边界](../shared/security.md#phase-2-连接器出站与无人值守边界)
 
 ## 14. Phase 3：Bot 调度 DSH 开发主机
 

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  BOT_CAP_ACCOUNT_CONNECTORS,
   BOT_CAP_CONNECTOR_ACCESS,
   BOT_SHARED_GROUP_ANCHOR,
   parseBotConnectorAccessRequest,
@@ -203,6 +204,12 @@ test("M1.2: bot/connector/access responses, changed event, context gate and pers
     connectorAccess: true,
   };
   assert.notEqual(parseBotContextV1(baseContext), null);
+  const account = { ...baseContext, accountConnectors: true, negotiatedCaps: [...baseContext.negotiatedCaps, BOT_CAP_ACCOUNT_CONNECTORS] };
+  assert.deepEqual(parseBotContextV1(account), account);
+  assert.equal(parseBotContextV1({ ...baseContext, accountConnectors: true }), null);
+  const { connectorAccess, ...withoutAccess } = account;
+  assert.equal(parseBotContextV1(withoutAccess), null);
+  assert.equal(parseBotContextV1({ ...account, threadId: "group:grp_1" }), null);
   assert.equal(parseBotContextV1({ ...baseContext, negotiatedCaps: ["bot/v1/core"] }), null);
   assert.equal(parseBotContextV1({ ...baseContext, botId: BOT_SHARED_GROUP_ANCHOR }), null);
   assert.equal(parseBotContextV1({ ...baseContext, threadId: "group:grp_1" }), null);

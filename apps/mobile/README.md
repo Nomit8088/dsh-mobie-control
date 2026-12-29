@@ -46,7 +46,9 @@
 
 管理员为账号开启 `connectors` 后，可从 Bot 设置或「账号管理」打开[连接应用](../../docs/app/usage.md#连接应用)。GitHub 由 Bot 节点的 `gh` CLI 提供，支持设备码或个人访问令牌登录。
 
-在配置 Google OAuth 的节点上，从 Gmail、Google Drive 或 Google Calendar 任一入口授权。新授权申请三项服务的读写权限，默认供该账号在此节点的全部 Bot 使用。断开 Google 账号会影响这些 Bot。旧授权的可用操作取决于已有权限。[服务与授权范围](../../docs/app/usage.md#googlegmail--google-drive--google-calendar)
+从 Gmail、Google Drive 或 Google Calendar 进入同一账号的 Google 授权。首次默认仅查看主日历，按需增加服务和动作。所有个人 Bot 共享已开放的应用，断开连接对全账号生效。[连接应用](../../docs/app/usage.md#连接应用)中的 Notion 等远程 MCP 可按中文名或工具标识检索。
+
+工作台新建会话支持多行编辑、图片预览与上传失败重试。首发前无法确认 Agent Team 时，先保留原会话、草稿和附件，再由本人核对或改回电脑默认。
 
 已获 Mac 控制权限的 Bot 可从聊天顶部电脑图标打开 P2P 实时画面。直连节点支持时，点「专属 Chrome」查看此 Bot 的独立浏览器，点「桌面」返回副屏。点击浏览器任务卡会优先请求 Chrome 画面。旧节点只显示桌面。切换等待服务端确认，新画面显示前暂停键鼠输入。
 

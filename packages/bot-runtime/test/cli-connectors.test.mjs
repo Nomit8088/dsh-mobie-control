@@ -254,26 +254,24 @@ test("GitHub gh CLI device flow & PAT login share account auth across Bots, allo
     );
   }
 
-  // Per-Bot exception disables only that Bot while other Bots keep access
+  // An old device cannot cut off another Bot or invalidate shared authorization.
   const listGh = await fx.access.rpc(account, { schemaVersion: 1, action: "list", view: "apps" });
   const ghRev = listGh.items.find(i => i.target.app === "github").revision;
-  const pBlock = await fx.access.rpc(account, {
+  await assert.rejects(fx.access.rpc(account, {
     schemaVersion: 1, action: "preview", target: { app: "github", instance: "default" }, expectedRevision: ghRev,
     change: { kind: "exception", service: "*", botId: account.botId, blocked: true },
-  });
-  const aBlock = await fx.access.rpc(account, {
-    schemaVersion: 1, action: "apply", previewId: pBlock.previewId, expectedRevision: pBlock.revision, operationId: makeOpId(),
-  });
-  await assert.rejects(
-    fx.service.execute(account, "github", ["pr", "list"], new AbortController().signal),
-    { code: "capability/unavailable" },
-  );
+  }), { code: "capability/unavailable" });
+  assert.equal((await fx.service.execute(account, "github", ["pr", "list"], new AbortController().signal)).exitCode, 0);
   const stillWorks = await fx.service.execute(otherBot, "github", ["pr", "list"], new AbortController().signal);
   assert.equal(stillWorks.exitCode, 0);
+  const version = fx.service.turnVersion(otherBot, "github");
+  await fx.stageAuth("github", { ...ghPolicy, actions: ["list", "view"] });
+  assert.notDeepEqual(fx.service.turnVersion(otherBot, "github"), version);
+  assert.equal(fx.access.matchesSnapshot(otherBot, snapIssue, "create_issue", "octocat/demo"), false);
 
   // Disconnect deletes account auth directory via unified bot/connector/access
   const pDisc = await fx.access.rpc(account, {
-    schemaVersion: 1, action: "preview", target: { app: "github", instance: "default" }, expectedRevision: aBlock.revision,
+    schemaVersion: 1, action: "preview", target: { app: "github", instance: "default" }, expectedRevision: ghRev + 1,
     change: { kind: "disconnect" },
   });
   await fx.access.rpc(account, {
@@ -281,13 +279,14 @@ test("GitHub gh CLI device flow & PAT login share account auth across Bots, allo
   });
   await assert.rejects(readFile(accountDir(fx.dataDir, "github")), error => error.code === "ENOENT");
 
-  // Direct PAT login also works; per CET-079, Bot `account`'s previous block persists across disconnect & reconnect, while `otherBot` stays enabled
+  // A new account login enables both Bots again without reviving the previous approval.
   const pat = await fx.service.request(account, {
     action: "token", connector: "github", token: "ghp_1234567890abcdef",
     changeOperationId: await fx.stageAuth("github", ghPolicy),
   });
   assert.equal(pat.connection.label, "octocat");
-  assert.equal(pat.connection.enabledForBot, false);
+  assert.equal(pat.connection.enabledForBot, true);
+  assert.equal(fx.access.matchesSnapshot(otherBot, snapIssue, "create_issue", "octocat/demo"), false);
   const patOther = (await fx.service.request(otherBot, { action: "view", connector: "github" })).connection;
   assert.equal(patOther.enabledForBot, true);
 });

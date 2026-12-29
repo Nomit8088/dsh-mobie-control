@@ -36,7 +36,7 @@
 
 ## 设计规划
 
-- [CET-079 托管 Bot 应用权限与写入确认](开发设计/CET-079%20【Bot】应用权限与写入确认.md)按服务选择访问范围，同账号同节点的现有及新建 Bot 默认共享，允许单独关闭。逐次审批、撤权和原操作查证已完成本地验证，现场待验项见[功能现状](shared/feature-matrix.md#cet-079-应用权限与写入确认)。
+- [CET-079 托管 Bot 应用权限与写入确认](开发设计/CET-079%20【Bot】应用权限与写入确认.md)按账号选择服务和动作，现有及新建 Bot 统一共享。升级时旧单 Bot 关闭记录失效。迁移、工具目录与现场待验项见[功能现状](shared/feature-matrix.md#cet-079-应用权限与写入确认)。
 - [CET-078 单用户免 Gateway 扫码直连](开发设计/CET-078单用户免Gateway扫码直连/00-总体架构与产品设计.md)覆盖通用 APK、个人工作台、独立 Bot 和托管零配置升级。开发中的[使用步骤](app/usage.md#扫码连接自己的电脑)、[30 秒离线演示](app/personal-demo.html)和[验证范围](shared/feature-matrix.md#cet-078-个人直连)与已发行产品分开记录，放行条件见[实施计划与验收](开发设计/CET-078单用户免Gateway扫码直连/07-实施计划与验收.md)。
 - [CET-076 DSH 0.4.0 RC1 单版本适配与原生能力复用](开发设计/CET-076%20【Bridge】DSH%200.4.0%20RC1%20单版本适配与原生能力复用.md)保留设计依据与验收清单。结果见[原生能力对照与正式切换记录](shared/implementation-facts.md#rc1-实装与原生能力对照)和[Bridge 2.1.0 发行记录](releases.md#bridge-原生市场发行)。
 - [CET-075 独立本地审核模型与增量部署](开发设计/CET-075%20【Bot】独立本地审核模型与增量部署.md)保留已确认方案与验收清单。当前实现见[宿主加装](../deploy/bot-runtime/README.md#独立本地审核模型)、[节点授权](gateway/operations.md#独立本地审核)、[手机设置](app/usage.md#在私聊中处理连续审批)与[验证范围](shared/feature-matrix.md#独立本地审核模型)。

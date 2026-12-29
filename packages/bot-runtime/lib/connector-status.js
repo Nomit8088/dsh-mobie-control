@@ -50,10 +50,10 @@ export class BotConnectorStatusRegistry {
     }
     async collectBuiltin(deps, ctx) {
         const out = [];
-        const { session } = ctx;
+        const { session, scene = "private" } = ctx;
         // 1. Google Workspace
         if (deps.google) {
-            const available = deps.google.availableServices(session);
+            const available = deps.google.availableServices(session, scene);
             if (available.length > 0) {
                 out.push({
                     id: "google",
@@ -72,12 +72,12 @@ export class BotConnectorStatusRegistry {
                 catch {
                     viewConn = null;
                 }
-                if (viewConn && viewConn.state === "connected" && viewConn.services.length > 0) {
+                if (viewConn?.state === "connected") {
                     out.push({
                         id: "google",
                         label: "Google Workspace",
-                        status: "disabled_for_bot",
-                        detail: "账号已连接，但本 Bot 未授权任何服务",
+                        status: "restricted",
+                        detail: "账号已连接，当前无可用服务",
                     });
                 }
                 else {
@@ -90,7 +90,7 @@ export class BotConnectorStatusRegistry {
             }
         }
         // 2. CLI Connectors (GitHub / Feishu / WeCom)
-        if (deps.cli) {
+        if (deps.cli && scene === "private") {
             const configured = BOT_CLI_CONNECTORS.filter(c => deps.cli.isConfigured(c));
             if (configured.length > 0) {
                 let listConns = [];
@@ -113,8 +113,8 @@ export class BotConnectorStatusRegistry {
                         out.push({
                             id: connector,
                             label,
-                            status: "disabled_for_bot",
-                            detail: "账号已连接，但本 Bot 未启用",
+                            status: "restricted",
+                            detail: "账号已连接，当前无可用服务",
                         });
                     }
                     else {
@@ -141,7 +141,7 @@ export class BotConnectorStatusRegistry {
                     const label = MAIL_LABELS[provider];
                     const item = byProvider.get(provider);
                     if (item && item.state === "connected") {
-                        out.push({ id: `mail:${provider}`, label, status: "connected" });
+                        out.push({ id: `mail:${provider}`, label, status: deps.mail.isAvailable(session, provider, scene) ? "connected" : "restricted" });
                     }
                     else {
                         out.push({ id: `mail:${provider}`, label, status: "available_unconnected" });
@@ -149,28 +149,16 @@ export class BotConnectorStatusRegistry {
                 }
             }
         }
-        // 4. Custom Remote MCP Servers configured by this account
-        if (deps.mcp) {
-            let servers = [];
+        // Routing needs only the local, scene-authorized index. Never serialize the settings directory here.
+        if (deps.mcp && session.context.mcpConnections) {
             try {
-                const res = await deps.mcp.request(session, { action: "list" });
-                if (res.action === "list")
-                    servers = res.servers;
+                for (const srv of deps.mcp.listServersForTurn(session, scene)) {
+                    if (srv.readable || srv.writeCommands?.length) {
+                        out.push({ id: `mcp:${srv.serverId}`, label: `MCP · ${srv.name}`, status: "connected" });
+                    }
+                }
             }
-            catch {
-                servers = [];
-            }
-            for (const srv of servers) {
-                out.push({
-                    id: `mcp:${srv.serverId}`,
-                    label: `MCP · ${srv.name}`,
-                    status: srv.state !== "ready"
-                        ? "available_unconnected"
-                        : srv.enabledForBot
-                            ? "connected"
-                            : "disabled_for_bot",
-                });
-            }
+            catch { /* Omit unavailable servers. */ }
         }
         return out;
     }

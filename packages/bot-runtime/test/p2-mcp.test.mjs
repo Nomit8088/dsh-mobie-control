@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { test } from "node:test";
-import { BOT_CAP_CONNECTOR_ACCESS } from "@dsh-mobile/protocol";
+import { BOT_CAP_CONNECTOR_ACCESS, BOT_CAP_MCP_CONNECTIONS, BOT_CAP_MCP_TOOL_DIRECTORY, parseBotMcpConnectionResponse } from "@dsh-mobile/protocol";
 import { ConnectorAccessService } from "../lib/connector-access.js";
 import { BotLedger } from "../lib/ledger.js";
 import { BotMcpConnections } from "../lib/mcp-connections.js";
@@ -20,11 +20,12 @@ const actor = {
 };
 const signal = new AbortController().signal;
 
-function fixture(t, onList) {
+function fixture(t, onList, names = ["lookup"]) {
   const ledger = new BotLedger(":memory:");
   ledger.connectorAccess.setEncryptionKey(Buffer.alloc(32, 2));
   const requests = [];
   const empty = new Set();
+  const readOnlyTools = [];
   const access = new ConnectorAccessService({
     store: ledger.connectorAccess, platformId: "platform", platformOrigin: "https://example.org", now: () => 1_000_000,
     assertSessionAccess: s => s.scope.permissions,
@@ -32,7 +33,7 @@ function fixture(t, onList) {
     listEligibleBots: () => [{ botId: "bot", displayName: "Bot" }, { botId: "other", displayName: "Other" }],
   });
   const service = new BotMcpConnections({
-    encryptionKey: Buffer.alloc(32, 1), allowPrivateHosts: true,
+    encryptionKey: Buffer.alloc(32, 1), allowPrivateHosts: true, readOnlyTools,
     async fetch(input, init) {
       const path = new URL(input).pathname;
       const { id, method, params } = JSON.parse(init.body);
@@ -42,7 +43,7 @@ function fixture(t, onList) {
       const result = method === "initialize"
         ? { protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "fixture", version: "1" } }
         : method === "tools/list"
-          ? { tools: empty.has(path) ? [] : [{ name: "lookup", inputSchema: { type: "object" } }] }
+          ? { tools: empty.has(path) ? [] : names.map(name => ({ name, inputSchema: { type: "object" } })) }
           : { content: [{ type: "text", text: path }] };
       return Response.json({ jsonrpc: "2.0", id, result });
     },
@@ -52,6 +53,7 @@ function fixture(t, onList) {
     const server = (await service.request(actor, {
       action: "create", name, url: `https://example.org/${path}`, authMode: "bearer", bearerToken: "private-token",
     })).server;
+    readOnlyTools.push({ serverId: server.serverId, url: server.url, name: "lookup", arguments: [] });
     const prev = await access.rpc(actor, {
       schemaVersion: 1, action: "preview", target: { app: "mcp", instance: server.serverId }, expectedRevision: 1,
       change: { kind: "service", policy: { service: "mcp", actions: ["read"], resource: { kind: "account" }, groupRead: false, scheduleRead: false } },
@@ -68,7 +70,7 @@ function fixture(t, onList) {
     const rev = list.items.find(i => i.target.app === "mcp" && i.target.instance === serverId)?.revision ?? 1;
     const prev = await access.rpc(targetActor, {
       schemaVersion: 1, action: "preview", target: { app: "mcp", instance: serverId }, expectedRevision: rev,
-      change: { kind: "exception", service: "*", botId: targetActor.botId, blocked: !enabled },
+      change: { kind: "service", policy: { service: "mcp", actions: enabled ? ["read"] : [], resource: { kind: "account" }, groupRead: false, scheduleRead: false } },
     });
     const applied = await access.rpc(targetActor, {
       schemaVersion: 1, action: "apply", previewId: prev.previewId, expectedRevision: prev.revision, operationId: makeOpId(),
@@ -77,6 +79,27 @@ function fixture(t, onList) {
   };
   return { service, access, ledger, create, toggle, requests, empty };
 }
+
+test("MCP directory keeps full counts and bounds encoded names across services without rediscovery", async t => {
+  const names = Array.from({ length: 80 }, (_, i) => `lookup_${i}_${"x".repeat(100)}`);
+  const { service, create, requests } = fixture(t, undefined, names);
+  await create("first");
+  await create("second");
+  requests.length = 0;
+  const list = maxFrameBytes => service.request({ ...actor, context: { ...actor.context, limits: { maxFrameBytes },
+    negotiatedCaps: [...actor.context.negotiatedCaps, BOT_CAP_MCP_CONNECTIONS, BOT_CAP_MCP_TOOL_DIRECTORY] } }, { action: "list" });
+  const small = await list(8192);
+  assert.ok(parseBotMcpConnectionResponse(small, true));
+  assert.ok(Buffer.byteLength(JSON.stringify(small)) < 8192);
+  assert.equal(small.servers.length, 2);
+  for (const server of small.servers) {
+    assert.equal(server.toolCount, names.length);
+    assert.ok(server.toolNames.length > 0 && server.toolNames.length < names.length);
+    assert.deepEqual(server.toolNames, names.slice(0, server.toolNames.length));
+  }
+  for (const server of (await list(262144)).servers) assert.deepEqual(server.toolNames, names);
+  assert.deepEqual(requests, []);
+});
 
 test("T17: server dependencies follow Bot, space and revision across catalog and direct reads", async t => {
   const { service, ledger, create, toggle, requests } = fixture(t);
@@ -120,7 +143,7 @@ test("T17: server dependencies follow Bot, space and revision across catalog and
   } finally { await loaded.disconnect(); }
 });
 
-test("T17: Bot toggles invalidate only that Bot while an account edit invalidates both", async t => {
+test("T17: changing a shared service invalidates both Bots' tools and history even after re-enabling", async t => {
   const { service, ledger, create, toggle, requests } = fixture(t);
   const other = { ...actor, botId: "other", scope: { ...actor.scope, botId: "other" } };
   const server = await create("shared");
@@ -129,12 +152,16 @@ test("T17: Bot toggles invalidate only that Bot while an account edit invalidate
   try {
     const disabled = await toggle(server, false);
     assert.deepEqual(service.listServersForTurn(actor), []);
-    assert.deepEqual(service.listServersForTurn(other), before);
-    assert.match(JSON.stringify(await otherTools.tools.mcp_shared_lookup.execute({}, {})), /shared/);
-    await toggle(disabled, true);
-    assert.deepEqual(service.listServersForTurn(other), before);
+    assert.deepEqual(service.listServersForTurn(other), []);
+    await assert.rejects(otherTools.tools.mcp_shared_lookup.execute({}, {}), { code: "permission/denied" });
+    await toggle(disabled, true, other);
+    const after = service.listServersForTurn(other);
+    assert.equal(after[0].serverId, before[0].serverId);
+    assert.notEqual(after[0].authorizationVersion, before[0].authorizationVersion);
+    await assert.rejects(otherTools.tools.mcp_shared_lookup.execute({}, {}), { code: "permission/denied" });
     const actorTools = await service.loadToolsForTurn(actor, ledger, signal);
     try {
+      assert.match(JSON.stringify(await actorTools.tools.mcp_shared_lookup.execute({}, {})), /shared/);
       const { server: edited } = await service.request(other, {
         action: "update", serverId: server.serverId, revision: server.revision, name: "renamed",
       });
@@ -145,6 +172,31 @@ test("T17: Bot toggles invalidate only that Bot while an account edit invalidate
       assert.equal(requests.filter(([, method]) => method === "tools/call").length, 1);
     } finally { await actorTools.disconnect(); }
   } finally { await otherTools.disconnect(); }
+});
+
+test("T17: encrypted legacy server overrides collapse to one account revision newer than every local revision", async t => {
+  const { service, ledger, create } = fixture(t);
+  const other = { ...actor, botId: "other", scope: { ...actor.scope, botId: "other" } };
+  const server = await create("legacy");
+  const key = JSON.stringify(["platform", "https://example.org", "node", "alice"]);
+  const { row, servers } = service.loadServers(key);
+  service.saveServers(key, row, [{ ...servers[0], disabledBots: [{ botId: "bot", epoch: 1 }],
+    botRevisions: [{ botId: "bot", revision: 8 }, { botId: "other", revision: 12 }] }]);
+  const before = ledger.mcp.get(key);
+  for (const session of [actor, other]) {
+    const [migrated] = (await service.request(session, { action: "list" })).servers;
+    assert.equal(migrated.revision, 13);
+    assert.equal(migrated.enabledForBot, true);
+    await assert.rejects(service.request(session, {
+      action: "update", serverId: server.serverId, revision: 12, name: "stale",
+    }), { code: "mcp/connection-conflict" });
+  }
+  const migrated = service.loadServers(key);
+  assert.equal(migrated.row.revision, before.revision + 1);
+  assert.equal(migrated.servers[0].disabledBots, undefined);
+  assert.equal(migrated.servers[0].botRevisions, undefined);
+  assert.equal(migrated.servers[0].bearerToken, "private-token");
+  assert.doesNotMatch(migrated.row.sealed, /private-token/);
 });
 
 test("T17: a revocation during concurrent discovery drops only the revoked server", async t => {

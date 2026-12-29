@@ -1,4 +1,4 @@
-import { type BotAccountPermissions, type BotConnectorAccessReason, type BotConnectorAccessResponse, type BotConnectorApp, type BotConnectorBlockedBy, type BotConnectorChangedFrame, type BotConnectorConnectionState, type BotConnectorPolicy, type BotConnectorResource, type BotConnectorTarget, type BotConnectorUpstreamSummary, type BotErrorCode } from "@dsh-mobile/protocol";
+import { type BotAccountPermissions, type BotConnectorAccessReason, type BotConnectorAccessResponse, type BotConnectorApp, type BotConnectorChangedFrame, type BotConnectorConnectionState, type BotConnectorPolicy, type BotConnectorResource, type BotConnectorTarget, type BotConnectorUpstreamSummary, type BotErrorCode } from "@dsh-mobile/protocol";
 import type { BotSessionActor } from "./admission.ts";
 import type { BotConnectorActor } from "./google-connections.ts";
 import { ConnectorAccessStore } from "./connector-access-store.ts";
@@ -45,8 +45,7 @@ export interface ConnectorExecutionSnapshot {
     readonly service: string;
     readonly serviceRev: number;
     readonly botId: string;
-    readonly appExceptionRev: number;
-    readonly serviceExceptionRev: number;
+    readonly authorizationScope: "account";
     readonly accountEpoch: number;
     readonly nodeEpoch: number;
     readonly botGrantEpoch: number;
@@ -64,8 +63,6 @@ export type ConnectorResolveResult = {
 } | {
     readonly allowed: false;
     readonly reason: BotConnectorAccessReason;
-    readonly blocked: boolean;
-    readonly blockedBy?: BotConnectorBlockedBy;
     readonly effectiveActions: readonly string[];
 };
 export interface PendingAuthDraft {
@@ -139,7 +136,6 @@ export declare class ConnectorAccessService {
         readonly scene: ConnectorScene;
         readonly spaceGate?: SpaceToolGate;
         readonly permissions?: BotAccountPermissions;
-        readonly skipEligibilityCheck?: boolean;
     }): ConnectorResolveResult;
     /** Re-validates a previously captured execution snapshot against current live state. */
     matchesSnapshot(actor: BotConnectorActor, snapshot: ConnectorExecutionSnapshot, action: string, resourceId?: string, spaceGate?: SpaceToolGate): boolean;

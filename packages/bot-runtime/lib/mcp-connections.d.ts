@@ -1,6 +1,6 @@
 import { type BotMcpConnectionRequest, type BotMcpConnectionResponse, type BotMcpConnectionsContext } from "@dsh-mobile/protocol";
 import type { BotSessionActor } from "./admission.ts";
-import type { ConnectorAccessAdapter, ConnectorAccessService } from "./connector-access.ts";
+import type { ConnectorAccessAdapter, ConnectorAccessService, ConnectorScene } from "./connector-access.ts";
 import { type EgressDnsResolver } from "./capabilities/egress-proxy.ts";
 import type { BotToolMap } from "./capabilities/registry.ts";
 import type { McpActionPolicy } from "./config.ts";
@@ -19,9 +19,9 @@ export interface UserMcpServerSummary {
     readonly writeCommands?: readonly string[];
     readonly serverId: string;
     readonly revision: number;
+    readonly authorizationVersion: string;
     readonly name: string;
     readonly requirement: string;
-    readonly toolNames?: readonly string[];
 }
 export interface LoadedUserMcpTools {
     readonly tools: BotToolMap;
@@ -54,9 +54,9 @@ export declare class BotMcpConnections {
     request(session: BotSessionActor, request: BotMcpConnectionRequest): Promise<BotMcpConnectionResponse>;
     oauthCallback(params: URLSearchParams): Promise<boolean>;
     /** Local index only. No credentials, URLs or remote discovery. */
-    listServersForTurn(session: BotSessionActor): readonly UserMcpServerSummary[];
-    isSkillDependencyAvailable(session: BotSessionActor, id: string): boolean;
-    loadToolsForTurn(session: BotSessionActor, ledger: BotLedger, signal: AbortSignal, serverIds?: readonly string[]): Promise<LoadedUserMcpTools>;
+    listServersForTurn(session: BotSessionActor, scene?: ConnectorScene): readonly UserMcpServerSummary[];
+    isSkillDependencyAvailable(session: BotSessionActor, id: string, scene?: ConnectorScene): boolean;
+    loadToolsForTurn(session: BotSessionActor, ledger: BotLedger, signal: AbortSignal, serverIds?: readonly string[], scene?: ConnectorScene): Promise<LoadedUserMcpTools>;
     private createServer;
     private updateServer;
     private startOAuth;
@@ -72,7 +72,7 @@ export declare class BotMcpConnections {
     private makeServerFetch;
     private safeFetch;
     private assertSafeMcpUrl;
-    private isServerEnabledForTurn;
+    private serverAccess;
     private toView;
     private callbackUrl;
     private endAttempt;

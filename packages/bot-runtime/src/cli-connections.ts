@@ -25,7 +25,7 @@ import { newConnectorGeneration } from "./connector-access-store.ts";
 import type { BotConnectorActor } from "./google-connections.ts";
 import type { BotSandboxFs } from "./capabilities/sandbox-fs.ts";
 import { spawnCli, type CliChild, type CliChildResult, type CliSpawnSpec } from "./cli-process.ts";
-import { BotCliStore, type CliConnectionRow } from "./cli-store.ts";
+import { BotCliStore } from "./cli-store.ts";
 
 export interface BotCliFeishuOptions {
   readonly bin: string;
@@ -399,22 +399,15 @@ export class BotCliConnections {
       : Boolean(this.options.wecom);
   }
 
-  readonly #changes = new Map<string, number>();
   turnVersion(session: BotSessionActor, connector: BotCliConnector) {
-    const key = this.accountKey(session, connector);
-    return [this.#changes.get(key), this.#changes.get(JSON.stringify([key, session.botId]))];
+    const target = { app: connector, instance: "default" };
+    return listBotConnectorServiceSpecs(connector).map(spec =>
+      this.#access?.serviceDependencyVersion(session, target, spec.service));
   }
 
   isEnabledForBot(session: BotSessionActor, connector: BotCliConnector, scene: ConnectorScene = "private"): boolean {
-    if (!this.isConfigured(connector)) return false;
-    if (this.#access) {
-      const target: BotConnectorTarget = { app: connector, instance: "default" };
-      return listBotConnectorServiceSpecs(connector).some(spec =>
-        this.#access!.resolve({ actor: session, target, service: spec.service, scene }).allowed);
-    }
-    const row = this.store.get(this.accountKey(session, connector));
-    if (!row.connected || row.accountEpoch !== session.authEpoch.account) return false;
-    return !this.isDisabledForBot(row, session);
+    return listBotConnectorServiceSpecs(connector).some(spec =>
+      this.availableActionsForSession(session, connector, spec.service, scene).length > 0);
   }
 
   async request(session: BotSessionActor, request: BotCliConnectionRequest): Promise<BotCliConnectionResponse> {
@@ -499,42 +492,36 @@ export class BotCliConnections {
       throw new BotError("permission/denied", `${connector} 写入操作必须经过单次人工审批确认`);
     }
     const scene: ConnectorScene = options.scene ?? "private";
-    if (this.#access) {
-      if (options.approvedSnapshot) {
-        if (!this.#access.matchesSnapshot(session, options.approvedSnapshot, classified.action, classified.resourceId)) {
-          throw new BotError("capability/unavailable", `${connector} 授权已失效或变更`);
-        }
-      }
-      const resolved = this.#access.resolve({
-        actor: session,
-        target: { app: connector, instance: "default" },
-        service: classified.service,
-        action: classified.action,
-        resourceId: classified.resourceId,
-        scene,
-      });
-      if (!resolved.allowed) {
-        throw new BotError("capability/unavailable", `${connector} ${classified.service}:${classified.action} 不可用 (${resolved.reason})`);
-      }
-      if (connector === "github" && resolved.policy.resource.kind === "selected") {
-        if (!classified.resourceId || !resolved.policy.resource.ids.includes(classified.resourceId)) {
-          throw new BotError("permission/denied", "GitHub 限定仓库模式下必须显式指定允许的仓库（--repo owner/repo）");
-        }
-      }
-    } else if (!this.isEnabledForBot(session, connector, scene)) {
-      throw new BotError("capability/unavailable", `${connector} connector is not connected or disabled for this Bot`);
+    const access = this.#access;
+    if (!access) throw new BotError("capability/unavailable");
+    const resolved = access.resolve({
+      actor: session,
+      target: { app: connector, instance: "default" },
+      service: classified.service,
+      action: classified.action,
+      resourceId: classified.resourceId,
+      scene,
+    });
+    if (!resolved.allowed) {
+      throw new BotError("capability/unavailable", `${connector} ${classified.service}:${classified.action} 不可用 (${resolved.reason})`);
     }
-    const dir = await this.authDir(session, connector);
-    if (!classified.readOnly) {
+    if (connector === "github" && resolved.policy.resource.kind === "selected" && !classified.resourceId) {
+      throw new BotError("permission/denied", "GitHub 限定仓库模式下必须显式指定允许的仓库（--repo owner/repo）");
+    }
+    const snapshot = options.approvedSnapshot ?? resolved.snapshot;
+    const assertCurrent = () => {
       signal.throwIfAborted();
       this.assertAccess(session);
-      if (this.#access && options.approvedSnapshot
-        && !this.#access.matchesSnapshot(session, options.approvedSnapshot, classified.action, classified.resourceId)) {
-        throw new BotError("capability/unavailable", `${connector} 授权在执行前已变更`);
+      if (snapshot.app !== connector || snapshot.service !== classified.service || snapshot.scene !== scene
+        || !access.matchesSnapshot(session, snapshot, classified.action, classified.resourceId)) {
+        throw new BotError("capability/unavailable", `${connector} 授权已失效或变更`);
       }
-      options.beforeOutbound?.();
-    }
+    };
+    const dir = await this.authDir(session, connector);
+    assertCurrent();
+    if (!classified.readOnly) options.beforeOutbound?.();
     const result = await this.run(connector, dir, args, signal, EXEC_TIMEOUT_MS);
+    assertCurrent();
     const redactedOut = this.redact(result.stdout);
     const redactedErr = this.redact(result.stderr);
     const urls = extractUrls(connector, redactedOut);
@@ -546,10 +533,6 @@ export class BotCliConnections {
       truncated: result.truncated || bounded.truncated,
       urls,
     };
-  }
-
-  private isDisabledForBot(row: CliConnectionRow, session: BotSessionActor): boolean {
-    return row.disabledBots.some(entry => entry.botId === session.botId && entry.epoch === session.authEpoch.botGrant);
   }
 
   private view(session: BotSessionActor, connector: BotCliConnector): BotCliConnection | null {
@@ -863,8 +846,7 @@ export class BotCliConnections {
     }
     await rm(dir, { recursive: true, force: true }).catch(() => {});
     if (row.connected) {
-      this.store.write(key, row, { ...row, revision: row.revision + 1, connected: false, label: "", disabledBots: [] });
-      this.#changes.set(key, row.revision + 1);
+      this.store.write(key, row, { ...row, revision: row.revision + 1, connected: false, label: "" });
     }
   }
 
@@ -894,7 +876,6 @@ export class BotCliConnections {
           label: "应用已初始化，请继续授权",
           accountEpoch: 0,
           connected: true,
-          disabledBots: [],
         });
       }
       return;
@@ -920,13 +901,11 @@ export class BotCliConnections {
   private persistConnected(session: BotSessionActor, connector: BotCliConnector, label: string): void {
     const key = this.accountKey(session, connector);
     const row = this.store.get(key);
-    this.#changes.set(key, row.revision + 1);
     this.store.write(key, row, {
       revision: row.revision + 1,
       label,
       accountEpoch: session.authEpoch.account,
       connected: true,
-      disabledBots: [],
     });
   }
 

@@ -96,7 +96,7 @@ export interface GroupSpeakerAccess extends GroupRouteBot {
   readonly avatar?: string;
 }
 
-type TurnTools = Pick<BotSendTurnInput, "google" | "cli" | "mail" | "loadUserMcpTools" | "appConnectorActor"
+type TurnTools = Pick<BotSendTurnInput, "google" | "cli" | "mail" | "listUserMcpServers" | "loadUserMcpTools" | "appConnectorActor"
   | "connectorStatuses" | "dshSession" | "skillPermissionContext">;
 
 interface GroupOrchestratorOptions {

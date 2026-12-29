@@ -8,6 +8,7 @@ import { isPlatformBase64url, platformExact, platformInteger } from "./platform.
 import { utf8 } from "./util.ts";
 
 export const BOT_CAP_CONNECTOR_ACCESS = "bot/v1/connector-access" as const;
+export const BOT_CAP_ACCOUNT_CONNECTORS = "bot/v1/account-connectors" as const;
 export const BOT_CONNECTOR_ACCESS_DEFAULT_LIMIT = 20;
 export const BOT_CONNECTOR_ACCESS_MAX_LIMIT = 50;
 export const BOT_CONNECTOR_ACCESS_PAGE_BYTES = 224 * 1024;

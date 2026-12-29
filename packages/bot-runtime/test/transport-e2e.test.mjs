@@ -16,6 +16,7 @@ import {
   BOT_CAP_BROWSER,
   BOT_CAP_CHAT_FEATURES,
   BOT_CAP_CLI_CONNECTORS,
+  BOT_CAP_ACCOUNT_CONNECTORS,
   BOT_CAP_CONNECTOR_ACCESS,
   BOT_CAP_CORE,
   BOT_CAP_GITLAB_CONNECTION,
@@ -28,6 +29,7 @@ import {
   BOT_CAP_GROUPS,
   BOT_CAP_GROUP_SENDER_NAME,
   BOT_CAP_MCP_CONNECTIONS,
+  BOT_CAP_MCP_TOOL_DIRECTORY,
   BOT_CAP_SKILLS,
   BOT_CAP_MANAGED_SKILLS,
   BOT_CAP_MANAGED_SKILLS_DISPATCH,
@@ -1564,7 +1566,9 @@ test("Node-side GitHub CLI and custom remote MCP connectors negotiate capabiliti
     }
     if (body.method === "notifications/initialized") { res.writeHead(202); res.end(); return; }
     if (body.method === "tools/list") {
-      send({ jsonrpc: "2.0", id: body.id, result: { tools: [{ name: "read_note", description: "Read note", annotations: { readOnlyHint: true }, inputSchema: { type: "object", properties: { query: { type: "string" } } } }] } });
+      const tools = Array.from({ length: 66 }, (_, i) => ({ name: i === 0 ? "read_note" : `tool_${i}`,
+        description: "Read note", annotations: { readOnlyHint: true }, inputSchema: { type: "object", properties: { query: { type: "string" } } } }));
+      send({ jsonrpc: "2.0", id: body.id, result: { tools } });
       return;
     }
     if (body.method === "tools/call") {
@@ -1638,7 +1642,9 @@ test("Node-side GitHub CLI and custom remote MCP connectors negotiate capabiliti
   const ws = createWsTestClient(listening.url);
   t.after(() => ws.close());
   await ws.waitOpen();
-  const accepted = await ws.handshake(fx.makeAppClient(), [BOT_CAP_CORE, BOT_CAP_SEARCH, BOT_CAP_CONNECTOR_ACCESS, BOT_CAP_CLI_CONNECTORS, BOT_CAP_MCP_CONNECTIONS, BOT_CAP_TURN_SOURCES]);
+  const accepted = await ws.handshake(fx.makeAppClient(), [BOT_CAP_CORE, BOT_CAP_SEARCH, BOT_CAP_CONNECTOR_ACCESS, BOT_CAP_ACCOUNT_CONNECTORS,
+    BOT_CAP_CLI_CONNECTORS, BOT_CAP_MCP_CONNECTIONS, BOT_CAP_MCP_TOOL_DIRECTORY, BOT_CAP_TURN_SOURCES]);
+  assert.equal(accepted.context.accountConnectors, true);
   assert.equal(accepted.context.connectorAccess, true);
   assert.deepEqual(accepted.context.cliConnectors, { github: true });
   assert.deepEqual(accepted.context.mcpConnections, { enabled: true, oauthEnabled: true, maxServers: 16 });
@@ -1686,7 +1692,17 @@ test("Node-side GitHub CLI and custom remote MCP connectors negotiate capabiliti
   assert.equal(mcpApply.ok, true, JSON.stringify(mcpApply));
   assert.equal(mcpApply.value.state, "applied");
   const verifiedMcp = await ws.rpc("bot/mcp/connection", { action: "list" });
-  assert.equal(verifiedMcp.value.servers[0].toolCount, 1);
+  assert.equal(verifiedMcp.value.servers[0].toolCount, 66);
+  assert.equal(verifiedMcp.value.servers[0].toolNames.length, 66);
+  assert.ok(verifiedMcp.value.servers[0].toolNames.includes("tool_65"));
+  const legacy = createWsTestClient(listening.url);
+  t.after(() => legacy.close());
+  await legacy.waitOpen();
+  const old = await legacy.handshake(fx.makeAppClient(), [BOT_CAP_CORE, BOT_CAP_CONNECTOR_ACCESS, BOT_CAP_MCP_CONNECTIONS]);
+  assert.equal(old.context.accountConnectors, undefined);
+  const original = await legacy.rpc("bot/mcp/connection", { action: "list" });
+  assert.equal(original.value.servers[0].toolCount, 66);
+  assert.equal(original.value.servers[0].toolNames.length, 64);
 
   stage = "mcp";
   const mcpSend = await ws.rpc("bot/turn/send", { requestId: "req_mcp_read", text: "查看 Notes 笔记" });
@@ -1802,7 +1818,7 @@ test("Google OAuth on the Bot node grants read tools explicitly and revocation f
   const revBefore = listBeforeRevoke.items.find(i => i.target.app === "google" && i.service === "drive").revision;
   const blockPrev = await accessRpc({
     action: "preview", target: { app: "google", instance: "default" }, expectedRevision: revBefore,
-    change: { kind: "exception", service: "drive", botId: fx.botId, blocked: true },
+    change: { kind: "service", policy: { service: "drive", actions: [], resource: { kind: "account" }, groupRead: false, scheduleRead: false } },
   });
   const blockApplied = await accessRpc({ action: "apply", previewId: blockPrev.previewId, expectedRevision: blockPrev.revision, operationId: `op_${randomBytes(16).toString("base64url")}` });
   allowSearch();
@@ -3651,6 +3667,67 @@ function finishGroupModel(controller, id) {
   controller.enqueue({ type: "text-end", id });
   controller.enqueue({ type: "finish", finishReason: "stop", usage: { inputTokens: 11, outputTokens: 7, totalTokens: 18 } });
 }
+
+test("group WSS resolves MCP with the speaker's personal group read permission", async t => {
+  const speaker = { botId: "bot_atlas_reader", name: "Reader" };
+  const readOnlyTools = [], writeTools = [], mounted = [], lists = [];
+  const endpoint = "https://example.org/atlas";
+  const fx = createE2eHarness((controller, options) => {
+    mounted.push((options.tools ?? []).map(tool => tool.name).filter(name => name.startsWith("mcp_")));
+    const id = `group_mcp_${mounted.length}`;
+    controller.enqueue({ type: "stream-start", warnings: [] });
+    controller.enqueue({ type: "text-start", id });
+    controller.enqueue({ type: "text-delta", id, delta: "ok" });
+    finishGroupModel(controller, id);
+  }, {
+    moreBots: [speaker, { botId: "bot_atlas_peer", name: "Peer" }], p2: { mcp: { readOnlyTools, writeTools } },
+    mcp: { encryptionKey: randomBytes(32), allowPrivateHosts: true, async fetch(input, init) {
+      const { id, method, params } = JSON.parse(init.body);
+      if (method === "notifications/initialized") return new Response(null, { status: 202 });
+      if (method === "tools/list") lists.push(String(input));
+      const result = method === "initialize"
+        ? { protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "fixture", version: "1" } }
+        : { tools: ["lookup", "update"].map(name => ({ name, inputSchema: { type: "object", properties: {} } })) };
+      return Response.json({ jsonrpc: "2.0", id, result });
+    } },
+  });
+  t.after(() => fx.cleanup());
+  const { url } = await fx.runtime.start();
+  const ws = await groupConnect(t, url, fx.makeAppClient(), [...groupCaps, BOT_CAP_CONNECTOR_ACCESS, BOT_CAP_MCP_CONNECTIONS]);
+  const routing = t.mock.method(fx.runtime.connectorStatusRegistry, "collect");
+  const { group: { groupId } } = await groupRpc(ws, "bot/group/create", {
+    title: "Group", botIds: [speaker.botId, "bot_atlas_peer"], routingMode: "auto", maxChainReplies: 1,
+  });
+  const created = await ws.rpc("bot/mcp/connection", { action: "create", name: "Atlas", url: endpoint, authMode: "none" });
+  assert.equal(created.ok, true, JSON.stringify(created));
+  const { serverId } = created.value.server;
+  readOnlyTools.push({ serverId, url: endpoint, name: "lookup", arguments: [] });
+  writeTools.push({ serverId, url: endpoint, name: "update", command: "更新 Atlas 库存", arguments: [] });
+  const send = async (text, mentions) => {
+    const sent = await groupRpc(ws, "bot/group/turn/send", { groupId, requestId: `req_group_mcp_${mounted.length}`, text, mentions });
+    assert.equal((await ws.waitForFrame(groupChainTerminal(sent.chainId))).status, "completed");
+  };
+  for (const [expectedRevision, groupRead] of [[1, false], [2, true], [3, false]]) {
+    const preview = await ws.rpc("bot/connector/access", { schemaVersion: 1, action: "preview", target: { app: "mcp", instance: serverId },
+      expectedRevision, change: { kind: "service", policy: { service: "mcp", actions: ["read", "write"], resource: { kind: "account" }, groupRead, scheduleRead: false } } });
+    assert.equal(preview.ok, true, JSON.stringify(preview));
+    const applied = await ws.rpc("bot/connector/access", { schemaVersion: 1, action: "apply", previewId: preview.value.previewId,
+      expectedRevision, operationId: `op_${randomBytes(16).toString("base64url")}` });
+    assert.equal(applied.value.state, "applied");
+    lists.length = 0;
+    routing.mock.resetCalls();
+    await send("查看 Atlas 库存");
+    assert.deepEqual(mounted.at(-1), groupRead ? ["mcp_atlas_lookup"] : []);
+    assert.equal(routing.mock.calls.length, 2);
+    for (const call of routing.mock.calls) {
+      assert.equal(call.arguments[0].scene, "personal_group");
+      assert.equal((await call.result).some(item => item.label === "MCP · Atlas"), groupRead);
+    }
+    await send("更新 Atlas 库存", [speaker.botId]);
+    assert.deepEqual(mounted.at(-1), []);
+    assert.equal(lists.length, groupRead ? 1 : 0);
+  }
+});
 
 test("personal group sends carry the account display name only after the node confirms support", async t => {
   const first = { botId: "bot_name_a", name: "Name A" };

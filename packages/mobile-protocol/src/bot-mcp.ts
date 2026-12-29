@@ -3,11 +3,13 @@ import { actionOf, attemptId, attemptState, bool, literal, revision, type Connec
 import { isBotPrivateOperationId } from "./bot-private.ts";
 
 export const BOT_CAP_MCP_CONNECTIONS = "bot/v1/mcp-connections" as const;
+export const BOT_CAP_MCP_TOOL_DIRECTORY = "bot/v1/mcp-tool-directory" as const;
 export const BOT_MCP_OAUTH_CALLBACK_PATH = "/oauth/mcp/callback" as const;
 export const BOT_MCP_CLIENT_METADATA_PATH = "/oauth/mcp/client-metadata.json" as const;
 export const BOT_MCP_MAX_SERVERS = 16;
 export const BOT_MCP_MAX_HEADERS = 16;
 export const BOT_MCP_MAX_TOOL_NAMES = 64;
+export const BOT_MCP_MAX_DIRECTORY_NAMES = 1024;
 
 export const BOT_MCP_AUTH_MODES = ["none", "bearer", "headers", "oauth"] as const;
 export type BotMcpAuthMode = (typeof BOT_MCP_AUTH_MODES)[number];
@@ -127,7 +129,7 @@ const headerNameOk = (value: unknown): value is string => typeof value === "stri
   && /^[A-Za-z0-9-]+$/u.test(value) && !FORBIDDEN_HEADER_NAMES.has(value.toLowerCase());
 const headerValueOk = (value: unknown): value is string => typeof value === "string" && value.length <= 4096
   && !/[\r\n\0]/u.test(value);
-const toolNameOk = (value: unknown): value is string => typeof value === "string" && value.length > 0 && value.length <= 128
+export const isBotMcpToolName = (value: unknown): value is string => typeof value === "string" && value.trim().length > 0 && value.length <= 128
   && !/[\p{Cc}\p{Cf}\p{Cs}]/u.test(value);
 const lastErrorOk = (value: unknown): value is string => typeof value === "string" && value.length > 0 && value.length <= 300
   && !/[\p{Cc}\p{Cf}\p{Cs}]/u.test(value);
@@ -150,7 +152,7 @@ function isHeadersList(value: unknown): value is readonly BotMcpHeaderEntry[] {
   return true;
 }
 
-function isServer(value: unknown): value is BotMcpServer {
+function isServer(value: unknown, extended: boolean): value is BotMcpServer {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
   const record = value as Record<string, unknown>;
   const { toolNames, lastError, hasOAuthClientConfig, headerNames, ...rest } = record;
@@ -162,9 +164,10 @@ function isServer(value: unknown): value is BotMcpServer {
     revision,
     state: stateOk,
     enabledForBot: bool,
-    toolCount: (item): item is number | null => item === null || (typeof item === "number" && platformInteger(item) && item >= 0 && item <= 1024),
+    toolCount: (item): item is number | null => item === null || (typeof item === "number" && platformInteger(item) && item >= 0 && item <= BOT_MCP_MAX_DIRECTORY_NAMES),
   })) return false;
-  if (Object.hasOwn(record, "toolNames") && (!Array.isArray(toolNames) || toolNames.length > BOT_MCP_MAX_TOOL_NAMES || !toolNames.every(toolNameOk))) {
+  const maxNames = extended ? BOT_MCP_MAX_DIRECTORY_NAMES : BOT_MCP_MAX_TOOL_NAMES;
+  if (Object.hasOwn(record, "toolNames") && (!Array.isArray(toolNames) || toolNames.length > maxNames || !toolNames.every(isBotMcpToolName))) {
     return false;
   }
   if (Object.hasOwn(record, "lastError") && !lastErrorOk(lastError)) return false;
@@ -224,20 +227,21 @@ export function parseBotMcpConnectionRequest(value: unknown): BotMcpConnectionRe
   }
 }
 
-export function parseBotMcpConnectionResponse(value: unknown): BotMcpConnectionResponse | null {
+export function parseBotMcpConnectionResponse(value: unknown, extended = false): BotMcpConnectionResponse | null {
   const action = actionOf(value);
+  const checkServer = (item: unknown): item is BotMcpServer => isServer(item, extended);
   switch (action) {
     case "list":
       return platformExact(value, {
         action: literal(action),
         servers: (items): items is readonly BotMcpServer[] =>
-          Array.isArray(items) && items.length <= BOT_MCP_MAX_SERVERS && items.every(isServer)
+          Array.isArray(items) && items.length <= BOT_MCP_MAX_SERVERS && items.every(checkServer)
           && new Set(items.map(item => item.serverId)).size === items.length,
       }) ? (value as BotMcpConnectionResponse) : null;
     case "create":
     case "update":
     case "test":
-      return platformExact(value, { action: literal(action), server: isServer }) ? (value as BotMcpConnectionResponse) : null;
+      return platformExact(value, { action: literal(action), server: checkServer }) ? (value as BotMcpConnectionResponse) : null;
     case "oauth_start":
       return platformExact(value, {
         action: literal(action),

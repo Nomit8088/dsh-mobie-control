@@ -2874,7 +2874,8 @@ export class MastraEngine implements BotEngine {
         const live = input.listUserMcpServers?.() ?? [];
         for (const id of ids) {
           const original = servers.find(s => s.serverId === id);
-          if (!original || !live.some(s => s.serverId === id && s.revision === original.revision)) {
+          if (!original || !live.some(s => s.serverId === id && s.revision === original.revision
+            && s.authorizationVersion === original.authorizationVersion)) {
             throw new BotError("permission/denied", "MCP authorization changed");
           }
         }
@@ -2922,7 +2923,7 @@ export class MastraEngine implements BotEngine {
       }
       // Key by grants before lazy loading. The selected MCP tools themselves vary by request.
       const capabilityKey = contextCacheKey({ ...scope, spaceId: spaceRoute?.spaceId ?? null, threadId,
-        permissionVersion: JSON.stringify([initialVersion, disabledSkillIds, servers.map(s => [s.serverId, s.revision, s.readable])]),
+        permissionVersion: JSON.stringify([initialVersion, disabledSkillIds, servers.map(s => [s.serverId, s.revision, s.authorizationVersion, s.readable])]),
         model: effectiveModel, tools: [] });
       // Unlike the tool set selected for one request, the underlying grants must still match on follow-up.
       const historyScope = nodeSha256Hex(Buffer.from(JSON.stringify([capabilityKey, scope.capabilityPacks, initialPolicy,

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { CAP_ATTACHMENT } from "@dsh-mobile/protocol";
+import { NewSessionTeamError } from "../src/store/platform-business.ts";
 import { connectExclusive, connectShared, fixture, HISTORY, ok } from "./platform-business-harness.mjs";
 
 const caps = ["workspace/list", "session/create", "session/list", "session/history", "session/send", "skill/list",
@@ -226,6 +227,62 @@ test("first send passes agentPreset on session/create and applies permission via
 });
 
 const teamCaps = [...caps, "session/team/get", "session/team/update"];
+
+test("Team failure retains the blank session and attachments, retry only reads, default leaves host settings alone", async t => {
+  const calls = [];
+  let enabled;
+  const result = await opened(t, { shared: false, capabilities: teamCaps, rpc: ({ method, args }) => {
+    calls.push(method);
+    if (method === "session/team/get") return enabled === undefined ? failure("session/not-found") : ok({ sessionId: args.sessionId, enabled });
+    if (method === "attachment/begin") return ok({ received: 0, nextIndex: 0, chunkBytes: 10 });
+    if (method === "attachment/chunk") return ok({ nextIndex: 1 });
+    if (method === "attachment/commit") return ok({ attachmentId: "image-1", kind: "image", name: image.name, byteLength: 2, expiresAt: 100 });
+    if (method === "session/send") return ok({ accepted: true });
+  } });
+  const draft = { text: "保留草稿\n继续编辑", teamEnabled: true, attachments: [image] };
+  await assert.rejects(result.store.sendNewSessionDraft(result.target, draft, { ...result.options,
+    readAttachment: () => assert.fail("no attachment reads before Team succeeds"),
+  }), error => error instanceof NewSessionTeamError && error.code === "session/not-found");
+  const saved = await result.read();
+  assert.deepEqual(saved, { ...draft, sessionId: "new" });
+  const first = calls.indexOf("session/create");
+  enabled = false;
+  await assert.rejects(result.store.checkNewSessionTeam(result.target, saved), { details: { reason: "readback-mismatch", requestedEnabled: true, observedEnabled: false } });
+  enabled = true;
+  await result.store.checkNewSessionTeam(result.target, saved);
+  await assert.rejects(result.store.checkNewSessionTeam(result.target, { ...saved, pending: { kind: "send" } }), { code: "operation/unknown" });
+  assert.deepEqual(await result.read(), saved);
+  assert.deepEqual(calls.slice(first), ["session/create", "session/team/get", "session/team/get", "session/team/get"]);
+  const { teamEnabled, ...useDefault } = saved;
+  await result.save(useDefault);
+  assert.equal(calls.includes("session/send"), false);
+  assert.equal(await result.store.sendNewSessionDraft(result.target, useDefault, result.options), "sent");
+  assert.deepEqual(calls.slice(first + 4, first + 8), ["attachment/begin", "attachment/chunk", "attachment/commit", "session/send"]);
+});
+
+test("missing sessions outside the Team step never offer Team recovery", async t => {
+  for (const step of ["session/create", "session/settings/get", "session/send"]) {
+    const result = await opened(t, { shared: false, capabilities: teamCaps, rpc: ({ method, args }) => {
+      if (method === step) return failure("resource/not-found");
+      if (method === "session/settings/get") return ok(settings(args.sessionId, selected));
+      if (method === "session/team/get") return ok({ sessionId: args.sessionId, enabled: true });
+    } });
+    await assert.rejects(result.store.sendNewSessionDraft(result.target, { ...empty, text: "首发", model: selected, teamEnabled: true }, result.options),
+      error => !(error instanceof NewSessionTeamError) && error.code === "resource/not-found");
+  }
+});
+
+test("a failed renewed upload reports the new local id the draft now displays", async t => {
+  const updates = [];
+  const result = await opened(t, { rpc: ({ method, args }) => {
+    if (method === "attachment/begin") return failure(args.uploadId === image.localId ? "attachment/expired" : "authority/unavailable");
+  } });
+  await assert.rejects(result.store.sendNewSessionDraft(result.target, { ...empty, attachments: [image] },
+    { ...result.options, onUpload: state => updates.push(state) }), { code: "authority/unavailable" });
+  const renewed = (await result.read()).attachments[0];
+  assert.notEqual(renewed.localId, image.localId);
+  assert.deepEqual(updates.at(-1), { localId: renewed.localId, progress: 0, status: "failed" });
+});
 
 test("exclusive first send applies and reads back Agent Team before sending the first prompt", async (t) => {
   const calls = [];

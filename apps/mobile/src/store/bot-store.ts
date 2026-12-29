@@ -74,6 +74,7 @@ import {
   type BotConnectorChangedFrame,
   BOT_CAP_MAIL_CONNECTION,
   BOT_CAP_MCP_CONNECTIONS,
+  BOT_CAP_MCP_TOOL_DIRECTORY,
   BOT_CAP_MEMORY,
   BOT_CAP_OBSIDIAN_CONNECTION,
   BOT_CAP_PERSONAL_SETTINGS,
@@ -4876,7 +4877,10 @@ export class BotStore {
     const current = () => this.connection === conn && this.isCurrentConnectorAccess(context);
     if (!conn || !current()) throw new BotError("capability/unavailable", "Connector access requires the current Bot connection");
     const parsed = parseBotConnectorAccessRequest(request);
-    if (!parsed) throw new BotError("protocol/args-invalid", "Invalid connector access request");
+    if (!parsed || (parsed.action === "list" && parsed.view !== "apps")
+      || (parsed.action === "preview" && parsed.change.kind === "exception")) {
+      throw new BotError("protocol/args-invalid", "Invalid account connector access request");
+    }
     const assertCurrent = () => {
       if (signal?.aborted || !current()) throw new BotError("turn/cancelled", "Connector connection changed");
     };
@@ -4892,6 +4896,8 @@ export class BotStore {
     assertCurrent();
     const result = parseBotConnectorAccessResponse(raw);
     if (!result || result.action !== parsed.action
+      || (result.action === "list" && result.items.some(item => "botId" in item))
+      || (result.action === "preview" && [result.before, result.after].some(item => "kind" in item && item.kind === "exception"))
       || ("operationId" in parsed && (!("operationId" in result) || result.operationId !== parsed.operationId))) {
       throw new BotError("protocol/bad-frame", "Invalid connector access response");
     }
@@ -4934,7 +4940,8 @@ export class BotStore {
     signal?: AbortSignal,
   ): Promise<BotMcpConnectionResponse> {
     return this.appConnectionRpc("mcp", context,
-      parseBotMcpConnectionRequest(request), parseBotMcpConnectionResponse, signal);
+      parseBotMcpConnectionRequest(request),
+      value => parseBotMcpConnectionResponse(value, context.negotiatedCaps.includes(BOT_CAP_MCP_TOOL_DIRECTORY)), signal);
   }
 
   isCurrentMailConnection(context: BotContextV1): boolean {
@@ -7251,7 +7258,7 @@ export class BotStore {
     const conn = this.connection;
     const current = () => this.connection === conn && this.isCurrentAppConnection(kind, context);
     if (!conn || !current()) throw new BotError("capability/unavailable", "Connector requires the current Bot connection");
-    if (!request) throw new BotError("protocol/args-invalid", "Invalid connection request");
+    if (!request || request.action === "toggle") throw new BotError("protocol/args-invalid", "Invalid connection request");
     const assertCurrent = () => {
       if (signal?.aborted || !current()) throw new BotError("turn/cancelled", "Connector connection changed");
     };

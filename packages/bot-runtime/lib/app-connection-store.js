@@ -89,6 +89,7 @@ export class BotAppConnectionStore {
         const { revision, sealed } = this.row(kind, accountId);
         if (sealed === null)
             return { revision, value: null };
+        let value;
         try {
             const bytes = Buffer.from(sealed, "base64url");
             const decipher = createDecipheriv("aes-256-gcm", key, bytes.subarray(0, 12));
@@ -96,7 +97,7 @@ export class BotAppConnectionStore {
             decipher.setAuthTag(bytes.subarray(12, 28));
             const plaintext = Buffer.concat([decipher.update(bytes.subarray(28)), decipher.final()]);
             try {
-                return { revision, value: JSON.parse(plaintext.toString("utf8")) };
+                value = JSON.parse(plaintext.toString("utf8"));
             }
             finally {
                 plaintext.fill(0);
@@ -105,6 +106,17 @@ export class BotAppConnectionStore {
         catch {
             throw new BotError("connector/not-connected");
         }
+        // Only a successful, owner-bound decrypt may migrate encrypted exceptions. Fence old approvals by CAS.
+        let changed = false;
+        for (const item of Array.isArray(value) ? value : [value]) {
+            if (item?.disabledBots?.length || item?.botGenerations) {
+                delete item.disabledBots;
+                delete item.botGenerations;
+                item.generation = randomBytes(16).toString("hex");
+                changed = true;
+            }
+        }
+        return { revision: changed ? this.write(kind, accountId, scope, key, revision, value) : revision, value };
     }
     write(kind, accountId, scope, key, expected, value) {
         const revision = expected + 1;

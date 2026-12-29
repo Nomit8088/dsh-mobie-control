@@ -1,10 +1,10 @@
 import {
   b64urlEncode,
+  BOT_CAP_ACCOUNT_CONNECTORS,
   BotError,
   type BotConnectorAccessResponse,
   type BotConnectorAccessRow,
   type BotConnectorChangeSnapshot,
-  type BotConnectorMemberRow,
   type BotConnectorOperationResult,
   type BotConnectorPolicy,
   type BotConnectorTarget,
@@ -15,6 +15,10 @@ import type { BotStore } from "./bot-store.ts";
 
 export type CalendarPermissionMode = "disabled" | "read" | "write";
 export type ConnectorOpStorage = Pick<KeyValueStore, "get" | "set" | "delete">;
+
+export function supportsAccountConnectors(context: BotContextV1): boolean {
+  return context.accountConnectors === true && context.negotiatedCaps.includes(BOT_CAP_ACCOUNT_CONNECTORS);
+}
 
 export const CONNECTOR_PENDING_OPS_STORAGE_KEY = "dsh-mobile.bot.connector.ops.v1";
 const MAX_PERSISTED_OPS = 32;
@@ -275,7 +279,6 @@ const ACTION_LABELS: Record<string, string> = {
 };
 
 const SERVICE_LABELS: Record<string, string> = {
-  "*": "整个应用",
   calendar: "日历",
   gmail: "Gmail",
   drive: "Google Drive",
@@ -317,10 +320,7 @@ export function formatChangeSnapshot(snapshot: BotConnectorChangeSnapshot | null
   if ("connected" in snapshot) {
     return snapshot.connected ? "已连接" : "已断开连接";
   }
-  if (snapshot.kind === "exception") {
-    const scopeText = formatServiceLabel(snapshot.service);
-    return snapshot.blocked ? `已单独关闭（${scopeText}）` : `跟随账号共享（${scopeText}）`;
-  }
+  if (!("policy" in snapshot)) return "请刷新后核对账号权限";
   const p = snapshot.policy;
   if (!p || typeof p !== "object") return "当前权限配置";
   const svcLabel = formatServiceLabel(p.service);
@@ -338,6 +338,7 @@ export function formatChangeSnapshot(snapshot: BotConnectorChangeSnapshot | null
 
 export function describePreviewDiff(
   preview: Extract<BotConnectorAccessResponse, { action: "preview" }>,
+  context: BotContextV1,
 ): {
   readonly beforeText: string;
   readonly afterText: string;
@@ -347,7 +348,9 @@ export function describePreviewDiff(
 } {
   const beforeText = formatChangeSnapshot(preview.before);
   const afterText = formatChangeSnapshot(preview.after);
-  const impactSummary = `跟随 ${preview.affected.following} 只 Bot · 保留例外 ${preview.affected.excluded} 只`;
+  const impactSummary = supportsAccountConnectors(context)
+    ? "当前账号在此节点的所有 Bot（含新建 Bot）"
+    : "当前账号在此节点的应用权限。旧节点按原有授权范围执行。";
   const pendingSummary = preview.affected.pendingCards > 0
     ? `有 ${preview.affected.pendingCards} 笔待确认审批将因此失效`
     : null;
@@ -362,7 +365,6 @@ export function describePreviewDiff(
 export async function listAllAccessRows(
   store: BotStore,
   context: BotContextV1,
-  view: { readonly view: "apps" } | { readonly view: "bot"; readonly botId: string },
   signal?: AbortSignal,
 ): Promise<readonly BotConnectorAccessRow[]> {
   const rows: BotConnectorAccessRow[] = [];
@@ -371,9 +373,7 @@ export async function listAllAccessRows(
   for (let page = 0; page < 10; page++) {
     const res = await store.connectorAccess(
       context,
-      view.view === "apps"
-        ? { schemaVersion: 1, action: "list", view: "apps", ...(cursor ? { cursor } : {}), limit: 50 }
-        : { schemaVersion: 1, action: "list", view: "bot", botId: view.botId, ...(cursor ? { cursor } : {}), limit: 50 },
+      { schemaVersion: 1, action: "list", view: "apps", ...(cursor ? { cursor } : {}), limit: 50 },
       signal,
     );
     if (res.action !== "list") break;
@@ -397,32 +397,9 @@ export async function resolveSlotRevision(
   target: BotConnectorTarget,
   signal?: AbortSignal,
 ): Promise<number> {
-  const rows = await listAllAccessRows(store, context, { view: "apps" }, signal);
+  const rows = await listAllAccessRows(store, context, signal);
   const match = rows.find(r => r.target.app === target.app && r.target.instance === target.instance);
   return match?.revision ?? 1;
-}
-
-export async function listAllMemberRows(
-  store: BotStore,
-  context: BotContextV1,
-  target: BotConnectorTarget,
-  service: string,
-  signal?: AbortSignal,
-): Promise<readonly BotConnectorMemberRow[]> {
-  const rows: BotConnectorMemberRow[] = [];
-  let cursor: string | undefined;
-  for (let page = 0; page < 10; page++) {
-    const res = await store.connectorAccess(
-      context,
-      { schemaVersion: 1, action: "list", view: "members", target, service, ...(cursor ? { cursor } : {}), limit: 50 },
-      signal,
-    );
-    if (res.action !== "list") break;
-    rows.push(...(res.items as readonly BotConnectorMemberRow[]));
-    if (!res.nextCursor) break;
-    cursor = res.nextCursor;
-  }
-  return rows;
 }
 
 /**

@@ -19,7 +19,7 @@ function fixture({ mode = 'exclusive', owner = 'acc', actions = ['session.read',
     const data = { getState: key => Object.hasOwn(values, key) ? { value: values[key], meta } : undefined };
     return { id, header: { id, cwd, ...(parentSession && { origin: 'subagent', parentSession }) }, values, seq: 3, readonlyView: () => data };
   };
-  const agent = { session: session(sessionId), status: 'running' };
+  const agent = { id: sessionId, session: session(sessionId), status: 'running' };
   const child = session('s2', sessionId);
   const task = { id: 't1', parent: null, title: '设计', description: '', note: '', details: '', status: 'active', priority: null,
     timeShare: 1, done: [1, 2], createdAt: 1, updatedAt: 2, history: [{ secret: true }] };
@@ -47,6 +47,7 @@ function fixture({ mode = 'exclusive', owner = 'acc', actions = ['session.read',
       },
     },
     subagents: {
+      rootOf: caller => caller,
       listDescendants: async () => [{ kind: 'child', id: 's2', parentId: sessionId, depth: 1, mode: 'continuable' }],
       prompt: async request => { sends.push(request); return { messageId: 'm1' }; },
     },
@@ -55,6 +56,7 @@ function fixture({ mode = 'exclusive', owner = 'acc', actions = ['session.read',
       resolveBySession: id => id === sessionId ? workspace : undefined,
       environments: { mainDirectory: () => cwd, get: id => ({ id, resources: [{ kind: 'dir', path: cwd }] }) },
     },
+    agents: new Map([[sessionId, agent]]),
     sessions: new Map([[sessionId, agent.session], [child.id, child]]),
     sessionQuery: { async observeSession(id) {
       const current = services.sessions.get(id);
@@ -315,6 +317,80 @@ test('a concurrent duplicate saves and notifies once; replay includes later repl
   assert.equal((await send()).value.annotations[0].reply.text, '已确认');
   assert.equal(f.edits.length, 1);
   assert.equal(f.prompts.length, 1);
+});
+
+function blankRoot() {
+  const f = fixture();
+  f.agent.status = 'idle';
+  f.controller.list = async () => ({ items: [{ sessionId, blank: true, agentAvailable: f.services.agents.has(sessionId) }] });
+  return f;
+}
+
+test('only Team can address a blank root, including when RC1 resumes a cold session', async () => {
+  const f = blankRoot();
+  const { agents, sessions, sessionQuery } = f.services;
+  agents.clear();
+  sessions.delete(sessionId);
+  const observe = sessionQuery.observeSession;
+  sessionQuery.observeSession = async id => sessions.has(id) ? observe(id) : {
+    source: 'prepared', header: f.agent.session.header, cursor: 2, data: f.agent.session.readonlyView(), [Symbol.dispose]() {},
+  };
+  f.controller.resolveAgent = async id => {
+    f.calls.push('resolve');
+    sessions.set(id, f.agent.session);
+    agents.set(id, f.agent);
+    return { agent: f.agent };
+  };
+  assert.equal((await f.rpc('session/timeline/get')).error.code, 'session/not-found');
+  assert.equal((await f.rpc('session/timeline/update', { operationId: randomUUID(), action: 'annotate', target, text: '讨论' })).error.code, 'session/not-found');
+  assert.equal((await f.rpc('session/activity/send', { operationId: randomUUID(), childSessionId: 's2', text: '继续' })).error.code, 'session/not-found');
+  assert.deepEqual(f.calls, []);
+  assert.deepEqual((await f.rpc('session/team/get')).value, { sessionId, enabled: false });
+  agents.clear();
+  sessions.delete(sessionId);
+  const update = { operationId: randomUUID(), enabled: true };
+  assert.deepEqual((await f.rpc('session/team/update', update)).value, { sessionId, enabled: true });
+  assert.deepEqual((await f.rpc('session/team/get')).value, { sessionId, enabled: true });
+});
+
+test('blank Team rejects hidden, archived, delegated, remote, revoked and forged targets before accessing Team', async () => {
+  for (const method of ['session/team/get', 'session/team/update']) {
+    for (const [code, change] of [
+      ['session/not-found', f => { f.controller.list = async () => ({ items: [] }); }],
+      ['session/not-found', f => { f.services.workspaceRegistry.archivedSessionIds.push(sessionId); }],
+      ['session/not-found', f => { f.controller.list = async () => ({ items: [{ sessionId, origin: 'subagent', blank: true }] }); }],
+      ['session/not-found', f => { f.controller.list = async () => ({ items: [{ sessionId, origin: 'side', blank: true }] }); }],
+      ['session/not-found', f => { f.services.subagents.rootOf = () => ({ ...f.agent }); }],
+      ['permission/denied', f => { f.agent.session.header.origin = 'subagent'; }],
+      ['permission/denied', f => { f.agent.session.values.workingDirectoryHost = { id: 'remote' }; }],
+      ['permission/denied', f => { f.controller.resolveAgent = async () => { f.policy.exclusiveOwnerAccountId = 'other'; return { agent: f.agent }; }; }],
+      ['session/not-found', f => { f.controller.resolveAgent = async () => ({ agent: { ...f.agent } }); }],
+      ['session/not-found', f => { f.agent.session = { ...f.agent.session }; }],
+    ]) {
+      const f = blankRoot();
+      const accessed = [];
+      f.services.agentTeams = { isEnabled() { accessed.push('read'); return false; }, async setEnabled() { accessed.push('write'); } };
+      change(f);
+      const res = await f.rpc(method, method.endsWith('/get') ? {} : { operationId: randomUUID(), enabled: true });
+      assert.equal(res.error?.code, code, `${method} ${change}`);
+      assert.deepEqual(accessed, []);
+    }
+  }
+});
+
+test('blank Team does not read back from a replaced Agent after an asynchronous write', async () => {
+  for (const failed of [false, true]) {
+    const f = blankRoot();
+    let reads = 0;
+    f.services.agentTeams.isEnabled = () => { reads++; return true; };
+    f.services.agentTeams.setEnabled = async () => {
+      f.services.agents.set(sessionId, { ...f.agent });
+      if (failed) throw new Error('flush failed');
+    };
+    const res = await f.rpc('session/team/update', { operationId: randomUUID(), enabled: true });
+    assert.equal(res.error?.code, 'session/not-found');
+    assert.equal(reads, 0);
+  }
 });
 
 test('team writes use the resolved root and recheck authority on either side of asynchronous work', async () => {

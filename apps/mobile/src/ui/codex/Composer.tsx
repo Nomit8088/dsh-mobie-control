@@ -1,5 +1,5 @@
-import { useState, type ReactNode } from "react";
-import { Pressable, Text, useWindowDimensions, View } from "react-native";
+import { useState, type ComponentRef, type ReactNode, type Ref } from "react";
+import { Pressable, Text, type TextInput, useWindowDimensions, View } from "react-native";
 import type { InputSelection } from "../../chat/input-trigger.ts";
 import type { SpeechPhase } from "../../contracts/speech.ts";
 import { ArrowUpIcon, ChatBubbleIcon, CheckIcon, ChevronDownIcon, CloseIcon, DraftIcon, InterveneIcon, MicIcon, PlusIcon, QueueIcon, SlidersIcon, SparkIcon, StopIcon, WaveIcon } from "./icons.tsx";
@@ -31,13 +31,13 @@ export function ComposerIconButton({ label, hint, children, onPress, onLongPress
   onLongPress?: (() => void) | undefined;
   disabled?: boolean;
   busy?: boolean;
-  filled?: boolean;
+  filled?: boolean | "accent";
 }) {
   const colors = useCodexColors();
   return <ScalePressable pressedScale={0.94} accessibilityRole="button" accessibilityLabel={label} accessibilityHint={hint} accessibilityState={{ disabled, busy }}
     disabled={disabled} onPress={onPress} onLongPress={onLongPress} delayLongPress={350}
     style={({ pressed }) => ({ width, height: 44, borderRadius: 22, alignItems: "center", justifyContent: "center",
-      opacity: disabled ? 0.42 : pressed ? 0.76 : 1, backgroundColor: filled ? colors.text : pressed ? colors.bgPill : "transparent" })}>
+      opacity: disabled ? 0.42 : pressed ? 0.76 : 1, backgroundColor: filled === "accent" ? colors.v2Action : filled ? colors.text : pressed ? colors.bgPill : "transparent" })}>
     {children}
   </ScalePressable>;
 }
@@ -45,7 +45,7 @@ export function ComposerIconButton({ label, hint, children, onPress, onLongPress
 /** The capsule is a fixed sibling of the transcript inside the keyboard viewport. */
 export function CodexComposer({ value, onChange, selection, onSelectionChange, onFocusChange, onSend, onStop, stopLabel = "停止生成", stopDisabled = false, onSendOptions, onAttachments, modelControl,
   threadControl, permissionControl, onVoice, inputLabel = "平台会话消息", sendLabel, sendKind, voiceLabel = "语音输入", voicePhase, voiceBusy = false, voiceDisabled = false,
-  placeholder, disabled, canSend, sending, bottomInset, accessory, suggestions, dock, expanded = false, maxLength = 4000, privateLayout, compactWhenEmpty }: {
+  placeholder, disabled, canSend, sending, bottomInset, accessory, suggestions, dock, expanded = false, inputRef, maxLength = 4000, privateLayout, compactWhenEmpty }: {
   value: string;
   onChange: (next: string) => void;
   selection?: InputSelection | undefined;
@@ -74,6 +74,7 @@ export function CodexComposer({ value, onChange, selection, onSelectionChange, o
   voiceBusy?: boolean;
   voiceDisabled?: boolean;
   expanded?: boolean;
+  inputRef?: Ref<ComponentRef<typeof TextInput>>;
   /** Workbench keeps the toolbar open for a rich draft or high-risk permission. */
   compactWhenEmpty?: boolean;
   /** Private Bot only. Keep this TextInput mounted across focus, quote and turn changes. */
@@ -101,7 +102,7 @@ export function CodexComposer({ value, onChange, selection, onSelectionChange, o
   const collapsed = (privateLayout ? !privateLayout.hasExtras : compactWhenEmpty) && !(action && onStop) && !expanded && !focused
     && !value && !voiceBusy && !canSend && !sending && !permissionControl?.highRisk;
   const hasToolbar = !collapsed && Boolean(privateLayout || expanded || modelControl || threadControl || permissionControl || action);
-  const focusBorder = privateLayout || compactWhenEmpty !== undefined ? colors.replyActionInk : colors.borderStrong;
+  const focusBorder = expanded || privateLayout || compactWhenEmpty !== undefined ? colors.replyActionInk : colors.borderStrong;
   const sendWidth = action ? 46 + Math.ceil(action.title.length * fonts.small * fontScale) : 44;
   const showPermissionLabel = !!permissionControl && !!sendKind && (permissionControl.highRisk || width >= 320);
   const permissionWidth = showPermissionLabel ? 44 + Math.ceil(Math.min(permissionControl.label.length, 5) * fonts.small * fontScale) : 44;
@@ -147,18 +148,19 @@ export function CodexComposer({ value, onChange, selection, onSelectionChange, o
     : threadIconOnly ? 44 : Math.floor(modelControl ? capsuleSpace / 2 : capsuleSpace);
   const modelWidth = capsuleSpace - threadWidth;
   const modelIconOnly = modelWidth < iconThreshold;
-  const splitEffort = privateLayout && modelControl?.effort && availableWidth > 370 && modelWidth >= 2.4 * iconThreshold;
+  const splitEffort = modelControl?.effort && (expanded || (privateLayout && availableWidth > 370 && modelWidth >= 2.4 * iconThreshold));
   // Leave the model enough room for a readable name before adding the optional suffix.
   const effort = modelControl?.effort;
   const showEffort = effort && !splitEffort && modelWidth >= iconThreshold + (effort.length + 1) * fonts.tiny * fontScale + metrics.space.xs;
   const model = modelControl && <Pressable accessibilityRole="button"
     accessibilityLabel={`${privateLayout ? "对话模型" : "模型设置"}，${modelControl.label}${modelControl.effort && !splitEffort ? `，思考强度 ${modelControl.effort}` : ""}`}
-    onPress={modelControl.onPress}
+    disabled={expanded && disabled} onPress={modelControl.onPress}
     style={({ pressed }) => ({ minHeight: 44, minWidth: 44, flex: 1, flexDirection: "row", alignItems: "center",
       paddingHorizontal: modelIconOnly ? 0 : metrics.space.xs, gap: metrics.space.xs, borderRadius: metrics.radius.chip,
       backgroundColor: pressed ? colors.bgPill : "transparent" })}>
     {modelIconOnly ? <View style={{ width: 44, alignItems: "center" }}><SlidersIcon size={17} color={colors.textSecondary} /></View> : <>
-      <Text numberOfLines={1} style={text(fonts.small, { color: colors.textSecondary, flexShrink: 1, minWidth: 0 })}>
+      <Text numberOfLines={1} style={text(expanded ? fonts.body : fonts.small, { color: expanded ? colors.text : colors.textSecondary,
+        weight: expanded ? "600" : "400", flexShrink: 1, minWidth: 0 })}>
         {compactModelLabel(modelControl.label)}
       </Text>
       {showEffort && <Text numberOfLines={1} style={text(fonts.tiny, { color: colors.textSecondary })}>· {effort}</Text>}
@@ -167,11 +169,11 @@ export function CodexComposer({ value, onChange, selection, onSelectionChange, o
   </Pressable>;
   const modelButtons = splitEffort && modelControl ? <>
     {model}
-    <Pressable accessibilityRole="button" accessibilityLabel={`对话思考强度，${modelControl.effort}`} onPress={modelControl.onPress}
-      style={({ pressed }) => ({ minHeight: 44, minWidth: 44, maxWidth: "48%", flexDirection: "row", alignItems: "center",
-        paddingHorizontal: metrics.space.sm, borderRadius: metrics.radius.chip, gap: metrics.space.xs,
+    <Pressable accessibilityRole="button" accessibilityLabel={`对话思考强度，${modelControl.effort}`} disabled={expanded && disabled} onPress={modelControl.onPress}
+      style={({ pressed }) => ({ minHeight: 44, minWidth: 44, maxWidth: expanded ? "34%" : "48%", flexDirection: "row", alignItems: "center",
+        paddingHorizontal: expanded ? metrics.space.xs : metrics.space.sm, borderRadius: metrics.radius.chip, gap: metrics.space.xs,
         backgroundColor: pressed ? colors.bgPill : "transparent" })}>
-      <Text numberOfLines={1} style={text(fonts.small, { color: colors.textSecondary, flexShrink: 1 })}>思考 · {modelControl.effort}</Text>
+      <Text numberOfLines={1} style={text(fonts.small, { color: colors.textSecondary, flexShrink: 1 })}>{expanded ? modelControl.effort : `思考 · ${modelControl.effort}`}</Text>
       <ChevronDownIcon size={12} color={colors.textSecondary} />
     </Pressable>
   </> : model;
@@ -201,19 +203,19 @@ export function CodexComposer({ value, onChange, selection, onSelectionChange, o
     </View>
   </ComposerIconButton>;
   const animatedHeight = useComposerHeight(inputHeight, expanded);
-  const input = <ComposerInput key="editor" accessibilityLabel={inputLabel} accessibilityHint={action?.hint ?? (sendKind === "editing" ? "可编辑草稿，恢复后再发送" : "回车换行，使用发送按钮提交")}
+  const input = <ComposerInput key="editor" ref={inputRef} accessibilityLabel={inputLabel} accessibilityHint={action?.hint ?? (sendKind === "editing" ? "可编辑草稿，恢复后再发送" : "回车换行，使用发送按钮提交")}
     placeholder={placeholder} placeholderTextColor={colors.textTertiary} value={value} onChangeText={onChange}
-    editable={!disabled} multiline disableFullscreenUI={landscape} submitBehavior="newline" textAlignVertical="top" underlineColorAndroid="transparent"
+    editable={!disabled} multiline scrollEnabled disableFullscreenUI={expanded || landscape} submitBehavior="newline" textAlignVertical="top" underlineColorAndroid="transparent"
     {...(typeof maxLength === "number" ? { maxLength } : {})}
     selection={selection} onSelectionChange={onSelectionChange && ((event) => onSelectionChange(event.nativeEvent.selection))}
     onFocus={() => { setFocused(true); onFocusChange?.(true); }} onBlur={() => { setFocused(false); onFocusChange?.(false); }}
-    onContentSizeChange={({ nativeEvent }) => {
+    onContentSizeChange={expanded ? undefined : ({ nativeEvent }) => {
       const measured = Math.ceil(nativeEvent.contentSize.height);
       if (Number.isFinite(measured) && measured > 0) setMeasuredHeight(measured);
     }}
-    style={{ ...(expanded ? { flex: 1, minHeight } : { ...(stacked && !sendKind ? {} : { flex: 1 }), height: animatedHeight }), minWidth: 0, color: colors.text,
+    style={{ ...(expanded ? { flex: 1, minHeight: 0 } : { ...(stacked && !sendKind ? {} : { flex: 1 }), height: animatedHeight }), minWidth: 0, color: colors.text,
       fontSize: fonts.title, lineHeight, includeFontPadding: false, paddingLeft: 14, paddingRight: stacked ? 14 : 4, paddingVertical: verticalPadding }} />;
-  const attachment = onAttachments && <ComposerIconButton label="添加附件" disabled={privateLayout?.attachmentDisabled} onPress={() => { haptic("selection"); onAttachments(); }}>
+  const attachment = onAttachments && <ComposerIconButton label="添加附件" disabled={expanded ? disabled : privateLayout?.attachmentDisabled} onPress={() => { haptic("selection"); onAttachments(); }}>
     <PlusIcon size={21} color={colors.text} />
   </ComposerIconButton>;
   const VoiceIcon = voicePhase === "listening" ? CheckIcon : voicePhase === "transcribing" ? WaveIcon : voicePhase === "starting" ? CloseIcon : MicIcon;
@@ -243,6 +245,7 @@ export function CodexComposer({ value, onChange, selection, onSelectionChange, o
     </ScalePressable>
   );
   const SendIcon = action?.icon ?? ArrowUpIcon;
+  const sendInk = expanded ? colors.v2ActionInk : colors.invert;
   const options = onSendOptions && <ComposerIconButton label="发送选项" width={44} hint="选择排队或立即介入当前回合" disabled={disabled || !canSend || sending} onPress={onSendOptions}>
     <View style={{ flexDirection: "row", alignItems: "center", gap: 2 }}>
       <InterveneIcon size={18} color={colors.replyActionInk} />
@@ -250,10 +253,10 @@ export function CodexComposer({ value, onChange, selection, onSelectionChange, o
     </View>
   </ComposerIconButton>;
   const send = sendKind === "editing" ? null : !action && stop ? stop : (
-    <ComposerIconButton label={sending ? "正在发送" : sendLabel} hint={action?.hint} disabled={disabled || !canSend || sending} busy={sending} filled width={sendWidth} onPress={() => { haptic("light"); onSend(); }}>
+    <ComposerIconButton label={sending ? "正在发送" : sendLabel} hint={action?.hint} disabled={disabled || !canSend || sending} busy={sending} filled={expanded ? "accent" : true} width={sendWidth} onPress={() => { haptic("light"); onSend(); }}>
       <ChatReveal enter signal={sending ? "sending" : canSend ? "ready" : "idle"}>
         <View style={{ flexDirection: "row", gap: metrics.space.xs, alignItems: "center" }}>
-          {sending ? <BusyIndicator size="small" color={colors.invert} /> : <SendIcon size={18} color={colors.invert} />}
+          {sending ? <BusyIndicator size="small" color={sendInk} /> : <SendIcon size={expanded ? 22 : 18} color={sendInk} />}
           {action && <Text style={text(fonts.small, { color: colors.invert, weight: "600" })}>{action.title}</Text>}
         </View>
       </ChatReveal>
@@ -265,18 +268,20 @@ export function CodexComposer({ value, onChange, selection, onSelectionChange, o
     {accessory}
     {suggestions}
     <View style={expanded ? { flex: 1 } : undefined}>
-      {dock}
+      {!expanded && dock}
       <View style={{ minHeight: 56, borderRadius: stacked ? 22 : metrics.radius.capsule,
-        borderWidth: 1, borderColor: focused ? focusBorder : colors.capsuleBorder,
-        backgroundColor: focused ? colors.bg : colors.v2Soft, paddingHorizontal: CAPSULE_INSET,
+        borderWidth: 1, borderColor: focused ? focusBorder : expanded ? colors.borderStrong : colors.capsuleBorder,
+        backgroundColor: expanded || focused ? colors.bg : colors.v2Soft, paddingHorizontal: CAPSULE_INSET,
         paddingVertical: metrics.space.xs, ...(expanded && { flex: 1 }),
         ...(stacked ? {} : { flexDirection: "row", alignItems: inlineToolbar ? "flex-end" : "center" }) }}>
         {sendKind ? <View style={{ flexDirection: "row", alignItems: "center", ...(!stacked && { flex: 1 }) }}>
           {input}{moveAttachment && attachment}{moveVoice && voice}
         </View> : input}
+        {expanded && dock}
         {hasToolbar ? (
           <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "flex-end",
-            flexWrap: innerWidth < minimumToolbarWidth ? "wrap" : "nowrap" }}>
+            ...(expanded && { borderTopWidth: 1, borderTopColor: colors.hairline, paddingTop: metrics.space.xs }),
+            flexWrap: !expanded && innerWidth < minimumToolbarWidth ? "wrap" : "nowrap" }}>
             {!moveAttachment && attachment}
             {inlineToolbar && model ? <View style={{ width: modelIconOnly ? 44 : modelWidth, flexDirection: "row" }}>{modelButtons}</View> : modelButtons}
             {inlineToolbar && thread ? <View style={{ width: threadWidth, flexDirection: "row" }}>{thread}</View> : thread}

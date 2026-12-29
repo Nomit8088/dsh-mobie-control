@@ -261,7 +261,9 @@ review model --remove "${OLD_REVIEW_KEY:?}"
 
 ## 节点侧应用连接器与自定义远程 MCP
 
-Bot 节点负责连接器和远程 MCP 的凭据与执行。Gateway 通过账号策略下发 `connectors` 总开关及可选的 `enterpriseConnectors`、`intranetConnectors`。用户授权后，连接默认对该账号在本节点的全部 Bot 生效，支持单 Bot 开关的连接可单独关闭。以下各节说明交互回合的读写权限。无人值守任务遵循[只读工具白名单](../../docs/bot/architecture.md#133-无人值守定时任务)。
+Bot 节点负责连接器和远程 MCP 的凭据与执行。Gateway 通过账号策略下发 `connectors` 总开关及可选的 `enterpriseConnectors`、`intranetConnectors`。用户授权后，连接对该账号现有及新建的全部个人 Bot 生效。无人值守任务遵循[只读工具白名单](../../docs/bot/architecture.md#133-无人值守定时任务)。
+
+**升级前核对共享范围。** 先告知账号所有者，检查已连接的应用、已开放动作和定时读取范围。原先只对部分 Bot 开放的服务升级后也会对其余 Bot 生效。需要收窄时先调整账号权限或断开相应服务。停写后备份节点数据和配套密钥，再同步升级 App 与节点。保留原连接与策略，旧单 Bot 例外在启动或首次加载加密记录时移除，旧审批不能继续执行。仅降级程序不会恢复例外，回退需使用配套备份并先核对在途操作，避免重复写入。
 
 ### GitHub（`gh` CLI）
 

@@ -74,7 +74,7 @@ test("GitLab targets, approval and connection generations follow only enabled in
   const actor = { ...scope, authEpoch: { node: 1, account: 2, botGrant: 3 }, permissions: () => scope.permissions };
   const other = { ...actor, botId: "beta" };
   const entry = id => ({ instanceId: id.repeat(32), baseUrl: `https://${id}.example.org`, nodeEpoch: 1,
-    accountEpoch: 2, alias: null, disabledBots: [], token: "test-only" });
+    accountEpoch: 2, alias: null, token: "test-only" });
   const first = entry("a"), second = entry("b");
   let row = { revision: 1, value: [first, second] }, approved = 0;
   const store = { pendingCleanups: () => [], read: () => row,
@@ -90,20 +90,18 @@ test("GitLab targets, approval and connection generations follow only enabled in
   assert.equal(tools.bot_gitlab_write.inputSchema.safeParse({ request: { ...write.request, instanceId: "c".repeat(32) } }).success, false);
   const aVersion = connectors.turnVersion(actor), bVersion = connectors.turnVersion(other);
   const bTools = createConnectorTools({ ...options, actor: other, scope: { ...scope, botId: other.botId } });
-  const toggle = botEnabled => connectors.gitlab(actor, { action: "toggle", revision: row.revision, instanceId: first.instanceId, botEnabled });
-  await toggle(false);
+  await connectors.gitlab(actor, { action: "disconnect", revision: row.revision, instanceId: first.instanceId });
   const single = createConnectorTools(options);
   assert.equal(single.bot_gitlab_read.inputSchema.safeParse(list).success, true);
   assert.ok(!definition(single.bot_gitlab_write).includes(first.instanceId));
-  await toggle(true);
   assert.notEqual(connectors.turnVersion(actor), aVersion);
-  assert.equal(connectors.turnVersion(other), bVersion);
+  assert.notEqual(connectors.turnVersion(other), bVersion);
   const listInstances = { request: { action: "list_instances" } };
-  assert.equal((await bTools.bot_gitlab_read.execute(listInstances)).instances.length, 2);
+  await assert.rejects(bTools.bot_gitlab_read.execute(listInstances), { code: "connector/conflict" });
   await assert.rejects(tools.bot_gitlab_write.execute(write), { code: "connector/conflict" });
-  await assert.rejects(single.bot_gitlab_read.execute({ request: { action: "list_instances" } }), { code: "connector/conflict" });
   assert.equal(approved, 0);
   row = { revision: 4, value: [] };
+  await assert.rejects(single.bot_gitlab_read.execute(listInstances), { code: "connector/conflict" });
   assert.deepEqual(createConnectorTools(options), {});
   row = { revision: 5, value: [{ ...first, generation: "reconnected" }, second] };
   await assert.rejects(bTools.bot_gitlab_read.execute(listInstances), { code: "connector/conflict" });

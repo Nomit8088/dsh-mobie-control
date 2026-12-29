@@ -26,14 +26,6 @@ export type ConnectorServiceLookup = {
     readonly state: "ok";
     readonly record: ConnectorServiceRecord;
 };
-export interface ConnectorExceptionRow {
-    readonly slotKey: string;
-    readonly service: string;
-    readonly botId: string;
-    readonly rev: number;
-    readonly blocked: boolean;
-    readonly updatedAt: number;
-}
 export interface ConnectorChangeRow {
     readonly ownerKey: string;
     readonly operationId: string;
@@ -52,7 +44,7 @@ export declare function newConnectorGeneration(): string;
 export declare function defaultDisabledPolicy(app: BotConnectorApp, service: string): BotConnectorPolicy;
 /**
  * Persists connector slot generations, settings revisions, encrypted service policies,
- * per-Bot exceptions, and idempotent authorization change receipts on `ledger.sqlite`.
+ * and idempotent authorization change receipts on `ledger.sqlite`.
  */
 export declare class ConnectorAccessStore {
     #private;
@@ -68,8 +60,6 @@ export declare class ConnectorAccessStore {
     private ensureSlotInTx;
     getService(app: BotConnectorApp, slotKey: string, service: string): ConnectorServiceLookup;
     listServices(app: BotConnectorApp, slotKey: string): Map<string, ConnectorServiceLookup>;
-    getException(slotKey: string, service: string, botId: string): ConnectorExceptionRow | null;
-    listExceptionsForSlot(slotKey: string): ConnectorExceptionRow[];
     getChange(ownerKey: string, operationId: string): ConnectorChangeRow | null;
     private upsertChangeInTx;
     recordPendingChange(input: {
@@ -103,24 +93,6 @@ export declare class ConnectorAccessStore {
         readonly changed: boolean;
         readonly revision: number;
         readonly generation: string;
-        readonly row: ConnectorChangeRow;
-    };
-    commitException(input: {
-        ownerKey: string;
-        app: BotConnectorApp;
-        instance: string;
-        operationId: string;
-        digest: string;
-        expectedRevision: number;
-        service: string;
-        botId: string;
-        blocked: boolean;
-        now: number;
-    }): {
-        readonly replayed: boolean;
-        readonly changed: boolean;
-        readonly revision: number;
-        readonly exceptionRev: number;
         readonly row: ConnectorChangeRow;
     };
     commitDisconnect(input: {

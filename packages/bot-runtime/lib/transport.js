@@ -195,7 +195,7 @@ export class BotWssServer {
             assertSpeaker: (speaker, require) => this.assertGroupActor(speaker.actor, require),
             routingCapabilities: async ({ actor }) => {
                 const livePermissions = this.assertGroupActor(actor);
-                const statuses = await this.#options.connectorStatusRegistry?.collect({ session: actor, livePermissions }) ?? [];
+                const statuses = await this.#options.connectorStatusRegistry?.collect({ session: actor, livePermissions, scene: "personal_group" }) ?? [];
                 return [...actor.scope.capabilityPacks, ...statuses.filter(item => item.status === "connected").map(item => item.label)];
             },
             turnTools: async ({ actor }, signal, assertAccess) => {
@@ -1097,7 +1097,7 @@ export class BotWssServer {
         }
         return this.#ledger.threads.resolveOwnedThread(session.botId, session.accountId, requestedThreadId, this.#now()).threadId;
     }
-    buildSkillPermissionContext(session, livePerms) {
+    buildSkillPermissionContext(session, livePerms, scene = "private") {
         const configured = new Set();
         if (this.#options.google)
             configured.add("google");
@@ -1141,14 +1141,14 @@ export class BotWssServer {
                     if (id === "dsh")
                         return !!session.context.dshDispatch && this.#options.dshDispatch?.usable(session) === true;
                     if (id === "mcp" || id.startsWith("mcp:"))
-                        return this.#options.mcp?.isSkillDependencyAvailable(session, id) === true;
+                        return !!session.context.mcpConnections && this.#options.mcp?.isSkillDependencyAvailable(session, id, scene) === true;
                     if (id === "google")
-                        return !!session.context.googleConnection && !!this.#options.google?.availableServices(session).length;
+                        return !!session.context.googleConnection && !!this.#options.google?.availableServices(session, scene).length;
                     if (id === "mail" || id === "qq")
-                        return !!session.context.mailConnection && !!this.#options.mail?.isAvailable(session, "qq");
+                        return !!session.context.mailConnection && !!this.#options.mail?.isAvailable(session, "qq", scene);
                     const cli = BOT_CLI_CONNECTORS.find(kind => kind === id);
                     if (cli)
-                        return !!session.context.cliConnectors && this.#options.cli?.isEnabledForBot(session, cli) === true;
+                        return scene === "private" && !!session.context.cliConnectors && this.#options.cli?.isEnabledForBot(session, cli) === true;
                     if (id === "computer")
                         return !!session.context.computer && this.#ledger.getBotComputerSettings(session.botId, session.accountId).enabled;
                     if (id === "search" || id === "web") {
@@ -1167,16 +1167,16 @@ export class BotWssServer {
                 if (!effectivePerms.connectors)
                     return false;
                 if (id === "mcp" || id.startsWith("mcp:"))
-                    return this.#options.mcp?.isSkillDependencyAvailable(session, id) === true;
+                    return !!session.context.mcpConnections && this.#options.mcp?.isSkillDependencyAvailable(session, id, scene) === true;
                 if (id === "google" || id.startsWith("google:")) {
-                    const services = this.#options.google?.availableServices(session) ?? [];
+                    const services = this.#options.google?.availableServices(session, scene) ?? [];
                     return services.some(service => id === "google" || id === `google:${service}`);
                 }
                 if (id === "mail" || id.startsWith("mail:") || id === "qq")
-                    return BOT_MAIL_PROVIDERS.some(p => (id === "mail" || id === p || id === `mail:${p}`) && this.#options.mail?.isAvailable(session, p));
+                    return BOT_MAIL_PROVIDERS.some(p => (id === "mail" || id === p || id === `mail:${p}`) && this.#options.mail?.isAvailable(session, p, scene));
                 const cli = BOT_CLI_CONNECTORS.find(kind => kind === id);
                 if (cli)
-                    return this.#options.cli?.isEnabledForBot(session, cli) === true;
+                    return scene === "private" && this.#options.cli?.isEnabledForBot(session, cli) === true;
                 return this.#options.isSkillConnectorAuthorized?.(id, session) === true;
             },
         };
@@ -2957,7 +2957,7 @@ export class BotWssServer {
             : [];
         const connectorVersion = () => JSON.stringify([
             ...cliConnectors.map(c => [c, cli.turnVersion(session, c), cli.isEnabledForBot(session, c)]),
-            mailProviders.length && [mail.turnVersion(session), mailProviders.map(p => mail.isAvailable(session, p))],
+            mailProviders.length && [mail.turnVersion(session), mailProviders.map(p => mail.isAvailable(session, p, scene))],
             google && session.context.googleConnection ? [google.turnVersion(session), google.availableServices(session, scene)] : null,
         ]);
         const version = connectorVersion();
@@ -2966,7 +2966,7 @@ export class BotWssServer {
             if (connectorVersion() !== version)
                 throw new BotError("permission/denied");
         };
-        const skillPermissionContext = this.buildSkillPermissionContext(session, livePerms);
+        const skillPermissionContext = this.buildSkillPermissionContext(session, livePerms, scene);
         return {
             ...(allowed ? { connectorVersion, appConnectorActor: appConnectorAccessForSession(this.#admission, session) } : {}),
             skillPermissionContext,
@@ -3084,10 +3084,10 @@ export class BotWssServer {
                 },
             } : {}),
             ...(mcp && allowed && session.context.mcpConnections ? {
-                listUserMcpServers: () => { check(); return mcp.listServersForTurn(session); },
+                listUserMcpServers: () => { check(); return mcp.listServersForTurn(session, scene); },
                 loadUserMcpTools: async (signal, serverIds) => {
                     check();
-                    return mcp.loadToolsForTurn(session, this.#ledger, signal, serverIds);
+                    return mcp.loadToolsForTurn(session, this.#ledger, signal, serverIds, scene);
                 },
             } : {}),
             ...(mail && (mailProviders.length || mailWriteActions.length) ? {

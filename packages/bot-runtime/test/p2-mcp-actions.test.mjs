@@ -3,6 +3,7 @@ import { randomBytes } from "node:crypto";
 import { test } from "node:test";
 import { BOT_CAP_CONNECTOR_ACCESS } from "@dsh-mobile/protocol";
 import { ConnectorAccessService } from "../lib/connector-access.js";
+import { BotConnectorStatusRegistry } from "../lib/connector-status.js";
 import { BotMcpConnections } from "../lib/mcp-connections.js";
 import { BotLedger } from "../lib/ledger.js";
 import { IDS } from "./p7-fixture.mjs";
@@ -257,11 +258,87 @@ test("B8 MCP reconnect never revives a previously authorized read", async t => {
     assert.ok(loaded.tools.mcp_atlas_lookup);
     const target = { app: "mcp", instance: server.serverId };
     const rev = (await access.rpc(actor, { schemaVersion: 1, action: "list", view: "apps" })).items.find(r => r.target.app === "mcp" && r.target.instance === target.instance).revision;
-    const p1 = await access.rpc(actor, { schemaVersion: 1, action: "preview", target, expectedRevision: rev, change: { kind: "exception", service: "*", botId: actor.botId, blocked: true } });
+    const policy = { service: "mcp", actions: [], resource: { kind: "account" }, groupRead: false, scheduleRead: false };
+    const p1 = await access.rpc(actor, { schemaVersion: 1, action: "preview", target, expectedRevision: rev, change: { kind: "service", policy } });
     const a1 = await access.rpc(actor, { schemaVersion: 1, action: "apply", previewId: p1.previewId, expectedRevision: p1.revision, operationId: `op_${randomBytes(16).toString("base64url")}` });
-    const p2 = await access.rpc(actor, { schemaVersion: 1, action: "preview", target, expectedRevision: a1.revision, change: { kind: "exception", service: "*", botId: actor.botId, blocked: false } });
+    const p2 = await access.rpc(actor, { schemaVersion: 1, action: "preview", target, expectedRevision: a1.revision, change: { kind: "service", policy: { ...policy, actions: ["read"] } } });
     await access.rpc(actor, { schemaVersion: 1, action: "apply", previewId: p2.previewId, expectedRevision: p2.revision, operationId: `op_${randomBytes(16).toString("base64url")}` });
     await assert.rejects(loaded.tools.mcp_atlas_lookup.execute({}, {}), { code: "permission/denied" });
     assert.deepEqual(calls, []);
+  } finally { await loaded.disconnect(); }
+});
+
+test("B8 MCP raw tool handles require both local review and the exact account action", async t => {
+  const { service, access, server, ledger, calls } = await fixture(t, "direct");
+  const target = { app: "mcp", instance: server.serverId };
+  const signal = new AbortController().signal;
+  const [readable] = service.listServersForTurn(actor);
+  assert.equal(readable.readable, true);
+  assert.deepEqual(readable.writeCommands, []);
+  const reads = await service.loadToolsForTurn(actor, ledger, signal);
+  try {
+    assert.deepEqual(Object.keys(reads.tools), ["mcp_atlas_lookup"]);
+    const preview = await access.rpc(actor, { schemaVersion: 1, action: "preview", target, expectedRevision: 2,
+      change: { kind: "service", policy: { service: "mcp", actions: ["write"], resource: { kind: "account" }, groupRead: false, scheduleRead: false } } });
+    await access.rpc(actor, { schemaVersion: 1, action: "apply", previewId: preview.previewId,
+      expectedRevision: preview.revision, operationId: `op_${randomBytes(16).toString("base64url")}` });
+    await assert.rejects(reads.tools.mcp_atlas_lookup.execute({}, {}), { code: "permission/denied" });
+  } finally { await reads.disconnect(); }
+  const [writable] = service.listServersForTurn(actor);
+  assert.equal(writable.readable, false);
+  assert.deepEqual(writable.writeCommands, ["更新 Atlas 库存"]);
+  const writes = await service.loadToolsForTurn(actor, ledger, signal);
+  try {
+    assert.deepEqual(Object.keys(writes.tools), ["mcp_atlas_update"]);
+    assert.equal(writes.tools.mcp_atlas_update.requireApproval, true);
+    await assert.rejects(writes.tools.mcp_atlas_update.execute({}, {}), { code: "confirm/mismatch" });
+    assert.deepEqual(calls, []);
+  } finally { await writes.disconnect(); }
+});
+
+test("MCP group reads require opt-in for routing, Skills, discovery and each tool handle", async t => {
+  const { service, access, server, ledger, calls, lists } = await fixture(t, "direct", "trusted", { enableWrite: true });
+  const session = { ...actor, context: { ...actor.context, mcpConnections: { enabled: true } } };
+  const target = { app: "mcp", instance: server.serverId };
+  const signal = new AbortController().signal;
+  const registry = new BotConnectorStatusRegistry({ mcp: service });
+  const statuses = scene => registry.collect({ session, livePermissions: actor.scope.permissions, scene });
+  const load = scene => service.loadToolsForTurn(session, ledger, signal, [server.serverId], scene);
+  const setGroupRead = async (groupRead, expectedRevision) => {
+    const preview = await access.rpc(actor, { schemaVersion: 1, action: "preview", target, expectedRevision,
+      change: { kind: "service", policy: { service: "mcp", actions: ["read", "write"], resource: { kind: "account" }, groupRead, scheduleRead: false } } });
+    const applied = await access.rpc(actor, { schemaVersion: 1, action: "apply", previewId: preview.previewId,
+      expectedRevision, operationId: `op_${randomBytes(16).toString("base64url")}` });
+    return applied.revision;
+  };
+  const original = service.listServersForTurn(session)[0];
+  assert.deepEqual(original.writeCommands, ["更新 Atlas 库存"]);
+  assert.equal(Object.hasOwn(original, "toolNames"), false);
+  assert.equal((await statuses("private"))[0].label, "MCP · Atlas");
+  const denied = async scene => {
+    assert.deepEqual(await statuses(scene), []);
+    assert.deepEqual(service.listServersForTurn(session, scene), []);
+    assert.equal(service.isSkillDependencyAvailable(session, original.requirement, scene), false);
+    const loaded = await load(scene);
+    assert.deepEqual(loaded.tools, {});
+    await loaded.disconnect();
+  };
+  await denied("personal_group");
+  const revision = await setGroupRead(true, 2);
+  for (const scene of ["multi_account_group", "schedule", "personal_direct", "unknown"]) await denied(scene);
+  assert.deepEqual(service.listServersForTurn({ ...session, groupScope: { groupId: "shared" } }, "private"), []);
+  assert.equal((await statuses("personal_group"))[0].label, "MCP · Atlas");
+  assert.equal(service.isSkillDependencyAvailable(session, original.requirement, "personal_group"), true);
+  assert.deepEqual(service.listServersForTurn(session, "personal_group")[0].writeCommands, []);
+  assert.deepEqual(lists, []);
+  const loaded = await load("personal_group");
+  try {
+    assert.deepEqual(Object.keys(loaded.tools), ["mcp_atlas_lookup"]);
+    await loaded.tools.mcp_atlas_lookup.execute({}, {});
+    const next = await setGroupRead(false, revision);
+    assert.deepEqual(await statuses("personal_group"), []);
+    await setGroupRead(true, next);
+    await assert.rejects(loaded.tools.mcp_atlas_lookup.execute({}, {}), { code: "permission/denied" });
+    assert.deepEqual(calls, ["lookup"]);
   } finally { await loaded.disconnect(); }
 });

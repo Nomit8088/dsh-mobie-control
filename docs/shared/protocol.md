@@ -1208,6 +1208,8 @@ App 在完整原始列表上应用 splice，再仅将 `role=user` 且 `source.ki
 
 方法总表中的 `session/timeline/*`、`session/team/*` 和 `session/activity/send` 分别协商同名 capability，限当前独占实例所有者的工作台连接。`sessionId` 指向可见、未归档的主会话。写入使用 UUID v4 `operationId`。字段和校验见[协议定义](../../packages/mobile-protocol/src/timeline.ts)，与 `session/goal/*` 分开。
 
+仅 `session/team/get` 与 `session/team/update` 允许凭已创建的 ID 访问宿主目录中 `blank: true` 的本机普通根会话。Bridge 仍校验归档、来源、环境和活跃根对象。App 显式选择开启或关闭时先读取，状态不符才写入并回读，确认目标状态后才上传和发送。跟随电脑默认跳过 Team 请求。空白会话仍不在手机列表中展示。
+
 已协商 `session/timeline/get` 但当前会话未启用时间线时，返回 `enabled: false`、空树列表、空讨论和空报告，拒绝时间线写入。Bridge 在进程内按账号与操作 ID 合并在途写入并短期保留回执。同一操作 ID 更换方法或参数会返回 `session/request-id-conflict`。重复读取 Team 和时间线结果时重新获取当前状态。
 
 [会话活动](../../packages/dsh-mobile-bridge/src/activity.ts)按当前会话核对归属。子代理历史每页重读名册，沿父链检查权限，按 `subagent` 地址调用 `events`，只返回子代理描述事件之后的记录。缺少名册、投影或事件读取能力时不开放子代理历史。直发另需可接续的目标和可验证的父链环境。后台作业只列出 `owner` 属于该会话且未标记 `attached: true` 的项目，读取输出和停止时再次核对归属。能读取输出不代表能停止作业。
@@ -2013,17 +2015,20 @@ App 使用现有 `bot/model/set` 写入选择。节点用当前模型目录校�
 
 适用于 CET-079 开发树（开发期各端同步升级）。`/bot/v1` 新增可选能力 `bot/v1/connector-access` 与握手字段 `BotContextV1.connectorAccess?: true`。[契约与严格解析器](../../packages/mobile-protocol/src/bot-connector-access.ts) · [帧校验](../../packages/mobile-protocol/src/bot-frames.ts)
 
+账号共享另协商 `bot/v1/account-connectors`，需要基础权限能力和 `accountConnectors: true`。旧节点可能仅回显请求中的能力名，App 缺少显式标记时提示升级。共享仅改变应用连接和服务授权，操作归属、私聊审批、空间和调度授权仍独立核验。
+
 | 方法 / 帧 | 方向 | 语义与边界 |
 | --- | --- | --- |
-| `bot/connector/access` (`list`) | App → 节点 | 双向查询：`view: "apps"` 按应用/服务列出账号策略与第三方实际授权摘要；`view: "bot"` 按 `botId` 查询该 Bot 对各应用服务的有效权限与关闭来源；`view: "members"` 按 `target + service` 反查全部符合条件 Bot 的访问资格与有效动作。支持游标分页与单页体积上限。 |
-| `bot/connector/access` (`preview`) | App → 节点 | 变更前只读预览（`change.kind`: `service` / `exception` / `disconnect`），绑定 `expectedRevision`，返回一次性 `previewId`、前后差异、受影响 Bot 数、保留例外数与是否需要第三方授权（`requiresAuth`）。修订不匹配返回 `connector/conflict`。 |
+| `bot/connector/access` (`list`) | App → 节点 | `view: "apps"` 分页列出账号服务策略与第三方实际授权摘要。旧端 `bot` 和 `members` 视图仅保留兼容读取，单 Bot 关闭标志恒为假。 |
+| `bot/connector/access` (`preview`) | App → 节点 | `service` 与 `disconnect` 绑定 `expectedRevision`，返回一次性 `previewId`、差异、影响与 `requiresAuth`。`excluded` 固定为 0。修订冲突返回 `connector/conflict`，旧 `exception` 请求返回 `capability/unavailable`。 |
 | `bot/connector/access` (`apply`) | App → 节点 | 消费一次性 `previewId`，绑定 `operationId` 与 `expectedRevision`。纯本地变更直接提交。需登录时返回 `needs_auth`，由认证入口携带 `changeOperationId` 继续。静态 MCP 的首次验证和重新验证由节点在确认后执行，期间为 `pending`，验证成功才提交策略。重复提交同号只读取原结果。 |
 | `bot/connector/access` (`status` / `cancel`) | App → 节点 | 按 `operationId` 核对原结果或取消未完成的权限变更。未收到过该号时，查询返回 `unknown`，明确取消则记录 `cancelled`，拒绝迟到的同号提交。取消不撤销已生效结果。 |
-| `bot/connector/changed` | 节点 → App | 授权策略、单 Bot 例外、断开或上游实际范围变化后推送 `{ target, revision, generation }`。App 按单调修订刷新连接器视图与私聊待办，不自动重放待审批写入。 |
+| `bot/connector/changed` | 节点 → App | 账号授权策略、连接或上游实际范围变化后推送目标和修订。App 按单调修订刷新连接器视图与私聊待办，不自动重放待审批写入。 |
 
 - **认证入口绑定**：`bot/google/connection`（`start`）、`bot/mail/connection`（`connect`）、`bot/cli/connection`（`start` / `token`）与 `bot/mcp/connection`（`oauth_start`）均强制绑定 `changeOperationId`，不再提供绕过统一权限层的旧版 `grant`、`toggle`、`disconnect` 或 `delete` 动作。静态/非 OAuth 远程 MCP（`bearer` / `headers` / `none`）新建仅登记配置，不自动授予 `read` 权限（`enabledForBot=false`），须经 `bot/connector/access` 预览确认后才对 Bot 生效；App 发起任何 `bot/connector/access` 预览/提交一律使用 `connector_access` 修订号，并在 `apply` 前按 `(accountId, nodeId, target)` 持久化未决 `operationId`（持久化失败直接阻止出站；未决期间阻断重复 `apply`；仅按匹配 `operationId` 清理，遇网络异常或进程重启仅核实原操作）。
 - **服务目录与受限动作**：Google Drive 仅开放 `search` / `read` / `create_file`（因 Drive API v3 缺少原子 `If-Match` 版本锁，`update_file` 保持禁用）；QQ 邮箱 `delete` 与企业微信写入动作继续保持禁用。Google 日历/Gmail/Drive 写入在审批前按统一长度与参会人上限严格校验（日历标题 ≤240、地点 ≤400、说明 ≤4000、参会人 ≤20；Gmail 主题 ≤240、正文 ≤32768；Drive 文件名 ≤200、正文 ≤32768），禁止审批后静默截断或遗漏字段（含参会人替换与清空 `[]`）。`preview` 必返回变更前后快照、`affected.pendingCards`（由私聊账本实时统计）及第三方授权差异，客户端均须经用户查看后显式确认再调用 `apply`。
-- **单 Bot 例外持久化**：`exception` 支持按整应用（`service: "*"`）或具体服务关闭单只 Bot，写入不可自动清除的例外记录；后续扩权、重连、重启与 `botGrantEpoch` 变化均不得清空。客户端完整区分正常、仅服务关闭（`service`）、仅应用关闭（`app`）与双重关闭（`both`），恢复整应用时保留既有单服务关闭例外。
+- **旧权限迁移**。整应用和单服务的个人 Bot 关闭记录在节点升级后失效。节点保留账号连接和服务策略，推进受影响的设置修订。旧审批快照不能继续出站。详见[升级前检查](../../deploy/bot-runtime/README.md#节点侧应用连接器与自定义远程-mcp)。
+- **工具目录**。`bot/v1/mcp-tool-directory` 依赖 `bot/v1/mcp-connections`。`toolCount` 表示服务发现的有效名称总数，`toolNames` 在协商扩展后最多 1024 个，未协商最多 64 个。节点按帧预算截取名称，旧缓存可在测试连接后补齐。工具名只作展示，执行时另查节点规则、动作授权与审批。[目录契约](../../packages/mobile-protocol/src/bot-mcp.ts)
 - **审批内容**。日历时区只作用于本次提供的具体起止时间，全天日期或未提供时间的修改不能携带时区。地点与说明清空在详情中单独标明。Drive 创建仅接受纯文本、Markdown、CSV 与 Google 文档，省略类型时预览和出站都用 `text/plain`。
 - **写入回执**。连接器写入复用 `bot/v1/private-approval` 私聊审批卡，强制 `allowTurnGrant: false`，拒绝通过 `bot/confirm/respond` 绕过。GitHub 按仓库及 Issue/PR 类型核对创建链接，评论还核对目标编号和评论锚点。飞书按动作分别核对消息或日程 ID。空响应、截断回执、目标不匹配和网络中断保持 `unknown`，明确失败记 `failed`。
 - **只读查证**。通过 `bot/private/card` 核对原操作。日历创建核对预分配 ID，更新核对本次 `extendedProperties.private.cetusWriteId` 与 ETag 变化。逐端核对已批准的时区和时间，同时核对完整参会人集合（包括空集合）和相关字段。缺乏唯一证据的 Drive、QQ 邮箱及删除后的 404 保持 `unknown`。撤权后不再查证，绝不自动重发。
@@ -2034,14 +2039,14 @@ Phase 2 在 `/bot/v1` 增加三个可选能力。App 同时检查 `negotiatedCap
 
 | 可选能力 | `BotContextV1` 字段 | 管理 RPC | `action` |
 | --- | --- | --- | --- |
-| `bot/v1/gitlab-connection` | `gitlabConnection?: true` | `bot/gitlab/connection` | `list`、`view`、`test`、`connect`、`toggle`、`disconnect` |
-| `bot/v1/cteam-connection` | `cteamConnection?: true` | `bot/cteam/connection` | `view`、`test`、`connect`、`toggle`、`disconnect` |
-| `bot/v1/obsidian-connection` | `obsidianConnection?: true` | `bot/obsidian/connection` | `view`、`test`、`connect`、`toggle`、`disconnect`、`sync`、`update_policy` |
+| `bot/v1/gitlab-connection` | `gitlabConnection?: true` | `bot/gitlab/connection` | `list`、`view`、`test`、`connect`、`disconnect` |
+| `bot/v1/cteam-connection` | `cteamConnection?: true` | `bot/cteam/connection` | `view`、`test`、`connect`、`disconnect` |
+| `bot/v1/obsidian-connection` | `obsidianConnection?: true` | `bot/obsidian/connection` | `view`、`test`、`connect`、`disconnect`、`sync`、`update_policy` |
 
-- GitLab `connect` 接受 `baseUrl`、`accessToken` 和可选 `alias`。`view`、`test`、`toggle`、`disconnect` 用 `instanceId` 寻址，`list` 返回 `connections[]`。GitLab 视图附带 `instanceId`、`baseUrl` 与可空 `alias`。
+- GitLab `connect` 接受 `baseUrl`、`accessToken` 和可选 `alias`。`view`、`test`、`disconnect` 用 `instanceId` 寻址，`list` 返回 `connections[]`。GitLab 视图附带 `instanceId`、`baseUrl` 与可空 `alias`。
 - CTeam `connect` 接受 `accessToken` 与 `userId`，视图附带 `userId`。节点拥有 `baseUrl` 及接口映射。
 - Obsidian `connect` 接受 `remoteUrl`、`accessToken`、`branch` 及可选 `notesSubdir`、`skillsSubdir`、`writePolicy`。视图返回仓库地址、分支、两个可空目录及写入策略 `always_ask | auto_notes`。`sync` 另返回 `status: synced | unchanged | conflict`，`update_policy` 接受 `writePolicy`。
-- `toggle` 提交 `botEnabled` 与 `revision`，`disconnect` 和 Obsidian `update_policy` 也提交 `revision`。除 GitLab `list` 外，响应携带原操作 `action` 和可空 `connection`。各视图都有 `revision`、`botEnabled`、`state: connected | reauthorize`。令牌只在发起连接时提交，视图中无凭据。修订冲突返回 `connector/conflict`，客户端应重新读取视图。目标阻断、认证失败、连接失败或缺失、实例数上限与 Vault 路径、容量、同步失败分别使用对应 `connector/*` 或 `obsidian/*` 错误码。
+- 旧 `toggle` 请求返回 `capability/unavailable`。`disconnect` 和 Obsidian `update_policy` 仍提交 `revision`。除 GitLab `list` 外，响应携带原操作 `action` 和可空 `connection`。各视图都有 `revision`、反映账号连接可用性的兼容字段 `botEnabled` 和 `state: connected | reauthorize`。令牌只在发起连接时提交，视图中无凭据。修订冲突返回 `connector/conflict`，客户端应重新读取视图。目标阻断、认证失败、连接失败或缺失、实例数上限与 Vault 路径、容量、同步失败分别使用对应 `connector/*` 或 `obsidian/*` 错误码。
 
 [请求与响应解析器](../../packages/mobile-protocol/src/bot-app-connections.ts) · [握手与错误码](../../packages/mobile-protocol/src/bot-contracts.ts) · [帧校验](../../packages/mobile-protocol/src/bot-frames.ts) · [平台权限和能力上报](platform.md#应用连接器与节点边界)
 

@@ -47,7 +47,7 @@ function teamFailureError(
   };
   return { error: new BridgeError(code, undefined, details), reason, upstreamCode };
 }
-type Agent = { session: { id: string }; status?: string };
+type Agent = { id: string; session: { id: string; header: { origin?: string } }; status?: string };
 type Report = TimelineReport & { policy?: string };
 type View = Pick<SessionTimelineValue, "activeTreeId" | "trees" | "annotations" | "error"> & { reports: Report[] };
 interface Timeline {
@@ -64,6 +64,7 @@ interface RequestScope {
   archived(id: string): boolean;
   accountId: string;
   signal: AbortSignal;
+  captureBlankTeamRead?: () => Promise<void>;
   captureSubagent?: CaptureSubagent;
   verifyTimelineBinding?: (binding: Record<string, unknown>) => void;
 }
@@ -314,7 +315,17 @@ export class CollaborationService {
     try {
       const visible = await this.controller.list({}, AbortSignal.any([scope.signal, AbortSignal.timeout(5_000)]));
       authorize();
-      if (!visible.items.some(item => item.sessionId === sessionId && item.origin !== "subagent" && item.blank !== true)) throw new BridgeError("session/not-found");
+      const row = visible.items.find(item => item.sessionId === sessionId);
+      const isTeam = method === "session/team/get" || method === "session/team/update";
+      if (!row || row.origin === "subagent") throw new BridgeError("session/not-found");
+      // RC1 keeps a newly created root blank through team/mode, until its first turn/start.
+      const blank = row.blank === true;
+      if (blank && (!isTeam || row.origin !== undefined)) throw new BridgeError("session/not-found");
+      if (blank && method === "session/team/get") {
+        if (!scope.captureBlankTeamRead) throw new BridgeError("permission/denied");
+        await scope.captureBlankTeamRead();
+        authorize();
+      }
       if (method === "session/activity/send" && isSessionActivitySendArgs(args)) {
         const check = () => {
           authorize();
@@ -328,12 +339,24 @@ export class CollaborationService {
       authorize();
       const agent = "agent" in resolved ? resolved.agent as Agent : undefined;
       if (agent?.session?.id !== sessionId) throw new BridgeError("session/not-found");
-      if (method === "session/team/get" || method === "session/team/update") {
+      if (isTeam) {
+        // resolveAgent may resume a cold session. Only its exact live root can own this setting.
+        const checkRoot = () => {
+          if (!blank) return;
+          const agents = this.get("agents") as { get(id: string): unknown } | undefined;
+          const sessions = this.get("sessions") as { get(id: string): unknown } | undefined;
+          const subagents = this.get("subagents") as { rootOf(agent: Agent): Agent } | undefined;
+          if (agent.id !== sessionId || agents?.get(sessionId) !== agent || sessions?.get(sessionId) !== agent.session ||
+            agent.session.header.origin !== undefined || subagents?.rootOf(agent) !== agent) throw new BridgeError("session/not-found");
+        };
+        checkRoot();
         const team = this.get("agentTeams") as Teams;
         if (method === "session/team/update" && isSessionTeamUpdateArgs(args)) {
           await this.once(scope.accountId, method, args, async () => {
             try { await team.setEnabled(agent, args.enabled, scope.signal); }
             catch (error) {
+              authorize();
+              checkRoot();
               let observedEnabled: boolean | undefined;
               try {
                 const current = team.isEnabled(agent);
@@ -348,6 +371,7 @@ export class CollaborationService {
             }
           });
           authorize();
+          checkRoot();
         }
         const enabled = team.isEnabled(agent);
         if (typeof enabled !== "boolean") {

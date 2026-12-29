@@ -1,9 +1,9 @@
 import { CAP_ATTACHMENT, CAP_SESSION_REFERENCES, CAP_WORKSPACE_LIST, type ControlCatalog, type HostCommandSummary, type HostSkillSummary } from "@dsh-mobile/protocol";
-import { useEffect, useRef, useState } from "react";
-import { Alert, Keyboard, Pressable, Text, View } from "react-native";
+import { useEffect, useRef, useState, type ComponentRef, type ReactNode } from "react";
+import { Alert, Keyboard, Pressable, ScrollView, Text, type TextInput, View } from "react-native";
 import { DEFAULT_ATTACHMENT_LIMITS } from "../attachments/limits.ts";
 import { evaluateComposerTextChange } from "../attachments/long-text.ts";
-import { createTextAttachment, isPickedAttachmentInCache, pickFromCamera, pickFromFiles, pickFromLibrary, readPickedAttachmentBytes } from "../attachments/picker.ts";
+import { createTextAttachment, pickFromCamera, pickFromFiles, pickFromLibrary, readPickedAttachmentBytes } from "../attachments/picker.ts";
 import type { AttachmentUploadState } from "../attachments/types.ts";
 import { composerPrompt, isDraftSkillName } from "../chat/draft.ts";
 import { rankInputCandidates, replaceTrigger, type InputTrigger } from "../chat/input-trigger.ts";
@@ -12,24 +12,24 @@ import { useComposerTrigger } from "../ui/hooks/useComposerTrigger.ts";
 import { useComposerReferences } from "../ui/hooks/useComposerReferences.ts";
 import type { NewSessionDraft, NewSessionDraftTarget } from "../chat/new-session-draft.ts";
 import { PlatformBusinessRpcError } from "../protocol/platform-client.ts";
-import { useAppStore } from "../store/AppStoreProvider.tsx";
-import type { PlatformBusinessState, PlatformBusinessStore } from "../store/platform-business.ts";
+import { NewSessionTeamError, type PlatformBusinessState, type PlatformBusinessStore } from "../store/platform-business.ts";
 import { platformScopeMatches } from "../store/platform-scope.ts";
-import { AttachmentDock } from "../ui/codex/AttachmentDock.tsx";
-import { CodexComposer } from "../ui/codex/Composer.tsx";
+import { NewSessionAttachments } from "../ui/codex/NewSessionAttachments.tsx";
+import { CodexComposer, ComposerIconButton } from "../ui/codex/Composer.tsx";
 import { ActionButton, Hint, Pill, text } from "../ui/codex/Primitives.tsx";
 import { SessionCommandPicker, type SessionCommandTab } from "../ui/codex/SessionCommandPicker.tsx";
 import { SessionModelPicker, modelEffortLabel } from "../ui/codex/SessionModelPicker.tsx";
 import { PermissionPresetIcon, SessionPermissionPicker, SessionPresetPicker } from "../ui/codex/SessionPermissionPicker.tsx";
-import { isHighRiskPermissionPreset, permissionOptionLabel, presetOptionLabel } from "../ui/codex/session-permissions.ts";
+import { permissionIconKind, permissionOptionLabel, presetOptionLabel } from "../ui/codex/session-permissions.ts";
 import { CodexSheet, SheetRow } from "../ui/codex/Sheet.tsx";
-import { CameraIcon, ChevronRightIcon, CloseIcon, FileIcon, GalleryIcon, SparkIcon } from "../ui/codex/icons.tsx";
+import { AlertCircleIcon, CameraIcon, ChevronDownIcon, CloseIcon, FileIcon, FolderIcon, GalleryIcon, KeyboardIcon, LockIcon, PersonGroupIcon, SparkIcon } from "../ui/codex/icons.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
 import { ToastHost } from "../ui/components/ToastHost.tsx";
 import { KeyboardViewport } from "../ui/hooks/KeyboardViewport.tsx";
 import { MessageColumn } from "../ui/hooks/MessageColumn.tsx";
+import { useKeyboardOpen } from "../ui/hooks/useLayoutFrame.ts";
 import { screenEdges, useScreenInsets } from "../ui/hooks/useScreenInsets.ts";
-import { TopBar, TopBarBackButton, TopBarTitle } from "../ui/codex/TopBar.tsx";
+import { TopBar, TopBarBackButton } from "../ui/codex/TopBar.tsx";
 
 const EMPTY_DRAFT: NewSessionDraft = { text: "", attachments: [] };
 type Catalog<T> = { items?: T; loading?: boolean; error?: string };
@@ -51,14 +51,13 @@ function failureLabel(error: unknown, fallback: string): string {
       if (reason === "missing-permission") return "当前账号缺少执行此操作所需的权限，草稿已保留。";
       return "这台电脑当前未授权此操作，草稿已保留。";
     case "protocol/unsupported-capability":
-      if (reason === "not-negotiated") return `连接能力已变化，请重新连接电脑后再试；草稿已保留，未发送首条消息。${observed}`;
-      if (reason === "not-exclusive") return "仅独占实例的所有者可预设 Agent Team，请改回默认后发送。";
-      return "这台电脑当前不支持 Agent Team 设置，请改回默认后发送。";
+      if (reason === "not-negotiated") return "连接能力已变化，请重新连接电脑后再试。";
+      return "这台电脑当前不支持此操作。";
     case "control/operation-failed":
-      if (reason === "readback-mismatch") return `宿主 Agent Team 回读状态与目标不一致，未发送首条消息，请重试或改回默认。${observed}`;
-      if (reason === "invalid-readback") return "宿主返回的 Agent Team 状态异常，未发送首条消息，请重试或核对宿主。";
-      if (reason === "host-rejected") return `宿主拒绝了 Agent Team 设置，未发送首条消息。${observed}${upstreamCode}`;
-      return `Agent Team 设置失败，未发送首条消息。${observed}${upstreamCode}`;
+      if (reason === "readback-mismatch") return `电脑上的设置与所选值不一致，请重新选择或改用默认。${observed}`;
+      if (reason === "invalid-readback") return "电脑返回的设置异常，请在电脑上核对。";
+      if (reason === "host-rejected") return `电脑拒绝了此设置。${observed}${upstreamCode}`;
+      return `电脑未能确认设置。${observed}${upstreamCode}`;
     case "internal/upstream-error": return `电脑端服务异常，草稿已保留。${upstreamCode}`;
     case "session/not-found": case "resource/not-found": return "暂时无法访问这个会话，草稿已保留。";
     case "skill/unavailable": return "这项技能在新会话中不可用。可以更换或移除技能后发送。";
@@ -69,10 +68,15 @@ function failureLabel(error: unknown, fallback: string): string {
     case "agent-preset/not-found": return "所选 Agent 预设不可用。可以更换或使用电脑默认预设。";
     case "agent-preset/locked": return "会话已开始，Agent 预设不可修改。";
     case "operation/unknown": case "transport/request-timeout":
-      if (reason === "state-applied-with-error") return `宿主 Agent Team 状态已变更，但持久化或确认失败，未发送首条消息，请核对后重试。${observed}${upstreamCode}`;
+      if (reason === "state-applied-with-error") return `设置已变更，但保存或确认失败，请核对后重试。${observed}${upstreamCode}`;
       return `电脑尚未确认操作结果，草稿已保留。${observed}${upstreamCode}`;
     default: return fallback;
   }
+}
+
+function teamFailureDetail(error: unknown) {
+  if (error instanceof PlatformBusinessRpcError && ["session/not-found", "resource/not-found"].includes(error.code)) return undefined;
+  return failureLabel(error, "请检查电脑连接后再试。");
 }
 
 export function NewSessionScreen({ business, state, target, computerTitle, onChangeTarget, onClose, onBusyChange }: {
@@ -88,6 +92,9 @@ export function NewSessionScreen({ business, state, target, computerTitle, onCha
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   const insets = useScreenInsets();
+  const keyboardOpen = useKeyboardOpen();
+  const inputRef = useRef<ComponentRef<typeof TextInput>>(null);
+  const [viewportHeight, setViewportHeight] = useState(0);
   const mounted = useRef(false);
   const latest = useRef(EMPTY_DRAFT);
   const action = useRef(false);
@@ -105,6 +112,7 @@ export function NewSessionScreen({ business, state, target, computerTitle, onCha
   const [commands, setCommands] = useState<Catalog<readonly HostCommandSummary[]>>({});
   const [commandError, setCommandError] = useState<{ name: string; message: string }>();
   const [uploads, setUploads] = useState<Record<string, AttachmentUploadState>>({});
+  const [teamFailure, setTeamFailure] = useState<{ detail: string | undefined }>();
   const [notice, setNotice] = useState("");
   const [storageNotice, setStorageNotice] = useState("");
   const [sent, setSent] = useState(false);
@@ -136,7 +144,10 @@ export function NewSessionScreen({ business, state, target, computerTitle, onCha
   const canUseTeam = state.mode === "exclusive" && online.includes("session/team/get") && online.includes("session/team/update");
   const showTeamControl = canUseTeam || draft.teamEnabled !== undefined;
   const teamLabel = draft.teamEnabled === undefined ? "默认" : draft.teamEnabled ? "开启" : "关闭";
-  const permissionHighRisk = Boolean(draft.permission && isHighRiskPermissionPreset(draft.permission));
+  const permissionKind = permissionIconKind(draft.permission);
+  const permissionHighRisk = permissionKind === "full-access";
+  const permissionLabel = { "full-access": "完全访问", "read-only": "只读", "workspace-write": "工作区写入", "auto-review": "自动审核",
+    default: "默认权限", unknown: permissionOptionLabel(draft.permission, permissionOptions) }[permissionKind];
   const canUseSkills = online.includes("skill/list");
   const canUseCommands = online.includes("command/list");
   const skillPreset = draft.sessionId === undefined ? draft.preset : undefined;
@@ -196,7 +207,9 @@ export function NewSessionScreen({ business, state, target, computerTitle, onCha
     setBusy(true);
     setNotice("");
     void work().catch(error => {
-      if (mounted.current) setNotice(failureLabel(error, fallback));
+      if (!mounted.current) return;
+      if (error instanceof NewSessionTeamError) setTeamFailure({ detail: teamFailureDetail(error) });
+      else setNotice(failureLabel(error, fallback));
     }).finally(() => {
       action.current = false;
       onBusyChange(false);
@@ -275,16 +288,36 @@ export function NewSessionScreen({ business, state, target, computerTitle, onCha
   };
   const send = () => run(async () => {
     setSending(true);
+    setUploads(previous => Object.fromEntries(Object.entries(previous).filter(([, update]) => update.status === "uploaded")));
     Keyboard.dismiss();
+    let uploadFailed = false;
     const outcome = await business.sendNewSessionDraft(target, latest.current, {
       save, accepted, readAttachment: readPickedAttachmentBytes,
-      onUpload: update => { if (mounted.current) setUploads(previous => ({ ...previous, [update.localId]: update })); },
+      onUpload: update => {
+        uploadFailed = update.status === "failed";
+        if (mounted.current) setUploads(previous => ({ ...previous, [update.localId]: update }));
+      },
+    }).catch(error => {
+      // The failed tile already explains the unsent message and offers recovery.
+      if (!uploadFailed) throw error;
     });
-    if (!mounted.current) return;
+    if (!mounted.current || uploadFailed) return;
     if (outcome === "opened") {
       onClose();
     } else setNotice("电脑已接收首条消息。可以返回并刷新会话列表。");
   }, "未能完成发送。请检查连接或附件后重试。");
+
+  const retryTeam = () => run(async () => {
+    Keyboard.dismiss();
+    try {
+      await business.checkNewSessionTeam(target, latest.current);
+      if (!mounted.current) return;
+      setTeamFailure(undefined);
+      setNotice("Team 状态已确认。点发送继续。");
+    } catch (error) {
+      if (mounted.current) setTeamFailure({ detail: teamFailureDetail(error) });
+    }
+  }, "未能确认 Team 状态。");
 
   const prepare = () => run(async () => {
     try {
@@ -324,15 +357,23 @@ export function NewSessionScreen({ business, state, target, computerTitle, onCha
   const removePreset = () => { const { preset: _preset, ...value } = latest.current; edit(value); setSheet(null); };
   const removePermission = () => { const { permission: _permission, ...value } = latest.current; edit(value); setSheet(null); };
   const setTeamPreset = (teamEnabled: boolean | undefined) => {
+    if (action.current || latest.current.pending) return;
+    setTeamFailure(undefined);
     if (teamEnabled === undefined) {
       const { teamEnabled: _team, ...value } = latest.current;
       edit(value);
+      if (value.sessionId) setNotice("将沿用电脑当前的 Team 设置。点发送继续。");
     } else {
       edit({ ...latest.current, teamEnabled });
     }
     setSheet(null);
   };
   const removeSkill = () => { const { skill: _skill, ...value } = latest.current; edit(value); };
+  const removeAttachment = (id: string) => {
+    if (action.current || latest.current.pending) return;
+    edit({ ...latest.current, attachments: latest.current.attachments.filter(item => item.localId !== id) });
+    setNotice("");
+  };
   const prompt = composerPrompt(draft.text, draft.skill);
   const editingDisabled = busy || !ready || Boolean(draft.pending) || sent;
   const composerTrigger = useComposerTrigger(draft.text, allowed && !editingDisabled && sheet === null,
@@ -422,68 +463,76 @@ export function NewSessionScreen({ business, state, target, computerTitle, onCha
     });
   };
 
+  const failedIndex = draft.attachments.findIndex(item => uploads[item.localId]?.status === "failed");
+  const failed = draft.attachments[failedIndex];
+  const uploading = draft.attachments.findIndex(item => uploads[item.localId]?.status === "uploading");
+  const sendEnabled = canSend && promptReady && !teamFailure;
+  const retryUpload = () => Alert.alert("重试并发送？", "上传完成后将发送当前首条消息和全部附件。", [
+    { text: "取消", style: "cancel" },
+    { text: "重试并发送", onPress: () => { if (mounted.current && latest.current === draft && sendEnabled && !editingDisabled) send(); } },
+  ]);
+  const bottomInset = keyboardOpen ? metrics.space.xs : insets.bottom;
+  const available = viewportHeight - bottomInset;
+  const tileSize = viewportHeight && available < 300 ? 48 : 64;
+  const foldTray = keyboardOpen && viewportHeight > 0 && available < 180 && draft.attachments.length > 0;
+  // Keep room for the fixed toolbar and at least two lines before giving space to hints.
+  const trayHeight = draft.attachments.length ? tileSize + 16 : 0;
+  const headerLimit = viewportHeight ? Math.max(0, Math.min(available * 0.48, available - trayHeight - 138)) : 260;
+  const presetLabel = presetOptionLabel(draft.preset, presetOptions);
+  const option = (kind: "preset" | "permission" | "team", label: string, accessible: string, icon: ReactNode) => {
+    const danger = kind === "permission" && permissionHighRisk;
+    const active = kind === "team" && draft.teamEnabled === true;
+    const ink = danger ? colors.danger : active ? colors.replyActionInk : colors.text;
+    return <Pressable accessibilityRole="button" accessibilityLabel={accessible} disabled={editingDisabled}
+      onPress={() => { selectSheet(kind); if (kind !== "team" && !models.items) loadModels(); }}
+      style={({ pressed }) => ({ flex: 1, minWidth: 0, minHeight: 44, justifyContent: "center", opacity: pressed ? 0.7 : 1 })}>
+      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "center", paddingHorizontal: 4, minHeight: 36,
+        gap: 3, borderRadius: 12, backgroundColor: danger ? colors.dangerSoft : active ? colors.replyActionTint : colors.v2Soft }}>
+        {icon}
+        <Text numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.8} style={text(fonts.small, { color: ink, weight: "600", flexShrink: 1 })}>{label}</Text>
+        <ChevronDownIcon color={ink} size={10} />
+      </View>
+    </Pressable>;
+  };
+  const controls = <>
+    <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm, minHeight: 44, paddingHorizontal: metrics.space.xs }}>
+      <Pressable accessibilityRole={hasWorkspaceCap ? "button" : "text"} accessibilityLabel={`工作区，${currentWorkspaceLabel}${draft.sessionId ? "，已锁定" : ""}`}
+        disabled={!hasWorkspaceCap || workspaceLocked} onPress={() => selectSheet("workspace")}
+        style={({ pressed }) => ({ flex: 1, minWidth: 0, minHeight: 44, flexDirection: "row", alignItems: "center", gap: metrics.space.sm, opacity: pressed ? 0.7 : 1 })}>
+        <FolderIcon color={colors.replyActionInk} size={19} />
+        <Text numberOfLines={1} style={text(fonts.body, { color: needsWorkspace && !selectedWorkspace ? colors.warn : colors.text, weight: "600", flexShrink: 1 })}>{currentWorkspaceLabel}</Text>
+        {draft.sessionId ? <LockIcon color={colors.textSecondary} size={14} /> : hasWorkspaceCap && <ChevronDownIcon color={colors.textSecondary} />}
+      </Pressable>
+      <View style={{ flexDirection: "row", alignItems: "center", maxWidth: "35%", gap: 5 }}>
+        <View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: connected ? colors.online : colors.textFaint }} />
+        <Text numberOfLines={1} style={[muted, { flexShrink: 1 }]}>{computerTitle || target.hostLabel}</Text>
+      </View>
+    </View>
+    {(showPresetControl || showPermissionControl || showTeamControl) && <View style={{ flexDirection: "row", gap: 6 }}>
+      {showPresetControl && option("preset", presetLabel, `Agent 预设，${presetLabel}`, <SparkIcon size={15} color={colors.text} />)}
+      {showPermissionControl && option("permission", permissionLabel, `权限预设，${permissionLabel}，${permissionOptionLabel(draft.permission, permissionOptions)}`,
+        <PermissionPresetIcon id={draft.permission} size={15} color={permissionHighRisk ? colors.danger : colors.text} />)}
+      {showTeamControl && option("team", `Team ${draft.teamEnabled === undefined ? "默认" : draft.teamEnabled ? "开" : "关"}`, `Agent Team，${teamLabel}`,
+        <PersonGroupIcon size={15} color={draft.teamEnabled ? colors.replyActionInk : colors.text} />)}
+    </View>}
+  </>;
+
   return <View style={{ flex: 1, backgroundColor: colors.bg, ...screenEdges(insets) }}>
-    <TopBar style={{ marginBottom: metrics.space.sm }}>
+    <TopBar divider={false} style={{ minHeight: 44, paddingVertical: 0 }}>
       <TopBarBackButton label="返回会话列表" onPress={close} disabled={busy} />
-      <TopBarTitle title="新建会话" subtitle={computerTitle || target.hostLabel} />
+      <Text accessibilityRole="header" numberOfLines={1} style={text(fonts.header, { flex: 1, textAlign: "center", color: colors.text, weight: "600" })}>
+        {allowed && foldTray ? `新建会话 · ${draft.attachments.length} 个附件` : "新建会话"}
+      </Text>
+      <ComposerIconButton label={keyboardOpen ? "收起键盘" : "展开键盘"} disabled={!allowed || (!keyboardOpen && editingDisabled)}
+        onPress={() => keyboardOpen ? Keyboard.dismiss() : inputRef.current?.focus()}>
+        {keyboardOpen ? <ChevronDownIcon size={16} color={colors.text} /> : <KeyboardIcon size={20} color={colors.text} />}
+      </ComposerIconButton>
     </TopBar>
-    {hasWorkspaceCap && <Pressable accessibilityRole="button" accessibilityLabel={`工作区，${currentWorkspaceLabel}`}
-      accessibilityState={{ disabled: workspaceLocked }} disabled={workspaceLocked}
-      onPress={() => selectSheet("workspace")}
-      style={({ pressed }) => [{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm,
-        marginHorizontal: metrics.space.lg, marginBottom: metrics.space.sm, paddingHorizontal: metrics.space.md,
-        paddingVertical: metrics.space.sm + 2, borderRadius: metrics.radius.card, borderWidth: 1,
-        borderColor: colors.border, backgroundColor: pressed ? colors.bgRow : colors.bgPillIdle }]}>
-      <WorkspaceGlyph color={colors.textSecondary} />
-      <View style={{ flex: 1, gap: 2, minWidth: 0 }}>
-        <Text style={text(fonts.tiny, { color: colors.textSecondary })}>工作区</Text>
-        <Text numberOfLines={1} style={text(fonts.body, { color: selectedWorkspace ? colors.text : colors.warn, weight: "600" })}>{currentWorkspaceLabel}</Text>
-      </View>
-      <ChevronRightIcon color={colors.textSecondary} />
-    </Pressable>}
-    {(showPresetControl || showPermissionControl || showTeamControl) && (
-      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.sm, marginHorizontal: metrics.space.lg, marginBottom: metrics.space.sm }}>
-        {showPresetControl && (
-          <Pill
-            tone={draft.preset ? "active" : "idle"}
-            accessibilityLabel={`Agent 预设，${presetOptionLabel(draft.preset, presetOptions)}`}
-            onPress={editingDisabled ? undefined : () => { selectSheet("preset"); if (!models.items && !models.loading) loadModels(); }}
-          >
-            <SparkIcon size={15} color={colors.textSecondary} />
-            <Text style={text(fonts.small, { color: colors.text, weight: draft.preset ? "600" : "400" })}>
-              {`Agent · ${presetOptionLabel(draft.preset, presetOptions)}`}
-            </Text>
-          </Pill>
-        )}
-        {showPermissionControl && (
-          <Pill
-            tone={permissionHighRisk ? "danger" : draft.permission ? "active" : "idle"}
-            accessibilityLabel={`权限预设，${permissionOptionLabel(draft.permission, permissionOptions)}`}
-            onPress={editingDisabled ? undefined : () => { selectSheet("permission"); if (!models.items && !models.loading) loadModels(); }}
-          >
-            <PermissionPresetIcon id={draft.permission} size={15} color={permissionHighRisk ? colors.danger : colors.textSecondary} />
-            <Text style={text(fonts.small, { color: permissionHighRisk ? colors.danger : colors.text, weight: draft.permission ? "600" : "400" })}>
-              {`权限 · ${permissionOptionLabel(draft.permission, permissionOptions)}`}
-            </Text>
-          </Pill>
-        )}
-        {showTeamControl && (
-          <Pill
-            tone={draft.teamEnabled !== undefined ? "active" : "idle"}
-            accessibilityLabel={`Agent Team，${teamLabel}`}
-            onPress={editingDisabled ? undefined : () => selectSheet("team")}
-          >
-            <SparkIcon size={15} color={draft.teamEnabled === true ? colors.accent : colors.textSecondary} />
-            <Text style={text(fonts.small, { color: colors.text, weight: draft.teamEnabled !== undefined ? "600" : "400" })}>
-              {`Team · ${teamLabel}`}
-            </Text>
-          </Pill>
-        )}
-      </View>
-    )}
     {!allowed ? <View style={{ padding: metrics.space.xl }}><Hint>当前账号或电脑绑定已变化。重新连接原电脑后可查看草稿。</Hint></View> : <KeyboardViewport>
       <MessageColumn>
-      <CodexComposer expanded value={draft.text} {...composerTrigger.input} suggestions={suggestions}
+      <View style={{ flex: 1 }} onLayout={({ nativeEvent }) => setViewportHeight(nativeEvent.layout.height)}>
+      <CodexComposer expanded inputRef={inputRef} value={draft.text} {...composerTrigger.input}
+        suggestions={suggestions && headerLimit > 0 && <View style={{ maxHeight: headerLimit, overflow: "hidden" }}>{suggestions}</View>}
         maxLength={!connected || online.includes(CAP_ATTACHMENT) ? null : 4000}
         onChange={value => {
         if (editingDisabled) return;
@@ -517,17 +566,43 @@ export function NewSessionScreen({ business, state, target, computerTitle, onCha
           return;
         }
         setNotice(decision.reason);
-      }} placeholder="输入首条消息…" inputLabel="首条消息" onSend={send} sendLabel={draft.sessionId ? "发送首条消息" : "创建并发送"}
-        disabled={editingDisabled} canSend={canSend && promptReady} sending={sending} bottomInset={insets.bottom}
-        onAttachments={editingDisabled ? undefined : () => selectSheet("attachments")}
-        modelControl={{ label: selectedModel?.label ?? draft.model?.model ?? "模型设置", effort: draft.model ? modelEffortLabel(draft.model.reasoningEffort) : undefined,
-          onPress: () => { selectSheet("model"); if (!editingDisabled) loadModels(); } }} accessory={<>
+      }} placeholder="想让电脑帮你做什么？" inputLabel="首条消息" onSend={send} sendLabel={failed ? "重试并发送" : draft.sessionId ? "发送首条消息" : "创建并发送"}
+        disabled={editingDisabled} canSend={sendEnabled} sending={sending} bottomInset={bottomInset}
+        onAttachments={() => selectSheet("attachments")}
+        modelControl={{ label: selectedModel?.label ?? draft.model?.model ?? "模型设置",
+          effort: draft.model && (draft.model.reasoningEffort || selectedModel?.reasoningEfforts?.length) ? modelEffortLabel(draft.model.reasoningEffort) : undefined,
+          onPress: () => { selectSheet("model"); if (!editingDisabled) loadModels(); } }}
+        dock={!foldTray && draft.attachments.length > 0 && <NewSessionAttachments drafts={draft.attachments} uploads={uploads} size={tileSize}
+          disabled={editingDisabled} onRemove={removeAttachment} onRetry={sendEnabled ? retryUpload : undefined} />}
+        accessory={!suggestions && headerLimit > 0 && <ScrollView keyboardShouldPersistTaps="handled" style={{ flexGrow: 0, maxHeight: headerLimit }}
+          contentContainerStyle={{ gap: metrics.space.xs }}>
+          {(!keyboardOpen || headerLimit >= 200 || !(teamFailure || failed || draft.pending || storageNotice || notice)) && controls}
+          {!draft.pending && !busy && (teamFailure || failed) && <View style={{ flexDirection: "row", alignItems: "flex-start", gap: metrics.space.sm,
+            padding: metrics.space.md, borderRadius: metrics.radius.card, backgroundColor: colors.v2Sand }}>
+            <AlertCircleIcon color={colors.v2Amber} size={18} />
+            <View style={{ flex: 1, gap: metrics.space.xs }}>
+              <Text accessibilityLiveRegion="polite" style={text(fonts.body, { color: colors.v2Amber, weight: "600" })}>
+                {teamFailure ? "未能确认 Team 状态" : `第 ${failedIndex + 1} 个附件上传失败`}
+              </Text>
+              <Text style={text(fonts.small, { color: colors.v2Amber })}>
+                {teamFailure ? "会话已创建。消息和附件未发送，草稿已保留。" : "首条消息未发送。可重试并发送，或移除此附件。"}
+              </Text>
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.xs }}>
+                {teamFailure ? <>
+                  <ActionButton size="sm" label="重试检查" disabled={!canUseTeam} onPress={retryTeam} />
+                  <ActionButton size="sm" label="改用电脑默认" onPress={() => setTeamPreset(undefined)} />
+                </> : failed && <>
+                  <ActionButton size="sm" label="重试并发送" disabled={!sendEnabled} onPress={send} />
+                  <ActionButton size="sm" label="移除此附件" onPress={() => removeAttachment(failed.localId)} />
+                </>}
+              </View>
+              {teamFailure?.detail && <Text style={muted}>{teamFailure.detail}</Text>}
+            </View>
+          </View>}
           {!connected && !sent && <Text accessibilityLiveRegion="polite" style={muted}>{sameHost ? "正在读取电脑能力…" : "电脑未连接 · 可继续编辑草稿"}</Text>}
           {connected && !sent && needsWorkspace && !selectedWorkspace && <Text accessibilityLiveRegion="polite" style={muted}>请先选择工作区，再创建会话。</Text>}
-          {draft.attachments.length > 0 && <AttachmentDock drafts={draft.attachments.map(item => isPickedAttachmentInCache(item) ? item : { ...item, uri: undefined })}
-            uploads={uploads} disabled={editingDisabled} onRemove={id => edit({ ...latest.current, attachments: latest.current.attachments.filter(item => item.localId !== id) })} />}
           {draft.skill && <Pill onPress={editingDisabled ? undefined : removeSkill} accessibilityLabel={`移除技能 ${draft.skill}`} style={{ alignSelf: "flex-start" }}>
-            <Text style={muted}>技能 · {draft.skill}</Text><CloseIcon color={colors.textSecondary} />
+            <Text numberOfLines={1} style={[muted, { flexShrink: 1 }]}>技能 · {draft.skill}</Text><CloseIcon color={colors.textSecondary} />
           </Pill>}
           {draft.pending && !busy && <View style={{ gap: metrics.space.xs }}>
             <Hint>上次操作结果待确认，草稿已保留。</Hint>
@@ -543,10 +618,12 @@ export function NewSessionScreen({ business, state, target, computerTitle, onCha
           {prompt.length > 4000 && <Hint>正文与技能名称合计最多 4000 字。</Hint>}
           {storageNotice && <Hint>{storageNotice}</Hint>}
           {!ready && storageNotice && <ActionButton label="重试读取草稿" onPress={loadDraft} />}
-          {ready && !storageNotice && !draft.pending && busy && <Hint>{sending ? "正在准备并发送首条消息…" : "正在处理…"}</Hint>}
+          {ready && !storageNotice && busy && <Hint>{uploading >= 0 ? `正在上传附件 ${uploading + 1} / ${draft.attachments.length}` :
+            sending ? "正在准备并发送首条消息…" : teamFailure ? "正在核对 Team 状态…" : "正在处理…"}</Hint>}
           {notice && <Text accessibilityLiveRegion="polite" style={muted}>{notice}</Text>}
           {sent && <ActionButton label="返回会话列表" onPress={close} />}
-        </>} />
+        </ScrollView>} />
+      </View>
       </MessageColumn>
     </KeyboardViewport>}
     {allowed && sheet === "attachments" && <CodexSheet visible title="添加附件" bottomInset={insets.bottom} onClose={closeSheet}>
@@ -605,7 +682,7 @@ export function NewSessionScreen({ business, state, target, computerTitle, onCha
           {draft.teamEnabled !== undefined && <ActionButton label="改回跟随电脑默认" onPress={() => setTeamPreset(undefined)} />}
         </View>
       ) : <>
-        <SheetRow title="跟随电脑默认" note="沿用新建会话在宿主上的初始状态" selected={draft.teamEnabled === undefined} onPress={() => setTeamPreset(undefined)} />
+        <SheetRow title="跟随电脑默认" note="沿用电脑当前的 Team 设置，不主动开启或关闭" selected={draft.teamEnabled === undefined} onPress={() => setTeamPreset(undefined)} />
         <SheetRow title="开启 Agent Team" note="使用共享任务板协作；若应用或回读失败，首条消息不会发送" selected={draft.teamEnabled === true} onPress={() => setTeamPreset(true)} />
         <SheetRow title="关闭 Agent Team" note="显式关闭团队模式；若应用或回读失败，首条消息不会发送" selected={draft.teamEnabled === false} onPress={() => setTeamPreset(false)} />
       </>}
@@ -649,13 +726,5 @@ export function NewSessionScreen({ business, state, target, computerTitle, onCha
             selected={row.workspaceId === target.workspaceId} onPress={() => chooseWorkspace(row)} />)}
     </CodexSheet>}
     <ToastHost bottomOffset={insets.bottom + 116} />
-  </View>;
-}
-
-/** Small folder glyph for the workspace row (the Codex icon set has none). */
-function WorkspaceGlyph({ color }: { color: string }) {
-  return <View style={{ width: 20, height: 16, justifyContent: "flex-end" }}>
-    <View style={{ position: "absolute", left: 1, top: 0, width: 9, height: 4, borderTopLeftRadius: 2, borderTopRightRadius: 2, borderWidth: 1.5, borderBottomWidth: 0, borderColor: color }} />
-    <View style={{ width: 18, height: 12, borderRadius: 2.5, borderWidth: 1.5, borderColor: color }} />
   </View>;
 }

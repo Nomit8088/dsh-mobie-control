@@ -40,7 +40,7 @@ test("T19 only this phone's live completed send can supply the guide, regardless
   const guide = () => connectorGuide(h.store, request.context, request, new AbortController().signal);
   assert.equal(await guide(), "去连接");
   connection = { connector: "feishu", label: "test", revision: 1, state: "connected", enabledForBot: false };
-  assert.equal(await guide(), "恢复此 Bot");
+  assert.equal(await guide(), null);
   connection.enabledForBot = true;
   assert.equal(await guide(), null);
   await h.store.reconnectActive();
@@ -48,6 +48,29 @@ test("T19 only this phone's live completed send can supply the guide, regardless
   assert.equal(await guide(), null);
   assert.equal(h.rpcCalls.filter(c => c.method === "bot/turn/send").length, 1);
   assert.deepEqual(h.rpcCalls.filter(c => c.method === "bot/cli/connection").map(c => c.args), Array(3).fill({ action: "view", connector: "feishu" }));
+});
+
+test("connector guide checks the account policy across pages without querying the current Bot", async () => {
+  const calls = [];
+  const context = { botId: "support" };
+  const row = { target: { app: "google", instance: "default" }, service: "gmail", connection: "connected",
+    policy: { actions: [] }, blocked: true, blockedBy: "both" };
+  const store = {
+    isCurrentGoogleConnection: () => true,
+    isCurrentConnectorAccess: () => true,
+    connectorAccess: async (_, input) => {
+      calls.push(input);
+      return { action: "list", snapshotRevision: "r", ...(input.cursor ? { items: [row] } : { items: [], nextCursor: "next" }) };
+    },
+  };
+  const guide = () => connectorGuide(store, context, { connector: "google", service: "gmail" }, new AbortController().signal);
+  assert.equal(await guide(), "连接设置");
+  row.policy.actions = ["read"];
+  assert.equal(await guide(), null);
+  row.connection = "reauthorize";
+  assert.equal(await guide(), "重新连接");
+  assert.equal(calls.length, 6);
+  assert.ok(calls.every(input => input.view === "apps" && !("botId" in input)));
 });
 
 test("T19 fail closed on missing marker, denial, stale and cancelled responses, generic settings on timeout", async () => {

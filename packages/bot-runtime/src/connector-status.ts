@@ -7,11 +7,12 @@ import {
 } from "@dsh-mobile/protocol";
 import type { BotSessionActor } from "./admission.ts";
 import type { BotCliConnections } from "./cli-connections.ts";
+import type { ConnectorScene } from "./connector-access.ts";
 import type { BotGoogleConnections } from "./google-connections.ts";
 import type { BotMailConnections } from "./mail-connections.ts";
 import type { BotMcpConnections } from "./mcp-connections.ts";
 
-export type BotConnectorLiveState = "connected" | "disabled_for_bot" | "available_unconnected";
+export type BotConnectorLiveState = "connected" | "disabled_for_bot" | "restricted" | "available_unconnected";
 
 export interface BotConnectorStatusItem {
   readonly id: string;
@@ -24,6 +25,7 @@ export interface BotConnectorStatusItem {
 export interface BotConnectorStatusContext {
   readonly session: BotSessionActor;
   readonly livePermissions: BotAccountPermissions;
+  readonly scene?: ConnectorScene;
 }
 
 /**
@@ -100,11 +102,11 @@ export class BotConnectorStatusRegistry {
     ctx: BotConnectorStatusContext,
   ): Promise<BotConnectorStatusItem[]> {
     const out: BotConnectorStatusItem[] = [];
-    const { session } = ctx;
+    const { session, scene = "private" } = ctx;
 
     // 1. Google Workspace
     if (deps.google) {
-      const available = deps.google.availableServices(session);
+      const available = deps.google.availableServices(session, scene);
       if (available.length > 0) {
         out.push({
           id: "google",
@@ -120,12 +122,12 @@ export class BotConnectorStatusRegistry {
         } catch {
           viewConn = null;
         }
-        if (viewConn && viewConn.state === "connected" && viewConn.services.length > 0) {
+        if (viewConn?.state === "connected") {
           out.push({
             id: "google",
             label: "Google Workspace",
-            status: "disabled_for_bot",
-            detail: "账号已连接，但本 Bot 未授权任何服务",
+            status: "restricted",
+            detail: "账号已连接，当前无可用服务",
           });
         } else {
           out.push({
@@ -138,7 +140,7 @@ export class BotConnectorStatusRegistry {
     }
 
     // 2. CLI Connectors (GitHub / Feishu / WeCom)
-    if (deps.cli) {
+    if (deps.cli && scene === "private") {
       const configured = BOT_CLI_CONNECTORS.filter(c => deps.cli!.isConfigured(c));
       if (configured.length > 0) {
         let listConns: readonly { connector: BotCliConnector; state: string; enabledForBot: boolean }[] = [];
@@ -158,8 +160,8 @@ export class BotConnectorStatusRegistry {
             out.push({
               id: connector,
               label,
-              status: "disabled_for_bot",
-              detail: "账号已连接，但本 Bot 未启用",
+              status: "restricted",
+              detail: "账号已连接，当前无可用服务",
             });
           } else {
             out.push({ id: connector, label, status: "available_unconnected" });
@@ -184,7 +186,7 @@ export class BotConnectorStatusRegistry {
           const label = MAIL_LABELS[provider];
           const item = byProvider.get(provider);
           if (item && item.state === "connected") {
-            out.push({ id: `mail:${provider}`, label, status: "connected" });
+            out.push({ id: `mail:${provider}`, label, status: deps.mail.isAvailable(session, provider, scene) ? "connected" : "restricted" });
           } else {
             out.push({ id: `mail:${provider}`, label, status: "available_unconnected" });
           }
@@ -192,27 +194,15 @@ export class BotConnectorStatusRegistry {
       }
     }
 
-    // 4. Custom Remote MCP Servers configured by this account
-    if (deps.mcp) {
-      let servers: readonly { serverId: string; name: string; state: string; enabledForBot: boolean }[] = [];
+    // Routing needs only the local, scene-authorized index. Never serialize the settings directory here.
+    if (deps.mcp && session.context.mcpConnections) {
       try {
-        const res = await deps.mcp.request(session, { action: "list" });
-        if (res.action === "list") servers = res.servers;
-      } catch {
-        servers = [];
-      }
-      for (const srv of servers) {
-        out.push({
-          id: `mcp:${srv.serverId}`,
-          label: `MCP · ${srv.name}`,
-          status:
-            srv.state !== "ready"
-              ? "available_unconnected"
-              : srv.enabledForBot
-                ? "connected"
-                : "disabled_for_bot",
-        });
-      }
+        for (const srv of deps.mcp.listServersForTurn(session, scene)) {
+          if (srv.readable || srv.writeCommands?.length) {
+            out.push({ id: `mcp:${srv.serverId}`, label: `MCP · ${srv.name}`, status: "connected" });
+          }
+        }
+      } catch { /* Omit unavailable servers. */ }
     }
 
     return out;

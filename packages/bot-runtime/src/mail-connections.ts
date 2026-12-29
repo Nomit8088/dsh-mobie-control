@@ -184,12 +184,8 @@ export class BotMailConnections {
     scene: ConnectorScene = "private",
   ): boolean {
     assertAccess();
-    if (!this.isConfigured(provider)) return false;
-    if (this.#access) {
-      return this.#access.resolve({ actor, target: QQ_MAIL_DEFAULT_TARGET, service: "mail", scene }).allowed;
-    }
-    const loaded = this.loadAccounts(this.accountKey(actor));
-    return loaded.accounts.some(entry => entry.provider === provider && this.isConnected(entry, actor));
+    return this.isConfigured(provider)
+      && this.#access?.resolve({ actor, target: QQ_MAIL_DEFAULT_TARGET, service: "mail", scene }).allowed === true;
   }
 
   availableActionsForActor(
@@ -268,41 +264,27 @@ export class BotMailConnections {
     if (signal?.aborted) throw new BotError("turn/cancelled");
     this.ensureProvider(request.provider);
     const scene: ConnectorScene = options.scene ?? (options.readOnlyOnly ? "schedule" : "private");
-    let selectedFolders: readonly string[] | undefined;
-    if (this.#access) {
-      if (!isBotMailReadOnlyAction(request.action) && !options.approvedSnapshot) {
-        throw new BotError("permission/denied", "QQ Mail write actions require a verified single-use approval snapshot");
-      }
-      if (options.approvedSnapshot && !this.#access.matchesSnapshot(actor, options.approvedSnapshot, request.action, options.resourceId, options.spaceGate)) {
-        throw new BotError("capability/unavailable", "QQ Mail authorization snapshot is no longer valid");
-      }
-      const effectiveFolder = "folder" in request && request.folder ? request.folder : "INBOX";
-      const resourceIdForCheck = options.resourceId
-        ?? (request.action === "list_folders" || request.action === "send" || request.action === "create_draft"
-          ? undefined
-          : effectiveFolder);
-      const resolved = this.#access.resolve({
-        actor,
-        target: QQ_MAIL_DEFAULT_TARGET,
-        service: "mail",
-        action: request.action,
-        resourceId: resourceIdForCheck,
-        scene,
-        spaceGate: options.spaceGate,
-      });
-      if (!resolved.allowed) {
-        throw new BotError("capability/unavailable", `QQ Mail ${request.action} is unavailable (${resolved.reason})`);
-      }
-      if (resolved.policy.resource.kind === "selected") {
-        selectedFolders = resolved.policy.resource.ids;
-        if (selectedFolders.length === 0) {
-          throw new BotError("permission/denied", "QQ Mail selected folder scope is empty");
-        }
-        if (resourceIdForCheck !== undefined && !selectedFolders.includes(resourceIdForCheck)) {
-          throw new BotError("permission/denied", `QQ Mail folder "${resourceIdForCheck}" is outside selected scope`);
-        }
-      }
+    const access = this.#access;
+    if (!access) throw new BotError("capability/unavailable");
+    if (!isBotMailReadOnlyAction(request.action) && !options.approvedSnapshot) {
+      throw new BotError("permission/denied", "QQ Mail write actions require a verified single-use approval snapshot");
     }
+    const effectiveFolder = "folder" in request && request.folder ? request.folder : "INBOX";
+    const resourceId = request.action === "list_folders" || request.action === "send" || request.action === "create_draft"
+      ? options.resourceId : effectiveFolder;
+    const resolved = access.resolve({
+      actor, target: QQ_MAIL_DEFAULT_TARGET, service: "mail", action: request.action,
+      resourceId, scene, spaceGate: options.spaceGate,
+    });
+    if (!resolved.allowed) {
+      throw new BotError("capability/unavailable", `QQ Mail ${request.action} is unavailable (${resolved.reason})`);
+    }
+    const snapshot = options.approvedSnapshot ?? resolved.snapshot;
+    if (snapshot.app !== "qq" || snapshot.scene !== scene || (options.approvedSnapshot
+        && !access.matchesSnapshot(actor, snapshot, request.action, resourceId, options.spaceGate))) {
+      throw new BotError("capability/unavailable", "QQ Mail authorization snapshot is no longer valid");
+    }
+    const selectedFolders = resolved.policy.resource.kind === "selected" ? resolved.policy.resource.ids : undefined;
     const key = this.accountKey(actor);
     const loaded = this.loadAccounts(key);
     const entry = loaded.accounts.find(item => item.provider === request.provider);
@@ -316,7 +298,7 @@ export class BotMailConnections {
       if (this.store.get(key).revision !== loaded.row.revision) {
         throw new BotError("capability/unavailable", "QQ 邮箱连接已变更");
       }
-      if (this.#access && options.approvedSnapshot && !this.#access.matchesSnapshot(actor, options.approvedSnapshot, request.action, options.resourceId, options.spaceGate)) {
+      if (!access.matchesSnapshot(actor, snapshot, request.action, resourceId, options.spaceGate)) {
         throw new BotError("capability/unavailable", "QQ 邮箱权限已变更");
       }
     };

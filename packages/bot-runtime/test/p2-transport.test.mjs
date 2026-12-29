@@ -129,18 +129,18 @@ test("T15 turnSources only controls presentation across two Bots and an unconnec
   const b = await open(peers[1], false);
   const listed = await accessRpc(b, { action: "list", view: "apps" });
   const fsRev = listed.items.find(i => i.target.app === "feishu")?.revision ?? 1;
-  const prevBlock = await accessRpc(b, {
-    action: "preview", target: { app: "feishu", instance: "default" }, expectedRevision: fsRev,
+  const prevBlock = await b.rpc("bot/connector/access", {
+    schemaVersion: 1, action: "preview", target: { app: "feishu", instance: "default" }, expectedRevision: fsRev,
     change: { kind: "exception", service: "*", botId: peers[1].botId, blocked: true },
   });
-  await accessRpc(b, { action: "apply", previewId: prevBlock.previewId, expectedRevision: prevBlock.revision, operationId: `op_${Buffer.alloc(16, 8).toString("base64url")}` });
+  assert.equal(prevBlock.error.code, "capability/unavailable");
   a.close();
   b.close();
   spawns.length = 0;
   const definitions = new Map();
   for (const sources of [false, true]) {
     for (const [index, peer] of peers.entries()) {
-      const enabled = index === 0;
+      const enabled = index < 2;
       const ws = await open(peer, sources);
       const { connection } = await cli(ws, "view");
       if (index >= 2) assert.equal(connection, null);

@@ -19,9 +19,11 @@ import { createHash, generateKeyPairSync, sign as nodeSign } from "node:crypto";
 import { setImmediate as yieldImmediate } from "node:timers/promises";
 import { WebSocketServer } from "ws";
 import {
+  BOT_CAP_ACCOUNT_CONNECTORS,
   BOT_CAP_ATTACHMENTS,
   BOT_CAP_CHAT_FEATURES,
   BOT_CAP_CLI_CONNECTORS,
+  BOT_CAP_CONNECTOR_ACCESS,
   BOT_CAP_CONFIRMATIONS,
   BOT_CAP_CORE,
   BOT_CAP_CTEAM_CONNECTION,
@@ -31,6 +33,7 @@ import {
   BOT_CAP_GROUPS,
   BOT_CAP_MAIL_CONNECTION,
   BOT_CAP_MCP_CONNECTIONS,
+  BOT_CAP_MCP_TOOL_DIRECTORY,
   BOT_CAP_MULTI_USER_GROUPS,
   BOT_SHARED_GROUP_ANCHOR,
   BOT_CAP_MODEL_OPTIONS,
@@ -42,6 +45,7 @@ import {
   BOT_CAP_TURN_STATUS,
   BOT_DEFAULT_LIMITS,
   BOT_MAX_GITLAB_INSTANCES,
+  BOT_MCP_MAX_TOOL_NAMES,
   BOT_PROTOCOL_PATH,
   BOT_PROTOCOL_VERSION,
   b64urlEncode,
@@ -327,6 +331,7 @@ async function createBotTestHarness(t, options = {}) {
         case "bot/google/connection":
           return handleGoogle(clientFrame.args, replyOk);
         case "bot/mcp/connection":
+        case "bot/connector/access":
         case "bot/mail/connection":
         case "bot/cli/connection":
         case "bot/gitlab/connection":
@@ -848,6 +853,59 @@ test("Phase 2 caps are advertised and CTeam stays out of the app catalog until t
   assert.equal(h.rpcCalls.some(call => call.method === "bot/cteam/connection"), false);
 });
 
+test("BotStore accepts extended MCP directories only after negotiation on the authenticated connection", async t => {
+  assert.ok(BOT_CLIENT_CAPS.includes(BOT_CAP_MCP_TOOL_DIRECTORY));
+  assert.ok(BOT_CLIENT_CAPS.includes(BOT_CAP_ACCOUNT_CONNECTORS));
+  const names = Array.from({ length: BOT_MCP_MAX_TOOL_NAMES + 2 }, (_, index) => `tool_${index}`);
+  for (const extended of [false, true]) {
+    let toolNames = names.slice(0, BOT_MCP_MAX_TOOL_NAMES);
+    const h = await createBotTestHarness(t, { appConnections: {
+      caps: [BOT_CAP_MCP_CONNECTIONS, BOT_CAP_CONNECTOR_ACCESS, BOT_CAP_ACCOUNT_CONNECTORS, ...(extended ? [BOT_CAP_MCP_TOOL_DIRECTORY] : [])],
+      markers: { mcpConnections: { enabled: true, oauthEnabled: true, maxServers: 16 }, connectorAccess: true,
+        ...(extended ? { accountConnectors: true } : {}) },
+      handle: (_frame, reply) => reply({ action: "list", servers: [{ serverId: `mcp_${"A".repeat(22)}`, name: "Notion",
+        url: "https://mcp.notion.com/mcp", state: "ready", authMode: "oauth", revision: 1, enabledForBot: true,
+        toolCount: names.length, toolNames }] }),
+    } });
+    await h.store.openBot(h.nodeId, h.botId);
+    const context = h.store.getSnapshot().active.context;
+    assert.equal(context.negotiatedCaps.includes(BOT_CAP_MCP_TOOL_DIRECTORY), extended);
+    assert.equal(context.accountConnectors === true, extended);
+    const list = () => h.store.mcpConnection(context, { action: "list" });
+    const [limited] = (await list()).servers;
+    assert.equal(limited.toolCount, names.length);
+    assert.deepEqual(limited.toolNames, toolNames);
+    toolNames = names;
+    if (extended) assert.deepEqual((await list()).servers[0].toolNames, names);
+    else await assert.rejects(list(), /Invalid MCP connector response/);
+  }
+});
+
+test("even on legacy nodes, connector settings never request a Bot roster, exception, reverse lookup or toggle", async t => {
+  const h = await createBotTestHarness(t, { appConnections: {
+    caps: [BOT_CAP_CONNECTOR_ACCESS, BOT_CAP_GITLAB_CONNECTION, BOT_CAP_CTEAM_CONNECTION, BOT_CAP_OBSIDIAN_CONNECTION],
+    markers: { connectorAccess: true, gitlabConnection: true, cteamConnection: true, obsidianConnection: true },
+    handle: (_frame, _reply, fail) => fail("permission/denied", "Unexpected request"),
+  } });
+  await h.store.openBot(h.nodeId, h.botId);
+  const context = h.store.getSnapshot().active.context;
+  const before = h.rpcCalls.length;
+  const target = { app: "google", instance: "default" };
+  for (const request of [
+    { action: "list", view: "members", target, service: "calendar" },
+    { action: "list", view: "bot", botId: h.botId },
+    ...["*", "calendar"].map(service => ({ action: "preview", target, expectedRevision: 1,
+      change: { kind: "exception", service, botId: h.botId, blocked: true } })),
+  ]) {
+    await assert.rejects(h.store.connectorAccess(context, { schemaVersion: 1, ...request }), { code: "protocol/args-invalid" });
+  }
+  for (const kind of ["gitlab", "cteam", "obsidian"]) {
+    const request = { action: "toggle", revision: 1, botEnabled: false, ...(kind === "gitlab" ? { instanceId: "a".repeat(32) } : {}) };
+    await assert.rejects(h.store[`${kind}Connection`](context, request), { code: "protocol/args-invalid" });
+  }
+  assert.equal(h.rpcCalls.length, before);
+});
+
 test("Phase 2 RPCs validate arguments, full GitLab lists, requested action and instance, and Obsidian outcomes", async t => {
   const view = { revision: 1, botEnabled: true, state: "connected" };
   const gitlab = { ...view, instanceId: "a".repeat(32), baseUrl: "https://gitlab.example.com", alias: null };
@@ -871,12 +929,12 @@ test("Phase 2 RPCs validate arguments, full GitLab lists, requested action and i
   assert.deepEqual(await h.store.gitlabConnection(context, { action: "list" }), result);
   result = { action: "list", connections: [...connections, gitlab] };
   await assert.rejects(h.store.gitlabConnection(context, { action: "list" }), /Invalid connector response/);
-  const request = { action: "toggle", instanceId: gitlab.instanceId, revision: gitlab.revision, botEnabled: false };
-  result = { action: "toggle", connection: { ...gitlab, instanceId: "b".repeat(32) } };
+  const request = { action: "test", instanceId: gitlab.instanceId };
+  result = { action: "test", connection: { ...gitlab, instanceId: "b".repeat(32) } };
   await assert.rejects(h.store.gitlabConnection(context, request), /Invalid GitLab connection instance/);
   result = { action: "view", connection: gitlab };
   await assert.rejects(h.store.gitlabConnection(context, request), /Invalid connector response/);
-  result = { action: "toggle", connection: { ...gitlab, botEnabled: false } };
+  result = { action: "test", connection: gitlab };
   assert.deepEqual(await h.store.gitlabConnection(context, request), result);
   assert.deepEqual(h.rpcCalls.at(-1), { method: "bot/gitlab/connection", args: request });
 

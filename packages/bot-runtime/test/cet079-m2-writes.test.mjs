@@ -586,7 +586,7 @@ test("G11/G12: Revocation invalidates pending & waiting cards, crash recovery se
   assert.equal(h.counts().getCount, 0, "Revoked card MUST NOT touch upstream");
 });
 
-test("G13/G14: Personal group, schedule, Bot exception, and dependency version isolation", async t => {
+test("G13/G14: Group and schedule access follows account policy and invalidates both Bots' dependencies", async t => {
   const h = createHarness(t);
   await h.applyPolicy(h.sessionA, {
     service: "calendar",
@@ -639,23 +639,20 @@ test("G13/G14: Personal group, schedule, Bot exception, and dependency version i
   assert.equal(Boolean(scheduleTools.bot_google_workspace), true);
   assert.equal(Boolean(scheduleTools.bot_google_calendar_write), false, "Schedule MUST NEVER mount write tool");
 
-  // Block Bot B -> Bot B loses group & schedule & private access, while Bot A keeps it, AND Bot B's turnVersion changes (historyScope isolation)!
+  assert.deepEqual(h.google.availableActionsForActor(h.sessionB, "calendar", () => {}, "personal_group"), ["search", "read"]);
+  assert.deepEqual(h.google.availableActionsForActor(h.sessionB, "calendar", () => {}, "schedule"), ["search", "read"]);
   const vB_before = JSON.stringify(h.google.turnVersion(h.sessionB));
-  const listed = await h.access.rpc(h.sessionA, { schemaVersion: 1, action: "list", view: "apps" });
-  const rev = listed.items.find(i => i.target.app === "google" && i.service === "calendar").revision;
-  const prev = await h.access.rpc(h.sessionA, {
-    schemaVersion: 1, action: "preview", target: TARGET, expectedRevision: rev,
-    change: { kind: "exception", service: "calendar", botId: "bot_b", blocked: true },
-  });
-  await h.access.rpc(h.sessionA, {
-    schemaVersion: 1, action: "apply", previewId: prev.previewId, expectedRevision: prev.revision, operationId: makeOpId(),
+  await h.applyPolicy(h.sessionB, {
+    service: "calendar", actions: [], resource: { kind: "primary" }, groupRead: false, scheduleRead: false,
   });
 
   assert.deepEqual(h.google.availableServices(h.sessionB, "private"), []);
   assert.deepEqual(h.google.availableServices(h.sessionB, "personal_group"), []);
   assert.deepEqual(h.google.availableServices(h.sessionB, "schedule"), []);
-  assert.deepEqual(h.google.availableServices(h.sessionA, "personal_group"), ["calendar"]);
+  assert.deepEqual(h.google.availableServices(h.sessionA, "personal_group"), []);
+  assert.deepEqual(h.google.availableServices(h.sessionA, "schedule"), []);
+  assert.deepEqual(h.google.availableServices(h.sessionA, "private"), []);
   const vB_after = JSON.stringify(h.google.turnVersion(h.sessionB));
-  assert.notEqual(vB_before, vB_after, "Blocking Bot B MUST rotate turnVersion / historyScope");
+  assert.notEqual(vB_before, vB_after);
   assert.notEqual(vBefore, JSON.stringify(h.google.turnVersion(h.sessionA)));
 });

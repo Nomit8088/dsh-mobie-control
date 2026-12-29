@@ -164,7 +164,7 @@ function ConnectedMailScreen({ store, context, isCurrent, onClose }: {
       : !connection
         ? "未连接"
         : connection.state === "connected"
-          ? "已连接 · 全部 Bot 共享"
+          ? "已连接"
           : "授权码失效 · 请重新验证";
 
   const heroStatusTone: ConnectorBadgeTone = view.state === "error"
@@ -235,6 +235,11 @@ function ConnectedMailScreen({ store, context, isCurrent, onClose }: {
         }, signal);
         if (!stillCurrent()) return;
         setPendingAction(null);
+        if (applied.state !== "applied" && !(action.kind === "connect" && applied.state === "needs_auth")) {
+          setRefreshTick(t => t + 1);
+          return applied.state === "pending" || applied.state === "unknown"
+            ? "权限变更结果待核实，请查询原操作。" : "权限变更未生效，请刷新核对。";
+        }
         if (action.kind === "disconnect") {
           setView({ state: "ready", connection: null });
           setEditing(false);
@@ -259,7 +264,7 @@ function ConnectedMailScreen({ store, context, isCurrent, onClose }: {
         setView({ state: "ready", connection: res.connection });
         setAuthCodeInput("");
         setEditing(false);
-        return "QQ 邮箱已验证并连接（默认只读），账号下未单独关闭的 Bot 均可查看邮件。";
+        return "QQ 邮箱已验证并连接（默认只读）。";
       } catch (err) {
         setPendingAction(null);
         setRefreshTick(t => t + 1);
@@ -332,6 +337,7 @@ function ConnectedMailScreen({ store, context, isCurrent, onClose }: {
         subtitle="搜索、阅读、撰写草稿与收发邮件"
         statusLabel={heroStatusLabel}
         statusTone={heroStatusTone}
+        sharingContext={context}
       />
 
       {displayNotice ? (
@@ -371,7 +377,6 @@ function ConnectedMailScreen({ store, context, isCurrent, onClose }: {
             }
           />
           <ConnectorCardRow label="服务器" divider value="imap.qq.com / smtp.qq.com" />
-          <ConnectorCardRow label="共享范围" divider value="当前账号全部 Bot" />
         </ConnectorInfoCard>
       ) : null}
 
@@ -445,6 +450,7 @@ function ConnectedMailScreen({ store, context, isCurrent, onClose }: {
 
       {pendingAction ? (
         <ConnectorPreviewCard
+          context={context}
           preview={pendingAction.preview}
           busy={busy}
           confirmLabel={pendingAction.kind === "disconnect" ? "确认断开 QQ 邮箱" : "确认并验证连接"}
@@ -470,7 +476,6 @@ function ConnectedMailScreen({ store, context, isCurrent, onClose }: {
           store={store}
           context={context}
           target={{ app: "qq", instance: "default" }}
-          currentBotId={context.botId}
           disabled={busy}
           refreshTick={refreshTick}
           onApplied={() => setRefreshTick(t => t + 1)}

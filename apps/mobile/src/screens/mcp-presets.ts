@@ -49,7 +49,7 @@ export const MCP_PRESETS: readonly McpPresetEntry[] = [
     authMode: "oauth",
     group: "办公效率",
     subtitle: "统一读写 Jira 工单与 Confluence 团队文档",
-    detailHint: "一次登录 Atlassian 官方远程 MCP，即可在全部 Bot 中查询和更新 Jira、Confluence 等工作区内容。",
+    detailHint: "通过 Atlassian 官方远程 MCP 在授权范围内查询和更新 Jira、Confluence 等工作区内容。",
     keywords: "atlassian jira confluence bitbucket 工单 文档 知识库",
   },
   {
@@ -159,4 +159,46 @@ export function findMcpPresetById(id: string): McpPresetEntry | undefined {
 export function findMcpPresetByUrl(url: string): McpPresetEntry | undefined {
   const normalized = normalizeMcpUrl(url);
   return MCP_PRESETS.find(preset => normalizeMcpUrl(preset.url) === normalized);
+}
+
+// Display aliases only. The service's original identifiers remain visible and authoritative.
+const toolLabels: Record<McpPresetKey, Record<string, string>> = {
+  notion: {
+    search: "搜索页面与数据库", fetch: "读取页面内容", "create-pages": "创建页面", "update-page": "更新页面",
+    "get-comments": "查看评论", "create-comment": "添加评论", "list-pages": "最近浏览的页面",
+    "query-data-sources": "查询数据库记录", "create-database": "创建数据库", "update-data-source": "修改数据库属性",
+    "create-view": "新建数据库视图", "update-view": "编辑数据库视图", "delete-pages": "删除页面",
+    "restore-pages": "恢复已删除页面", "move-pages": "移动页面", "duplicate-page": "复制页面",
+    "list-page-backlinks": "查看反向链接", "get-self": "查看当前账号", "get-users": "查询成员",
+    "get-groups": "查询权限组", "get-teams": "查看团队空间", "query-meeting-notes": "查询会议纪要",
+    "create-meeting-note": "新建会议纪要", "get-data-source-property": "查看属性结构", "create-folder": "创建文件夹",
+    "update-folder": "修改文件夹", "delete-databases": "删除数据库", "update-comment": "修改评论",
+    "delete-comment": "删除评论", "set-comment-reaction": "设置评论表情", "set-discussion-resolved": "设置讨论解决状态",
+    "get-version-changes": "查看改动记录", "view-version": "查看历史版本", "restore-version": "恢复历史版本",
+    "get-file-content": "读取附件内容", "get-file-download-urls": "获取附件下载地址", "create-file-upload": "准备上传文件",
+    "create-attachment": "添加附件", "download-attachment": "下载附件", "update-page-favorites": "更新收藏",
+    "get-sidebar-tabs": "查看侧边栏", "update-sidebar-tabs": "更新侧边栏", "get-context": "获取工作区上下文",
+    "get-async-task": "查看异步任务", "memory-search": "搜索记忆", "calendar-list-events": "查询日程",
+    "calendar-list-calendars": "查询日历", "calendar-create-events": "创建日程", "calendar-update-events": "修改日程",
+    "calendar-cancel-events": "取消日程", "calendar-list-contacts": "查询联系人", "calendar-list-coworkers-events": "查询同事日程",
+    "calendar-list-calendar-resources": "查询会议室", "create-suggested-edit": "提交修改建议", "get-suggested-edit": "查看修改建议",
+    "resolve-suggested-edit": "处理修改建议", "link-meeting-note-to-calendar-event": "关联日程与纪要",
+    "get-enabled-skills": "查询已启用技能", "upload-skill": "上传技能", "download-skill": "下载技能",
+    "update-skill-settings": "更改技能设置", "convert-page-to-skill": "从页面创建技能", "convert-to-meetings-database": "转换为会议数据库",
+    "get-tool-access": "检查工具权限", "get-setup-guide": "查看设置指南", "complete-mcp-setup": "完成连接设置",
+  },
+  context7: { "resolve-library-id": "查找库标识", "query-docs": "查询开发文档", "get-library-docs": "读取库文档" },
+  deepwiki: { read_wiki_structure: "读取文档目录", read_wiki_contents: "读取文档内容", ask_question: "查询仓库资料" },
+  atlassian: { search: "搜索工单与文档", fetch: "读取工单与文档", getJiraIssue: "读取 Jira 工单", createJiraIssue: "创建 Jira 工单", getConfluencePage: "读取 Confluence 页面" },
+  linear: { list_issues: "查询议题", get_issue: "查看议题", create_issue: "创建议题", update_issue: "更新议题", list_projects: "查看项目列表" },
+  vercel: { list_projects: "查看项目列表", list_deployments: "查看部署列表", get_deployment: "查看部署详情", get_deployment_build_logs: "读取构建日志" },
+  cloudflare: { search: "搜索接口", execute: "执行代码", workers_list: "查看 Workers 列表", kv_namespaces_list: "查看 KV 命名空间" },
+  sentry: { search_issues: "搜索问题", get_issue_details: "查看问题详情", search_events: "搜索事件", find_projects: "查找项目" },
+  supabase: { list_projects: "查看项目列表", list_tables: "查看数据表", execute_sql: "执行 SQL", list_edge_functions: "查看边缘函数", search_docs: "搜索文档" },
+};
+
+export function mcpToolLabel(preset: McpPresetKey | undefined, name: string): string | undefined {
+  if (!preset) return undefined;
+  const key = preset === "notion" ? name.replace(/^notion[-_]/u, "").replaceAll("_", "-") : name;
+  return Object.hasOwn(toolLabels[preset], key) ? toolLabels[preset][key] : undefined;
 }

@@ -251,6 +251,9 @@ export type PlatformNotificationOpenOutcome =
   | { status: "denied" }
   | { status: "expired" };
 
+/** Only the Team step after a confirmed create can offer first-message recovery. */
+export class NewSessionTeamError extends PlatformBusinessRpcError {}
+
 /** Platform view state belongs to one accepted authority and is discarded on retirement. */
 export class PlatformBusinessStore {
   private state = emptyState;
@@ -1963,8 +1966,7 @@ export class PlatformBusinessStore {
     if (needPermission && applied.permission !== desired.permission) throw new PlatformBusinessRpcError("control/permission-unavailable");
   }
 
-  private async applyNewSessionTeam(active: Active, target: NewSessionDraftTarget, sessionId: string, desired: boolean | undefined): Promise<void> {
-    if (desired === undefined) return;
+  private async readNewSessionTeam(active: Active, target: NewSessionDraftTarget, sessionId: string, expected?: boolean): Promise<boolean> {
     const guard = this.newSessionGuard(target, active, sessionId);
     if (active.context.mode !== "exclusive") {
       throw new PlatformBusinessRpcError("protocol/unsupported-capability", { reason: "not-exclusive" });
@@ -1975,7 +1977,21 @@ export class PlatformBusinessStore {
     const current = await active.rpc.request("session/team/get", { sessionId }, guard);
     guard.check();
     if (!isSessionTeamValue(current) || current.sessionId !== sessionId) throw badFrame();
-    if (current.enabled === desired) return;
+    if (expected !== undefined && current.enabled !== expected) throw new PlatformBusinessRpcError("control/operation-failed", {
+      reason: "readback-mismatch", requestedEnabled: expected, observedEnabled: current.enabled,
+    });
+    return current.enabled;
+  }
+
+  async checkNewSessionTeam(target: NewSessionDraftTarget, draft: NewSessionDraft): Promise<void> {
+    if (draft.pending) throw new PlatformBusinessRpcError("operation/unknown");
+    if (draft.sessionId === undefined || draft.teamEnabled === undefined) throw denied();
+    await this.readNewSessionTeam(this.requireSessionRead(), target, draft.sessionId, draft.teamEnabled);
+  }
+
+  private async applyNewSessionTeam(active: Active, target: NewSessionDraftTarget, sessionId: string, desired: boolean): Promise<void> {
+    if (await this.readNewSessionTeam(active, target, sessionId) === desired) return;
+    const guard = this.newSessionGuard(target, active, sessionId);
     const operationId = await this.collaborationId();
     guard.check();
     let applied: unknown;
@@ -1999,16 +2015,7 @@ export class PlatformBusinessStore {
     guard.check();
     if (!isSessionTeamValue(applied) || applied.sessionId !== sessionId) throw badFrame();
     // Explicitly read back from host before allowing the first prompt to be sent.
-    const verified = await active.rpc.request("session/team/get", { sessionId }, guard);
-    guard.check();
-    if (!isSessionTeamValue(verified) || verified.sessionId !== sessionId) throw badFrame();
-    if (verified.enabled !== desired) {
-      throw new PlatformBusinessRpcError("control/operation-failed", {
-        reason: "readback-mismatch",
-        requestedEnabled: desired,
-        observedEnabled: verified.enabled,
-      });
-    }
+    await this.readNewSessionTeam(active, target, sessionId, desired);
   }
 
   async sendNewSessionDraft(target: NewSessionDraftTarget, draft: NewSessionDraft, options: {
@@ -2041,9 +2048,16 @@ export class PlatformBusinessStore {
     if (draft.skill && !(await this.listNewSessionSkills(target, sessionId))
       .some(skill => skill.name === draft.skill && !skill.commandConflict)) throw new PlatformBusinessRpcError("skill/unavailable");
     await this.applyNewSessionSettings(active, target, sessionId, { model: draft.model, preset: draft.preset, permission: draft.permission });
-    await this.applyNewSessionTeam(active, target, sessionId, draft.teamEnabled);
+    if (draft.teamEnabled !== undefined) {
+      try {
+        await this.applyNewSessionTeam(active, target, sessionId, draft.teamEnabled);
+      } catch (error) {
+        if (error instanceof PlatformBusinessRpcError) throw new NewSessionTeamError(error.code, error.details);
+        throw error;
+      }
+    }
     const uploaded: DraftAttachment[] = [];
-    for (const item of draft.attachments) {
+    for (let item of draft.attachments) {
       guard.check();
       try {
         const bytes = await options.readAttachment(item);
@@ -2056,9 +2070,10 @@ export class PlatformBusinessStore {
           if (!(error instanceof PlatformBusinessRpcError) || error.code !== "attachment/expired") throw error;
           const renewed = { ...item, localId: makeAttachmentLocalId() };
           prepared = { ...prepared, attachments: prepared.attachments.map(row => row.localId === item.localId ? renewed : row) };
+          item = renewed;
           await options.save(prepared);
           guard.check();
-          receipt = await upload(renewed);
+          receipt = await upload(item);
         }
         uploaded.push({ ...item, attachmentId: receipt.attachmentId });
       } catch (error) {

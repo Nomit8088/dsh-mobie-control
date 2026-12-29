@@ -1,11 +1,13 @@
-import { useCallback, useSyncExternalStore, type ReactNode } from "react";
+import { useCallback, useState, useSyncExternalStore, type ReactNode } from "react";
 import { Modal, Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from "react-native";
 
+import type { BotContextV1 } from "@dsh-mobile/protocol";
+import { supportsAccountConnectors } from "../store/bot-connector-access.ts";
 import type { BotStore } from "../store/bot-store.ts";
 import type { ConnectionBotTarget } from "./bot-connector-types.ts";
 import { ToastHost } from "../ui/components/ToastHost.tsx";
 import { ConnectorIcon, type ConnectorIconKind } from "../ui/codex/ConnectorIcon.tsx";
-import { ChevronLeftIcon, CloseIcon } from "../ui/codex/icons.tsx";
+import { ChevronLeftIcon, ChevronRightIcon, CloseIcon, MoreIcon, PersonGroupIcon, RefreshIcon } from "../ui/codex/icons.tsx";
 import { text } from "../ui/codex/Primitives.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
 import { KeyboardViewport } from "../ui/hooks/KeyboardViewport.tsx";
@@ -31,22 +33,26 @@ export function useConnectorTarget(store: BotStore | null, { nodeId, botId }: Co
 export function ConnectorPage({
   title,
   close = false,
+  compactHeader = false,
   onBack,
   trailing,
   headerExtension,
   footer,
   refreshing = false,
   onRefresh,
+  scroll = true,
   children,
 }: {
   title: string;
   close?: boolean;
+  compactHeader?: boolean;
   onBack: () => void;
   trailing?: ReactNode;
   headerExtension?: ReactNode;
   footer?: ReactNode;
   refreshing?: boolean;
   onRefresh?: () => void;
+  scroll?: boolean;
   children: ReactNode;
 }) {
   const colors = useCodexColors();
@@ -78,9 +84,9 @@ export function ConnectorPage({
                 borderRadius: 22,
                 alignItems: "center",
                 justifyContent: "center",
-                borderWidth: 1,
+                borderWidth: compactHeader ? 0 : 1,
                 borderColor: colors.border,
-                backgroundColor: pressed ? colors.bgRow : colors.bgElevated,
+                backgroundColor: pressed ? colors.bgRow : compactHeader ? "transparent" : colors.bgElevated,
               })}
             >
               {close ? <CloseIcon size={15} color={colors.text} /> : <ChevronLeftIcon size={17} color={colors.text} />}
@@ -88,16 +94,21 @@ export function ConnectorPage({
             <Text
               accessibilityRole="header"
               numberOfLines={1}
-              style={text(fonts.header, { color: colors.text, weight: "700", flex: 1 })}
+              style={text(fonts.header, { color: colors.text, weight: "700", flex: 1, textAlign: compactHeader ? "center" : "auto" })}
             >
               {title}
             </Text>
-            {trailing}
+            {trailing ?? (compactHeader && onRefresh ? (
+              <Pressable accessibilityRole="button" accessibilityLabel="刷新" disabled={refreshing} onPress={onRefresh}
+                style={{ width: 44, height: 44, alignItems: "center", justifyContent: "center", opacity: refreshing ? 0.5 : 1 }}>
+                <RefreshIcon size={20} color={colors.text} />
+              </Pressable>
+            ) : compactHeader ? <View style={{ width: 44 }} /> : null)}
           </View>
 
           {headerExtension}
 
-          <ScrollView
+          {scroll ? <ScrollView
             style={{ flex: 1 }}
             keyboardShouldPersistTaps="handled"
             refreshControl={
@@ -117,7 +128,7 @@ export function ConnectorPage({
             }}
           >
             {children}
-          </ScrollView>
+          </ScrollView> : <View style={{ flex: 1, paddingBottom: insets.bottom }}>{children}</View>}
 
           {footer ? (
             <View
@@ -221,6 +232,25 @@ export function ConnectorStatusBadge({ label, tone }: { label: string; tone: Con
   );
 }
 
+export function ConnectorSharingNotice({ context }: { context: BotContextV1 }) {
+  const colors = useCodexColors();
+  const fonts = useCodexFonts();
+  const shared = supportsAccountConnectors(context);
+  const ink = shared ? colors.replyActionInk : colors.v2Amber;
+  return (
+    <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.md, backgroundColor: shared ? colors.v2Tint : colors.v2Sand,
+      padding: metrics.space.md, borderRadius: 16 }}>
+      <PersonGroupIcon size={22} color={ink} />
+      <View style={{ flex: 1, gap: 3 }}>
+        <Text style={text(fonts.body, { color: ink, weight: "600" })}>{shared ? "账号下所有 Bot 共享" : "请升级节点以启用账号共享"}</Text>
+        <Text style={text(fonts.small, { color: colors.textSecondary })}>{shared
+          ? "同一节点上的现有和新建 Bot 自动沿用账号权限。升级后共享范围可能扩大，请核对已开放的服务。"
+          : "当前节点仍按原有授权范围执行。升级前请核对账号的服务权限。"}</Text>
+      </View>
+    </View>
+  );
+}
+
 export function ConnectorDetailHero({
   icon,
   title,
@@ -228,54 +258,59 @@ export function ConnectorDetailHero({
   statusLabel,
   statusTone = "idle",
   muted = false,
+  details,
+  sharingContext,
 }: {
   icon: ConnectorIconKind;
   title: string;
-  subtitle: string;
+  subtitle?: string;
   statusLabel?: string;
   statusTone?: ConnectorBadgeTone;
   muted?: boolean;
+  details?: ReactNode;
+  sharingContext?: BotContextV1;
 }) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
+  const [expanded, setExpanded] = useState(false);
   return (
-    <View style={{ alignItems: "center", paddingTop: metrics.space.md, paddingBottom: metrics.space.xs, gap: 10 }}>
-      <ConnectorIcon kind={icon} size={68} muted={muted} />
-      <View style={{ alignItems: "center", gap: 4 }}>
-        <Text style={text(fonts.large, { color: colors.text, weight: "700", textAlign: "center" })}>{title}</Text>
-        <Text
-          style={text(fonts.small, {
-            color: colors.textSecondary,
-            textAlign: "center",
-            lineHeight: Math.round(fonts.small * 1.45),
-            maxWidth: 300,
-          })}
-        >
-          {subtitle}
-        </Text>
+    <>
+      <View style={{ flexDirection: "row", alignItems: "center", paddingVertical: metrics.space.sm, gap: metrics.space.md }}>
+        <ConnectorIcon kind={icon} size={62} muted={muted} />
+        <View style={{ flex: 1, alignItems: "flex-start", gap: 4 }}>
+          <Text style={text(fonts.large, { color: colors.text, weight: "700" })}>{title}</Text>
+          {subtitle ? <Text style={text(fonts.small, { color: colors.textSecondary })}>{subtitle}</Text> : null}
+          {statusLabel ? <ConnectorStatusBadge label={statusLabel} tone={statusTone} /> : null}
+        </View>
+        {details ? (
+          <Pressable accessibilityRole="button" accessibilityLabel="连接详情" accessibilityState={{ expanded }}
+            onPress={() => setExpanded(value => !value)}
+            style={{ width: 44, height: 44, alignItems: "center", justifyContent: "center" }}>
+            <MoreIcon color={colors.text} />
+          </Pressable>
+        ) : null}
       </View>
-      {statusLabel ? <ConnectorStatusBadge label={statusLabel} tone={statusTone} /> : null}
-    </View>
+      {expanded ? details : null}
+      {sharingContext ? <ConnectorSharingNotice context={sharingContext} /> : null}
+    </>
   );
 }
 
-export function ConnectorInfoCard({ title, hint, children }: { title?: string; hint?: string; children: ReactNode }) {
+export function ConnectorInfoCard({ title, trailing, hint, children }: { title?: string; trailing?: ReactNode; hint?: string; children: ReactNode }) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   return (
     <View style={{ gap: metrics.space.sm }}>
       {title ? (
-        <Text
-          accessibilityRole="header"
-          style={text(fonts.tiny, { color: colors.textSecondary, weight: "600", marginHorizontal: metrics.space.xs })}
-        >
-          {title}
-        </Text>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm, marginHorizontal: metrics.space.xs }}>
+          <Text accessibilityRole="header" style={text(fonts.body, { color: colors.text, weight: "600", flex: 1 })}>{title}</Text>
+          {trailing}
+        </View>
       ) : null}
       <View
         style={{
           borderRadius: 18,
-          backgroundColor: colors.bgElevated,
+          backgroundColor: colors.bg,
           borderWidth: 1,
           borderColor: colors.border,
           overflow: "hidden",
@@ -295,6 +330,7 @@ export function ConnectorInfoCard({ title, hint, children }: { title?: string; h
 export function ConnectorCardRow({
   label,
   subtitle,
+  monoSubtitle,
   value,
   leading,
   divider = false,
@@ -303,6 +339,7 @@ export function ConnectorCardRow({
 }: {
   label: string;
   subtitle?: string;
+  monoSubtitle?: boolean;
   value?: ReactNode;
   leading?: ReactNode;
   divider?: boolean;
@@ -331,12 +368,13 @@ export function ConnectorCardRow({
       <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
         <Text style={text(fonts.body, { color: colors.text, weight: "600" })}>{label}</Text>
         {subtitle ? (
-          <Text style={text(fonts.small, { color: colors.textSecondary, lineHeight: Math.round(fonts.small * 1.38) })}>
+          <Text style={text(fonts.small, { color: colors.textSecondary, mono: monoSubtitle, lineHeight: Math.round(fonts.small * 1.38) })}>
             {subtitle}
           </Text>
         ) : null}
       </View>
-      {renderedValue != null ? <View style={{ flexShrink: 0, alignItems: "flex-end" }}>{renderedValue}</View> : null}
+      {renderedValue != null ? <View style={{ maxWidth: "55%", alignItems: "flex-end" }}>{renderedValue}</View> : null}
+      {onPress ? <ChevronRightIcon size={14} color={colors.textTertiary} /> : null}
     </View>
   );
   if (!onPress) return content;
@@ -344,6 +382,8 @@ export function ConnectorCardRow({
     <Pressable
       accessibilityRole="button"
       accessibilityLabel={label}
+      accessibilityHint={subtitle}
+      accessibilityValue={typeof value === "string" ? { text: value } : undefined}
       accessibilityState={{ disabled }}
       disabled={disabled}
       onPress={onPress}

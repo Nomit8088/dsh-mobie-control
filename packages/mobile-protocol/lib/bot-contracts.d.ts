@@ -1048,6 +1048,8 @@ export interface BotContextV1 {
     readonly googleConnection?: true;
     /** Explicit node support for unified connector access (`bot/connector/access`, `bot/connector/changed`). */
     readonly connectorAccess?: true;
+    /** Account-wide service policies with no per-Bot overrides. A capability echo alone is insufficient. */
+    readonly accountConnectors?: true;
     /** Explicit node support. Requires {@link BOT_CAP_CLI_CONNECTORS}. Only configured connectors are present. */
     readonly cliConnectors?: BotCliConnectorsContext;
     /** Explicit node support. Requires {@link BOT_CAP_MCP_CONNECTIONS}. */

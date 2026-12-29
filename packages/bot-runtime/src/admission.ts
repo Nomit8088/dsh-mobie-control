@@ -17,10 +17,12 @@ import {
   BOT_CAP_COMPUTER,
   BOT_CAP_MEMORY,
   BOT_CAP_PERSONAL_SETTINGS, BOT_CAP_PERSONAL,
+  BOT_CAP_ACCOUNT_CONNECTORS,
   BOT_CAP_CONNECTOR_ACCESS,
   BOT_CAP_GOOGLE_CONNECTION,
   BOT_CAP_CLI_CONNECTORS,
   BOT_CAP_MCP_CONNECTIONS,
+  BOT_CAP_MCP_TOOL_DIRECTORY,
   BOT_CAP_MAIL_CONNECTION,
   BOT_CAP_GITLAB_CONNECTION,
   BOT_CAP_CTEAM_CONNECTION,
@@ -1783,8 +1785,8 @@ export class BotNodeHandshakeSession {
       if (cap === BOT_CAP_SEARCH) return scope.permissions.search;
       if (cap === BOT_CAP_BROWSER) return scope.permissions.browser;
       if (cap === BOT_CAP_SCHEDULES) return scope.permissions.schedules;
-      if (cap === BOT_CAP_CONNECTOR_ACCESS) {
-        return this.connectorAccessEnabled
+      if (cap === BOT_CAP_CONNECTOR_ACCESS || cap === BOT_CAP_ACCOUNT_CONNECTORS) {
+        return this.connectorAccessEnabled && this.#offeredCaps.includes(BOT_CAP_CONNECTOR_ACCESS)
           && !lease.groupScope
           && lease.botId !== BOT_SHARED_GROUP_ANCHOR
           && !scope.threadId.startsWith("group:")
@@ -1792,7 +1794,9 @@ export class BotNodeHandshakeSession {
       }
       if (cap === BOT_CAP_GOOGLE_CONNECTION) return this.googleConnectionEnabled && scope.permissions.connectors;
       if (cap === BOT_CAP_CLI_CONNECTORS) return this.cliConnectors !== undefined && scope.permissions.connectors;
-      if (cap === BOT_CAP_MCP_CONNECTIONS) return this.mcpConnections !== undefined && scope.permissions.connectors;
+      if (cap === BOT_CAP_MCP_CONNECTIONS || cap === BOT_CAP_MCP_TOOL_DIRECTORY) {
+        return this.mcpConnections !== undefined && scope.permissions.connectors && this.#offeredCaps.includes(BOT_CAP_MCP_CONNECTIONS);
+      }
       if (cap === BOT_CAP_MAIL_CONNECTION) return this.mailConnection !== undefined && scope.permissions.connectors;
       if (cap === BOT_CAP_GITLAB_CONNECTION) return nodeCaps.gitlabConnector === true && scope.permissions.connectors;
       if (cap === BOT_CAP_CTEAM_CONNECTION) return nodeCaps.cteamConnector === true && scope.permissions.connectors && scope.permissions.enterpriseConnectors === true;
@@ -1865,6 +1869,7 @@ export class BotNodeHandshakeSession {
       ...(negotiatedCaps.includes(BOT_CAP_GROUPS) && negotiatedCaps.includes(BOT_CAP_GROUP_SENDER_NAME) ? { groupSenderName: true as const } : {}),
       ...(admission.kind === "shared" ? { multiUserGroups: true as const } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_CONNECTOR_ACCESS) ? { connectorAccess: true as const } : {}),
+      ...(negotiatedCaps.includes(BOT_CAP_ACCOUNT_CONNECTORS) ? { accountConnectors: true as const } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_GOOGLE_CONNECTION) ? { googleConnection: true as const } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_CLI_CONNECTORS) && this.cliConnectors ? { cliConnectors: this.cliConnectors } : {}),
       ...(negotiatedCaps.includes(BOT_CAP_MCP_CONNECTIONS) && this.mcpConnections ? { mcpConnections: this.mcpConnections } : {}),

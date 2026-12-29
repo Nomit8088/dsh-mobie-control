@@ -4,6 +4,7 @@ import { Duplex } from "node:stream";
 import { test } from "node:test";
 import { BOT_CAP_CONNECTOR_ACCESS, BotError } from "@dsh-mobile/protocol";
 import { ConnectorAccessService } from "../lib/connector-access.js";
+import { BotConnectorStatusRegistry } from "../lib/connector-status.js";
 import { BotLedger } from "../lib/ledger.js";
 import {
   decodeImapUtf7,
@@ -504,6 +505,13 @@ test("QQ Mail account actors honor live policy, current connection revision and 
   });
 
   assert.equal(available("qq"), true);
+  const statuses = new BotConnectorStatusRegistry({ mail: service });
+  const status = async session => (await statuses.collect({ session, livePermissions: session.scope.permissions }))[0].status;
+  assert.equal(await status(otherBot), "connected");
+  const unbound = new BotMailConnections({ encryptionKey: Buffer.alloc(32, 5), connect: mock.connect },
+    ledger.mail, "platform", "https://cetus.example", () => {}, () => 1_000_000);
+  assert.equal(unbound.isAvailable(otherBot, "qq"), false);
+  await assert.rejects(unbound.execute(otherBot, { action: "list_folders", provider: "qq" }, signal), { code: "capability/unavailable" });
   assert.equal(service.isAvailableForActor({ ...actor, accountId: "bob" }, "qq", assertAccess, "schedule"), false);
   assert.equal(service.isAvailableForActor({ ...actor, authEpoch: { ...actor.authEpoch, account: 2 } }, "qq", assertAccess, "schedule"), false);
   assert.equal(tool.inputSchema.safeParse({ action: "list" }).success, true);
@@ -525,6 +533,26 @@ test("QQ Mail account actors honor live policy, current connection revision and 
   assert.throws(() => available("qq"), { code: "permission/denied" });
 
   allowed = true;
+  let revoke;
+  mock.onList(() => {
+    revoke = (async () => {
+      const preview = await access.rpc(account, {
+        schemaVersion: 1, action: "preview", target: QQ_MAIL_DEFAULT_TARGET, expectedRevision: 2,
+        change: { kind: "service", policy: { service: "mail", actions: [], resource: { kind: "account" }, groupRead: false, scheduleRead: false } },
+      });
+      await access.rpc(account, { schemaVersion: 1, action: "apply", previewId: preview.previewId, expectedRevision: preview.revision, operationId: makeOpId() });
+    })();
+  });
+  await assert.rejects(execute(folders, signal), { code: "capability/unavailable" });
+  await revoke;
+  assert.equal(await status(account), "restricted");
+  assert.equal(await status(otherBot), "restricted");
+  const restored = await access.rpc(otherBot, {
+    schemaVersion: 1, action: "preview", target: QQ_MAIL_DEFAULT_TARGET, expectedRevision: 3,
+    change: { kind: "service", policy: prev.after.policy },
+  });
+  await access.rpc(otherBot, { schemaVersion: 1, action: "apply", previewId: restored.previewId, expectedRevision: restored.revision, operationId: makeOpId() });
+  assert.equal(available("qq"), true);
   let disconnect;
   mock.onList(() => {
     disconnect = (async () => {

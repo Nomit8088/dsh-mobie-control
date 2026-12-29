@@ -32,9 +32,7 @@ interface StoredConnection {
   readonly accountEpoch: number;
   readonly nodeEpoch: number;
   readonly token: string;
-  readonly disabledBots: readonly string[];
   readonly generation?: string;
-  readonly botGenerations?: Readonly<Record<string, string>>;
   readonly intranet: boolean;
 }
 
@@ -60,17 +58,15 @@ const disconnected = () => new BotError("connector/not-connected");
 const conflict = () => new BotError("connector/conflict");
 const obsidianWriteActions = { create_note: "create", append_note: "append", update_note: "replace" } as const;
 
-function toggleBot<T extends StoredConnection>(record: T, botId: string, enabled: boolean): T {
-  const disabledBots = record.disabledBots.filter(id => id !== botId);
-  if (!enabled) disabledBots.push(botId);
-  return { ...record, disabledBots, botGenerations: { ...record.botGenerations, [botId]: randomBytes(16).toString("hex") } };
+function rejectBotToggle(action: string): void {
+  if (action === "toggle") throw new BotError("capability/unavailable", "Connector permissions apply to the entire account");
 }
 
 function viewFlags(entry: StoredConnection, actor: AppConnectorAccess, revision: number) {
   const connected = entry.nodeEpoch === actor.authEpoch.node && entry.accountEpoch === actor.authEpoch.account;
   return {
     revision,
-    botEnabled: connected && !entry.disabledBots.includes(actor.botId),
+    botEnabled: connected,
     state: connected ? "connected" as const : "reauthorize" as const,
   };
 }
@@ -167,9 +163,9 @@ export class BotAppConnections {
     return (!this.isIntranet(kind, entry) || intranetAllowed) && viewFlags(entry, actor, revision).botEnabled;
   }
 
-  private stamp(actor: AppConnectorAccess, token: string, intranet: boolean, previous?: StoredConnection | null): StoredConnection {
+  private stamp(actor: AppConnectorAccess, token: string, intranet: boolean): StoredConnection {
     return { token, intranet, generation: randomBytes(16).toString("hex"), accountEpoch: actor.authEpoch.account,
-      nodeEpoch: actor.authEpoch.node, disabledBots: previous?.disabledBots ?? [] };
+      nodeEpoch: actor.authEpoch.node };
   }
 
   private run<T>(actor: AppConnectorAccess, kind: BotAppConnector, intranet: boolean, outer: AbortSignal | undefined, run: (signal: AbortSignal) => Promise<T>, remoteUrl?: string): Promise<T> {
@@ -245,6 +241,7 @@ export class BotAppConnections {
 
   async gitlab(actor: AppConnectorAccess, args: BotGitLabConnectionRequest, outer?: AbortSignal): Promise<BotGitLabConnectionResponse> {
     const { intranetAllowed } = this.check(actor, "gitlab");
+    rejectBotToggle(args.action);
     const { revision, value } = this.load<readonly StoredGitLab[]>("gitlab", actor);
     const entries = value ?? [];
     const visible = entries.filter(entry => !this.isIntranet("gitlab", entry) || intranetAllowed);
@@ -259,7 +256,7 @@ export class BotAppConnections {
         await probeGitLabConnection({ request: this.request(actor, "gitlab", baseUrl, intranet), token: args.accessToken, signal });
         signal.throwIfAborted();
         this.check(actor, "gitlab", intranet);
-        const next: StoredGitLab = { ...this.stamp(actor, args.accessToken, intranet, existing), baseUrl,
+        const next: StoredGitLab = { ...this.stamp(actor, args.accessToken, intranet), baseUrl,
           instanceId: existing?.instanceId ?? randomBytes(16).toString("hex"), alias: args.alias ?? existing?.alias ?? null };
         const nextRevision = this.save("gitlab", actor, revision, [...entries.filter(entry => entry !== existing), next]);
         return { action: "connect", connection: gitlabView(next, actor, nextRevision) };
@@ -277,19 +274,15 @@ export class BotAppConnections {
         return { action: "test", connection: gitlabView(entry, actor, revision) };
       });
     }
-    if (!("revision" in args) || revision !== args.revision) throw conflict();
-    if (args.action === "disconnect") {
-      const remaining = entries.filter(item => item !== entry);
-      this.save("gitlab", actor, revision, remaining.length ? remaining : null);
-      return { action: "disconnect", connection: null };
-    }
-    const next = toggleBot(entry, actor.botId, args.botEnabled);
-    const nextRevision = this.save("gitlab", actor, revision, entries.map(item => item === entry ? next : item));
-    return { action: "toggle", connection: gitlabView(next, actor, nextRevision) };
+    if (args.action !== "disconnect" || revision !== args.revision) throw conflict();
+    const remaining = entries.filter(item => item !== entry);
+    this.save("gitlab", actor, revision, remaining.length ? remaining : null);
+    return { action: "disconnect", connection: null };
   }
 
   async cteam(actor: AppConnectorAccess, args: BotCTeamConnectionRequest, outer?: AbortSignal): Promise<BotCTeamConnectionResponse> {
     this.check(actor, "cteam");
+    rejectBotToggle(args.action);
     const config = this.config.cteam!;
     const baseUrl = canonicalBase(config.baseUrl, "cteam");
     const contract = config.openApi!;
@@ -308,20 +301,14 @@ export class BotAppConnections {
         signal.throwIfAborted();
         this.check(actor, "cteam", intranet);
         if (args.action === "test" && entry) return { action: "test", connection: view(entry, revision) };
-        const next: StoredCTeam = { ...this.stamp(actor, credentials.token, intranet, entry), baseUrl, userId: credentials.userId };
+        const next: StoredCTeam = { ...this.stamp(actor, credentials.token, intranet), baseUrl, userId: credentials.userId };
         const nextRevision = this.save("cteam", actor, revision, next);
         return { action: "connect", connection: view(next, nextRevision) };
       });
     }
-    if (!("revision" in args) || revision !== args.revision) throw conflict();
-    if (args.action === "disconnect") {
-      this.save("cteam", actor, revision, null);
-      return { action: "disconnect", connection: null };
-    }
-    if (!entry) throw disconnected();
-    const next = toggleBot(entry, actor.botId, args.botEnabled);
-    const nextRevision = this.save("cteam", actor, revision, next);
-    return { action: "toggle", connection: view(next, nextRevision) };
+    if (args.action !== "disconnect" || revision !== args.revision) throw conflict();
+    this.save("cteam", actor, revision, null);
+    return { action: "disconnect", connection: null };
   }
 
   listGitlabForTools(actor: AppConnectorAccess) {
@@ -534,6 +521,7 @@ export class BotAppConnections {
 
   async obsidian(actor: AppConnectorAccess, args: BotObsidianConnectionRequest, outer?: AbortSignal): Promise<BotObsidianConnectionResponse> {
     this.check(actor, "obsidian");
+    rejectBotToggle(args.action);
     const { revision, value } = this.load<StoredObsidian>("obsidian", actor);
     const protectedVault = value && this.store.protectedRepository(repositoryKey(value.remoteUrl));
     if (args.action === "view") {
@@ -568,7 +556,7 @@ export class BotAppConnections {
           throw new BotError("connector/conflict", "disconnect the existing vault before changing its repository or branch");
         }
         const entry: StoredObsidian = {
-          ...this.stamp(actor, args.accessToken, intranet, value), remoteUrl: remoteUrl!, branch: args.branch,
+          ...this.stamp(actor, args.accessToken, intranet), remoteUrl: remoteUrl!, branch: args.branch,
           notesSubdir: args.notesSubdir ?? null, skillsSubdir: args.skillsSubdir ?? null,
           writePolicy: args.writePolicy ?? value?.writePolicy ?? "always_ask",
         };
@@ -620,9 +608,8 @@ export class BotAppConnections {
           : receipt.status === "unchanged" ? "unchanged" : "synced";
         return { action: "sync", connection: obsidianView(value, actor, revision), status };
       }
-      if (!("revision" in args) || revision !== args.revision) throw conflict();
-      const next = args.action === "toggle" ? toggleBot(value, actor.botId, args.botEnabled)
-        : { ...value, generation: randomBytes(16).toString("hex"), writePolicy: args.writePolicy };
+      if (args.action !== "update_policy" || revision !== args.revision) throw conflict();
+      const next = { ...value, generation: randomBytes(16).toString("hex"), writePolicy: args.writePolicy };
       const nextRevision = this.save("obsidian", actor, revision, next);
       return { action: args.action, connection: obsidianView(next, actor, nextRevision) };
     }), remoteUrl);
@@ -687,12 +674,11 @@ export class BotAppConnections {
     }), value.remoteUrl);
   }
 
-  /** Account CAS revisions also change when a different Bot toggles access. Bind turns only to effective grants. */
   turnVersion(actor: AppConnectorAccess, kinds: readonly BotAppConnector[] = ["gitlab", "cteam", "obsidian"]): string {
     return JSON.stringify([actor.nodeId, actor.accountId, actor.botId, actor.authEpoch, kinds.map(kind => {
-      const entries = this.connectionState(actor, kind)?.usable;
+      const entries = this.connectionState(actor, kind);
       return entries?.length ? [kind, entries.map(entry => ["instanceId" in entry ? entry.instanceId : kind,
-        entry.generation, entry.botGenerations?.[actor.botId]])] : null;
+        entry.generation])] : null;
     })]);
   }
 
@@ -702,13 +688,10 @@ export class BotAppConnections {
       const data = this.load<readonly StoredGitLab[] | StoredCTeam | StoredObsidian>(kind, actor);
       const entries = Array.isArray(data.value) ? data.value as readonly StoredGitLab[] : data.value ? [data.value as StoredCTeam | StoredObsidian] : [];
       if (kind === "cteam" && data.value && (data.value as StoredCTeam).baseUrl !== canonicalBase(this.config.cteam!.baseUrl, "cteam")) {
-        return { connected: false, usable: [] };
+        return [];
       }
-      const visible = entries.filter(entry => (!("remoteUrl" in entry) || !this.store.protectedRepository(repositoryKey(entry.remoteUrl))) &&
-        (!this.isIntranet(kind, entry) || intranetAllowed));
-      const connected = visible.filter(entry => viewFlags(entry, actor, data.revision).state === "connected");
-      const usable = connected.filter(entry => this.available(kind, entry, actor, data.revision, intranetAllowed));
-      return { connected: connected.length > 0, usable };
+      return entries.filter(entry => (!("remoteUrl" in entry) || !this.store.protectedRepository(repositoryKey(entry.remoteUrl))) &&
+        this.available(kind, entry, actor, data.revision, intranetAllowed));
     } catch {
       return undefined;
     }
@@ -717,7 +700,7 @@ export class BotAppConnections {
   status(actor: AppConnectorAccess, kind: BotAppConnector): BotConnectorStatusItem | undefined {
     const state = this.connectionState(actor, kind);
     if (!state) return undefined;
-    return { id: kind, label: labels[kind], status: state.usable.length ? "connected" : state.connected ? "disabled_for_bot" : "available_unconnected" };
+    return { id: kind, label: labels[kind], status: state.length ? "connected" : "available_unconnected" };
   }
 
   private async eraseVault(accountId: string) {

@@ -11,7 +11,7 @@ import {
 } from "@dsh-mobile/protocol";
 import { applyConfirmedPreview, ConnectorOpStorageError, deletePendingConnectorOp, resolveSlotRevision } from "../store/bot-connector-access.ts";
 import type { BotStore } from "../store/bot-store.ts";
-import { ActionButton, Hint, Pill, text } from "../ui/codex/Primitives.tsx";
+import { ActionButton, Hint, text } from "../ui/codex/Primitives.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
 import { usePlatformAction } from "../ui/codex/usePlatformAction.ts";
 import type { ConnectionBotTarget } from "./bot-connector-types.ts";
@@ -25,15 +25,15 @@ import {
   ConnectorDetailHero,
   ConnectorInfoCard,
   ConnectorPage,
-  ConnectorStatusBadge,
   type ConnectorBadgeTone,
   useConnectorTarget,
 } from "./connector-ui.tsx";
 import { normalizeMcpUrl, type McpPresetEntry } from "./mcp-presets.ts";
+import { McpToolDirectory } from "./McpToolDirectory.tsx";
 
 const attemptNotices: Record<BotMcpAttemptState, string> = {
   pending: "尚未完成授权。请在浏览器确认后返回检查。",
-  connected: "授权已完成，已自动同步可用工具并对全部 Bot 生效。",
+  connected: "授权已完成，正在刷新工具目录。",
   failed: "授权未完成，请重试。",
   expired: "授权请求已过期，请重新发起连接。",
   cancelled: "已取消本次授权。",
@@ -96,7 +96,7 @@ export function BotMcpPresetScreen({ store, target, preset, isCurrent, onClose }
   }
 
   return (
-    <ConnectorPage title={preset.name} onBack={onClose}>
+    <ConnectorPage title="应用连接" compactHeader onBack={onClose}>
       <ConnectorDetailHero
         icon={preset.icon}
         title={preset.name}
@@ -250,7 +250,7 @@ function ConnectedPresetScreen({ store, context, scope, oauthEnabled, preset, is
           return `已登记 ${preset.name}，请核对下方权限预览并确认后才会对 Bot 生效。`;
         }
         if (!oauthEnabled) {
-          return "当前 Bot 节点尚未配置公网 HTTPS 回调域名，无法发起 OAuth 登录。";
+          return "当前节点尚未配置公网 HTTPS 回调域名，无法发起 OAuth 登录。";
         }
         let targetServer = server;
         if (!targetServer) {
@@ -335,7 +335,7 @@ function ConnectedPresetScreen({ store, context, scope, oauthEnabled, preset, is
         }
         if (action.kind === "enable_read" || applied.state === "applied") {
           setRefreshTick(t => t + 1);
-          return `${preset.name} 只读权限已生效，未单独关闭的 Bot 均可使用。`;
+          return `${preset.name} 账号只读权限已生效。`;
         }
         const startRes = await callMcp({
           action: "oauth_start",
@@ -367,7 +367,7 @@ function ConnectedPresetScreen({ store, context, scope, oauthEnabled, preset, is
         if (!stillCurrent() || res.action !== "test") return;
         setView({ state: "ready", server: res.server });
         return res.server.state === "ready"
-          ? `连接正常${res.server.toolCount !== null ? `，已发现 ${res.server.toolCount} 个可用工具` : ""}。`
+          ? `连接正常${res.server.toolCount !== null ? `，已发现 ${res.server.toolCount} 个工具` : ""}。`
           : res.server.lastError || "连接测试未通过，请重新授权或稍后重试。";
       } catch (err) {
         return presetError(err, `测试 ${preset.name} 连接失败。`);
@@ -436,7 +436,7 @@ function ConnectedPresetScreen({ store, context, scope, oauthEnabled, preset, is
         : !server
           ? (preset.authMode === "none" ? "免登录 · 一键即用" : "未连接")
           : server.state === "ready"
-            ? (server.enabledForBot ? "已连接 · 当前 Bot 可用" : "已连接 · 当前 Bot 未开启")
+            ? "已连接"
             : server.state === "needs_auth"
               ? (preset.authMode === "none" ? "已登记 · 待开启权限" : "待授权登录")
               : server.state === "error" ? "连接异常" : "需重新授权";
@@ -449,22 +449,38 @@ function ConnectedPresetScreen({ store, context, scope, oauthEnabled, preset, is
         ? "warn"
         : "idle";
 
-  const toolNames = server?.toolNames ?? [];
   const needsAuthAction = !server || (preset.authMode === "oauth" && server.state !== "ready");
 
   return (
     <ConnectorPage
-      title={preset.name}
+      compactHeader
+      title="应用连接"
       onBack={onClose}
-      refreshing={view.state === "loading"}
+      refreshing={busy || view.state === "loading"}
       onRefresh={() => { setLocalNotice(null); setRefreshTick(t => t + 1); }}
     >
       <ConnectorDetailHero
         icon={preset.icon}
         title={preset.name}
-        subtitle={preset.subtitle}
+        subtitle={server ? undefined : preset.subtitle}
         statusLabel={heroStatusLabel}
         statusTone={heroStatusTone}
+        sharingContext={context}
+        details={
+          <ConnectorInfoCard title="连接详情" hint={preset.detailHint}>
+            <ConnectorCardRow label="服务地址" subtitle={hostSummary(preset.url)} />
+            <ConnectorCardRow label="鉴权方式" divider value={preset.authMode === "oauth" ? "OAuth 2.1（官方登录）" : "公开免登录"} />
+            {!pendingAction && !attempt && server ? (
+              <>
+                <ConnectorCardRow label="测试并刷新工具" divider disabled={busy || server.state === "needs_auth"}
+                  subtitle="刷新工具目录不会自动授予调用权限。" onPress={handleTest} />
+                {preset.authMode === "oauth" && server.state === "ready" && oauthEnabled ? (
+                  <ConnectorCardRow label="重新授权登录" divider disabled={busy} onPress={handleConnect} />
+                ) : null}
+              </>
+            ) : null}
+          </ConnectorInfoCard>
+        }
       />
 
       {displayNotice ? (
@@ -486,29 +502,6 @@ function ConnectedPresetScreen({ store, context, scope, oauthEnabled, preset, is
         </ConnectorInfoCard>
       ) : null}
 
-      <ConnectorInfoCard>
-        <ConnectorCardRow label="服务地址" value={hostSummary(preset.url)} />
-        <ConnectorCardRow
-          label="鉴权方式"
-          divider
-          value={preset.authMode === "oauth" ? "OAuth 2.1（官方登录）" : "公开免登录"}
-        />
-        {server ? (
-          <ConnectorCardRow
-            label="服务状态"
-            divider
-            subtitle={server.toolCount !== null ? `已同步 ${server.toolCount} 个可用工具` : "尚未同步工具"}
-            value={
-              <ConnectorStatusBadge
-                label={server.state === "ready" ? "已就绪" : server.state === "needs_auth" ? "待授权" : server.state === "error" ? "连接异常" : "需重连"}
-                tone={server.state === "ready" ? "connected" : server.state === "needs_auth" ? "idle" : "warn"}
-              />
-            }
-          />
-        ) : null}
-        <ConnectorCardRow label="共享范围" divider value="当前账号全部 Bot" />
-      </ConnectorInfoCard>
-
       {server?.lastError ? (
         <ConnectorInfoCard>
           <View style={{ padding: metrics.space.md }}>
@@ -517,24 +510,9 @@ function ConnectedPresetScreen({ store, context, scope, oauthEnabled, preset, is
         </ConnectorInfoCard>
       ) : null}
 
-      {toolNames.length > 0 ? (
-        <ConnectorInfoCard>
-          <View style={{ padding: metrics.space.lg, gap: metrics.space.sm }}>
-            <Text style={text(fonts.small, { color: colors.text, weight: "600" })}>已同步工具</Text>
-            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.xs }}>
-              {toolNames.slice(0, 12).map(name => (
-                <Pill key={name}>{name}</Pill>
-              ))}
-              {toolNames.length > 12 ? (
-                <Pill>{`+${toolNames.length - 12}`}</Pill>
-              ) : null}
-            </View>
-          </View>
-        </ConnectorInfoCard>
-      ) : null}
-
       {pendingAction ? (
         <ConnectorPreviewCard
+          context={context}
           preview={pendingAction.preview}
           busy={busy}
           confirmLabel={
@@ -554,7 +532,6 @@ function ConnectedPresetScreen({ store, context, scope, oauthEnabled, preset, is
           store={store}
           context={context}
           target={{ app: "mcp", instance: server.serverId }}
-          currentBotId={context.botId}
           disabled={busy || !!attempt}
           refreshTick={refreshTick}
           onNeedsAuth={opId => startPresetOAuthWithOperation(server, opId)}
@@ -562,6 +539,8 @@ function ConnectedPresetScreen({ store, context, scope, oauthEnabled, preset, is
           onNotice={msg => setLocalNotice(msg)}
         />
       ) : null}
+
+      {!pendingAction && !attempt && server ? <McpToolDirectory server={server} key={server.serverId} /> : null}
 
       {!pendingAction && view.state === "ready" ? (
         <View style={{ gap: metrics.space.sm }}>
@@ -600,23 +579,10 @@ function ConnectedPresetScreen({ store, context, scope, oauthEnabled, preset, is
 
           {!attempt && server ? (
             <>
-              {preset.authMode === "none" && !server.enabledForBot ? (
+              {preset.authMode === "none" && server.state !== "ready" ? (
                 <ActionButton
                   label="开启只读权限"
                   variant="primary"
-                  disabled={busy}
-                  onPress={handleConnect}
-                />
-              ) : null}
-              <ActionButton
-                label={busy ? "正在测试…" : "测试并刷新工具"}
-                variant={server.state === "ready" ? "primary" : "secondary"}
-                disabled={busy || server.state === "needs_auth"}
-                onPress={handleTest}
-              />
-              {preset.authMode === "oauth" && server.state === "ready" && oauthEnabled ? (
-                <ActionButton
-                  label="重新授权登录"
                   disabled={busy}
                   onPress={handleConnect}
                 />
@@ -632,14 +598,9 @@ function ConnectedPresetScreen({ store, context, scope, oauthEnabled, preset, is
         </View>
       ) : null}
 
-      <ConnectorInfoCard>
-        <View style={{ padding: metrics.space.lg, gap: metrics.space.xs }}>
-          <Hint>{preset.detailHint}</Hint>
-          {preset.authMode === "oauth" && !oauthEnabled ? (
-            <Hint>当前 Bot 节点尚未配置公网 HTTPS 回调地址，暂无法发起 OAuth 2.1 登录。</Hint>
-          ) : null}
-        </View>
-      </ConnectorInfoCard>
+      {preset.authMode === "oauth" && !oauthEnabled ? (
+        <Hint>当前节点尚未配置公网 HTTPS 回调地址，暂无法发起 OAuth 2.1 登录。</Hint>
+      ) : null}
     </ConnectorPage>
   );
 }

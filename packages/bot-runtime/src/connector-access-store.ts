@@ -39,15 +39,6 @@ export type ConnectorServiceLookup =
   | { readonly state: "corrupted"; readonly rev: number }
   | { readonly state: "ok"; readonly record: ConnectorServiceRecord };
 
-export interface ConnectorExceptionRow {
-  readonly slotKey: string;
-  readonly service: string;
-  readonly botId: string;
-  readonly rev: number;
-  readonly blocked: boolean;
-  readonly updatedAt: number;
-}
-
 export interface ConnectorChangeRow {
   readonly ownerKey: string;
   readonly operationId: string;
@@ -97,7 +88,7 @@ function samePolicy(a: BotConnectorPolicy, b: BotConnectorPolicy): boolean {
 
 /**
  * Persists connector slot generations, settings revisions, encrypted service policies,
- * per-Bot exceptions, and idempotent authorization change receipts on `ledger.sqlite`.
+ * and idempotent authorization change receipts on `ledger.sqlite`.
  */
 export class ConnectorAccessStore {
   readonly #db: DatabaseSync;
@@ -127,16 +118,6 @@ export class ConnectorAccessStore {
         updated_at INTEGER NOT NULL,
         PRIMARY KEY (slot_key, service)
       ) STRICT;
-      CREATE TABLE IF NOT EXISTS connector_exception (
-        slot_key TEXT NOT NULL,
-        service TEXT NOT NULL,
-        bot_id TEXT NOT NULL,
-        rev INTEGER NOT NULL,
-        blocked INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL,
-        PRIMARY KEY (slot_key, service, bot_id)
-      ) STRICT;
-      CREATE INDEX IF NOT EXISTS connector_exception_bot ON connector_exception(slot_key, bot_id);
       CREATE TABLE IF NOT EXISTS connector_change (
         owner_key TEXT NOT NULL,
         operation_id TEXT NOT NULL,
@@ -151,6 +132,14 @@ export class ConnectorAccessStore {
       ) STRICT;
       CREATE INDEX IF NOT EXISTS connector_change_owner_time ON connector_change(owner_key, updated_at);
     `);
+    // Invalidate stale settings pages once per affected slot, keeping service grants and receipts intact.
+    this.#atomic(() => {
+      if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'connector_exception'").get()) {
+        db.exec(`UPDATE connector_slots SET settings_revision = settings_revision + 1
+          WHERE slot_key IN (SELECT slot_key FROM connector_exception);
+          DROP TABLE connector_exception;`);
+      }
+    });
   }
 
   setEncryptionKey(key: Uint8Array): void {
@@ -290,35 +279,6 @@ export class ConnectorAccessStore {
       }
     }
     return out;
-  }
-
-  getException(slotKey: string, service: string, botId: string): ConnectorExceptionRow | null {
-    const row = this.#db.prepare(
-      "SELECT rev, blocked, updated_at FROM connector_exception WHERE slot_key = ? AND service = ? AND bot_id = ?",
-    ).get(slotKey, service, botId) as { rev: number; blocked: number; updated_at: number } | undefined;
-    if (!row) return null;
-    return {
-      slotKey,
-      service,
-      botId,
-      rev: Number(row.rev),
-      blocked: Number(row.blocked) === 1,
-      updatedAt: Number(row.updated_at),
-    };
-  }
-
-  listExceptionsForSlot(slotKey: string): ConnectorExceptionRow[] {
-    const rows = this.#db.prepare(
-      "SELECT service, bot_id, rev, blocked, updated_at FROM connector_exception WHERE slot_key = ? ORDER BY service, bot_id",
-    ).all(slotKey) as { service: string; bot_id: string; rev: number; blocked: number; updated_at: number }[];
-    return rows.map(row => ({
-      slotKey,
-      service: row.service,
-      botId: row.bot_id,
-      rev: Number(row.rev),
-      blocked: Number(row.blocked) === 1,
-      updatedAt: Number(row.updated_at),
-    }));
   }
 
   getChange(ownerKey: string, operationId: string): ConnectorChangeRow | null {
@@ -494,70 +454,6 @@ export class ConnectorAccessStore {
     });
   }
 
-  commitException(input: {
-    ownerKey: string;
-    app: BotConnectorApp;
-    instance: string;
-    operationId: string;
-    digest: string;
-    expectedRevision: number;
-    service: string;
-    botId: string;
-    blocked: boolean;
-    now: number;
-  }): { readonly replayed: boolean; readonly changed: boolean; readonly revision: number; readonly exceptionRev: number; readonly row: ConnectorChangeRow } {
-    return this.#atomic(() => {
-      const slotKey = connectorSlotKey(input.ownerKey, input.app, input.instance);
-      const prior = this.getChange(input.ownerKey, input.operationId);
-      if (prior) {
-        if (prior.digest !== input.digest) throw new BotError("connector/conflict", "operationId already bound to a different change");
-        const ex = this.getException(slotKey, input.service, input.botId);
-        return {
-          replayed: true,
-          changed: false,
-          revision: prior.revision ?? this.currentRevision(slotKey),
-          exceptionRev: ex?.rev ?? 0,
-          row: prior,
-        };
-      }
-      const currentRev = this.currentRevision(slotKey);
-      if (currentRev !== input.expectedRevision) {
-        throw new BotError("connector/conflict", "connector settings revision mismatch");
-      }
-      const slot = this.ensureSlotInTx(input.ownerKey, input.app, input.instance, input.now);
-      const existing = this.getException(slotKey, input.service, input.botId);
-      const currentlyBlocked = existing?.blocked ?? false;
-      let nextRevision = slot.settingsRevision;
-      let nextExRev = existing?.rev ?? 0;
-      const changed = currentlyBlocked !== input.blocked;
-      if (changed) {
-        nextRevision = slot.settingsRevision + 1;
-        nextExRev = existing ? existing.rev + 1 : 1;
-        this.#db.prepare(
-          "UPDATE connector_slots SET settings_revision = ?, updated_at = ? WHERE slot_key = ?",
-        ).run(nextRevision, input.now, slotKey);
-        this.#db.prepare(
-          `INSERT INTO connector_exception (slot_key, service, bot_id, rev, blocked, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?)
-           ON CONFLICT(slot_key, service, bot_id) DO UPDATE SET rev = excluded.rev, blocked = excluded.blocked, updated_at = excluded.updated_at`,
-        ).run(slotKey, input.service, input.botId, nextExRev, input.blocked ? 1 : 0, input.now);
-      }
-      const changeRow: ConnectorChangeRow = {
-        ownerKey: input.ownerKey,
-        operationId: input.operationId,
-        slotKey,
-        digest: input.digest,
-        state: "applied",
-        revision: nextRevision,
-        code: null,
-        expiresAt: null,
-        updatedAt: input.now,
-      };
-      this.upsertChangeInTx(changeRow);
-      return { replayed: false, changed, revision: nextRevision, exceptionRev: nextExRev, row: changeRow };
-    });
-  }
-
   commitDisconnect(input: {
     ownerKey: string;
     app: BotConnectorApp;
@@ -600,7 +496,6 @@ export class ConnectorAccessStore {
           "UPDATE connector_service SET rev = ?, sealed = ?, updated_at = ? WHERE slot_key = ? AND service = ?",
         ).run(nextRev, sealed, input.now, slotKey, svc);
       }
-      // Note: connector_exception rows are intentionally preserved across disconnect/reconnect!
       const changeRow: ConnectorChangeRow = {
         ownerKey: input.ownerKey,
         operationId: input.operationId,

@@ -116,7 +116,7 @@ for (const scenario of ['normal', 'clear', 'delete', 'mid-body', 'before-dial', 
       if (scenario === 'permission') authorized = false;
       if (scenario === 'revision') {
         const { revision, instances } = appConnections.listGitlabForTools(actor);
-        await appConnections.gitlab(actor, { action: 'toggle', instanceId: instances[0].instanceId, revision, botEnabled: false });
+        await appConnections.gitlab(actor, { action: 'disconnect', instanceId: instances[0].instanceId, revision });
       }
     } finally { resume.resolve(); }
     const outcome = await result;

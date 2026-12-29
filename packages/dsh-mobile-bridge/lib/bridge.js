@@ -2492,14 +2492,18 @@ export class Bridge {
                             throw rejection;
                         }
                     };
+                    const captureLocal = async () => {
+                        objectGuard = (await this.captureLocalScope(requireString(args, 'sessionId'), objectGuard)).check;
+                    };
                     authorize();
                     if (frame.method === 'session/timeline/update' || frame.method === 'session/team/update') {
-                        objectGuard = (await this.captureLocalScope(requireString(args, 'sessionId'), objectGuard)).check;
+                        await captureLocal();
                         authorize();
                     }
                     this.responseFences.set(frame, authorize);
                     const value = await this.collaboration.request(frame.method, args, {
                         authorize, accountId: principal.accountId, signal: connection.signal,
+                        captureBlankTeamRead: captureLocal,
                         captureSubagent: async (children) => {
                             authorize();
                             const root = requireString(args, 'sessionId');

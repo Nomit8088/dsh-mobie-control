@@ -15,7 +15,7 @@ import {
   type BotMcpServer,
   type BotObsidianConnection,
 } from "@dsh-mobile/protocol";
-import { formatPolicySummary, formatServiceLabel, listAllAccessRows } from "../store/bot-connector-access.ts";
+import { listAllAccessRows } from "../store/bot-connector-access.ts";
 
 import type { PlatformAccountClient } from "../agent/platform-account.ts";
 import type { PlatformSessionRecord } from "../contracts/platform-session.ts";
@@ -47,7 +47,7 @@ import { BotGoogleConnectionScreen } from "./BotGoogleConnectionScreen.tsx";
 import { BotMailConnectionScreen } from "./BotMailConnectionScreen.tsx";
 import { BotMcpConnectionScreen } from "./BotMcpConnectionScreen.tsx";
 import { BotMcpPresetScreen } from "./BotMcpPresetScreen.tsx";
-import { ConnectorCardRow, ConnectorHeaderPill, ConnectorInfoCard, ConnectorPage, ConnectorStatusBadge } from "./connector-ui.tsx";
+import { ConnectorHeaderPill, ConnectorInfoCard, ConnectorPage, ConnectorSharingNotice } from "./connector-ui.tsx";
 import {
   MCP_PRESETS,
   findMcpPresetById,
@@ -230,7 +230,7 @@ export function BotConnectorSettingsRows({ onOpen, dshAuthorized = false }: {
 }) {
   return (
     <>
-      <SheetRow icon={<ConnectorsIcon />} title="连接应用" note="管理账号连接和此 Bot 的应用权限" onPress={() => onOpen({})} />
+      <SheetRow icon={<ConnectorsIcon />} title="连接应用" note="管理账号的应用连接和服务权限" onPress={() => onOpen({})} />
       {dshAuthorized ? (
         <SheetRow icon={<ComputerIcon />} title={BOT_DSH_HOSTS_TITLE} note="管理此 Bot 的派发开关与电脑授权"
           onPress={() => onOpen({ initialConnectorId: "dsh" })} />
@@ -353,7 +353,7 @@ export function AppConnectionsModal({ client, target, initialConnectorId, onClos
   if (resolvedTarget && isBotAppConnector(selectedPage) && (selectedPage !== "cteam" || cteamAuthorized)) {
     return (
       <BotAppConnectionScreen key={`${pageKey}:${context?.leaseId ?? "offline"}`} kind={selectedPage}
-        store={botStore ?? null} context={isCurrent() ? context : null} isCurrent={isCurrent} botName={target?.displayName} onClose={closeSubPage} />
+        store={botStore ?? null} context={isCurrent() ? context : null} isCurrent={isCurrent} hasBotTarget={hasBotTarget} onClose={closeSubPage} />
     );
   }
   if (resolvedTarget && (selectedPage === "github" || selectedPage === "feishu" || selectedPage === "wecom")) {
@@ -362,7 +362,6 @@ export function AppConnectionsModal({ client, target, initialConnectorId, onClos
         key={pageKey}
         store={botStore ?? null}
         target={resolvedTarget}
-        botName={target?.displayName}
         connector={selectedPage}
         isCurrent={isCurrent}
         clipboard={clipboard}
@@ -376,7 +375,6 @@ export function AppConnectionsModal({ client, target, initialConnectorId, onClos
         key={pageKey}
         store={botStore ?? null}
         target={resolvedTarget}
-        botName={target?.displayName}
         focusService={googleFocusService(selectedPage)}
         isCurrent={isCurrent}
         onClose={closeSubPage}
@@ -502,7 +500,6 @@ function ConnectorHubScreen({ store, target, hasBotTarget, dshDirectory, onRefre
   const summary = current && loadedSummary.context === context ? loadedSummary : EMPTY_SUMMARY;
   const cteamAuthorized = current && store?.isCurrentAppConnection("cteam", context) === true;
 
-  const targetBotId = target?.botId;
   useEffect(() => {
     if (!store || !context || !isCurrent()) {
       setSummary(EMPTY_SUMMARY);
@@ -535,14 +532,7 @@ function ConnectorHubScreen({ store, target, hasBotTarget, dshDirectory, onRefre
       retries.current[key] = load;
       void load();
     }
-    if (store.isCurrentConnectorAccess?.(context)) read("access", async () => {
-      return await listAllAccessRows(
-        store,
-        context,
-        hasBotTarget && targetBotId ? { view: "bot", botId: targetBotId } : { view: "apps" },
-        signal,
-      );
-    });
+    if (store.isCurrentConnectorAccess?.(context)) read("access", () => listAllAccessRows(store, context, signal));
     if (store.isCurrentCliConnection(context)) read("cli", async () => {
       const res = await store.cliConnection(context, { action: "list" }, signal);
       return res.action === "list" ? res.connections : undefined;
@@ -575,7 +565,7 @@ function ConnectorHubScreen({ store, target, hasBotTarget, dshDirectory, onRefre
       ? store.subscribeConnectorChanged(() => { setRefreshTick(t => t + 1); })
       : null;
     return () => { controller.abort(); retries.current = {}; unsubChanged?.(); };
-  }, [context, hasBotTarget, isCurrent, refreshTick, store, targetBotId]);
+  }, [context, isCurrent, refreshTick, store]);
 
   const reads = Object.values(summary.reads);
   const loading = current && (loadedSummary.context !== context || reads.some(read => read.state === "loading"));
@@ -839,7 +829,7 @@ function ConnectorHubScreen({ store, target, hasBotTarget, dshDirectory, onRefre
         <ConnectorInfoCard>
           <View style={{ padding: metrics.space.lg, gap: metrics.space.sm }}>
             <Text style={text(fonts.body, { color: colors.text, weight: "600" })}>暂未发现可用服务</Text>
-            <Hint>当前账号还没有可用的远程 Bot。创建或获批 Bot 后，即可在此统一管理账号级应用连接，全部 Bot 自动共享。</Hint>
+            <Hint>当前账号还没有可用的远程 Bot。创建或获批 Bot 后，即可在此管理账号的应用连接。</Hint>
           </View>
         </ConnectorInfoCard>
       ) : !showDsh ? <Hint>没有找到匹配的应用</Hint> : null : (
@@ -868,50 +858,7 @@ function ConnectorHubScreen({ store, target, hasBotTarget, dshDirectory, onRefre
           ) : null}
 
           {failed ? <Hint accessibilityLiveRegion="polite">部分连接状态读取失败。可在应用行重试，或下拉刷新全部。上次核实的状态仅供参考。</Hint> : null}
-          {hasBotTarget && target && current && store?.isCurrentConnectorAccess?.(context) ? (
-            <>
-              <Hint>{`正在查看「${target.displayName}」的可用应用（同一账号同托管节点共享；可进入具体应用单独关闭此 Bot，或在账号级调整权限）。`}</Hint>
-              {summary.reads.access?.state === "ready" && summary.access.length > 0 && category === "all" && !query.trim() ? (
-                <ConnectorInfoCard
-                  title={`「${target.displayName}」当前有效权限`}
-                  hint="按此 Bot 视角实时汇总；点按任意条目可进入对应应用调整权限或单独关闭此 Bot。"
-                >
-                  {summary.access.map((row, idx) => {
-                    const screenId: BotConnectorScreenId = row.target.app === "google"
-                      ? (row.service === "gmail" ? "gmail" : row.service === "drive" ? "google-drive" : "google-calendar")
-                      : row.target.app === "qq" ? "mail"
-                        : row.target.app === "mcp" ? "mcp"
-                          : row.target.app;
-                    const label = row.target.app === "mcp"
-                      ? `MCP · ${row.instanceLabel ?? row.target.instance}`
-                      : formatServiceLabel(row.service);
-                    const blocked = row.blocked === true;
-                    const effectiveCount = row.effectiveActions ? row.effectiveActions.length : row.policy.actions.length;
-                    const badgeLabel = row.connection === "disconnected"
-                      ? "未连接"
-                      : row.connection === "reauthorize"
-                        ? "需重授权"
-                        : blocked
-                          ? (row.blockedBy === "app" ? "此 Bot 已关闭整应用" : "此 Bot 已关闭")
-                          : formatPolicySummary(row.policy);
-                    const tone = row.connection === "connected" && !blocked && effectiveCount > 0
-                      ? "connected" as const
-                      : row.connection === "reauthorize" ? "warn" as const : "idle" as const;
-                    return (
-                      <ConnectorCardRow
-                        key={`${row.target.app}:${row.target.instance}:${row.service}`}
-                        divider={idx > 0}
-                        label={label}
-                        subtitle={row.accountLabel ?? undefined}
-                        value={<ConnectorStatusBadge label={badgeLabel} tone={tone} />}
-                        onPress={() => openConnector(screenId)}
-                      />
-                    );
-                  })}
-                </ConnectorInfoCard>
-              ) : null}
-            </>
-          ) : null}
+          {current && category === "all" && !needle ? <ConnectorSharingNotice context={context} /> : null}
           {hasBotTarget && current && store && context.managedSkillSpaceId && category === "all" && !query.trim() ? (
             <BotManagedSkills store={store} context={context} refreshTick={refreshTick} />
           ) : null}
@@ -943,7 +890,7 @@ function ConnectorHubScreen({ store, target, hasBotTarget, dshDirectory, onRefre
                   title={preset.name}
                   subtitle={
                     server && server.state === "ready" && server.toolCount !== null
-                      ? `已同步 ${server.toolCount} 个工具 · ${preset.subtitle}`
+                      ? `发现 ${server.toolCount} 个工具 · ${preset.subtitle}`
                       : preset.subtitle
                   }
                   status={status}
@@ -981,8 +928,8 @@ function ConnectorHubScreen({ store, target, hasBotTarget, dshDirectory, onRefre
                     icon="mcp"
                     title={server.name}
                     subtitle={
-                      server.toolCount !== null
-                        ? `${hostSummary(server.url)} · ${server.toolCount} 个工具`
+                      server.state === "ready" && server.toolCount !== null
+                        ? `${hostSummary(server.url)} · 发现 ${server.toolCount} 个工具`
                         : hostSummary(server.url)
                     }
                     status={mcpRowStatus}
@@ -1045,7 +992,7 @@ function ConnectorHubScreen({ store, target, hasBotTarget, dshDirectory, onRefre
             })}
           >
             {canManageKnowledge ? "知识库单独授权给此 Bot 的空间。" : ""}
-            连接由当前账号在此节点上管理。各 Bot 的实际访问范围还取决于单独授权和服务配置。
+            应用连接和服务权限由当前账号在此节点统一管理，实际访问范围受节点配置和使用场景限制。
           </Text>
         </>
       )}

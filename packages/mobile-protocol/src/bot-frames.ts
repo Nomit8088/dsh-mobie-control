@@ -122,6 +122,7 @@ import {
 } from "./bot-managed-skills.ts";
 import { isSkillResourceId } from "./skill-resources.ts";
 import {
+  BOT_CAP_ACCOUNT_CONNECTORS,
   BOT_CAP_CONNECTOR_ACCESS,
   type BotConnectorAccessRequest,
   type BotConnectorChangedFrame,
@@ -991,6 +992,7 @@ const checkBotContextV1: Check = v => {
     selectedReasoningEffort,
     modelOptions,
     connectorAccess,
+    accountConnectors,
     googleConnection,
     cliConnectors,
     mcpConnections,
@@ -1022,6 +1024,8 @@ const checkBotContextV1: Check = v => {
   if (Object.hasOwn(v, "modelOptions") && (modelOptions !== true || !context.negotiatedCaps.includes(BOT_CAP_MODEL_OPTIONS))) return false;
   if (Object.hasOwn(v, "connectorAccess") && (connectorAccess !== true || context.botId === BOT_SHARED_GROUP_ANCHOR
     || context.threadId.startsWith("group:") || !context.negotiatedCaps.includes(BOT_CAP_CONNECTOR_ACCESS))) return false;
+  if (Object.hasOwn(v, "accountConnectors") && (accountConnectors !== true || connectorAccess !== true
+    || !context.negotiatedCaps.includes(BOT_CAP_ACCOUNT_CONNECTORS))) return false;
   if (Object.hasOwn(v, "googleConnection") && (googleConnection !== true || !context.negotiatedCaps.includes(BOT_CAP_GOOGLE_CONNECTION))) return false;
   if (Object.hasOwn(v, "cliConnectors") && (!context.negotiatedCaps.includes(BOT_CAP_CLI_CONNECTORS) || !isBotCliConnectorsContext(cliConnectors))) return false;
   if (Object.hasOwn(v, "mcpConnections") && (!context.negotiatedCaps.includes(BOT_CAP_MCP_CONNECTIONS) || !isBotMcpConnectionsContext(mcpConnections))) return false;

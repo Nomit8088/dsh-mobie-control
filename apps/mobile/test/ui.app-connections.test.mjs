@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import ts from "typescript";
 import {
+  BOT_CAP_ACCOUNT_CONNECTORS,
   BOT_CAP_CLI_CONNECTORS,
   BOT_CAP_CONNECTOR_ACCESS,
   BOT_CAP_CTEAM_CONNECTION,
@@ -25,6 +26,7 @@ const modules = new Set([
   new URL("screens/connector-ui.tsx", source).href,
   new URL("screens/ConnectorAccessPanel.tsx", source).href,
   new URL("screens/mcp-presets.ts", source).href,
+  new URL("screens/McpToolDirectory.tsx", source).href,
   new URL("screens/BotManagedSkills.tsx", source).href,
   new URL("screens/BotAppConnectionScreen.tsx", source).href,
   new URL("screens/BotCliConnectionScreen.tsx", source).href,
@@ -42,6 +44,7 @@ const mocks = {
     `export const ${name} = (...args) => globalThis.connectionTest.${name}(...args);`).join("\n"),
   "react/jsx-runtime": `export const Fragment = Symbol(); export const jsx = (type, props, key) => ({ type, props, key }); export const jsxs = jsx;`,
   "react-native": `export const Modal = 'Modal', Text = 'Text', TextInput = 'TextInput', View = 'View', ScrollView = 'ScrollView', Image = 'Image', Pressable = 'Pressable', RefreshControl = 'RefreshControl', Switch = 'Switch';
+    export const FlatList = ({data,renderItem,ListEmptyComponent}) => data.length ? data.map((item,index) => renderItem({item,index})) : ListEmptyComponent;
     export const StyleSheet = { hairlineWidth: 1 };
     export const Linking = { openURL: url => globalThis.connectionTest.openUrl(url) };
     export const Alert = { alert: (...args) => globalThis.connectionTest.alert(...args) };
@@ -58,7 +61,7 @@ const mocks = {
   "Controls.tsx": "export const CodexSwitch = 'Switch';",
   "SearchField.tsx": "export const SearchField = 'SearchField';",
   "Sheet.tsx": "export const SheetRow = 'SheetRow';",
-  "icons.tsx": ["ChatBubbleIcon", "ChevronLeftIcon", "ChevronRightIcon", "RefreshIcon", "ClockIcon", "CloseIcon", "CodeBracketsIcon", "ConnectorsIcon", "FileIcon", "GlobeIcon", "MailIcon", "SearchIcon"]
+  "icons.tsx": ["ChatBubbleIcon", "ChevronLeftIcon", "ChevronRightIcon", "RefreshIcon", "ClockIcon", "CloseIcon", "CodeBracketsIcon", "ConnectorsIcon", "FileIcon", "GlobeIcon", "MailIcon", "SearchIcon", "MoreIcon", "PersonGroupIcon", "PencilIcon", "PlusIcon", "ShieldIcon"]
     .map(name => `export const ${name} = '${name}';`).join("\n"),
   "Primitives.tsx": `export const ActionButton = 'ActionButton', Card = 'Card', Badge = 'Badge', Hint = 'Hint', Pill = 'Pill'; export const text = () => ({});`,
   "tokens.ts": `export const metrics = { space:{ xs:4, sm:8, md:12, lg:16, xl:20, xxl:24 }, radius:{ card:12, capsule:28 } };
@@ -108,8 +111,9 @@ const fullContext = (overrides = {}) => ({
   accountId: "alice",
   registrationId: "registration",
   authEpoch: { account: 1, node: 1, registration: 1, botGrant: 1 },
-  negotiatedCaps: [BOT_CAP_CONNECTOR_ACCESS, BOT_CAP_CLI_CONNECTORS, BOT_CAP_GOOGLE_CONNECTION, BOT_CAP_MAIL_CONNECTION, BOT_CAP_MCP_CONNECTIONS],
+  negotiatedCaps: [BOT_CAP_CONNECTOR_ACCESS, BOT_CAP_ACCOUNT_CONNECTORS, BOT_CAP_CLI_CONNECTORS, BOT_CAP_GOOGLE_CONNECTION, BOT_CAP_MAIL_CONNECTION, BOT_CAP_MCP_CONNECTIONS],
   connectorAccess: true,
+  accountConnectors: true,
   cliConnectors: { github: true, feishu: true, wecom: true },
   googleConnection: true,
   mailConnection: { providers: ["qq"] },
@@ -157,14 +161,10 @@ function fixture(options = {}) {
       const requiresAuth = input.change.kind === "service" && input.change.policy.actions.length > 0;
       const before = input.change.kind === "disconnect"
         ? { connected: true }
-        : input.change.kind === "exception"
-          ? { kind: "exception", service: input.change.service, botId: input.change.botId, blocked: !input.change.blocked }
-          : { kind: "service", policy: { service: input.change.policy.service, actions: [], resource: input.change.policy.resource, groupRead: false, scheduleRead: false } };
+        : { kind: "service", policy: { service: input.change.policy.service, actions: [], resource: input.change.policy.resource, groupRead: false, scheduleRead: false } };
       const after = input.change.kind === "disconnect"
         ? { connected: false }
-        : input.change.kind === "exception"
-          ? { kind: "exception", service: input.change.service, botId: input.change.botId, blocked: input.change.blocked }
-          : { kind: "service", policy: input.change.policy };
+        : { kind: "service", policy: input.change.policy };
       return Promise.resolve({
         schemaVersion: 1,
         action: "preview",
@@ -176,7 +176,6 @@ function fixture(options = {}) {
         affected: { following: 1, excluded: 0, pendingCards: 0, knownSchedules: 0, morePossible: false },
         upstreamAdded: requiresAuth ? ["scope:minimal"] : [],
         requiresAuth,
-        preserveExceptions: true,
       });
     }
     if (input.action === "apply") {
@@ -337,6 +336,7 @@ function fixture(options = {}) {
     if (Array.isArray(node)) return node.map((child, index) => render(child, `${path}.${index}`, seen));
     if (!node || typeof node !== "object") return node;
     const { type, props: values, key } = node;
+    if (type === "Pill") assert.notEqual(typeof values.children, "string", "Pill renders a native View and needs a Text child");
     if (typeof type === "symbol") return render(values.children, path, seen);
     if (typeof type === "function") {
       const name = `${path}:${type.name}:${key ?? ""}`;
@@ -397,7 +397,7 @@ function fixture(options = {}) {
   async function typeText(label, value) { const node = get(label); node.onChangeText(value); await flush(); }
   async function confirm() { alert.choices.at(-1).onPress(); alert = null; await flush(); }
   async function back() {
-    const backBtn = lookup("返回") ?? lookup("关闭");
+    const backBtn = nodes().findLast(node => ["返回", "关闭"].includes(node.props?.accessibilityLabel))?.props;
     assert.ok(backBtn, `Missing back/close button in:\n${text()}`);
     backBtn.onPress();
     await flush();
@@ -958,7 +958,7 @@ test("CTeam is hidden from the global list, category, search, and detail route u
   } finally { f.dispose(); }
 });
 
-test("GitLab app search recognizes instance aliases and Bot settings use the exact Bot for testing, toggling, and disconnecting", async () => {
+test("GitLab alias search, test and account disconnect reuse the correct transport without a Bot switch", async () => {
   const f = fixture();
   const context = fullContext({ negotiatedCaps: [BOT_CAP_GITLAB_CONNECTION], gitlabConnection: true });
   const firstId = "c".repeat(32);
@@ -973,10 +973,6 @@ test("GitLab app search recognizes instance aliases and Bot settings use the exa
     if (input.action === "list") return { action: "list", connections: connections.map(connection => ({ ...connection, revision })) };
     const index = connections.findIndex(connection => connection.instanceId === input.instanceId);
     assert.notEqual(index, -1);
-    if (input.action === "toggle") {
-      assert.equal(input.revision, revision++);
-      connections[index].botEnabled = input.botEnabled;
-    }
     if (input.action === "disconnect") {
       assert.equal(input.revision, revision++);
       connections = connections.filter(connection => connection.instanceId !== input.instanceId);
@@ -1001,20 +997,17 @@ test("GitLab app search recognizes instance aliases and Bot settings use the exa
     await f.press("测试连接");
     assert.match(f.text(), /连接测试通过/);
     assert.match(f.text(), /Team Forge/);
-    assert.match(f.text(), /支持 Bot/);
-    f.get("允许此 Bot 使用").onValueChange(false);
-    await f.flush();
-    assert.deepEqual(f.appRequests.findLast(item => item.input.action === "toggle").input,
-      { action: "toggle", instanceId: firstId, revision: 5, botEnabled: false });
-    assert.equal(f.get("允许此 Bot 使用").value, false);
+    assert.doesNotMatch(f.text(), /支持 Bot/);
+    assert.equal(f.lookup("允许此 Bot 使用"), undefined);
+    assert.equal(f.appRequests.some(({ input }) => input.action === "toggle"), false);
 
     await f.press("断开连接");
     await f.confirm();
     await f.press("断开连接");
     await f.confirm();
     assert.deepEqual(f.appRequests.filter(item => item.input.action === "disconnect").map(item => item.input), [
-      { action: "disconnect", instanceId: firstId, revision: 6 },
-      { action: "disconnect", instanceId: secondId, revision: 7 },
+      { action: "disconnect", instanceId: firstId, revision: 5 },
+      { action: "disconnect", instanceId: secondId, revision: 6 },
     ]);
     assert.match(f.text(), /已断开连接/);
   } finally { f.dispose(); }
@@ -1131,74 +1124,50 @@ test("GitHub screen supports device-code login, PAT login, and account-level dis
   } finally { f.dispose(); }
 });
 
-test("T19 opening a Bot's settings only reads, restoring an exception requires explicit press and triggers no OAuth", async () => {
-  const f = fixture();
-  try {
-    f.setActiveBot(support);
-    f.openSettings(support);
-    let cliBlocked = true;
-    const cli = () => ({ connector: "feishu", label: "test", revision: 5, state: "connected", enabledForBot: !cliBlocked });
-    f.setCliHandler(({ action }) => action === "list" ? { action, connections: [cli()] } : { action, connection: cli() });
-    let calBlocked = true;
-    let previewSeq = 1;
-    const previews = new Map();
-    f.setAccessHandler(input => {
-      if (input.action === "list") {
-        if (input.view === "members") {
-          return {
-            schemaVersion: 1, action: "list", snapshotRevision: 7,
-            items: [{
-              botId: support.botId, displayName: support.displayName, following: !calBlocked, blocked: calBlocked,
-              blockedBy: calBlocked ? "service" : null, effectiveActions: calBlocked ? [] : ["search", "read"],
-            }],
-          };
+test("account and Bot entry points only read app policies, ignoring legacy exclusions and checking both sharing signals", async () => {
+  for (const context of [fullContext(), fullContext({ accountConnectors: undefined }),
+    fullContext({ negotiatedCaps: fullContext().negotiatedCaps.filter(cap => cap !== BOT_CAP_ACCOUNT_CONNECTORS) })]) {
+    const f = fixture();
+    try {
+      f.setActiveBot(support, context);
+      const cli = { connector: "feishu", label: "tester", revision: 5, state: "connected", enabledForBot: false };
+      f.setCliHandler(({ action }) => action === "list" ? { action, connections: [cli] } : { action, connection: cli });
+      f.setAccessHandler(() => ({ schemaVersion: 1, action: "list", snapshotRevision: "s", items: [{
+        target: { app: "google", instance: "default" }, service: "calendar", revision: 7, connection: "connected",
+        policy: { service: "calendar", actions: ["search", "read"], resource: { kind: "primary" }, groupRead: false, scheduleRead: false },
+        upstream: { state: "verified", labels: ["calendar.readonly"] }, following: 12, excluded: 3,
+      }] }));
+      const checkScope = () => {
+        if (context.accountConnectors && context.negotiatedCaps.includes(BOT_CAP_ACCOUNT_CONNECTORS)) {
+          assert.match(f.text(), /账号下所有 Bot 共享/);
+          assert.match(f.text(), /共享范围可能扩大/);
+        } else {
+          assert.doesNotMatch(f.text(), /账号下所有 Bot 共享|所有 Bot 生效/);
+          assert.match(f.text(), /请升级节点/);
         }
-        return {
-          schemaVersion: 1, action: "list", snapshotRevision: 7,
-          items: [{
-            target: { app: "google", instance: "default" }, service: "calendar", revision: 7,
-            connection: "connected", accountLabel: "test@example.com",
-            policy: { service: "calendar", actions: ["search", "read"], resource: { kind: "primary" }, groupRead: false, scheduleRead: false },
-            upstream: { state: "verified", labels: ["calendar.events.owned.readonly"] },
-            following: calBlocked ? 0 : 1, excluded: calBlocked ? 1 : 0, blocked: calBlocked,
-          }],
-        };
-      }
-      if (input.action === "preview") {
-        const previewId = `prv_t19_${previewSeq++}`;
-        previews.set(previewId, input);
-        return {
-          schemaVersion: 1, action: "preview", previewId, expiresAt: Date.now() + 60_000, revision: input.expectedRevision,
-          before: { kind: "exception", service: input.change.service, botId: input.change.botId, blocked: true },
-          after: { kind: "exception", service: input.change.service, botId: input.change.botId, blocked: false },
-          affected: { following: 1, excluded: 0, pendingCards: 0, knownSchedules: 0, morePossible: false },
-          upstreamAdded: [], requiresAuth: false, preserveExceptions: true,
-        };
-      }
-      if (input.action === "apply") {
-        const req = previews.get(input.previewId);
-        if (req?.target.app === "feishu") cliBlocked = false;
-        if (req?.target.app === "google") calBlocked = false;
-        return { schemaVersion: 1, action: "apply", operationId: input.operationId, state: "applied", revision: input.expectedRevision + 1 };
-      }
-      return { schemaVersion: 1, action: input.action, operationId: input.operationId, state: "applied", revision: 8 };
-    });
-    await f.flush();
-    await f.press("连接应用");
-    await f.press("飞书");
-    assert.ok(f.cliRequests.every(({ input }) => ["list", "view"].includes(input.action)));
-    await f.press("恢复 支持 Bot 访问 飞书");
-    assert.equal(f.accessRequests.filter(({ input }) => input.action === "apply").length, 0);
-    await f.press("确认恢复访问");
-    assert.ok(f.accessRequests.some(({ input }) => input.action === "apply"));
-    await f.back();
-    await f.press("Google Calendar");
-    assert.ok(f.googleRequests.every(({ input }) => input.action === "view"));
-    await f.press("支持 Bot 恢复 Google Calendar");
-    await f.press("确认变更");
-    assert.equal(calBlocked, false);
-    assert.deepEqual(f.urls, []);
-  } finally { f.dispose(); }
+        assert.doesNotMatch(f.text(), /支持 Bot|单独关闭|获权 Bot|跟随|保留例外|当前有效权限|当前 Bot|此 Bot 未启用/);
+      };
+      await f.flush();
+      checkScope();
+      f.openSettings(support);
+      await f.flush();
+      await f.press("连接应用");
+      checkScope();
+      await f.press("飞书");
+      checkScope();
+      assert.equal(f.lookup("恢复 支持 Bot 访问 飞书"), undefined);
+      await f.back();
+      await f.press("Google Calendar");
+      checkScope();
+      await f.press("连接详情");
+      assert.match(f.text(), /calendar\.readonly/);
+      assert.ok(f.accessRequests.length >= 4);
+      assert.ok(f.accessRequests.every(({ input }) => input.action === "list" && input.view === "apps" && !("botId" in input)));
+      assert.ok(f.cliRequests.every(({ input }) => ["list", "view"].includes(input.action)));
+      assert.ok(f.googleRequests.every(({ input }) => input.action === "view"));
+      assert.deepEqual(f.urls, []);
+    } finally { f.dispose(); }
+  }
 });
 
 test("Feishu (including post-init step) and WeCom CLI screens handle URL and QR challenges without Bot labels", async () => {
@@ -1270,9 +1239,6 @@ test("Google entry connects minimal primary Calendar read-only via preview/apply
     });
     f.setAccessHandler(input => {
       if (input.action === "list") {
-        if (input.view === "members") {
-          return { schemaVersion: 1, action: "list", snapshotRevision: rev, items: [{ botId: support.botId, displayName: support.displayName, following: true, blocked: false, blockedBy: null, effectiveActions: connected ? ["search", "read"] : [] }] };
-        }
         return {
           schemaVersion: 1, action: "list", snapshotRevision: rev,
           items: [
@@ -1299,7 +1265,7 @@ test("Google entry connects minimal primary Calendar read-only via preview/apply
             ? { connected: false }
             : { kind: "service", policy: input.change.policy },
           affected: { following: 1, excluded: 0, pendingCards: 0, knownSchedules: 0, morePossible: false },
-          upstreamAdded: requiresAuth ? ["calendar.events.owned.readonly"] : [], requiresAuth, preserveExceptions: true,
+          upstreamAdded: requiresAuth ? ["calendar.events.owned.readonly"] : [], requiresAuth,
         };
       }
       if (input.action === "apply") {
@@ -1316,7 +1282,7 @@ test("Google entry connects minimal primary Calendar read-only via preview/apply
 
     await f.flush();
     await f.press("Google Calendar");
-    assert.match(f.text(), /Google Calendar/);
+    assert.match(f.text(), /Google 日历/);
     assert.match(f.text(), /Gmail/);
     assert.match(f.text(), /Google Drive/);
 
@@ -1475,6 +1441,43 @@ test("QQ Mail screen validates credentials, connects with space-stripped auth co
   } finally { f.dispose(); }
 });
 
+test("unsettled account changes keep the original operation without launching OAuth or submitting credentials", async () => {
+  for (const app of ["google", "mail", "github"]) {
+    const f = fixture();
+    try {
+      f.setActiveBot(support);
+      f.setInitialConnector(app);
+      f.setAccessHandler(input => {
+        if (input.action === "list") return { action: "list", snapshotRevision: "1", items: [] };
+        if (input.action === "preview") return { action: "preview", revision: 1, previewId: `prv_${app}`,
+          before: { connected: false }, after: { kind: "service", policy: input.change.policy },
+          affected: { pendingCards: 0, knownSchedules: 0 }, upstreamAdded: [], requiresAuth: true };
+        return { action: input.action, operationId: input.operationId, state: input.action === "apply" ? "unknown" : "cancelled" };
+      });
+      await f.flush();
+      if (app === "google") {
+        await f.press("连接 Google 主日历（仅查看）");
+        await f.press("继续前往 Google 授权");
+      } else if (app === "mail") {
+        await f.typeText("QQ 邮箱地址", "123456@qq.com");
+        await f.typeText("IMAP / SMTP 授权码", "abcd1234efgh5678");
+        await f.press("验证并连接 QQ 邮箱");
+        await f.press("确认并验证连接");
+      } else {
+        await f.press("使用 Personal Access Token 连接");
+        await f.typeText("GitHub Personal Access Token", "ghp_1234567890abcdef");
+        await f.press("使用 Token 登录");
+        await f.press("确认并继续授权");
+      }
+      assert.match(f.text(), /有未核实的权限变更/);
+      assert.ok([...f.cliRequests, ...f.mailRequests, ...f.googleRequests].every(({ input }) => input.action === "view"));
+      assert.deepEqual(f.urls, []);
+      await f.press("取消未完成变更");
+      assert.equal(f.accessRequests.filter(({ input }) => input.action === "apply").length, 1);
+    } finally { f.dispose(); }
+  }
+});
+
 test("Official Remote MCP preset catalog supports 1-tap no-auth connect (Context7) and OAuth 2.1 connect (Notion) without duplicating custom MCP", async () => {
   const f = fixture();
   try {
@@ -1535,7 +1538,8 @@ test("Official Remote MCP preset catalog supports 1-tap no-auth connect (Context
     assert.match(f.text(), /变更前/);
     await f.press("确认变更");
     assert.match(f.text(), /resolve-library-id/);
-    assert.match(f.text(), /已同步 2 个可用工具/);
+    assert.match(f.text(), /查询开发文档/);
+    assert.match(f.text(), /发现的工具（2）/);
     await f.back();
 
     // Hub shows Context7 as connected once (not duplicated under custom MCP)
@@ -1553,12 +1557,96 @@ test("Official Remote MCP preset catalog supports 1-tap no-auth connect (Context
     f.appState("background");
     f.appState("active");
     await f.flush();
-    assert.match(f.text(), /已同步 4 个可用工具/);
+    assert.match(f.text(), /发现的工具（4）/);
+    assert.match(f.text(), /已收到 2 个工具名称，另 2 项未返回名称/);
+    assert.match(f.text(), /搜索页面与数据库/);
 
     await f.press("断开 Notion");
     assert.match(f.text(), /已断开连接/);
     await f.press("确认断开 Notion");
     assert.match(f.text(), /未连接/);
+  } finally { f.dispose(); }
+});
+
+test("Notion previews four real tools, searches Chinese and original names beyond 64, and reports missing names on older nodes", async () => {
+  const f = fixture();
+  try {
+    f.setActiveBot(support);
+    f.setInitialConnector("preset:notion");
+    const names = [...Array.from({ length: 60 }, (_, i) => `untranslated_${i}`), "notion-update-page", "notion-fetch",
+      "notion-search", "notion-create-pages", "notion-get-comments", "notion-query-data-sources"];
+    let server = { serverId: "notion", name: "Notion", url: "https://mcp.notion.com/mcp", authMode: "oauth", revision: 1,
+      state: "ready", enabledForBot: false, toolCount: 66, toolNames: names };
+    f.setMcpHandler(({ action }) => action === "list" ? { action, servers: [server] } : { action, server });
+    await f.flush();
+    assert.match(f.text(), /发现的工具（66）/);
+    assert.match(f.text(), /已收到 66 个工具名称/);
+    assert.doesNotMatch(f.text(), /可用工具|未返回名称|untranslated_|当前 Bot|notion-get-comments/);
+    for (const [title, id] of [["搜索页面与数据库", "notion-search"], ["读取页面内容", "notion-fetch"],
+      ["创建页面", "notion-create-pages"], ["更新页面", "notion-update-page"]]) {
+      assert.equal(f.get(title).accessibilityHint, id);
+      assert.ok(f.text().includes(id));
+    }
+    await f.press("查看目录");
+    assert.match(f.text(), /untranslated_59/);
+    await f.typeText("搜索中文名或工具标识", "查询数据库记录");
+    assert.match(f.text(), /在 66 个名称中找到 1 项/);
+    assert.match(f.text(), /notion-query-data-sources/);
+    assert.doesNotMatch(f.text(), /untranslated_59/);
+    await f.typeText("搜索中文名或工具标识", "  NOTION-GET-COMMENTS  ");
+    await f.press("查看评论");
+    assert.match(f.getAlert().message, /notion-get-comments.*\n\n.*账号权限/);
+    assert.equal(f.get("搜索中文名或工具标识").value, "  NOTION-GET-COMMENTS  ");
+    await f.typeText("搜索中文名或工具标识", "查不到的工具");
+    assert.match(f.text(), /没有匹配的工具/);
+    await f.back();
+    assert.equal(f.lookup("搜索中文名或工具标识"), undefined);
+    assert.ok(f.mcpRequests.every(({ input }) => input.action === "list"));
+    assert.ok(f.accessRequests.every(({ input }) => input.action === "list" && input.view === "apps"));
+    server = { ...server, toolNames: names.slice(0, 64) };
+    await f.press("连接详情");
+    await f.press("测试并刷新工具");
+    assert.match(f.text(), /已收到 64 个工具名称，另 2 项未返回名称/);
+    await f.press("查看目录");
+    assert.match(f.text(), /另 2 项未返回名称/);
+    await f.typeText("搜索中文名或工具标识", "评论");
+    assert.match(f.text(), /在 64 个名称中找到 0 项/);
+    assert.doesNotMatch(f.text(), /notion-get-comments/);
+  } finally { f.dispose(); }
+});
+
+test("MCP names are scoped to the real endpoint, with distinct pending, empty, unavailable and stale states", async () => {
+  const f = fixture();
+  try {
+    f.setActiveBot(support);
+    f.setInitialConnector("mcp");
+    let server = { serverId: "custom", name: "Notion", url: "https://notes.example/mcp", state: "ready", authMode: "oauth",
+      revision: 2, enabledForBot: false, toolCount: null, toolNames: ["notion-fetch", "notion-fetch", "  ", "constructor"] };
+    f.setMcpHandler(({ action }) => ({ action, servers: [server] }));
+    await f.flush();
+    await f.press("Notion");
+    assert.match(f.text(), /总数待核实/);
+    assert.match(f.text(), /已收到 2 个工具名称/);
+    assert.match(f.text(), /notion-fetch/);
+    assert.doesNotMatch(f.text(), /读取页面内容|此 Bot|当前 Bot/);
+    await f.press("查看目录");
+    await f.typeText("搜索中文名或工具标识", "CONSTRUCT");
+    assert.match(f.text(), /在 2 个名称中找到 1 项/);
+    await f.back();
+    for (const [data, expected] of [
+      [{ state: "reauthorize" }, /请重新授权后刷新工具目录/],
+      [{ state: "error" }, /连接异常，请测试连接/],
+      [{ state: "needs_auth" }, /完成授权并验证连接/],
+      [{ state: "ready", toolNames: undefined, toolCount: null }, /尚未同步工具目录/],
+      [{ state: "ready", toolNames: [], toolCount: 0 }, /未发现工具/],
+      [{ state: "ready", toolNames: [], toolCount: 7 }, /节点未返回工具名称/],
+    ]) {
+      server = { ...server, ...data };
+      await f.press("刷新");
+      assert.match(f.text(), expected);
+      assert.equal(f.lookup("查看目录"), undefined);
+      assert.doesNotMatch(f.text(), /notion-fetch|constructor/);
+    }
   } finally { f.dispose(); }
 });
 
@@ -1603,12 +1691,6 @@ test("CET-079 Rework P1 #5: custom MCP & preset MCP delete/OAuth use connector_a
     });
     f.setAccessHandler(input => {
       if (input.action === "list") {
-        if (input.view === "members") {
-          return {
-            schemaVersion: 1, action: "list", snapshotRevision: 4,
-            items: [{ botId: support.botId, displayName: support.displayName, following: true, blocked: false, blockedBy: null, effectiveActions: ["read"] }],
-          };
-        }
         return {
           schemaVersion: 1, action: "list", snapshotRevision: 4,
           items: servers.map(s => ({
@@ -1634,7 +1716,7 @@ test("CET-079 Rework P1 #5: custom MCP & preset MCP delete/OAuth use connector_a
           schemaVersion: 1, action: "preview", previewId, expiresAt: Date.now() + 60_000, revision: expected,
           before: { connected: true }, after: { connected: false },
           affected: { following: 1, excluded: 0, pendingCards: 0, knownSchedules: 0, morePossible: false },
-          upstreamAdded: [], requiresAuth: false, preserveExceptions: true,
+          upstreamAdded: [], requiresAuth: false,
         };
       }
       if (input.action === "apply") {
@@ -1667,14 +1749,14 @@ test("CET-079 Rework P1 #5: custom MCP & preset MCP delete/OAuth use connector_a
   } finally { f.dispose(); }
 });
 
-test("CET-079 Rework P1 #7 & #8: full permission management across QQ Mail, GitHub, Feishu, WeCom, MCP, Google whole-app (*) exception, before/after diff & pendingCards", async () => {
+test("account permissions keep Google, QQ Mail, GitHub, Feishu and WeCom service controls with explicit impact preview", async () => {
   const f = fixture();
   try {
     f.setDirectoryBots([support, research]);
     f.setActiveBot(support);
     f.openSettings(support);
     let googleRev = 2;
-    let googleAppBlocked = false;
+    let calendarPolicy = { service: "calendar", actions: ["search", "read"], resource: { kind: "primary" }, groupRead: false, scheduleRead: false };
     let githubRev = 2;
     let githubPolicy = { service: "github", actions: ["list", "view"], resource: { kind: "account" }, groupRead: false, scheduleRead: false };
     let qqRev = 2;
@@ -1709,32 +1791,22 @@ test("CET-079 Rework P1 #7 & #8: full permission management across QQ Mail, GitH
 
     f.setAccessHandler(input => {
       if (input.action === "list") {
-        if (input.view === "members") {
-          const blocked = input.target.app === "google" ? googleAppBlocked : false;
-          return {
-            schemaVersion: 1, action: "list", snapshotRevision: 9,
-            items: [
-              { botId: support.botId, displayName: support.displayName, following: !blocked, blocked, blockedBy: blocked ? "app" : null, effectiveActions: blocked ? [] : ["read"] },
-              { botId: research.botId, displayName: research.displayName, following: true, blocked: false, blockedBy: null, effectiveActions: ["read"] },
-            ],
-          };
-        }
         return {
           schemaVersion: 1, action: "list", snapshotRevision: 9,
           items: [
             {
               target: { app: "google", instance: "default" }, service: "calendar", revision: googleRev,
               connection: "connected", accountLabel: "alice@example.com",
-              policy: { service: "calendar", actions: ["search", "read"], resource: { kind: "primary" }, groupRead: false, scheduleRead: false },
+              policy: calendarPolicy,
               upstream: { state: "verified", labels: ["calendar.events.owned.readonly"] },
-              following: googleAppBlocked ? 1 : 2, excluded: googleAppBlocked ? 1 : 0, blocked: googleAppBlocked, blockedBy: googleAppBlocked ? "app" : undefined,
+              following: 2, excluded: 0,
             },
             {
               target: { app: "google", instance: "default" }, service: "drive", revision: googleRev,
               connection: "connected", accountLabel: "alice@example.com",
               policy: { service: "drive", actions: ["search", "read"], resource: { kind: "selected", ids: ["folder_ok"] }, groupRead: false, scheduleRead: false },
               upstream: { state: "verified", labels: ["drive.readonly"] },
-              following: googleAppBlocked ? 1 : 2, excluded: googleAppBlocked ? 1 : 0, blocked: googleAppBlocked,
+              following: 2, excluded: 0,
             },
             {
               target: { app: "qq", instance: "default" }, service: "mail", revision: qqRev,
@@ -1768,25 +1840,19 @@ test("CET-079 Rework P1 #7 & #8: full permission management across QQ Mail, GitH
       if (input.action === "preview") {
         const previewId = `prv_p78_${seq++}`;
         previews.set(previewId, input);
-        const before = input.change.kind === "exception"
-          ? { kind: "exception", service: input.change.service, botId: input.change.botId, blocked: !input.change.blocked }
-          : input.target.app === "github"
-            ? { kind: "service", policy: githubPolicy }
-            : { kind: "service", policy: qqPolicy };
-        const after = input.change.kind === "exception"
-          ? { kind: "exception", service: input.change.service, botId: input.change.botId, blocked: input.change.blocked }
-          : { kind: "service", policy: input.change.policy };
+        const before = { kind: "service", policy: input.target.app === "google" ? calendarPolicy : githubPolicy };
+        const after = { kind: "service", policy: input.change.policy };
         return {
           schemaVersion: 1, action: "preview", previewId, expiresAt: Date.now() + 60_000, revision: input.expectedRevision,
           before, after,
           affected: { following: 2, excluded: 0, pendingCards: 3, knownSchedules: 1, morePossible: false },
-          upstreamAdded: [], requiresAuth: false, preserveExceptions: true,
+          upstreamAdded: [], requiresAuth: false,
         };
       }
       if (input.action === "apply") {
         const req = previews.get(input.previewId);
-        if (req.target.app === "google" && req.change.kind === "exception" && req.change.service === "*") {
-          googleAppBlocked = req.change.blocked;
+        if (req.target.app === "google" && req.change.kind === "service") {
+          calendarPolicy = req.change.policy;
           googleRev += 1;
         }
         if (req.target.app === "github" && req.change.kind === "service") {
@@ -1800,23 +1866,32 @@ test("CET-079 Rework P1 #7 & #8: full permission management across QQ Mail, GitH
 
     await f.flush();
     await f.press("连接应用");
-    // Bot -> Apps effective summary card visible on hub!
-    assert.match(f.text(), /「支持 Bot」当前有效权限/);
+    const assertAccount = () => {
+      assert.match(f.text(), /账号下所有 Bot 共享/);
+      assert.doesNotMatch(f.text(), /支持 Bot|研究 Bot|只跟随|单独关闭|获权 Bot|单 Bot 例外|整应用|保留例外/);
+    };
+    assertAccount();
 
-    // 1. Google whole-app (*) single-Bot exception + Drive update_file disabled notice
+    // Disable only the calendar service and retain Drive's independent scope.
     await f.press("Google Calendar");
-    await f.press("支持 Bot 整应用关闭");
+    assertAccount();
+    assert.match(f.text(), /每次写入都要你确认/);
+    await f.press("Google 日历");
+    await f.press("不允许");
+    await f.press("预览变更");
     assert.match(f.text(), /变更前/);
     assert.match(f.text(), /变更后/);
     assert.match(f.text(), /3 笔/);
     assert.match(f.text(), /有 3 笔待确认审批将因此失效/);
+    assert.match(f.text(), /可能影响 1 个已知定时任务/);
+    assert.match(f.text(), /当前账号在此节点的所有 Bot/);
+    assertAccount();
     // Zero apply before confirmation!
     assert.equal(f.accessRequests.filter(r => r.input.action === "apply").length, 0);
     await f.press("确认执行");
-    assert.equal(googleAppBlocked, true);
-    const appExcPreview = f.accessRequests.find(r => r.input.action === "preview" && r.input.target.app === "google");
-    assert.equal(appExcPreview.input.change.service, "*");
-    assert.equal(appExcPreview.input.change.blocked, true);
+    assert.deepEqual(calendarPolicy.actions, []);
+    const calendarPreview = f.accessRequests.find(r => r.input.action === "preview" && r.input.target.app === "google");
+    assert.deepEqual(calendarPreview.input.change, { kind: "service", policy: calendarPolicy });
 
     // Check Google Drive does NOT offer update_file and explains why
     await f.press("Google Drive");
@@ -1827,7 +1902,7 @@ test("CET-079 Rework P1 #7 & #8: full permission management across QQ Mail, GitH
 
     // 2. GitHub permission manager: enable create_issue + selected repo allowlist + preview before apply
     await f.press("GitHub");
-    assert.match(f.text(), /获权 Bot 与单 Bot 例外/);
+    assertAccount();
     await f.press("编辑服务权限与写入开关");
     await f.toggle("创建 Issue（逐次确认）", true);
     await f.toggle("仅限定指定仓库", true);
@@ -1842,10 +1917,10 @@ test("CET-079 Rework P1 #7 & #8: full permission management across QQ Mail, GitH
     assert.ok(githubPolicy.actions.includes("create_issue"));
     await f.back();
 
-    // 3. QQ Mail permission manager shows disabled-delete explanation & two-way Bot list
+    // 3. QQ Mail still explains why deleting mail is unavailable.
     await f.press("QQ 邮箱");
     assert.match(f.text(), /删除邮件保持禁用/);
-    assert.match(f.text(), /获权 Bot 与单 Bot 例外/);
+    assertAccount();
     await f.back();
 
     // 4. Feishu shows multi-service tabs (日历/Google Drive->云文档/消息)
@@ -1853,13 +1928,15 @@ test("CET-079 Rework P1 #7 & #8: full permission management across QQ Mail, GitH
     assert.match(f.text(), /按服务管理权限/);
     assert.match(f.text(), /日历/);
     assert.match(f.text(), /消息/);
-    assert.match(f.text(), /获权 Bot 与单 Bot 例外/);
+    assertAccount();
     await f.back();
 
     // 5. WeCom shows read-only doc & write-disabled note
     await f.press("企业微信");
     assert.match(f.text(), /企业微信写操作保持禁用/);
-    assert.match(f.text(), /获权 Bot 与单 Bot 例外/);
+    assertAccount();
+    assert.ok(f.accessRequests.every(({ input }) => input.action !== "list" || input.view === "apps"));
+    assert.ok(f.accessRequests.every(({ input }) => input.action !== "preview" || input.change.kind === "service"));
   } finally { f.dispose(); }
 });
 
@@ -1879,9 +1956,6 @@ test("CET-079 Rework P1 #9: settings operationId persists in KeyValueStore acros
     });
     f1.setAccessHandler(input => {
       if (input.action === "list") {
-        if (input.view === "members") {
-          return { schemaVersion: 1, action: "list", snapshotRevision: 2, items: [{ botId: support.botId, displayName: support.displayName, following: true, blocked: false, blockedBy: null, effectiveActions: ["read"] }] };
-        }
         return {
           schemaVersion: 1, action: "list", snapshotRevision: 2,
           items: [{
@@ -1898,7 +1972,7 @@ test("CET-079 Rework P1 #9: settings operationId persists in KeyValueStore acros
           schemaVersion: 1, action: "preview", previewId: "prv_net_1", expiresAt: Date.now() + 60_000, revision: 2,
           before: { connected: true }, after: { connected: false },
           affected: { following: 1, excluded: 0, pendingCards: 0, knownSchedules: 0, morePossible: false },
-          upstreamAdded: [], requiresAuth: false, preserveExceptions: true,
+          upstreamAdded: [], requiresAuth: false,
         };
       }
       if (input.action === "apply") {
@@ -1956,108 +2030,6 @@ test("CET-079 Rework P1 #9: settings operationId persists in KeyValueStore acros
   } finally { f2.dispose(); }
 });
 
-test("CET-079 R2 P1-02: Google screen and ConnectorAccessPanel handle blockedBy='both' (dual block), restore app with blocked:false while preserving service block", async () => {
-  const f = fixture();
-  try {
-    f.setDirectoryBots([support, research]);
-    f.setActiveBot(support);
-    let googleState = { appBlocked: true, svcBlocked: true };
-    let githubState = { appBlocked: true, svcBlocked: true };
-    let seq = 1;
-    const previews = new Map();
-
-    const blockedByOf = st => st.appBlocked && st.svcBlocked ? "both" : st.appBlocked ? "app" : st.svcBlocked ? "service" : null;
-
-    f.setGoogleHandler(input => {
-      if (input.action === "view") {
-        return { action: "view", connection: { email: "alice@example.com", revision: 2, state: "connected", services: ["calendar"], grantedServices: ["calendar"] } };
-      }
-      assert.fail(`unexpected google action ${input.action}`);
-    });
-    f.setCliHandler(input => {
-      const conn = { connector: "github", label: "octocat", revision: 2, state: "connected", enabledForBot: false };
-      return input.action === "list" ? { action: "list", connections: [conn] } : { action: "view", connection: conn };
-    });
-    f.setAccessHandler(input => {
-      if (input.action === "list") {
-        if (input.view === "members") {
-          const st = input.target.app === "google" ? googleState : githubState;
-          const bb = blockedByOf(st);
-          return {
-            schemaVersion: 1, action: "list", snapshotRevision: 3,
-            items: [
-              { botId: support.botId, displayName: support.displayName, following: bb === null, blocked: bb !== null, blockedBy: bb, effectiveActions: bb === null ? ["read"] : [] },
-              { botId: research.botId, displayName: research.displayName, following: true, blocked: false, blockedBy: null, effectiveActions: ["read"] },
-            ],
-          };
-        }
-        return {
-          schemaVersion: 1, action: "list", snapshotRevision: 3,
-          items: [
-            {
-              target: { app: "google", instance: "default" }, service: "calendar", revision: 3,
-              connection: "connected", accountLabel: "alice@example.com",
-              policy: { service: "calendar", actions: ["search", "read"], resource: { kind: "primary" }, groupRead: false, scheduleRead: false },
-              upstream: { state: "verified", labels: ["calendar.events.owned.readonly"] },
-              following: 1, excluded: 1,
-            },
-            {
-              target: { app: "github", instance: "default" }, service: "github", revision: 3,
-              connection: "connected", accountLabel: "octocat",
-              policy: { service: "github", actions: ["list", "view"], resource: { kind: "account" }, groupRead: false, scheduleRead: false },
-              upstream: { state: "verified", labels: ["repo"] },
-              following: 1, excluded: 1,
-            },
-          ],
-        };
-      }
-      if (input.action === "preview") {
-        const previewId = `prv_both_${seq++}`;
-        previews.set(previewId, input);
-        return {
-          schemaVersion: 1, action: "preview", previewId, expiresAt: Date.now() + 60_000, revision: input.expectedRevision,
-          before: { kind: "exception", service: input.change.service, botId: input.change.botId, blocked: !input.change.blocked },
-          after: { kind: "exception", service: input.change.service, botId: input.change.botId, blocked: input.change.blocked },
-          affected: { following: 1, excluded: 1, pendingCards: 0, knownSchedules: 0, morePossible: false },
-          upstreamAdded: [], requiresAuth: false, preserveExceptions: true,
-        };
-      }
-      if (input.action === "apply") {
-        const req = previews.get(input.previewId);
-        const st = req.target.app === "google" ? googleState : githubState;
-        if (req.change.service === "*") st.appBlocked = req.change.blocked;
-        else st.svcBlocked = req.change.blocked;
-        return { schemaVersion: 1, action: "apply", operationId: input.operationId, state: "applied", revision: input.expectedRevision + 1 };
-      }
-      return { schemaVersion: 1, action: input.action, operationId: input.operationId, state: "applied", revision: 4 };
-    });
-
-    await f.flush();
-
-    // 1. Google screen with blockedBy="both": must show "支持 Bot 恢复整应用" and send blocked:false while preserving svcBlocked=true!
-    await f.press("Google Calendar");
-    await f.press("支持 Bot 恢复整应用");
-    const googleAppRestorePreview = f.accessRequests.filter(r => r.input.action === "preview" && r.input.target.app === "google").at(-1);
-    assert.deepEqual(googleAppRestorePreview.input.change, { kind: "exception", service: "*", botId: support.botId, blocked: false });
-    await f.press("确认变更");
-    assert.equal(googleState.appBlocked, false);
-    assert.equal(googleState.svcBlocked, true, "restoring whole-app must preserve original service exception");
-    // Now blockedBy="service", so UI must offer "支持 Bot 恢复 Google Calendar"
-    assert.ok(f.lookup("支持 Bot 恢复 Google Calendar"), "service restore button must remain available after whole-app restore");
-    await f.back();
-
-    // 2. ConnectorAccessPanel (GitHub) with blockedBy="both": must show "支持 Bot 恢复整应用" and send blocked:false while preserving svcBlocked=true!
-    await f.press("GitHub");
-    await f.press("支持 Bot 恢复整应用");
-    const ghAppRestorePreview = f.accessRequests.filter(r => r.input.action === "preview" && r.input.target.app === "github").at(-1);
-    assert.deepEqual(ghAppRestorePreview.input.change, { kind: "exception", service: "*", botId: support.botId, blocked: false });
-    await f.press("确认变更");
-    assert.equal(githubState.appBlocked, false);
-    assert.equal(githubState.svcBlocked, true, "restoring whole-app on ConnectorAccessPanel must preserve service exception");
-    assert.ok(f.lookup("支持 Bot 恢复GitHub"), "service restore button must appear when blockedBy transitions from both to service");
-  } finally { f.dispose(); }
-});
-
 test("CET-079 R2 P1-03 App: static custom MCP (bearer) and no-auth preset (Context7) require preview+apply; cancel leaves policy empty and Bot unauthorized", async () => {
   const f = fixture();
   try {
@@ -2096,13 +2068,6 @@ test("CET-079 R2 P1-03 App: static custom MCP (bearer) and no-auth preset (Conte
     });
     f.setAccessHandler(input => {
       if (input.action === "list") {
-        if (input.view === "members") {
-          const actions = policies.get(input.target.instance) ?? [];
-          return {
-            schemaVersion: 1, action: "list", snapshotRevision: 2,
-            items: [{ botId: support.botId, displayName: support.displayName, following: true, blocked: false, blockedBy: null, effectiveActions: actions }],
-          };
-        }
         return {
           schemaVersion: 1, action: "list", snapshotRevision: 2,
           items: servers.map(s => ({
@@ -2123,7 +2088,7 @@ test("CET-079 R2 P1-03 App: static custom MCP (bearer) and no-auth preset (Conte
           before: { kind: "service", policy: { service: "mcp", actions: cur, resource: { kind: "account" }, groupRead: false, scheduleRead: false } },
           after: { kind: "service", policy: input.change.policy },
           affected: { following: 1, excluded: 0, pendingCards: 0, knownSchedules: 0, morePossible: false },
-          upstreamAdded: [], requiresAuth: false, preserveExceptions: true,
+          upstreamAdded: [], requiresAuth: false,
         };
       }
       if (input.action === "apply") {
@@ -2196,9 +2161,6 @@ test("CET-079 R2 P1-04: pending op blocks duplicate apply & preserves original o
     f1.setMailHandler(input => input.action === "list" ? { action: "list", connections: [conn] } : { action: "view", connection: conn });
     f1.setAccessHandler(input => {
       if (input.action === "list") {
-        if (input.view === "members") {
-          return { schemaVersion: 1, action: "list", snapshotRevision: 2, items: [{ botId: support.botId, displayName: support.displayName, following: true, blocked: false, blockedBy: null, effectiveActions: ["read"] }] };
-        }
         return {
           schemaVersion: 1, action: "list", snapshotRevision: 2,
           items: [{
@@ -2215,7 +2177,7 @@ test("CET-079 R2 P1-04: pending op blocks duplicate apply & preserves original o
           schemaVersion: 1, action: "preview", previewId: "prv_dup_1", expiresAt: Date.now() + 60_000, revision: 2,
           before: { connected: true }, after: { connected: false },
           affected: { following: 1, excluded: 0, pendingCards: 0, knownSchedules: 0, morePossible: false },
-          upstreamAdded: [], requiresAuth: false, preserveExceptions: true,
+          upstreamAdded: [], requiresAuth: false,
         };
       }
       if (input.action === "apply") {
@@ -2250,7 +2212,7 @@ test("CET-079 R2 P1-04: pending op blocks duplicate apply & preserves original o
             schemaVersion: 1, action: "preview", previewId: "prv_dup_2", expiresAt: Date.now() + 60_000, revision: 2,
             before: { connected: true }, after: { connected: false },
             affected: { following: 1, excluded: 0, pendingCards: 0, knownSchedules: 0, morePossible: false },
-            upstreamAdded: [], requiresAuth: false, preserveExceptions: true,
+            upstreamAdded: [], requiresAuth: false,
           },
         },
       ),
@@ -2282,9 +2244,6 @@ test("CET-079 R2 P1-04: pending op blocks duplicate apply & preserves original o
     f2.setMailHandler(input => input.action === "list" ? { action: "list", connections: [conn] } : { action: "view", connection: conn });
     f2.setAccessHandler(input => {
       if (input.action === "list") {
-        if (input.view === "members") {
-          return { schemaVersion: 1, action: "list", snapshotRevision: 2, items: [{ botId: support.botId, displayName: support.displayName, following: true, blocked: false, blockedBy: null, effectiveActions: ["read"] }] };
-        }
         return {
           schemaVersion: 1, action: "list", snapshotRevision: 2,
           items: [{
@@ -2301,7 +2260,7 @@ test("CET-079 R2 P1-04: pending op blocks duplicate apply & preserves original o
           schemaVersion: 1, action: "preview", previewId: "prv_fail_store", expiresAt: Date.now() + 60_000, revision: 2,
           before: { connected: true }, after: { connected: false },
           affected: { following: 1, excluded: 0, pendingCards: 0, knownSchedules: 0, morePossible: false },
-          upstreamAdded: [], requiresAuth: false, preserveExceptions: true,
+          upstreamAdded: [], requiresAuth: false,
         };
       }
       if (input.action === "apply") {

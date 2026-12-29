@@ -56,7 +56,7 @@ export declare class BotCliConnections {
     close(): void;
     advertised(): BotCliConnectorsContext | undefined;
     isConfigured(connector: BotCliConnector): boolean;
-    turnVersion(session: BotSessionActor, connector: BotCliConnector): (number | undefined)[];
+    turnVersion(session: BotSessionActor, connector: BotCliConnector): (string | undefined)[];
     isEnabledForBot(session: BotSessionActor, connector: BotCliConnector, scene?: ConnectorScene): boolean;
     request(session: BotSessionActor, request: BotCliConnectionRequest): Promise<BotCliConnectionResponse>;
     availableActionsForSession(session: BotSessionActor, connector: BotCliConnector, service: string, scene?: ConnectorScene): readonly string[];
@@ -67,7 +67,6 @@ export declare class BotCliConnections {
         readonly approvedSnapshot?: import("./connector-access.ts").ConnectorExecutionSnapshot;
         readonly beforeOutbound?: () => void;
     }): Promise<CliExecResult>;
-    private isDisabledForBot;
     private view;
     private start;
     private startGitHub;

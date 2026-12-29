@@ -1,12 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Pressable, Switch, Text, TextInput, View } from "react-native";
+import { Switch, Text, TextInput, View } from "react-native";
 import {
   BotError,
   listBotConnectorServiceSpecs,
   type BotConnectorAccessResponse,
   type BotConnectorAccessRow,
   type BotConnectorChangeRequest,
-  type BotConnectorMemberRow,
   type BotConnectorPolicy,
   type BotConnectorServiceSpec,
   type BotConnectorTarget,
@@ -21,12 +20,12 @@ import {
   formatServiceLabel,
   isTerminalConnectorOpState,
   listAllAccessRows,
-  listAllMemberRows,
   loadPendingConnectorOp,
   ConnectorOpStorageError,
   type PendingConnectorSettingOp,
 } from "../store/bot-connector-access.ts";
 import type { BotStore } from "../store/bot-store.ts";
+import { ShieldIcon } from "../ui/codex/icons.tsx";
 import { ActionButton, Hint, text } from "../ui/codex/Primitives.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
 import { ConnectorCardRow, ConnectorInfoCard, ConnectorStatusBadge } from "./connector-ui.tsx";
@@ -38,18 +37,17 @@ export type ConnectorPreviewBundle = {
 };
 
 /**
- * Shared confirmation card rendered BEFORE every connector permission change, expansion,
- * single-Bot exception, or disconnect. Displays before/after diff, affected/excluded Bots,
- * pending approvals that will be invalidated, schedules, and upstream auth delta.
+ * Show the scope, approvals, schedules and upstream auth delta before changing account access.
  */
-export function ConnectorPreviewCard({ preview, busy, onConfirm, onCancel, confirmLabel }: {
+export function ConnectorPreviewCard({ context, preview, busy, onConfirm, onCancel, confirmLabel }: {
+  context: BotContextV1;
   preview: ConnectorPreviewBundle;
   busy: boolean;
   onConfirm: () => void;
   onCancel: () => void;
   confirmLabel?: string;
 }) {
-  const diff = describePreviewDiff(preview.response);
+  const diff = describePreviewDiff(preview.response, context);
   const buttonLabel = confirmLabel
     ?? (preview.response.requiresAuth ? "确认并前往授权" : preview.dangerous ? "确认执行" : "确认变更");
   return (
@@ -60,7 +58,7 @@ export function ConnectorPreviewCard({ preview, busy, onConfirm, onCancel, confi
       >
         <ConnectorCardRow label="变更前" subtitle={diff.beforeText} />
         <ConnectorCardRow label="变更后" divider subtitle={diff.afterText} />
-        <ConnectorCardRow label="影响对象" divider value={diff.impactSummary} />
+        <ConnectorCardRow label="影响对象" divider subtitle={diff.impactSummary} />
         <ConnectorCardRow label="第三方授权" divider subtitle={diff.authSummary} />
         {diff.pendingSummary ? (
           <ConnectorCardRow
@@ -109,7 +107,7 @@ export function PendingOpRecoveryCard({ pendingOp, busy, onCheckStatus, onCancel
       hint="网络中断或重启后已保留原操作号，请先核实结果，不要盲目重复提交。"
     >
       <ConnectorCardRow
-        label={pendingOp.label || "待核实权限操作"}
+        label="待核实权限操作"
         subtitle={`操作号 ${pendingOp.operationId.slice(0, 14)}… · 修订 ${pendingOp.revision}`}
       />
       <ConnectorCardRow label="核实原操作结果" divider disabled={busy} onPress={onCheckStatus} />
@@ -174,7 +172,7 @@ function accessError(error: unknown, fallback: string): string {
   if (error instanceof ConnectorOpStorageError) return error.message;
   if (error instanceof BotError) {
     if (error.code === "connector/conflict") return "权限设置已更新，请刷新后重新预览。";
-    if (error.code === "permission/denied") return "当前账号或此 Bot 无权执行此操作。";
+    if (error.code === "permission/denied") return "当前账号无权执行此操作。";
     if (error.code === "capability/unavailable") return "当前节点未开启该连接器或权限能力。";
     if (error.code === "auth/expired") return "预览或授权已过期，请重新预览。";
     if (error.code === "protocol/args-invalid") return error.message || "权限参数不完整或无效。";
@@ -264,14 +262,12 @@ export function ConnectorPendingOpBanner({ store, context, target, disabled, ref
 }
 
 /**
- * Unified service-policy, two-way Bot member lookup, whole-app & single-service exception manager,
- * and persisted pending-op recovery section for QQ Mail, GitHub, Feishu, WeCom, and MCP screens.
+ * Account service permissions and pending-op recovery for mail, CLI and MCP connections.
  */
 export function ConnectorAccessManager({
   store,
   context,
   target,
-  currentBotId,
   disabled,
   refreshTick,
   onNeedsAuth,
@@ -281,7 +277,6 @@ export function ConnectorAccessManager({
   store: BotStore;
   context: BotContextV1;
   target: BotConnectorTarget;
-  currentBotId: string;
   disabled?: boolean;
   refreshTick?: number;
   onNeedsAuth?: (operationId: string, policy: BotConnectorPolicy) => void;
@@ -297,7 +292,6 @@ export function ConnectorAccessManager({
   const specs = useMemo(() => listBotConnectorServiceSpecs(stableTarget.app), [stableTarget.app]);
   const [activeService, setActiveService] = useState<string>(specs[0]?.service ?? "");
   const [rows, setRows] = useState<readonly BotConnectorAccessRow[]>([]);
-  const [members, setMembers] = useState<readonly BotConnectorMemberRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [editing, setEditing] = useState(false);
@@ -326,19 +320,13 @@ export function ConnectorAccessManager({
     try {
       const storage = store.getConnectorOpStorage?.();
       const [allRows, savedOp] = await Promise.all([
-        listAllAccessRows(store, context, { view: "apps" }, signal),
+        listAllAccessRows(store, context, signal),
         loadPendingConnectorOp(storage, context.accountId, context.nodeId, stableTarget),
       ]);
       if (!mounted.current || signal?.aborted) return;
       const targetRows = allRows.filter(r => r.target.app === stableTarget.app && r.target.instance === stableTarget.instance);
       setRows(targetRows);
       setPendingOp(savedOp);
-      const svc = spec?.service;
-      if (svc) {
-        const mem = await listAllMemberRows(store, context, stableTarget, svc, signal).catch(() => []);
-        if (!mounted.current || signal?.aborted) return;
-        setMembers(mem);
-      }
     } catch (error) {
       if (mounted.current && !signal?.aborted) {
         setLocalError(accessError(error, "无法读取连接器权限设置，请刷新重试。"));
@@ -346,7 +334,7 @@ export function ConnectorAccessManager({
     } finally {
       if (mounted.current && !signal?.aborted) setLoading(false);
     }
-  }, [context, spec?.service, stableTarget, store]);
+  }, [context, stableTarget, store]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -376,7 +364,7 @@ export function ConnectorAccessManager({
     setBusy(true);
     setLocalError(null);
     try {
-      const latestRows = await listAllAccessRows(store, context, { view: "apps" });
+      const latestRows = await listAllAccessRows(store, context);
       const latestRev = latestRows.find(r => r.target.app === target.app && r.target.instance === target.instance)?.revision ?? slotRevision;
       const res = await store.connectorAccess(context, {
         schemaVersion: 1,
@@ -422,7 +410,8 @@ export function ConnectorAccessManager({
       setPendingOp(null);
       await loadData();
       onApplied?.();
-      onNotice?.(applied.state === "applied" ? "权限设置已生效。" : "权限变更未生效，请核对当前状态。");
+      onNotice?.(applied.state === "applied" ? "权限设置已生效。" : isTerminalConnectorOpState(applied.state)
+        ? "权限变更未生效，请核对当前状态。" : "权限变更结果待核实，请查询原操作。");
     } catch (error) {
       if (mounted.current) {
         setPreview(null);
@@ -510,6 +499,7 @@ export function ConnectorAccessManager({
 
       {preview ? (
         <ConnectorPreviewCard
+          context={context}
           preview={preview}
           busy={effectiveBusy}
           onConfirm={() => void confirmPreview()}
@@ -528,7 +518,6 @@ export function ConnectorAccessManager({
                 key={item.service}
                 divider={idx > 0}
                 label={`${formatServiceLabel(item.service)}${active ? "（当前查看）" : ""}`}
-                subtitle={row ? `跟随 ${row.following} 只${row.excluded ? ` · 关闭 ${row.excluded} 只` : ""}` : "未开放"}
                 value={<ConnectorStatusBadge label={formatPolicySummary(pol)} tone={pol.actions.length > 0 ? "connected" : "idle"} />}
                 disabled={effectiveBusy}
                 onPress={() => {
@@ -686,10 +675,20 @@ export function ConnectorAccessManager({
         </ConnectorInfoCard>
       ) : null}
 
-      {!preview && !editing ? (
+      {!preview && !editing && target.app === "mcp" ? (
+        <ConnectorInfoCard title="账号权限">
+          <ConnectorCardRow
+            label="访问范围"
+            leading={<ShieldIcon color={colors.textSecondary} />}
+            value={loading ? "读取中…" : localError ? "待核实" : formatPolicySummary(activePolicy)}
+            disabled={effectiveBusy || loading || !!pendingOp}
+            onPress={startEditing}
+          />
+        </ConnectorInfoCard>
+      ) : !preview && !editing ? (
         <ConnectorInfoCard
           title={`${formatServiceLabel(spec.service)} · 权限与动作范围`}
-          hint={disabledNotes[0] || "同账号同节点所有未关闭的 Bot 默认共享已开放范围，写入均须逐次确认。"}
+          hint={disabledNotes[0] || "调整服务权限会影响当前账号在此节点的访问范围，写入均须逐次确认。"}
         >
           <ConnectorCardRow
             label="当前开放动作"
@@ -704,95 +703,6 @@ export function ConnectorAccessManager({
             disabled={effectiveBusy || loading || !!pendingOp}
             onPress={startEditing}
           />
-        </ConnectorInfoCard>
-      ) : null}
-
-      {!preview ? (
-        <ConnectorInfoCard
-          title={`${formatServiceLabel(spec.service)} · 获权 Bot 与单 Bot 例外`}
-          hint="支持关闭整应用或仅关闭当前服务。单独关闭后，扩权、重连或重启均不会自动恢复。"
-        >
-          {members.length === 0 ? (
-            <ConnectorCardRow label={loading ? "正在加载 Bot 列表…" : "暂无可管理 Bot"} subtitle="新建 Bot 将自动跟随已开放服务。" />
-          ) : members.map((member, idx) => {
-            const appBlocked = member.blocked && (member.blockedBy === "app" || member.blockedBy === "both");
-            const svcBlocked = member.blocked && (member.blockedBy === "service" || member.blockedBy === "both");
-            const statusText = appBlocked && svcBlocked
-              ? `已整应用关闭，且保留「${formatServiceLabel(spec.service)}」单独关闭`
-              : appBlocked
-                ? "已整应用单独关闭"
-                : svcBlocked
-                  ? `已单独关闭「${formatServiceLabel(spec.service)}」`
-                  : member.effectiveActions.length > 0
-                    ? `跟随账号：${member.effectiveActions.map(formatActionLabel).join("、")}`
-                    : "未开放";
-            return (
-              <View
-                key={member.botId}
-                style={{
-                  padding: metrics.space.lg,
-                  gap: metrics.space.sm,
-                  borderTopWidth: idx > 0 ? 1 : 0,
-                  borderTopColor: colors.border,
-                }}
-              >
-                <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: metrics.space.sm }}>
-                  <View style={{ flex: 1 }}>
-                    <Text style={text(fonts.body, { color: colors.text, weight: "600" })}>
-                      {member.displayName}{member.botId === currentBotId ? "（当前）" : ""}
-                    </Text>
-                    <Text style={text(fonts.small, { color: colors.textSecondary })}>
-                      {statusText}
-                    </Text>
-                  </View>
-                  <ConnectorStatusBadge
-                    label={member.blocked ? "已关闭" : member.effectiveActions.length > 0 ? "可用" : "未开放"}
-                    tone={member.blocked ? "warn" : member.effectiveActions.length > 0 ? "connected" : "idle"}
-                  />
-                </View>
-                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.sm }}>
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel={`${member.displayName} ${appBlocked ? "恢复整应用" : "整应用关闭"}`}
-                    disabled={effectiveBusy || !!pendingOp}
-                    onPress={() => void requestPreview(
-                      { kind: "exception", service: "*", botId: member.botId, blocked: !appBlocked },
-                      appBlocked ? `恢复「${member.displayName}」整应用访问` : `整应用关闭「${member.displayName}」`,
-                      !appBlocked,
-                    )}
-                    style={{
-                      paddingHorizontal: metrics.space.md, paddingVertical: metrics.space.xs,
-                      borderRadius: 999, borderWidth: 1, borderColor: colors.border,
-                    }}
-                  >
-                    <Text style={text(fonts.small, { color: appBlocked ? colors.text : colors.danger })}>
-                      {appBlocked ? "恢复整应用" : "整应用关闭"}
-                    </Text>
-                  </Pressable>
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel={`${member.displayName} ${svcBlocked ? `恢复${formatServiceLabel(spec.service)}` : `关闭${formatServiceLabel(spec.service)}`}`}
-                    disabled={effectiveBusy || !!pendingOp}
-                    onPress={() => void requestPreview(
-                      { kind: "exception", service: spec.service, botId: member.botId, blocked: !svcBlocked },
-                      svcBlocked
-                        ? `恢复「${member.displayName}」的${formatServiceLabel(spec.service)}访问`
-                        : `仅关闭「${member.displayName}」的${formatServiceLabel(spec.service)}`,
-                      !svcBlocked,
-                    )}
-                    style={{
-                      paddingHorizontal: metrics.space.md, paddingVertical: metrics.space.xs,
-                      borderRadius: 999, borderWidth: 1, borderColor: colors.border,
-                    }}
-                  >
-                    <Text style={text(fonts.small, { color: svcBlocked ? colors.text : colors.textSecondary })}>
-                      {svcBlocked ? `恢复${formatServiceLabel(spec.service)}` : `关闭${formatServiceLabel(spec.service)}`}
-                    </Text>
-                  </Pressable>
-                </View>
-              </View>
-            );
-          })}
         </ConnectorInfoCard>
       ) : null}
     </>

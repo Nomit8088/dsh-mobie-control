@@ -1,4 +1,5 @@
 import type { BotConnectorHint, BotContextV1, BotGoogleService } from "@dsh-mobile/protocol";
+import { listAllAccessRows } from "./bot-connector-access.ts";
 import type { BotStore } from "./bot-store.ts";
 
 export interface ConnectorRequest {
@@ -41,19 +42,15 @@ export async function connectorGuide(store: BotStore, context: BotContextV1, req
         : connector === "feishu" ? "calendar"
         : connector === "wecom" ? "doc"
         : connector;
-      const list = await store.connectorAccess(context, {
-        schemaVersion: 1, action: "list", view: "bot", botId: context.botId, limit: 50,
-      }, signal);
-      if (!current() || list.action !== "list") return null;
-      const row = (list.items as readonly import("@dsh-mobile/protocol").BotConnectorAccessRow[])
-        .find(item => item.target.app === targetApp && item.service === targetService);
+      const rows = await listAllAccessRows(store, context, signal);
+      if (!current() || !store.isCurrentConnectorAccess(context)) return null;
+      const row = rows.find(item => item.target.app === targetApp && item.service === targetService);
       if (!row) return "去连接";
-      if (row.blocked) return "恢复此 Bot";
-      if (row.connection === "reauthorize" || row.reason === "reauthorize") return "重新连接";
-      if (row.connection === "disconnected" || row.policy.actions.length === 0) {
+      if (row.connection === "reauthorize") return "重新连接";
+      if (row.connection === "disconnected") {
         return connector === "google" && targetService === "calendar" ? "连接 Google 日历" : "去连接";
       }
-      return null;
+      return row.policy.actions.length === 0 ? "连接设置" : null;
     }
     const view = connector === "google" ? await store.googleConnection(context, { action: "view" }, signal)
       : connector === "mail" ? await store.mailConnection(context, { action: "view", provider: "qq" }, signal)
@@ -63,11 +60,7 @@ export async function connectorGuide(store: BotStore, context: BotContextV1, req
     if (!connection) return "去连接";
     if ("connector" in connection && connection.connector !== connector) return null;
     if (connection.state === "reauthorize") return "重新连接";
-    if ("enabledForBot" in connection && !connection.enabledForBot) return "恢复此 Bot";
-    if ("services" in connection && service) {
-      if (!connection.services.includes(service)) return "去连接";
-      if (!connection.grantedServices.includes(service)) return "恢复此 Bot";
-    }
+    if ("services" in connection && service && !connection.services.includes(service)) return "去连接";
     return null;
   } catch (error) {
     // A denial or stale connection must never become a hint about the account.

@@ -7,6 +7,7 @@ interface RequestScope {
     archived(id: string): boolean;
     accountId: string;
     signal: AbortSignal;
+    captureBlankTeamRead?: () => Promise<void>;
     captureSubagent?: CaptureSubagent;
     verifyTimelineBinding?: (binding: Record<string, unknown>) => void;
 }

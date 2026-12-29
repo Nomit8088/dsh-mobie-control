@@ -26,6 +26,7 @@ import {
   type ConnectorPreviewBundle,
 } from "./ConnectorAccessPanel.tsx";
 import { findMcpPresetByUrl } from "./mcp-presets.ts";
+import { McpToolDirectory } from "./McpToolDirectory.tsx";
 import {
   ConnectorCardRow,
   ConnectorDetailHero,
@@ -65,7 +66,7 @@ function connectionLabel(server: BotMcpServer) {
 
 const attemptNotices: Record<BotMcpAttemptState, string> = {
   pending: "尚未完成授权。请在浏览器确认后返回检查。",
-  connected: "MCP OAuth 授权已完成，已自动同步工具列表并启用。",
+  connected: "MCP OAuth 授权已完成，正在刷新工具目录。",
   failed: "MCP 授权未完成，请重试。",
   expired: "授权请求已过期，请重新发起授权。",
   cancelled: "已取消本次授权。",
@@ -141,7 +142,7 @@ export function BotMcpConnectionScreen({ store, target, isCurrent, onClose }: {
       <ConnectorDetailHero
         icon="mcp"
         title="自定义远程 MCP"
-        subtitle="连接任意远程 HTTPS MCP 服务，全部 Bot 自动共享"
+        subtitle="连接远程 HTTPS MCP 服务"
         statusLabel={context ? "节点未开启" : "服务未连接"}
         statusTone="muted"
         muted={!!context}
@@ -342,7 +343,7 @@ function McpConnectionPage({ store, context, oauthEnabled, maxServers, isCurrent
         if (result?.action !== "test" || !current(signal)) return;
         upsertLocal(result.server);
         if (result.server.state === "ready") {
-          return `连接成功，已发现 ${result.server.toolCount ?? 0} 个工具。`;
+          return result.server.toolCount === null ? "连接成功，工具数量待核实。" : `连接成功，已发现 ${result.server.toolCount} 个工具。`;
         }
         return result.server.lastError ? `连接失败：${result.server.lastError}` : "连接未就绪，请检查配置或授权。";
       } catch (error) {
@@ -431,7 +432,7 @@ function McpConnectionPage({ store, context, oauthEnabled, maxServers, isCurrent
         }
         if (action.kind === "enable_read" || applied.state === "applied") {
           await readList(signal);
-          return `已为「${action.server.name}」开启只读权限，未单独关闭的 Bot 均可使用。`;
+          return `已为「${action.server.name}」开启账号只读权限。`;
         }
         const result = await request({
           action: "oauth_start",
@@ -550,6 +551,7 @@ function McpConnectionPage({ store, context, oauthEnabled, maxServers, isCurrent
 
       {pendingAction ? (
         <ConnectorPreviewCard
+          context={context}
           preview={pendingAction.preview}
           busy={busy}
           confirmLabel={
@@ -605,6 +607,7 @@ function McpConnectionPage({ store, context, oauthEnabled, maxServers, isCurrent
           <ConnectorDetailHero
             icon="mcp"
             title="自定义远程 MCP"
+            sharingContext={context}
             subtitle="支持任意远程 HTTPS MCP 服务（OAuth 2.1 / Bearer Token / 自定义请求头）"
             statusLabel={view.state === "loading" ? "核实中…" : view.state === "error" ? "读取失败" : `已配置 ${servers.length}/${maxServers}`}
             statusTone={view.state === "error" ? "warn" : servers.some(item => item.state === "ready") ? "connected" : "idle"}
@@ -617,7 +620,7 @@ function McpConnectionPage({ store, context, oauthEnabled, maxServers, isCurrent
             <>
               <ConnectorInfoCard
                 title={`已配置服务（${servers.length}/${maxServers}）`}
-                hint="账号级共享：添加并授权完成后，当前账号下的所有 Bot 自动可用。"
+                hint="工具目录仅显示服务发现的工具，实际调用还要核对账号权限与节点配置。"
               >
                 {servers.length ? servers.map((server, index) => (
                   <ConnectorCardRow
@@ -625,7 +628,7 @@ function McpConnectionPage({ store, context, oauthEnabled, maxServers, isCurrent
                     divider={index > 0}
                     leading={<ConnectorIcon kind={findMcpPresetByUrl(server.url)?.icon ?? "mcp"} size={36} />}
                     label={server.name}
-                    subtitle={`${hostSummary(server.url)}${server.toolCount !== null ? ` · ${server.toolCount} 个工具` : ""}`}
+                    subtitle={`${hostSummary(server.url)}${server.state === "ready" && server.toolCount !== null ? ` · 发现 ${server.toolCount} 个工具` : ""}`}
                     value={<ConnectorStatusBadge label={connectionLabel(server)} tone={stateTones[server.state]} />}
                     onPress={() => setMode({ kind: "detail", serverId: server.serverId })}
                   />
@@ -690,17 +693,18 @@ function McpServerDetail({
         icon={iconKind}
         title={server.name}
         subtitle={server.url}
-        statusLabel={server.state === "ready" ? (server.enabledForBot ? "已就绪 · 当前 Bot 可用" : "已连接 · 当前 Bot 未开启") : connectionLabel(server)}
-        statusTone={server.state === "ready" && !server.enabledForBot ? "idle" : stateTones[server.state]}
+        statusLabel={connectionLabel(server)}
+        statusTone={stateTones[server.state]}
+        sharingContext={context}
       />
 
-      <ConnectorInfoCard title="服务状态" hint="账号级共享：开启权限后当前账号下未单独关闭的 Bot 自动可用。">
+      <ConnectorInfoCard title="服务状态">
         <ConnectorCardRow label="名称" value={server.name} />
         <ConnectorCardRow label="鉴权方式" divider value={authLabel} />
         <ConnectorCardRow label="连接状态" divider value={connectionLabel(server)} subtitle={server.lastError ?? undefined} />
       </ConnectorInfoCard>
 
-      {server.authMode !== "oauth" && (server.state === "needs_auth" || server.state === "error" || (server.state === "ready" && !server.enabledForBot)) ? (
+      {server.authMode !== "oauth" && server.state !== "ready" ? (
         <ActionButton
           label="开启只读权限"
           variant="primary"
@@ -713,7 +717,6 @@ function McpServerDetail({
         store={store}
         context={context}
         target={{ app: "mcp", instance: server.serverId }}
-        currentBotId={context.botId}
         disabled={busy}
         refreshTick={accessRefreshTick}
         onNeedsAuth={opId => onNeedsAuth(opId)}
@@ -741,13 +744,7 @@ function McpServerDetail({
         onPress={onTest}
       />
 
-      <ConnectorInfoCard title={`已发现工具${server.toolCount !== null ? `（${server.toolCount}）` : ""}`}>
-        {server.toolNames && server.toolNames.length > 0 ? server.toolNames.map((toolName, index) => (
-          <ConnectorCardRow key={toolName} divider={index > 0} label={toolName} />
-        )) : (
-          <ConnectorCardRow label="尚未同步工具列表" subtitle="连接就绪或点击上方「测试连接并刷新工具」后展示" />
-        )}
-      </ConnectorInfoCard>
+      <McpToolDirectory server={server} key={server.serverId} />
 
       <ActionButton label="编辑配置" variant="secondary" disabled={busy} onPress={onEdit} />
       <ActionButton label="删除 MCP 服务" variant="danger" disabled={busy} onPress={onDelete} />
