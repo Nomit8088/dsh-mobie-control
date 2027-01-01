@@ -22,6 +22,7 @@ export * from "./turn-diff.ts";
 export * from "./workspace-review.ts";
 export * from "./workspace-management.ts";
 export * from "./dev-preview.ts";
+export * from "./forge.ts";
 export * from "./tailnet.ts";
 export * from "./schedules.ts";
 export * from "./plugin-interactions.ts";

@@ -6,6 +6,7 @@ import {
   base64Encode,
   CAP_ATTACHMENT,
   CAP_DEV_PREVIEW,
+  CAP_FORGE_REVIEW,
   CAP_NAS,
   CAP_NOTIFICATION_PENDING,
   CAP_PENDING_INTERACTION_KEY,
@@ -36,6 +37,13 @@ import {
   parseDevPreviewOpenValue,
   parseDevPreviewPortsValue,
   parseDevPreviewRenewValue,
+  parseForgeDetailValue,
+  parseForgeDiffFilesValue,
+  parseForgeDiffPatchValue,
+  parseForgeListValue,
+  parseForgeSessionBindingsValue,
+  parseForgeSessionLinkValue,
+  parseForgeSessionUnlinkValue,
   parseNotificationEventFrame,
   parsePendingNotificationFrame,
   parseNotificationSubscribeArgs,
@@ -63,6 +71,14 @@ import {
   type DevPreviewCloseValue,
   type DevPreviewOpenValue,
   type DevPreviewPortsValue,
+  type ForgeChangeRequestDetail,
+  type ForgeDiffFilesValue,
+  type ForgeDiffPatchValue,
+  type ForgeListArgs,
+  type ForgeListValue,
+  type ForgeSessionBindingsValue,
+  type ForgeSessionLinkValue,
+  type ForgeSessionUnlinkValue,
   type DevPreviewRenewValue,
   type FileListItem,
   type FileResourceStatValue,
@@ -130,6 +146,7 @@ import { PlatformConnections, type PlatformConnection, type PlatformConnectionSu
 import { PlatformHostConnector } from "./platform-business/host-connector.ts";
 import { canCheckPendingOperation, pendingOperationResult } from "./pending-operations.ts";
 import { WorkspaceManagement } from "./workspace-management.ts";
+import { createForgeReviewController, type ForgeReviewController } from "./forge-review.ts";
 import { applyArchivedFilter, applyArchivedSet } from "../ui/codex/session-organization.ts";
 import { hostAccessDenied, type ComputerAccessCheck } from "./platform-computers.ts";
 import { createPlatformScope, platformFenceMatches, platformScopeKey, platformScopeMatches, type PlatformRuntimeFence, type PlatformScope } from "./platform-scope.ts";
@@ -306,6 +323,7 @@ export class PlatformBusinessStore {
   private readonly options: PlatformBusinessOptions;
   readonly defaultNetwork: PlatformBusinessOptions["defaultNetwork"];
   readonly workspaceManagement: WorkspaceManagement;
+  readonly forgeReview: ForgeReviewController;
   private readonly newSessionDrafts: NewSessionDrafts;
   private readonly deniedDraftHosts = new Map<string, string>();
 
@@ -337,6 +355,7 @@ export class PlatformBusinessStore {
       operationId: () => this.operationId(), now: () => options.account.sampleTrustedTime().now,
       refresh: () => this.listSessions(), select: id => this.selectWorkspace(id), recent: options.recent,
     });
+    this.forgeReview = createForgeReviewController(this);
   }
 
   readonly getSnapshot = (): PlatformBusinessState => this.state;
@@ -3745,6 +3764,84 @@ export class PlatformBusinessStore {
     const isCurrent = () => this.active === active && active.isCurrent();
     const result = await active.rpc.request("dev-preview/close", { previewId }, { isCurrent });
     return parseDevPreviewCloseValue(result);
+  }
+
+  private requireForgeActive() {
+    const active = this.requireSessionRead();
+    if (this.state.mode !== "exclusive" || !this.state.caps.includes(CAP_FORGE_REVIEW)) throw denied();
+    return active;
+  }
+
+  async listForgeChangeRequests(args: ForgeListArgs = {}, signal?: AbortSignal): Promise<ForgeListValue> {
+    const active = this.requireForgeActive();
+    const isCurrent = () => this.active === active && active.isCurrent();
+    const result = await active.rpc.request("forge/list", args, { isCurrent, ...(signal ? { signal } : {}) });
+    this.requireActive(active);
+    return parseForgeListValue(result);
+  }
+
+  async getForgeChangeRequestDetail(url: string, options?: { refresh?: boolean }, signal?: AbortSignal): Promise<ForgeChangeRequestDetail> {
+    const active = this.requireForgeActive();
+    const isCurrent = () => this.active === active && active.isCurrent();
+    const result = await active.rpc.request(
+      "forge/detail",
+      { url, ...(options?.refresh === undefined ? {} : { refresh: options.refresh }) },
+      { isCurrent, ...(signal ? { signal } : {}) },
+    );
+    this.requireActive(active);
+    return parseForgeDetailValue(result);
+  }
+
+  async listForgeDiffFiles(url: string, headSha?: string, signal?: AbortSignal): Promise<ForgeDiffFilesValue> {
+    const active = this.requireForgeActive();
+    const isCurrent = () => this.active === active && active.isCurrent();
+    const result = await active.rpc.request(
+      "forge/diff/files",
+      { url, ...(headSha === undefined ? {} : { headSha }) },
+      { isCurrent, ...(signal ? { signal } : {}) },
+    );
+    this.requireActive(active);
+    return parseForgeDiffFilesValue(result);
+  }
+
+  async readForgeDiffPatch(url: string, path: string, headSha?: string, signal?: AbortSignal): Promise<ForgeDiffPatchValue> {
+    const active = this.requireForgeActive();
+    const isCurrent = () => this.active === active && active.isCurrent();
+    const result = await active.rpc.request(
+      "forge/diff/patch",
+      { url, path, ...(headSha === undefined ? {} : { headSha }) },
+      { isCurrent, ...(signal ? { signal } : {}) },
+    );
+    this.requireActive(active);
+    return parseForgeDiffPatchValue(result);
+  }
+
+  async listForgeSessionBindings(sessionId?: string, signal?: AbortSignal): Promise<ForgeSessionBindingsValue> {
+    const active = this.requireForgeActive();
+    const isCurrent = () => this.active === active && active.isCurrent();
+    const result = await active.rpc.request(
+      "forge/session/bindings",
+      sessionId === undefined ? {} : { sessionId },
+      { isCurrent, ...(signal ? { signal } : {}) },
+    );
+    this.requireActive(active);
+    return parseForgeSessionBindingsValue(result);
+  }
+
+  async linkForgeSession(sessionId: string, url: string, signal?: AbortSignal): Promise<ForgeSessionLinkValue> {
+    const active = this.requireForgeActive();
+    const isCurrent = () => this.active === active && active.isCurrent();
+    const result = await active.rpc.request("forge/session/link", { sessionId, url }, { isCurrent, ...(signal ? { signal } : {}) });
+    this.requireActive(active);
+    return parseForgeSessionLinkValue(result);
+  }
+
+  async unlinkForgeSession(sessionId: string, url: string, signal?: AbortSignal): Promise<ForgeSessionUnlinkValue> {
+    const active = this.requireForgeActive();
+    const isCurrent = () => this.active === active && active.isCurrent();
+    const result = await active.rpc.request("forge/session/unlink", { sessionId, url }, { isCurrent, ...(signal ? { signal } : {}) });
+    this.requireActive(active);
+    return parseForgeSessionUnlinkValue(result);
   }
 }
 

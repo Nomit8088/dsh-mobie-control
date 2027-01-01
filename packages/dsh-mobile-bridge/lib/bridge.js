@@ -29,8 +29,9 @@ import { CAP_SESSION_TURN_DIFF, TURN_DIFF_LIMITS, parseTurnDiffArgs } from "@dsh
 import { TurnDiffService } from "./turn-diff.js";
 import { CAP_WORKSPACE_GIT_DIFF, CAP_WORKSPACE_TREE, WORKSPACE_REVIEW_LIMITS, parseWorkspaceFileReadArgs, parseWorkspaceGitDiffPatchArgs, parseWorkspaceGitDiffSummaryArgs, parseWorkspaceTreeArgs, } from "@dsh-mobile/protocol";
 import { WorkspaceReviewService } from "./workspace-review.js";
-import { CAP_DEV_PREVIEW } from "@dsh-mobile/protocol";
+import { CAP_DEV_PREVIEW, CAP_FORGE_REVIEW, isForgeMethod } from "@dsh-mobile/protocol";
 import { DevPreviewService, HARD_DENIED_INFRA_PORTS, extractPortFromOrigin } from "./dev-preview.js";
+import { ForgeBridgeService } from "./forge.js";
 import { NotificationService } from "./notifications.js";
 import { CAP_NOTIFICATION_PENDING, CAP_NOTIFICATION_SUBSCRIBE, PUSH_CAPABILITY, PUSH_EVENT_LIFETIME_MS } from "@dsh-mobile/protocol";
 import { hostPushEventId } from "./push.js";
@@ -311,6 +312,7 @@ export class Bridge {
     turnDiffs = new TurnDiffService(() => this.optionalService("workspaceChanges"));
     workspaceReview;
     devPreview;
+    forge;
     boundBridgePort = 3780;
     boundAdminPort = 3781;
     platformTest;
@@ -338,6 +340,18 @@ export class Bridge {
             ...(this.config.outboundMaxBytes === undefined ? {} : { maxFrameBytes: this.config.outboundMaxBytes }),
         });
         this.collaboration = new CollaborationService(ctx.sessionController, name => this.optionalService(name), this.activity, this.config.outboundMaxBytes, (level, message) => this.log(level, message));
+        this.forge = new ForgeBridgeService({
+            getService: (name) => this.optionalService(name),
+            controller: ctx.sessionController,
+            listOwnerSessions: async () => {
+                if (!this.sessions)
+                    return [];
+                const res = await this.sessions.list({ archived: "show" });
+                return res.items;
+            },
+            workspaceTitle: (workspaceId) => this.workspaces?.list([]).items.find((w) => w.workspaceId === workspaceId)?.title,
+            ...(this.config.outboundMaxBytes === undefined ? {} : { maxFrameBytes: this.config.outboundMaxBytes }),
+        });
         const dshHome = process.env.DSH_HOME ?? join(homedir(), ".dsh");
         this.dataDir = this.config.dataDir ?? join(dshHome, "mobile-bridge");
         this.knowledgeHost = new KnowledgeHost(this.dataDir, this.config.knowledgeRepositories);
@@ -2159,6 +2173,9 @@ export class Bridge {
         try {
             const args = frame.args;
             const shared = authorization.mode === "shared";
+            if (isForgeMethod(frame.method) && (shared || !this.canUseForge(connection.platformContext))) {
+                throw new BridgeError("permission/denied", "forge requires exclusive owner");
+            }
             if (shared && !PLATFORM_SHARED_METHODS.has(frame.method))
                 throw new BridgeError("protocol/unknown-method");
             if (["control/catalog", "session/settings/get", "session/settings/update", "command/list", "command/execute", "skill/list"].includes(frame.method)
@@ -2732,6 +2749,8 @@ export class Bridge {
                         deviceTools: () => this.requireDeviceTools(),
                         pending: () => this.requirePending(),
                         devPreview: () => this.devPreview,
+                        forge: () => this.forge,
+                        canUseForge: (conn) => this.canUseForge(conn.platformContext),
                         setResponseFence: (reqFrame, fence) => this.responseFences.set(reqFrame, fence),
                     }, connection, frame);
                     if (extensionResponse?.ok)
@@ -3039,6 +3058,14 @@ export class Bridge {
         return !!policy?.fixedOwnerDomainId && policy.mode === "exclusive"
             && policy.exclusiveOwnerAccountId === context.principal.accountId;
     }
+    canUseForge(context) {
+        if (context?.mode !== "exclusive" || !context.actions.includes("session.read"))
+            return false;
+        const policy = this.platformPlane?.authority.effectivePolicy();
+        if (!policy)
+            return false;
+        return policy.mode === "exclusive" && policy.exclusiveOwnerAccountId === context.principal.accountId;
+    }
     collaborationRejection(context, method, negotiatedCaps) {
         if (context?.mode !== "exclusive")
             return new BridgeError("permission/denied", undefined, { reason: "not-exclusive" });
@@ -3074,6 +3101,8 @@ export class Bridge {
         }
         if (!shared && this.canListSessionReferences(context) && this.sessionReferences.available)
             base.push(CAP_SESSION_REFERENCES);
+        if (!shared && this.canUseForge(context) && this.forge.available)
+            base.push(CAP_FORGE_REVIEW);
         const allowed = shared ? base.filter((cap) => PLATFORM_SHARED_METHODS.has(cap) || [CAP_FILE, CAP_FILE_PREVIEW, CAP_FILE_RESOURCE,
             CAP_SESSION_QUEUE, CAP_SESSION_ATTACHMENT, CAP_SESSION_RESUME, CAP_NOTIFICATION_SUBSCRIBE, CAP_NOTIFICATION_PENDING, CAP_PENDING_INTERACTION_KEY, CAP_PLUGIN_INTERACTIONS, CAP_ATTACHMENT,
             ...SCHEDULE_CAPABILITIES].includes(cap)) : base;
@@ -3304,6 +3333,8 @@ export class Bridge {
         for (const cap of BRIDGE_CAPABILITIES) {
             // Negotiated only for the authenticated platform owner, never generic/Bot connections.
             if (collaborationMethods.some(method => method === cap))
+                continue;
+            if (cap === CAP_FORGE_REVIEW)
                 continue;
             if (cap === CAP_PLUGIN_INTERACTIONS && !this.pluginInteractionsProvided)
                 continue;

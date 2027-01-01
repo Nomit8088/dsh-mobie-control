@@ -1,7 +1,9 @@
-import { CAP_WORKSPACE_LIST, type ArchivedFilter } from "@dsh-mobile/protocol";
+import { CAP_WORKSPACE_LIST, type ArchivedFilter, type ForgeSessionBindingItem } from "@dsh-mobile/protocol";
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ComponentProps, type ReactNode } from "react";
 import { AppState, FlatList, Keyboard, Pressable, RefreshControl, StyleSheet, Text, TextInput, View, type FlatListProps } from "react-native";
+import { pickPrimaryForgeBinding, type ForgeSemanticKind } from "../../store/forge-review.ts";
 import { visiblePlatformSessions, type PlatformBusinessSession, type PlatformBusinessStore } from "../../store/platform-business.ts";
+import { ForgeStatusPrIcon, MonoPlatformIcon } from "./ForgeIcons.tsx";
 import { taskPercent, type HomeTask } from "../../store/home-tasks.ts";
 import type { RecentPlatformHost } from "../../store/platform-recent.ts";
 import { hostTargetKey, type MutedTargetRule, type UnreadEntry } from "../../store/notification-prefs.ts";
@@ -48,6 +50,7 @@ export interface WorkbenchListReader {
 
 export function PlatformBusinessPanel({ business, visible, computerTitle, renderHeader, renderTopSection, renderCachedSessions,
   recentHosts, onSelectRecentWorkspace, onPickComputer, listReaders, onRefreshTasks, taskItems = [],
+  forgeBindingsBySession, forgeEligible = false, onOpenForgeDetail,
   unread, mutedTargets, outboxCount, readPreferredWorkspace, onWorkspaceChange, onNewSession, onToast, searchBridge, onSearchAvailable }: {
   business: PlatformBusinessStore;
   visible: boolean;
@@ -60,6 +63,9 @@ export function PlatformBusinessPanel({ business, visible, computerTitle, render
   listReaders?: Map<string, WorkbenchListReader>;
   onRefreshTasks?: () => void;
   taskItems: readonly HomeTask[];
+  forgeBindingsBySession?: ReadonlyMap<string, readonly ForgeSessionBindingItem[]> | undefined;
+  forgeEligible?: boolean | undefined;
+  onOpenForgeDetail?: ((url: string) => void) | undefined;
   renderCachedSessions?: ((status: ReactNode) => ReactNode) | undefined;
   unread?: Readonly<Record<string, UnreadEntry>> | undefined;
   mutedTargets?: Readonly<Record<string, MutedTargetRule>> | undefined;
@@ -480,9 +486,23 @@ export function PlatformBusinessPanel({ business, visible, computerTitle, render
     const timeLabel = formatRelativeTime(row.updatedAt, recentClock);
     const activity = activityBySession.get(row.sessionId) ?? (row.running ? "运行中" : undefined);
     const percent = progressBySession.get(row.sessionId);
+    const boundCrs = forgeEligible ? forgeBindingsBySession?.get(row.sessionId) : undefined;
+    const primaryCr = boundCrs && boundCrs.length > 0 ? pickPrimaryForgeBinding(boundCrs) : null;
+    const firstCr = primaryCr?.item;
+    const firstCrKind: ForgeSemanticKind | null = primaryCr?.status.kind ?? null;
+    const isDarkSurface = colors.bg === "#1B1D24";
+    const firstCrColor = firstCrKind === "mergeable"
+      ? (isDarkSurface ? "#6ED5AD" : "#059669")
+      : firstCrKind === "failed"
+        ? (isDarkSurface ? "#FF828A" : "#DC2626")
+        : firstCrKind === "review"
+          ? (isDarkSurface ? "#FFC17A" : "#D97706")
+          : firstCrKind === "merged"
+            ? (isDarkSurface ? "#C5B6FF" : "#7C3AED")
+            : colors.textSecondary;
     const context = [...(pendingLabels ?? []), activity, percent !== undefined && `加权进度 ${percent}%`, waiting, recentLabel, row.pinned && "置顶",
       pendingCount > 0 && `${pendingCount} 项待处理`, showSessionUnread && "有未读消息", showSessionUnread && hostMuted && "已静音",
-      archived && "已归档", workspaceLabel].filter(Boolean).join(" · ");
+      archived && "已归档", workspaceLabel, firstCr && `${firstCr.prefix}${firstCr.key.number}`].filter(Boolean).join(" · ");
     const reorder = reorderActions.get(row.sessionId);
     const grip = reorder && (reorder.up || reorder.down)
       ? <HomeSessionGrip row={row} label={title} disabled={busy || refreshing} canMoveUp={reorder.up} canMoveDown={reorder.down} />
@@ -517,6 +537,44 @@ export function PlatformBusinessPanel({ business, visible, computerTitle, render
       {row.pinned && <HomePinnedBadge />}
       {archived && <Text style={muted}>已归档</Text>}
       {workspaceLabel && <Text numberOfLines={1} ellipsizeMode="middle" style={[muted, { maxWidth: "100%" }]}>{workspaceLabel}</Text>}
+      {firstCr && firstCrKind && (
+        onOpenForgeDetail ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`查看关联变更请求 ${firstCr.shortRepo} ${firstCr.prefix}${firstCr.key.number}，${primaryCr?.status.label ?? ""}`}
+            hitSlop={6}
+            onPress={(event) => {
+              event.stopPropagation?.();
+              onOpenForgeDetail(firstCr.key.url);
+            }}
+            style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 3.5, opacity: pressed ? 0.65 : 1 })}
+          >
+            <ForgeStatusPrIcon kind={firstCrKind} size={12.5} color={firstCrColor} />
+            <MonoPlatformIcon forge={firstCr.key.forge} size={11} color={firstCrColor} />
+            <Text style={text(fonts.micro + 0.5, { mono: true, color: firstCrColor, weight: "600", fontVariant: ["tabular-nums"] })}>
+              {`${firstCr.prefix}${firstCr.key.number}`}
+            </Text>
+            {boundCrs && boundCrs.length > 1 ? (
+              <Text style={text(fonts.micro, { color: colors.textTertiary, fontVariant: ["tabular-nums"] })}>
+                {`+${boundCrs.length - 1}`}
+              </Text>
+            ) : null}
+          </Pressable>
+        ) : (
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 3.5 }}>
+            <ForgeStatusPrIcon kind={firstCrKind} size={12.5} color={firstCrColor} />
+            <MonoPlatformIcon forge={firstCr.key.forge} size={11} color={firstCrColor} />
+            <Text style={text(fonts.micro + 0.5, { mono: true, color: firstCrColor, weight: "600", fontVariant: ["tabular-nums"] })}>
+              {`${firstCr.prefix}${firstCr.key.number}`}
+            </Text>
+            {boundCrs && boundCrs.length > 1 ? (
+              <Text style={text(fonts.micro, { color: colors.textTertiary, fontVariant: ["tabular-nums"] })}>
+                {`+${boundCrs.length - 1}`}
+              </Text>
+            ) : null}
+          </View>
+        )
+      )}
     </HomeSessionRow>;
   }
 
@@ -614,7 +672,7 @@ export function PlatformBusinessPanel({ business, visible, computerTitle, render
         scrollEventThrottle={16}
         maintainVisibleContentPosition={{ minIndexForVisible: 1, autoscrollToTopThreshold: 1 }}
         data={treeItems}
-        extraData={[pendingBySession, activityBySession, recentClock, recentLabels, state.archivedFilter, busy, canOpen, groupOverrides, unread, mutedTargets]}
+        extraData={[pendingBySession, activityBySession, recentClock, recentLabels, state.archivedFilter, busy, canOpen, groupOverrides, unread, mutedTargets, forgeBindingsBySession, forgeEligible]}
         keyExtractor={(item) => item.key}
         style={{ flex: 1 }}
         keyboardShouldPersistTaps="handled"
@@ -661,7 +719,7 @@ export function PlatformBusinessPanel({ business, visible, computerTitle, render
         onLayout={event => drag.onViewport(event.nativeEvent.layout.height)}
         onScroll={event => { drag.onScroll(event.nativeEvent.contentOffset.y); reading.scroll(event.nativeEvent.contentOffset.y); }}
         scrollEventThrottle={16}
-        extraData={[pendingBySession, activityBySession, recentClock, recentLabels, state.archivedFilter, busy, canReorder, canOpen, unread, mutedTargets]}
+        extraData={[pendingBySession, activityBySession, recentClock, recentLabels, state.archivedFilter, busy, canReorder, canOpen, unread, mutedTargets, forgeBindingsBySession, forgeEligible]}
         keyExtractor={(row) => row.sessionId}
         style={{ flex: 1 }}
         keyboardShouldPersistTaps="handled"

@@ -4,10 +4,11 @@
 
 ## Unreleased
 
+- CET-086 新增可选能力位 `forge/review/v1` 及 7 项 `forge/*` 只读评审与会话关联 RPC（`forge/list`、`forge/detail`、`forge/diff/files`、`forge/diff/patch`、`forge/session/bindings`、`forge/session/link`、`forge/session/unlink`）。运行时懒探测 DSH `0.4.0-rc.1` 内置 `ctx.forge` 与 `ctx.forgeSession`（不写入 `inject`），严格限定独占实例所有者（共享或非所有者返回 `permission/denied`），按规范 URL 与 `(forge, host, repository, number)` 隔离跨平台多主机同号请求，单文件 Diff 遵守帧字节预算，多对多会话绑定复用 `forgeSession.track`/`dismiss` 与冷投影。已重建 `lib/`；真实 DSH Forge 仓库联调待验。
+
 - CET-080 增加可选[本人待办与原件核验](../../docs/bridge/development.md#原件与本人待办核验)，按原轮核实未决卡、文本创建与完整读回。独占本人可对明确授权的原交付物按用途核验。
 
 - CET-080 增加[原号清单观察](../../docs/shared/protocol.md#工作查证只读契约)。只在双重签名范围、原工作区和原运行均可复核时返回清单通过数。旧端沿用原号状态查询。
-
 - CET-031 增加可协商的独占会话 Timeline 只读摘要，逐会话核权，省略无法证明的进度。
 - CET-084 增加工作区管理检查、归档预览和 SQLite 原操作回执。更换注册表或管理提供者后停止使用旧预览，重启查证同时核对原回执、归档集和置顶集。写入取决于宿主的原子复核与持久查证能力。标准 RC1 不开放新增写入，不调用原生整区归档。
 - 修复工作台新建会话显式开启或关闭 Agent Team 时，首条消息因 `session/not-found` 无法发送的问题。独占实例所有者可在首轮开始前读写经本机环境和身份核验的空白主会话 Team 设置。时间线、子代理发信和会话列表仍排除空白会话。

@@ -22,6 +22,7 @@ export * from "./turn-diff.js";
 export * from "./workspace-review.js";
 export * from "./workspace-management.js";
 export * from "./dev-preview.js";
+export * from "./forge.js";
 export * from "./tailnet.js";
 export * from "./schedules.js";
 export * from "./plugin-interactions.js";

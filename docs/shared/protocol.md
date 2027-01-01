@@ -4,6 +4,21 @@
 
 托管首页沿用当前账号、手机登记、租约、可见会话及话题的读取权限。电脑优先使用 `session/list/page`，未协商才使用 `session/list`，再核对 `pending/list`。不得因权限拒绝改用范围更宽的旧请求。待办键包含电脑绑定、会话、种类和请求号，可用时再核对 `interactionKey`。未查到待办不能证明已结算。回合成功只记录该轮，审批受理、取消、中断和未知都不能证明任务完成。
 
+## 工作台代码评审（Forge v1）
+
+CET-086 一期在托管 `/mobile/v3` 新增可选能力位 `forge/review/v1`（见[协议定义](../../packages/mobile-protocol/src/forge.ts)）。仅在独占实例所有者连接且宿主已加载内置 Forge 服务（`ctx.forge` 与 `ctx.forgeSession`）时宣告；共享实例或未启用 `forge-bundle` 的宿主不宣告该能力。
+
+所有请求与响应均以规范 URL 与 `{ forge, host, repository, number, url }` 作为稳定主键（跨平台、多主机、跨仓库的同号请求如 GitHub `#86` 与自建 GitLab `!86` 严格隔离）。一期提供只读评审查询与多对多已有 DSH 会话关联：
+
+| 方法 | 参数与约束 | 响应与边界 |
+| --- | --- | --- |
+| `forge/list` | 可选 `filter`（`all` / `mergeable` / `authored` / `involved`）、`refresh`、`limit` | 汇总各源的变更请求摘要、四类计数、源状态与 `linkedSessionIds` |
+| `forge/detail` | 规范 `url`、可选 `refresh` | 详情概要、状态检查列表、评审人、动态时间线与关联会话列表 |
+| `forge/diff/files` | 规范 `url`、可选 `headSha` | 文件变更索引与增删行数，供 App 复用全屏高亮审阅 |
+| `forge/diff/patch` | 规范 `url`、`path`、可选 `headSha` | 单文件补丁；超出单帧字节预算或二进制文件返回 `too-large` / `binary` |
+| `forge/session/bindings` | 可选 `sessionId` | 基于当前所有者可见会话的 `forgeChangeRequests` 投影与实时服务返回双向绑定 |
+| `forge/session/link` / `forge/session/unlink` | `sessionId`、规范 `url` | 复用宿主 `ctx.forgeSession.track` / `dismiss` 绑定或解绑已有会话，并落盘同步 |
+
 共享连接协商 `session/access/v1` 或 `session/operation/get` 后，可在重读原会话待办时用 `{operationId}` 查询已登记的审批和提问。要求操作号、会话和交互相符，返回 `committed`、`error` 为空且无消息发送等其他操作的字段值，才确认该笔结算。冲突、无记录、无权或证据不全均不能重发。独占连接不使用这一共享方法。
 
 独占连接另行协商 `session/timeline/overview/get`，同时要求 `session/timeline/get`。请求 `sessionIds` 为 1 至 20 个不同的已获权会话 ID。响应 `items` 只含原集合内可核实的 `sessionId`、`treeId`、`step`、`status`、`progressBps`、`completed` 和 `total`。同级按 `timeShare` 加权并排除退出的项，未完成最多 9999 基点。缺项不推算进度，点详情才按原会话和树复查。参见[进度协议](../../packages/mobile-protocol/src/timeline.ts)和[进度规范](timeline-progress.md)。

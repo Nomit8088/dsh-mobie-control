@@ -2,7 +2,9 @@ import { ChatReveal, CardFocus, ResultLine, useLiveEdge } from "../ui/codex/Chat
 import { atLiveEdge, cardOffset, historyAnchor, turnSummary } from "../ui/codex/chat-feedback.ts";
 import { ChatZoom } from "../ui/codex/ChatZoom.tsx";
 import { useHaptics } from "../ui/codex/Motion.tsx";
-import { CAP_ATTACHMENT, CAP_DEV_PREVIEW, CAP_SESSION_QUEUE, CAP_PLATFORM_SESSION_ACCESS, CAP_SESSION_ATTACHMENT, CAP_SESSION_REFERENCES, CAP_SESSION_TURN_DIFF, CAP_WORKSPACE_GIT_DIFF, CAP_WORKSPACE_TREE, GOAL_MAX_OBJECTIVE_CHARS, utf8, type SessionGoalAction, type DeliverableTarget, type HostCommandSummary, type HostSkillSummary, type ImageMediaType, type ModelSelection, type QuestionItem, type TurnDiffSummary, type WorkspaceTreeEntry } from "@dsh-mobile/protocol";
+import { CAP_ATTACHMENT, CAP_DEV_PREVIEW, CAP_FORGE_REVIEW, CAP_SESSION_QUEUE, CAP_PLATFORM_SESSION_ACCESS, CAP_SESSION_ATTACHMENT, CAP_SESSION_REFERENCES, CAP_SESSION_TURN_DIFF, CAP_WORKSPACE_GIT_DIFF, CAP_WORKSPACE_TREE, GOAL_MAX_OBJECTIVE_CHARS, utf8, type SessionGoalAction, type DeliverableTarget, type HostCommandSummary, type HostSkillSummary, type ImageMediaType, type ModelSelection, type QuestionItem, type TurnDiffSummary, type WorkspaceTreeEntry } from "@dsh-mobile/protocol";
+import { emptyForgeReviewState } from "../store/forge-review.ts";
+import { SessionForgeSheet, SessionForgeTopBarButton } from "../ui/codex/SessionForgeStrip.tsx";
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { Alert, Animated, AppState, Easing, FlatList, Keyboard, Pressable, Share, StyleSheet, Switch, Text, TextInput, View, useWindowDimensions } from "react-native";
 
@@ -60,7 +62,7 @@ import { buildScreenshotDraftPrompt } from "../dev-preview/policy.ts";
 import type { OfflineOutboxItem } from "../store/platform-outbox.ts";
 import { CodexComposer, ComposerIconButton } from "../ui/codex/Composer.tsx";
 import { ComposerSuggestions, type ComposerSuggestion } from "../ui/codex/ComposerSuggestions.tsx";
-import { CameraIcon, ChevronDownIcon, ChevronRightIcon, CloseIcon, FileIcon, GalleryIcon, ClockIcon, InfoIcon, InterveneIcon, MoreIcon, QueueIcon, SparkIcon, StopIcon, TimelineIcon } from "../ui/codex/icons.tsx";
+import { CameraIcon, ChevronDownIcon, ChevronRightIcon, CloseIcon, FileIcon, GalleryIcon, ClockIcon, InfoIcon, InterveneIcon, MoreIcon, QueueIcon, SparkIcon, StopIcon } from "../ui/codex/icons.tsx";
 import { ActionButton, Badge, Card, Pill, text } from "../ui/codex/Primitives.tsx";
 import { SessionCommandPicker } from "../ui/codex/SessionCommandPicker.tsx";
 import { modelEffortLabel, SessionModelPicker } from "../ui/codex/SessionModelPicker.tsx";
@@ -106,6 +108,8 @@ import { TopBarBackButton } from "../ui/codex/TopBar.tsx";
 const noOutboxSub = () => () => {};
 const EMPTY_OUTBOX_SNAPSHOT = { revision: 0, totalItems: 0 } as const;
 const emptyOutboxSnap = () => EMPTY_OUTBOX_SNAPSHOT;
+const EMPTY_FORGE_STATE = emptyForgeReviewState();
+const emptyForgeSnap = () => EMPTY_FORGE_STATE;
 
 export function PlatformChatScreen({ business, state, sessionId, computerTitle, reader, onBack }: {
   business: PlatformBusinessStore;
@@ -125,8 +129,22 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
   const [landscapeHeaderCollapsed, setLandscapeHeaderCollapsed] = useState(true);
   const [landscapeProgressCollapsed, setLandscapeProgressCollapsed] = useState(true);
   const showToast = useAppStore((storeState) => storeState.showToast);
+  const navigate = useAppStore((storeState) => storeState.navigate);
   const pluginClipboard = useAppStore((storeState) => storeState.deps.pluginClipboard);
   const platformOutbox = useAppStore((storeState) => storeState.deps.platformOutbox);
+  const forgeReviewState = useSyncExternalStore(
+    business.forgeReview?.subscribe ?? noOutboxSub,
+    business.forgeReview?.getSnapshot ?? emptyForgeSnap,
+  );
+  const canForgeReview = state.mode === "exclusive" && state.caps.includes(CAP_FORGE_REVIEW) && forgeReviewState.eligible;
+  const sessionForgeBindings = forgeReviewState.bindingsBySession.get(sessionId) ?? [];
+  const [forgeSheetOpen, setForgeSheetOpen] = useState(false);
+  useEffect(() => {
+    setForgeSheetOpen(false);
+    if (!canForgeReview) return;
+    business.forgeReview?.ensureLoaded();
+    void business.forgeReview?.refreshBindings(sessionId);
+  }, [business, canForgeReview, sessionId]);
   const outboxSnap = useSyncExternalStore(
     platformOutbox?.subscribe ?? noOutboxSub,
     platformOutbox?.getSnapshot ?? emptyOutboxSnap,
@@ -1524,8 +1542,20 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
       sheetBody = <>
         {state.chat?.metrics && <SessionStatistics value={state.chat.metrics} />}
         {button(supportsFollow ? state.following ? "重新同步会话" : "接收会话更新" : "刷新会话历史", refresh)}
-        {(state.caps.includes("file") || canDevPreview || canReadWorkspaceGitDiff || canReadWorkspaceTree || canReadModel || hasMoreActions || canReadTeam || timeline || (canReadTimeline && timelineStale) || planInDetails || queueInDetails || activitiesInDetails) && (
+        {(state.caps.includes("file") || canForgeReview || canDevPreview || canReadWorkspaceGitDiff || canReadWorkspaceTree || canReadModel || hasMoreActions || canReadTeam || timeline || (canReadTimeline && timelineStale) || planInDetails || queueInDetails || activitiesInDetails) && (
           <Card style={cardGroup}>
+            {canForgeReview && (
+              <SheetRow
+                title="变更请求（PR / MR）"
+                note={sessionForgeBindings.length > 0 ? `已关联 ${sessionForgeBindings.length} 个` : "关联已有 PR / MR"}
+                onPress={() => {
+                  closeSheet();
+                  business.forgeReview?.ensureLoaded();
+                  setForgeSheetOpen(true);
+                }}
+                trailing={<ChevronRightIcon color={colors.textSecondary} />}
+              />
+            )}
             {canDevPreview && (
               <SheetRow
                 title="本地网页预览"
@@ -2011,9 +2041,21 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
           <StopIcon color={colors.danger} />
         </View>
       </ComposerIconButton>}
-      {!frame.landscape && timeline && settings.showSessionGoal && !syncStatus && <ComposerIconButton label="查看任务时间线" onPress={() => openPanel("timeline")}>
-        <TimelineIcon size={19} color={colors.text} />
-      </ComposerIconButton>}
+      {canForgeReview && !syncStatus && (
+        <SessionForgeTopBarButton
+          bindings={sessionForgeBindings}
+          disabled={busy}
+          onPress={() => {
+            Keyboard.dismiss();
+            if (sessionForgeBindings.length === 1) {
+              navigate({ name: "forge_detail", url: sessionForgeBindings[0]!.key.url, returnTo: "session" });
+              return;
+            }
+            business.forgeReview?.ensureLoaded();
+            setForgeSheetOpen(true);
+          }}
+        />
+      )}
       {showProgressRecall ? <Pressable accessibilityRole="button" accessibilityLabel={`唤出${progressRecall}`} onPress={() => setLandscapeProgressCollapsed(false)}
         style={({ pressed }) => ({ minHeight: 44, maxWidth: 120, justifyContent: "center", paddingHorizontal: metrics.space.sm, borderRadius: 12,
           backgroundColor: pressed ? colors.bgPill : "transparent" })}>
@@ -2224,6 +2266,29 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
       } } : undefined}
       onRefresh={async () => { await business.refreshTimeline(); }}
       {...(state.caps.includes("session/timeline/update") && { onEdit: async (edit) => { await business.updateTimeline(edit); } })} />}
+    {canForgeReview && (
+      <SessionForgeSheet
+        visible={forgeSheetOpen}
+        sessionId={sessionId}
+        bindings={sessionForgeBindings}
+        availableItems={forgeReviewState.items}
+        bottomInset={insets.bottom}
+        busy={busy}
+        onClose={() => setForgeSheetOpen(false)}
+        onOpenDetail={(url) => {
+          Keyboard.dismiss();
+          navigate({ name: "forge_detail", url, returnTo: "session" });
+        }}
+        onLink={async (url) => {
+          const res = await business.forgeReview.linkSession(sessionId, url);
+          showToast(`已关联 ${res.key.repository.split("/").at(-1) ?? res.key.repository} ${res.key.forge === "gitlab" ? "!" : "#"}${res.key.number}`, "success");
+        }}
+        onUnlink={async (url) => {
+          await business.forgeReview.unlinkSession(sessionId, url);
+          showToast("已移除关联", "info");
+        }}
+      />
+    )}
     {sheet === "model" && <SessionModelPicker visible onClose={closeSheet} bottomInset={insets.bottom}
       models={modelView?.catalog?.models ?? []} {...(currentModel && { current: currentModel })}
       loading={modelRead.loading ?? false} saving={modelSaving} {...(modelRead.error && { error: modelRead.error })}

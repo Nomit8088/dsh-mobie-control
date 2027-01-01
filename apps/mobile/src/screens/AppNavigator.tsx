@@ -30,6 +30,11 @@ import { PlatformChatScreen } from "./PlatformChatScreen.tsx";
 import { PlatformCachedChatScreen, type SessionRecoveryStatus } from "./PlatformCachedChatScreen.tsx";
 import { PlatformHomeScreen } from "./PlatformHomeScreen.tsx";
 import { PlatformNasScreen } from "./PlatformNasScreen.tsx";
+import { ForgeListScreen } from "./ForgeListScreen.tsx";
+import { ForgeDetailScreen } from "./ForgeDetailScreen.tsx";
+import { TaskListScreen } from "./TaskListScreen.tsx";
+import { useHomeTasks } from "../ui/hooks/useHomeTasks.ts";
+import { DEFAULT_NOTIFICATION_PREFS } from "../store/notification-prefs.ts";
 import { DeliverablePreviewModal } from "../ui/codex/DeliverablePreview.tsx";
 import { BotChatScreen } from "./BotChatScreen.tsx";
 import { BotGroupChatScreen } from "./BotGroupChatScreen.tsx";
@@ -118,7 +123,7 @@ export function AppNavigator() {
   const route = routes[routes.length - 1] ?? { name: "home" as const };
   const { platformBusiness: business, platformAccount, platformOverlay, platformComputers, platformRecent: recent,
     platformPush, pluginClipboard, observePlatformNotificationTaps, botStore, botCache, botAccountLibrary,
-    notificationPrefs, notificationCenter, appEventStream } = useAppStore(state => state.deps);
+    notificationPrefs, notificationCenter, appEventStream, workbenchAvailability } = useAppStore(state => state.deps);
   const activeBotThreadId = useSyncExternalStore(botStore?.subscribe ?? noBotStoreSubscription, () => {
     const currentBot = botStore?.getSnapshot().active;
     return currentBot?.activeThreadId ?? currentBot?.context?.threadId ?? null;
@@ -1084,7 +1089,7 @@ export function AppNavigator() {
     <PageTransition page={page} depth={depth}>
     <View style={{ flex: 1, display: homeVisible ? "flex" : "none" }}
       accessibilityElementsHidden={!homeVisible} importantForAccessibility={homeVisible ? "auto" : "no-hide-descendants"}>
-      <PlatformHomeScreen visible={homeVisible} maintainConnection={route.name === "home"}
+      <PlatformHomeScreen visible={homeVisible} maintainConnection={route.name === "home" || route.name === "forge_list" || route.name === "forge_detail" || route.name === "task_list"}
         recoveryHostId={cachedChat?.hostId ?? null} retryRecovery={retryRecovery} onConnectionStatus={setConnectionStatus}
         onOpenCachedSession={openCachedSession} onNewSession={setNewSession} />
     </View>
@@ -1110,6 +1115,37 @@ export function AppNavigator() {
         <PlatformComputersScreen />
       </View>}
     {route.name === "computer_detail" && <PlatformComputerDetailScreen key={route.hostId} hostId={route.hostId} />}
+    {route.name === "forge_list" && business && (
+      <ForgeListScreen
+        business={business}
+        initialTab={route.initialTab}
+        onBack={back}
+        onOpenDetail={(url) => store.getState().navigate({ name: "forge_detail", url, returnTo: "forge_list" })}
+      />
+    )}
+    {route.name === "forge_detail" && business && (
+      <ForgeDetailScreen
+        key={route.url}
+        business={business}
+        url={route.url}
+        returnTo={route.returnTo}
+        initialTab={route.initialTab}
+        onBack={back}
+        onOpenSession={(sessionId) => {
+          store.setState({ routes: [{ name: "home" }] });
+          void business.openHistory(sessionId).catch(() => {
+            store.getState().showToast("暂时无法打开目标会话", "warn");
+          });
+        }}
+      />
+    )}
+    {route.name === "task_list" && (
+      <TaskListRouteView
+        initialTab={route.initialTab}
+        initialItemKey={route.initialItemKey}
+        onBack={back}
+      />
+    )}
     {route.name === "platform_nas" && business && <PlatformNasScreen route={route} business={business} />}
     {route.name === "settings" && <SettingsScreen />}
     {route.name === "settings_notifications" && <SettingsNotificationsScreen />}
@@ -1236,4 +1272,95 @@ export function AppNavigator() {
     </PageTransition>
     <NotificationBannerHost onPress={handleBannerPress} />
   </View>;
+}
+
+function TaskListRouteView({
+  initialTab,
+  initialItemKey,
+  onBack,
+}: {
+  initialTab?: "todo" | "running" | "waiting" | "paused" | "done" | undefined;
+  initialItemKey?: string | undefined;
+  onBack: () => void;
+}) {
+  const store = useAppStoreApi();
+  const {
+    platformBusiness: business,
+    platformAccount,
+    platformOverlay,
+    platformComputers,
+    botStore,
+    notificationPrefs,
+    workbenchAvailability,
+  } = useAppStore((state) => state.deps);
+  const computersSnapshot = useSyncExternalStore(
+    platformComputers?.subscribe ?? noComputersSubscription,
+    platformComputers?.getSnapshot ?? emptyComputers,
+  );
+  const notifPrefs = useSyncExternalStore(
+    notificationPrefs?.subscribe ?? noBusinessSubscription,
+    notificationPrefs?.getSnapshot ?? (() => DEFAULT_NOTIFICATION_PREFS),
+  );
+  const hasWorkbench = useSyncExternalStore(
+    workbenchAvailability?.subscribe ?? noBusinessSubscription,
+    workbenchAvailability?.getSnapshot ?? (() => true),
+  );
+  const tasks = useHomeTasks({
+    enabled: Boolean(platformAccount?.getAuthorizedSession()),
+    hasWorkbench,
+    registrationId: platformOverlay?.getReadyRegistrationId() ?? null,
+    epoch: platformComputers?.getRegistration()?.epoch,
+    directory: computersSnapshot,
+    business,
+    botStore,
+    accountId: platformAccount?.getAuthorizedSession()?.accountId ?? "",
+    client: platformAccount ?? ({ sampleTrustedTime: () => ({ now: Date.now() }) } as never),
+    unread: notifPrefs.unread,
+  });
+
+  return (
+    <TaskListScreen
+      snapshot={tasks.snapshot}
+      busy={tasks.busy}
+      openingKey={null}
+      initialTab={initialTab}
+      initialItemKey={initialItemKey}
+      onBack={onBack}
+      onRefresh={tasks.requestRefresh}
+      onOpenItem={(item) => {
+        const origin = item.origin;
+        if (origin.kind === "bot") {
+          if (!botStore?.prepareHomeTask(item)) {
+            store.getState().showToast("原话题或授权已变化，请刷新后核实", "warn");
+            return;
+          }
+          const personalScope = botStore.findPersonalBot(origin.nodeId, origin.botId)
+            ? botStore.getSnapshot().personal.scope ?? undefined
+            : undefined;
+          store.setState({
+            routes: [{ name: "home" }, { name: "bot_chat", nodeId: origin.nodeId, botId: origin.botId, personalScope }],
+          });
+          return;
+        }
+        const regId = platformOverlay?.getReadyRegistrationId();
+        if (!business || !regId) {
+          store.getState().showToast("当前电脑不可用，请刷新后重试", "warn");
+          return;
+        }
+        const targetHost = computersSnapshot.rows?.find((r) => r.hostId === origin.hostId);
+        store.setState({ routes: [{ name: "home" }] });
+        void business.openHostSession({
+          hostId: origin.hostId,
+          registrationId: regId,
+          displayName: targetHost?.displayName || origin.hostId,
+          sessionId: origin.sessionId,
+          expectedBindingId: origin.expectedBindingId,
+          policyRevision: origin.policyRevision,
+          ...(origin.pending ? { pending: origin.pending } : {}),
+        }, () => true).catch(() => {
+          store.getState().showToast("无法打开目标会话，请检查电脑连接或权限", "warn");
+        });
+      }}
+    />
+  );
 }

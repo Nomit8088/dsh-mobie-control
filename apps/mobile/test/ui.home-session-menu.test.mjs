@@ -195,7 +195,7 @@ test("full-width workspace picker, accessible counts and cached rows keep the or
     const picker = render(live);
     const style = Object.assign({}, ...picker.props.style({ pressed: false }));
     assert.equal(style.alignSelf, "stretch");
-    assert.ok(style.minHeight >= 50);
+    assert.ok(style.minHeight >= 42);
     assert.equal(picker.props.accessibilityLabel, `选择工作区，${title}，21 个可见会话`);
     assert.equal(propsOf(picker, "Text").ellipsizeMode, "middle");
     assert.ok(propsOf(picker, "ChevronDownIcon"));

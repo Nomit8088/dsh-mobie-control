@@ -8,6 +8,7 @@ import { CardIconTile } from "./FileTypeBadge.tsx";
 import { AlertCircleIcon, ChevronRightIcon, ClockIcon, FileIcon, MailIcon, MonitorIcon, OfflineIcon, PauseIcon, PencilIcon,
   PermissionReadOnlyIcon, QuestionCircleIcon, SuccessIcon } from "./icons.tsx";
 import { BusyIndicator, PulseView, RotatingChevron } from "./Motion.tsx";
+import { HomeDualDashboard, type HomeForgeDashboardProps } from "./HomeDualDashboard.tsx";
 import { text } from "./Primitives.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
 
@@ -198,11 +199,34 @@ export function TaskTotals({ view, selected, onSelect, buttonRef, home = false }
   </View>;
 }
 
-export function HomeTaskSummary({ snapshot, openingKey, onOpenItem, onOpenCenter, compact = false, visible = true,
-  offline, listSyncedAt, onShowComputers }: TaskEntryProps & {
-  onOpenCenter: (bucket?: TaskBucket, initialItemKey?: string) => void; compact?: boolean; visible?: boolean;
+type HomeTaskSummaryProps = TaskEntryProps & {
+  onOpenCenter: (bucket?: TaskBucket, initialItemKey?: string) => void;
+  compact?: boolean;
+  visible?: boolean;
   onShowComputers?: () => void;
-}) {
+  forge?: HomeForgeDashboardProps | undefined;
+  onOpenTaskList?: ((bucket: TaskBucket, itemKey?: string) => void) | undefined;
+};
+
+export function HomeTaskSummary(props: HomeTaskSummaryProps) {
+  if (!props.compact && props.forge) {
+    return (
+      <HomeDualDashboard
+        snapshot={props.snapshot}
+        offline={props.offline}
+        visible={props.visible}
+        openingKey={props.openingKey}
+        onOpenItem={props.onOpenItem}
+        onOpenTaskList={props.onOpenTaskList ?? ((bucket, itemKey) => props.onOpenCenter(bucket, itemKey))}
+        forge={props.forge}
+      />
+    );
+  }
+  return <LegacyHomeTaskSummary {...props} />;
+}
+
+function LegacyHomeTaskSummary({ snapshot, openingKey, onOpenItem, onOpenCenter, compact = false, visible = true,
+  offline, listSyncedAt, onShowComputers }: HomeTaskSummaryProps) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   const { width, fontScale } = useWindowDimensions();

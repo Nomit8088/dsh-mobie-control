@@ -8,6 +8,7 @@ import {
   CAP_DEV_PREVIEW,
   CAP_FILE_PREVIEW,
   CAP_FILE_RESOURCE,
+  CAP_FORGE_REVIEW,
   CAP_NOTIFICATION_SUBSCRIBE,
   CAP_PLUGIN_INTERACTIONS,
   makeResOk,
@@ -15,6 +16,12 @@ import {
   parseDevPreviewOpenArgs,
   parseDevPreviewPortsArgs,
   parseDevPreviewRenewArgs,
+  parseForgeDetailArgs,
+  parseForgeDiffFilesArgs,
+  parseForgeDiffPatchArgs,
+  parseForgeListArgs,
+  parseForgeSessionBindingsArgs,
+  parseForgeSessionLinkArgs,
   parseNotificationSubscribeArgs,
   parsePluginInteractionsCancelArgs,
   parsePluginInteractionsInvokeArgs,
@@ -30,6 +37,7 @@ import type { DevPreviewOwner, DevPreviewService } from "./dev-preview.ts";
 import type { DeviceConnectionInfo, DeviceToolChannel } from "./device-tools.ts";
 import type { FilePreviewService } from "./file-preview.ts";
 import type { FileService } from "./files.ts";
+import type { ForgeBridgeService } from "./forge.ts";
 import type { NotificationService } from "./notifications.ts";
 import type { PendingManager } from "./pending.ts";
 import type { PluginActionRegistry } from "./plugin-interactions.ts";
@@ -80,6 +88,8 @@ export interface ExtensionRpcContext {
   deviceTools(): DeviceToolChannel;
   pending(): PendingManager;
   devPreview(): DevPreviewService | undefined;
+  forge(): ForgeBridgeService | undefined;
+  canUseForge(connection: MobileConnection): boolean;
   setResponseFence?(frame: ReqFrame, fence: () => void): void;
 }
 
@@ -322,6 +332,50 @@ export async function dispatchExtensionRpc(
       }
       const parsed = parseDevPreviewCloseArgs(args);
       return makeResOk(id, service.close(owner, parsed.previewId));
+    }
+
+    case "forge/list":
+    case "forge/detail":
+    case "forge/diff/files":
+    case "forge/diff/patch":
+    case "forge/session/bindings":
+    case "forge/session/link":
+    case "forge/session/unlink": {
+      if (ctx.shared || !ctx.canUseForge(connection)) {
+        throw new BridgeError("permission/denied", "forge requires exclusive owner");
+      }
+      const service = ctx.forge();
+      if (!service || !service.available) throw new BridgeError("forge/unavailable");
+      const guard = ctx.objectGuard;
+      const generation = connection.generation;
+      const authorize = () => {
+        guard?.();
+        if (connection.generation !== generation || !ctx.canUseForge(connection)) {
+          throw new BridgeError("permission/denied", "forge requires exclusive owner");
+        }
+        if (!connection.negotiatedCapabilities.includes(CAP_FORGE_REVIEW)) {
+          throw new BridgeError("protocol/unsupported-capability");
+        }
+      };
+      authorize();
+      ctx.setResponseFence?.(frame, authorize);
+      const signal = AbortSignal.any([connection.signal, AbortSignal.timeout(15_000)]);
+      switch (method) {
+        case "forge/list":
+          return makeResOk(id, await service.list(parseForgeListArgs(args), authorize, signal));
+        case "forge/detail":
+          return makeResOk(id, await service.detail(parseForgeDetailArgs(args), authorize, signal));
+        case "forge/diff/files":
+          return makeResOk(id, await service.diffFiles(parseForgeDiffFilesArgs(args), authorize, signal));
+        case "forge/diff/patch":
+          return makeResOk(id, await service.diffPatch(parseForgeDiffPatchArgs(args), authorize, signal));
+        case "forge/session/bindings":
+          return makeResOk(id, await service.sessionBindings(parseForgeSessionBindingsArgs(args), authorize, signal));
+        case "forge/session/link":
+          return makeResOk(id, await service.linkSession(parseForgeSessionLinkArgs(args), authorize, signal));
+        case "forge/session/unlink":
+          return makeResOk(id, await service.unlinkSession(parseForgeSessionLinkArgs(args), authorize, signal));
+      }
     }
 
     default:

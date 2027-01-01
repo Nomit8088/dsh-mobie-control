@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ComponentRef, type ReactNode, type RefObject } from "react";
 import { AppState, Image, Keyboard, Pressable, RefreshControl, ScrollView, StyleSheet, Text, type TextInput, View } from "react-native";
-import { CAP_NAS, type ArchivedFilter, type PlatformInstance } from "@dsh-mobile/protocol";
+import { CAP_NAS, type ArchivedFilter, type ForgeListFilter, type PlatformInstance } from "@dsh-mobile/protocol";
+import type { ForgeReviewState } from "../store/forge-review.ts";
 import whaleMark from "../../assets/brand/whale-maid.png";
 import type { PlatformAccountClient } from "../agent/platform-account.ts";
 import type { PlatformOverlay } from "../agent/platform-overlay.ts";
@@ -106,6 +107,19 @@ const noGroupSnapshot = () => EMPTY_BOT_GROUPS;
 const emptyRecent: RecentSnapshot = { preferredHostId: null, autoConnectSuppressed: false, hosts: [] };
 const noRecent = () => emptyRecent;
 const emptyNotificationPrefs = () => DEFAULT_NOTIFICATION_PREFS;
+const emptyForgeSnapshot: ForgeReviewState = {
+  scopeKey: null,
+  eligible: false,
+  loadState: "idle",
+  items: [],
+  counts: { all: 0, mergeable: 0, authored: 0, involved: 0 },
+  hosts: [],
+  fetchedAt: null,
+  partial: false,
+  error: null,
+  bindingsBySession: new Map(),
+};
+const noForgeSnapshot = () => emptyForgeSnapshot;
 
 
 function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onConnectionStatus, onOpenCachedSession,
@@ -169,12 +183,21 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
   useSyncExternalStore(outbox?.subscribe ?? noSubscription, () => workbenchVisible ? outbox?.getSnapshot().revision : undefined);
   const nasAvailable = useSyncExternalStore(business?.subscribe ?? noSubscription,
     () => business?.getSnapshot().caps.includes(CAP_NAS) === true);
+  const forgeState = useSyncExternalStore(
+    business?.forgeReview?.subscribe ?? noSubscription,
+    business?.forgeReview?.getSnapshot ?? noForgeSnapshot,
+  );
   const { preferredHostId, autoConnectSuppressed, hosts } = useSyncExternalStore(recent?.subscribe ?? noSubscription, recent?.getSnapshot ?? noRecent);
   const [appState, setAppState] = useState(AppState.currentState);
   const foreground = maintainConnection && appState === "active";
   const network = useSyncExternalStore(business?.defaultNetwork?.subscribe ?? noSubscription,
     business?.defaultNetwork?.getSnapshot ?? unknownNetwork);
   const phoneOffline = network === "offline";
+  useEffect(() => {
+    if (workbenchVisible && foreground && !phoneOffline && forgeState.eligible) {
+      business?.forgeReview?.ensureLoaded();
+    }
+  }, [business, foreground, forgeState.eligible, phoneOffline, workbenchVisible]);
   const keepConnected = useRef(maintainConnection);
   keepConnected.current = maintainConnection;
   const ready = phase === "ready";
@@ -580,8 +603,38 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
 
   const summaryProps = { snapshot: tasks.snapshot, openingKey: inboxOpening, onOpenItem: openFromInbox, onOpenCenter: openGlobalInbox,
     offline: phoneOffline, listSyncedAt: !showBotHome ? cachedHost?.listSyncedAt : undefined };
+  const openForgeList = useCallback((initialTab: ForgeListFilter) => {
+    Keyboard.dismiss();
+    setComputerPicker(false);
+    navigate({ name: "forge_list", initialTab });
+  }, [navigate]);
+  const openForgeDetail = useCallback((url: string) => {
+    Keyboard.dismiss();
+    setComputerPicker(false);
+    navigate({ name: "forge_detail", url, returnTo: "home" });
+  }, [navigate]);
+  const openWorkbenchTaskList = useCallback((bucket: TaskBucket, itemKey?: string) => {
+    Keyboard.dismiss();
+    setComputerPicker(false);
+    navigate({ name: "task_list", initialTab: bucket, ...(itemKey ? { initialItemKey: itemKey } : {}) });
+    if (!tasks.busy && !itemKey) tasks.requestRefresh();
+  }, [navigate, tasks]);
   const workbenchBotsTopSection = () => <>
-    <HomeTaskSummary {...summaryProps} onShowComputers={openComputerPicker} visible={workbenchVisible && !center && foreground} />
+    <HomeTaskSummary
+      {...summaryProps}
+      onShowComputers={openComputerPicker}
+      visible={workbenchVisible && !center && foreground}
+      onOpenTaskList={openWorkbenchTaskList}
+      forge={{
+        eligible: forgeState.eligible,
+        hostOnline: connected && !phoneOffline,
+        hostTitle: selectedComputer?.title,
+        state: forgeState,
+        onRefresh: () => { void business?.forgeReview?.refresh(); },
+        onOpenList: openForgeList,
+        onOpenDetail: openForgeDetail,
+      }}
+    />
     {hasWorkbench && canSwitchMode && botStore && <WorkbenchBotsSection
         snapshot={botState}
         prefs={botPrefs}
@@ -696,6 +749,9 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
     renderTopSection={workbenchBotsTopSection}
     onPickComputer={tasks.available.length > 1 ? openComputerPicker : undefined}
     taskItems={tasks.snapshot.items}
+    forgeBindingsBySession={forgeState.bindingsBySession}
+    forgeEligible={forgeState.eligible}
+    onOpenForgeDetail={openForgeDetail}
     onRefreshTasks={tasks.requestRefresh}
     listReaders={listReaders}
     recentHosts={hosts.filter(host => tasks.available.some(row => row.hostId === host.hostId)

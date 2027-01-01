@@ -133,6 +133,7 @@ export declare class Bridge {
     private readonly turnDiffs;
     private workspaceReview;
     private devPreview;
+    private readonly forge;
     private boundBridgePort;
     private boundAdminPort;
     private readonly platformTest?;
@@ -234,6 +235,7 @@ export declare class Bridge {
     private forkLocalSession;
     private createLocalSession;
     private canListSessionReferences;
+    private canUseForge;
     private collaborationRejection;
     private managementMethods;
     private platformCapabilities;

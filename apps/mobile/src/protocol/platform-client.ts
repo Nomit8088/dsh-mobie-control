@@ -7,6 +7,7 @@ import {
   type MethodArgsMap,
   type MethodValueMap,
   type WorkspaceManagementMethod,
+  type ForgeMethod,
   type NasReadRequest,
   type NasTarget,
   type PingFrame,
@@ -37,7 +38,8 @@ type ReadMethod = "host/info" | "workspace/list" | "session/list" | "session/lis
   | "schedule/catalog" | "schedule/get" | "schedule/history" | "plugin/interactions/list"
   | "file/list" | "file/stat" | "file/read" | "file/read/abort" | "file/preview/stat" | "file/preview/read" | "file/preview/abort"
   | "file/resource/stat" | "file/resource/read" | "file/resource/abort"
-  | "attachment/begin" | "attachment/chunk" | "attachment/commit" | "attachment/abort";
+  | "attachment/begin" | "attachment/chunk" | "attachment/commit" | "attachment/abort"
+  | ForgeMethod;
 /** Host methods with their own exact request contracts, including any required operationId. */
 type HostMethod = WorkspaceManagementMethod | "schedule/update" | "schedule/delete" | "schedule/pause" | "schedule/resume" | "schedule/run"
   | "plugin/interactions/invoke" | "plugin/interactions/cancel";

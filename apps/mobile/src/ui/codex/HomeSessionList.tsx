@@ -30,16 +30,16 @@ export function HomeWorkspacePicker({ title, detail, onPress, disabled = false }
     style={({ pressed }) => [styles.workspacePicker, {
       paddingHorizontal: width <= 360 ? metrics.space.lg : metrics.space.xl,
       backgroundColor: pressed ? colors.v2Soft : colors.bg,
-      borderBottomColor: colors.border,
+      borderBottomColor: colors.hairline,
       opacity: disabled ? 0.5 : 1,
     }]}>
-    <FolderIcon size={19} color={colors.textSecondary} />
-    <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-      <Text numberOfLines={1} ellipsizeMode="middle" style={text(fonts.body, { color: colors.text, weight: "600" })}>{title}</Text>
+    <FolderIcon size={16} color={colors.textSecondary} />
+    <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
+      <Text numberOfLines={1} ellipsizeMode="middle" style={text(fonts.body - 1, { color: colors.text, weight: "600" })}>{title}</Text>
       {!inlineCount && <Text style={text(fonts.tiny, { color: colors.textSecondary })}>{detail}</Text>}
     </View>
-    {inlineCount && <Text numberOfLines={1} style={text(fonts.small, { color: colors.textSecondary, maxWidth: "42%" })}>{detail}</Text>}
-    <ChevronDownIcon size={15} color={colors.textSecondary} />
+    {inlineCount && <Text numberOfLines={1} style={text(fonts.tiny, { color: colors.textSecondary, maxWidth: "42%", fontVariant: ["tabular-nums"] })}>{detail}</Text>}
+    <ChevronDownIcon size={13} color={colors.textTertiary} />
   </Pressable>;
 }
 
@@ -110,8 +110,8 @@ function SessionLeadingIcon({ stateKind, size }: { stateKind: SessionRowStateKin
     archived: [ArchiveIcon, colors.v2Soft, colors.textTertiary],
     idle: [ChatBubbleIcon, colors.v2Soft, colors.textSecondary],
   } as const)[stateKind];
-  return <CardIconTile size={size} style={{ backgroundColor, borderWidth: 0, borderRadius: size < 37 ? 10 : 13 }}>
-    <Icon size={size < 37 ? 16 : 18} color={color} />
+  return <CardIconTile size={size} style={{ backgroundColor, borderWidth: 0, borderRadius: 8 }}>
+    <Icon size={14} color={color} />
   </CardIconTile>;
 }
 
@@ -236,8 +236,8 @@ export function HomeSessionRow({ title, context, timeLabel, stateKind, muted, di
   const fonts = useCodexFonts();
   const narrow = useWindowDimensions().width <= 355;
   const resolvedKind: SessionRowStateKind = stateKind ?? (muted ? "archived" : "idle");
-  const iconSize = treeLine ? 30 : narrow ? 31 : 37;
-  const gap = narrow ? 9 : metrics.space.md;
+  const iconSize = 28;
+  const gap = narrow ? 9 : 11;
   const manage = manageDisabled ? undefined : onManage;
   const inactive = disabled && !manage;
   return <View style={[styles.rowOuter, treeLine ? styles.rowOuterTree : null]}>
@@ -309,8 +309,8 @@ export function HomePinnedBadge() {
 }
 
 const styles = StyleSheet.create({
-  workspacePicker: { alignSelf: "stretch", flexDirection: "row", alignItems: "center", gap: 10, minHeight: 50,
-    paddingVertical: metrics.space.sm, borderBottomWidth: StyleSheet.hairlineWidth },
+  workspacePicker: { alignSelf: "stretch", flexDirection: "row", alignItems: "center", gap: 9, minHeight: 42,
+    paddingVertical: 0, borderBottomWidth: StyleSheet.hairlineWidth },
   heading: { minHeight: 59, marginTop: 5, paddingHorizontal: metrics.space.xl,
     flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: metrics.space.xs },
   headingTitle: { flexDirection: "row", alignItems: "baseline", gap: 6 },

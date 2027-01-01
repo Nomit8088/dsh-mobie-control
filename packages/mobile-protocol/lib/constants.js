@@ -2,6 +2,7 @@
 import { SCHEDULE_CAPABILITIES } from "./schedules.js";
 import { CAP_PLUGIN_INTERACTIONS } from "./plugin-interactions.js";
 import { CAP_DEV_PREVIEW } from "./dev-preview.js";
+import { CAP_FORGE_REVIEW } from "./forge.js";
 import { CAP_SESSION_RESUME } from "./session-resume.js";
 /** Defaults announced for connection limits; the bridge may narrow them. */
 export const DEFAULT_LIMITS = {
@@ -58,6 +59,7 @@ export const BRIDGE_CAPABILITIES = [
     "workspace/git-diff",
     "workspace/tree",
     CAP_DEV_PREVIEW,
+    CAP_FORGE_REVIEW,
     "control/catalog",
     /** Host slash-command catalog for the current session. Conditional. */
     "command/list",

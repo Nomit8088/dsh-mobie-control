@@ -15,8 +15,10 @@ import {
   UPDATE_SIGNING_PUBLIC_KEY,
   b64urlEncode,
   verifyApkUpdate,
+  type ForgeListFilter,
   type SignedApkUpdateManifest,
 } from "@dsh-mobile/protocol";
+import type { TaskBucket } from "./home-tasks.ts";
 import type { PlatformNasClient } from "../protocol/platform-nas.ts";
 import type { AppDependencies } from "./deps.ts";
 import { clampText, describeError, errorCodeOf, redactSensitive } from "./logic.ts";
@@ -45,6 +47,9 @@ export type ScreenRoute =
   | { name: "platform_account" }
   | { name: "computers" }
   | { name: "computer_detail"; hostId: string }
+  | { name: "forge_list"; initialTab?: ForgeListFilter }
+  | { name: "forge_detail"; url: string; returnTo?: "home" | "forge_list" | "session"; initialTab?: "overview" | "changes" | "chat" }
+  | { name: "task_list"; initialTab?: TaskBucket; initialItemKey?: string }
   | { name: "platform_nas"; client: PlatformNasClient; computerTitle: string }
   | { name: "device_control" }
   /** On-device assistant (需求③, D3): offline skills + optional cloud loop. */
@@ -251,6 +256,8 @@ export function createAppStore(deps: AppDependencies): StoreApi<AppStore> {
         if (top?.name === route.name) {
           if (route.name === "computer_detail" && top.name === "computer_detail") {
             if (top.hostId === route.hostId) return;
+          } else if (route.name === "forge_detail" && top.name === "forge_detail") {
+            if (top.url === route.url) return;
           } else if (route.name === "settings_webhooks" && top.name === "settings_webhooks") {
             if (top.hostId === route.hostId) return;
           } else if (route.name === "bot_chat" && top.name === "bot_chat") {

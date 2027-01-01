@@ -1,5 +1,15 @@
 # 功能现状与环境依赖
 
+## CET-086 工作台接入 Forge 代码评审与 1A-2 双看板
+
+2027-01-01，基于 `da11d81c` 合入 `master` 完成一期实现，未发布、未部署。
+
+| 范围 | 隔离验证 | 仍须核实 |
+| --- | --- | --- |
+| Protocol (`forge/review/v1`) | [协议测试](../../packages/mobile-protocol/test/forge.test.mjs)覆盖 7 项 `forge/*` 方法入参/回包校验、跨平台多主机规范键隔离及帧大小限制。 | 无额外环境依赖，随 Bridge 与 App 配套验收。 |
+| Bridge (`ctx.forge` / `ctx.forgeSession`) | [Bridge 回归](../../packages/dsh-mobile-bridge/test/forge.test.mjs)覆盖懒探测降级（未加载 Forge 正常启动）、独占/共享权限拒绝、跨平台同号隔离（GitHub `#86` vs 自建 GitLab `!86`）、Diff 帧预算及多对多会话绑定/解绑。已重建 `lib/`。 | 真实 DSH `0.4.0-rc.1` 宿主加载 `forge-bundle` 与真实 GitHub / 自建 GitLab 仓库联调、慢网与超大 Diff 压测。 |
+| App（1A-2 双看板 / 通栏列表 / 详情 / 会话顶栏联动） | [App 回归](../../apps/mobile/test/cet086-forge-workbench.test.mjs)与全量 `pnpm test:app` 覆盖无 Forge / 共享电脑自动隐藏右屏与圆点、所有首页热区穿透、加载/刷新/断连状态、搜索粘贴 PR/MR 链接直开、会话右上角无框状态色 PR/Merge 图标与底部管理弹窗、首页会话列表副行状态色同步及深色模式 `#1B1D24` 对比度基线。 | Android 签名 APK 构建与真机手势滑动、系统返回、深浅主题实机视觉核验、大字体与 TalkBack。 |
+
 ## CET-090 和 CET-080
 
 `master` 基线 `b10e7be6c298ccf1f6690efe394dc75c96a3c4a2`，macOS、Node 26.13.1、pnpm 11.7.0。以下均为未提交工作区的隔离验证。普通私聊收起过程，保留异常、原审批和操作记录。H01～H18 的调度验证与 S001～S128 的业务评分分开记录。
