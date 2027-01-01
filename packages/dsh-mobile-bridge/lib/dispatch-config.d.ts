@@ -23,8 +23,10 @@ export interface DispatchConfigDeps {
     onPhaseWrite?: (phase: string, dispatchId: string) => void;
 }
 export declare function configOwnerKey(scope: BotDshRequestScope, lease: PlatformSigned<"bot-dsh-config-lease">): string;
+export declare function dispatchOwnerDigest(accountId: string, nodeId: string, botId: string, hostId: string, route: "ordinary" | "personal", grantEpoch: number): string;
 export declare function personalConfigOwnerKey(accountId: string, nodeId: string, botId: string, hostId: string, grantEpoch: number): string;
 export declare function configRpcId(owner: string, route: "ordinary" | "personal", sendRequestId: string): string;
+export declare function configRunId(rpcId: string, messageId: string, insertSeq: number): string;
 /**
  * Inspect continuous session events for actual `request/header` → `assistant/attempt` / `assistant/message`
  * evidence tied strictly to `rpcId`. Never infers match from a lone header or broken history.

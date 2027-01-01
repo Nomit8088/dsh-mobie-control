@@ -1,4 +1,5 @@
 import {
+  BOT_CAP_CHAT_FOLLOW, BOT_CHAT_FOLLOW_CHANGED, type BotFollowMode, type BotFollowSnapshot,
   BOT_CAP_COORD_PLAN, BOT_CAP_COORD_TOPICS, BOT_CAP_COORD_VIEW, BOT_CAP_PENDING_DISPATCH, BOT_COORD_MAX_LIMIT, BOT_COORD_TOPICS_RESET, BotError, botAuthEpochsEqual,
   isBotCoordChanged, parseBotCoordResult, parseBotCoordRpcArgs,
   type BotContextV1, type BotCoordChanged, type BotCoordEvent, type BotCoordGoal, type BotCoordMethod,
@@ -12,6 +13,7 @@ import type { ActiveBotSessionSnapshot } from "./bot-store.ts";
 export type BotCoordTimeline = BotCoordResults["bot/coord/get"] & { events: BotCoordEvent[]; truncated: boolean };
 type TimelineRead = <M extends "bot/coord/get" | "bot/coord/events">(method: M, args: BotRpcArgsMap[M]) => Promise<BotCoordResults[M]>;
 export interface BotCoordSnapshot {
+  chatFollow?: BotFollowSnapshot;
   nodeId: string; botId: string; threadId: string;
   online: boolean; busy: boolean; error?: string; watching: boolean;
   pending: BotDispatchPending[]; pendingCursor?: string;
@@ -28,6 +30,7 @@ interface Options {
   operationId(): Promise<string>;
 }
 interface Binding {
+  savingFollow?: boolean;
   conn: BotConnectionHandle; threadId: string; controller: AbortController;
   pending: boolean; view: boolean; dirty: boolean;
   work?: Promise<void>;
@@ -232,9 +235,40 @@ export class BotCoordStore {
     return result;
   }
 
+  private async readChatFollow(b: Binding) {
+    if (!b.view || !b.conn.context.chatFollow || !b.conn.offeredCaps?.includes(BOT_CAP_CHAT_FOLLOW)
+      || !b.conn.context.negotiatedCaps.includes(BOT_CAP_CHAT_FOLLOW)) return;
+    try {
+      const chatFollow = await this.request(b, "bot/coord/follow", { action: "get", threadId: b.threadId });
+      if (this.current(b) && this.state && chatFollow.threadId === b.threadId
+        && chatFollow.revision >= (this.state.chatFollow?.revision ?? 0)) this.publish({ ...this.state, chatFollow });
+    } catch { /* Re-read on the next watch. Never re-send a preference write. */ }
+  }
+
+  async changeChatFollow(snapshot: BotFollowSnapshot, target: string, mode: BotFollowMode): Promise<boolean> {
+    const b = this.binding;
+    if (!b || b.savingFollow || !this.current(b) || this.state?.chatFollow !== snapshot || snapshot.threadId !== b.threadId
+      || !b.conn.context.chatFollow || !b.conn.offeredCaps?.includes(BOT_CAP_CHAT_FOLLOW)
+      || !b.conn.context.negotiatedCaps.includes(BOT_CAP_CHAT_FOLLOW)) return false;
+    b.savingFollow = true;
+    try {
+      const chatFollow = await this.request(b, "bot/coord/follow", { threadId: b.threadId, action: "set", target, mode,
+        expectedRevision: snapshot.revision });
+      if (!this.current(b) || !this.state || chatFollow.threadId !== b.threadId || chatFollow.revision < snapshot.revision) return false;
+      if (chatFollow.revision >= (this.state.chatFollow?.revision ?? 0)) this.publish({ ...this.state, chatFollow });
+    } catch {
+      if (this.current(b)) await this.readChatFollow(b);
+    } finally { b.savingFollow = false; }
+    return this.current(b) && this.state?.chatFollow?.changes.findLast(c => c.target === target)?.mode === mode;
+  }
+
   changed(frame: BotCoordChanged): boolean {
     const b = this.binding, prior = this.state;
     if (!b?.view || !prior || !isBotCoordChanged(frame) || !this.current(b)) return false;
+    if (frame.goalId === BOT_CHAT_FOLLOW_CHANGED) {
+      if (frame.revision > (prior.chatFollow?.revision ?? -1)) void this.readChatFollow(b);
+      return false;
+    }
     if (frame.revision === 0 && frame.lastSeq === 0) {
       // A P4 reset belongs only to its original watch. P5 also invalidates the authorized topic list.
       const allTopics = frame.goalId === BOT_COORD_TOPICS_RESET && b.conn.context.coordTopics === true
@@ -304,11 +338,12 @@ export class BotCoordStore {
   private async read(b: Binding, prior: BotCoordSnapshot, more?: "pending" | "goals") {
     const { threadId } = b;
     const next: BotCoordSnapshot = { ...prior, error: undefined };
-    this.publish({ ...prior, busy: true });
+    this.publish({ ...prior, busy: true, chatFollow: this.state?.chatFollow });
     if (b.view && !prior.watching) {
       try { next.watching = (await this.request(b, "bot/coord/watch", { threadId, enabled: true })).enabled; }
       catch { next.watching = false; }
     }
+    if (next.watching && (!prior.watching || !prior.chatFollow)) void this.readChatFollow(b);
     try {
       if (b.pending && more !== "goals") {
         const page = await this.request(b, "bot/dispatch/pending", { threadId, ...(more && { cursor: prior.pendingCursor }) });
@@ -361,6 +396,8 @@ export class BotCoordStore {
       ? plan : undefined;
     next.focusItemId = next.plan ? this.state?.focusItemId : undefined;
     if (next.focusPending !== this.state?.focusPending) next.focusPending = undefined;
+    // A preference ACK or peer update can arrive during this read. A new binding starts empty.
+    next.chatFollow = this.state?.chatFollow;
     this.publish(next);
   }
 

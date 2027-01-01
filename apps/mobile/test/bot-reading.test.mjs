@@ -16,7 +16,7 @@ const scroll = y => ({ nativeEvent: { contentOffset: { y } } });
 const layout = (y, height) => ({ nativeEvent: { layout: { y, height } } });
 
 // Render the real hook with deterministic layout, animation frame and timer delivery.
-function fixture(positions) {
+function fixture(positions = new Map()) {
   let cursor = 0, next = 0;
   const slots = [], calls = [], queue = new Map(), exports = {};
   const schedule = fn => { queue.set(++next, fn); return next; };
@@ -31,8 +31,8 @@ function fixture(positions) {
     useReducer: () => [0, () => {}] };
   const jsx = (type, props) => ({ type, props });
   const modules = { react, 'react/jsx-runtime': { jsx, jsxs: jsx }, 'react-native': { View: 'View', Pressable: 'Pressable' },
-    '../../chat/bot-reading.ts': model, './tokens.ts': { useCodexColors: () => ({}) },
-    './ChatEffects.tsx': { ChatReveal: 'Reveal' }, './icons.tsx': { ChevronDownIcon: 'Down' } };
+    '../../chat/bot-reading.ts': model, './tokens.ts': { useCodexColors: () => ({}), useCodexFonts: () => ({tiny:12}) },
+    './ChatEffects.tsx': { ChatReveal: 'Reveal' }, './icons.tsx': { ArrowUpIcon: 'Arrow' } };
   runInNewContext(js, { exports, require: id => modules[id], requestAnimationFrame: schedule, cancelAnimationFrame: cancel,
     setTimeout: schedule, clearTimeout: cancel });
   const record = opts => calls.push({ ...opts });
@@ -54,18 +54,20 @@ test('T02 拖动与惯性暂停，仅偏移归零恢复跟随，回放与新增�
   props.onScrollBeginDrag(scroll(0));
   props.onScroll(scroll(0));
   assert.equal(render().showLatest, false);
-  props.onScroll(scroll(1));
+  props.onScroll(scroll(64));
+  assert.equal(render().showLatest, false);
+  props.onScroll(scroll(65));
   assert.equal(render().showLatest, true);
-  props.onScrollEndDrag(scroll(18));
-  props.onMomentumScrollBegin(scroll(18));
+  props.onScrollEndDrag(scroll(80));
+  props.onMomentumScrollBegin(scroll(80));
   cell(rows[2], 280, 120);
   flush();
   assert.deepEqual(calls, []);
-  props.onMomentumScrollEnd(scroll(20));
+  props.onMomentumScrollEnd(scroll(90));
   assert.equal(render({ rows: [...rows] }).hasNewBody, false);
   render({ bodyRevision: 2 });
   assert.equal(render().hasNewBody, true);
-  props.onScrollBeginDrag(scroll(20));
+  props.onScrollBeginDrag(scroll(90));
   props.onScrollEndDrag(scroll(0));
   flush();
   assert.equal(render().hasNewBody, false);
@@ -150,7 +152,8 @@ test('T02 手动回底动画的中间帧不重现按钮或新内容点，近底�
   props.onContentSizeChange(390, 1000);
   flush();
   assert.deepEqual(calls, [{ offset: 0, animated: true }]);
-  assert.equal(render().hasNewBody, true);
+  assert.equal(render().hasNewBody, false);
+  assert.equal(render().showLatest, false);
   props.onScroll(scroll(0));
   assert.equal(render({ bodyRevision: 4 }).hasNewBody, false);
 });
@@ -177,12 +180,12 @@ test('回底按钮热区、图标和读屏文案独立于审批', () => {
     assert.equal(button.props.style?.position, undefined, 'the centered reading controls own placement, away from right-hand timestamps');
     const press = button.props.children.props;
     assert.equal(press.accessibilityLabel, hasNewBody ? '有新内容，回到最新' : '回到最新');
-    assert.equal(press.style.width, 48);
-    assert.equal(press.style.height, 48);
+    assert.equal(press.style.minWidth, 48);
+    assert.equal(press.style.minHeight, 48);
     const circle = press.children.props;
-    assert.equal(circle.style.width, 38);
-    assert.equal(circle.children[0].props.size, 20);
-    assert.equal(Boolean(circle.children[1]), hasNewBody);
+    assert.equal(circle.style.minWidth, 38);
+    assert.equal(circle.children[1].props.children.props.size, 18);
+    assert.equal(circle.children[0]?.props?.children, hasNewBody ? '新消息' : undefined);
   }
 });
 
@@ -208,6 +211,22 @@ test('回题后等待真实章节重新布局，保留 IME 改变前的位置与
   assert.deepEqual(calls.at(-1), { offset: 260, animated: false });
   assert.equal(render().hasNewBody, true);
   assert.equal(render().capture().anchors[0].top, 40);
+});
+
+test('V3 重连后只按原授权话题的消息和章节起点恢复阅读位置', () => {
+  const positions = new Map();
+  const { render, calls, flush } = fixture(positions);
+  const old = [{ messageId:'m',key:'old',groupKey:'A',start:100 }];
+  const first = render({scope:'conn-1',positionScope:'bot-topic',rows:old}).listProps;
+  first.onLayout(layout(0,300));
+  first.CellRendererComponent({item:old[0]}).props.onLayout(layout(240,120));
+  first.onScrollBeginDrag(scroll(0)); first.onScrollEndDrag(scroll(100)); flush();
+  const nextRows = [ {messageId:'other',key:'other',groupKey:'B',start:100},
+    {messageId:'m',key:'new2',groupKey:'C',start:160}, {messageId:'m',key:'new1',groupKey:'C',start:90} ];
+  render({scope:'conn-2',positionScope:'other-topic',rows:nextRows}).listProps.onLayout(layout(0,300));
+  assert.deepEqual(calls,[]);
+  render({scope:'conn-3',positionScope:'bot-topic',rows:nextRows}).listProps.onLayout(layout(0,300));
+  assert.deepEqual(calls,[{index:2,viewPosition:0.5,animated:false}]);
 });
 
 test('普通审批居中，超屏审批留顶部 12 dp，折叠删除后用相邻可见章恢复', () => {

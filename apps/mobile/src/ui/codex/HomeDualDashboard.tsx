@@ -17,11 +17,11 @@ import {
   formatForgeRelativeTime,
   type ForgeReviewState,
 } from "../../store/forge-review.ts";
-import { taskPercent, type HomeTask, type HomeTaskSnapshot, type TaskBucket } from "../../store/home-tasks.ts";
+import { runningPreview, taskPercent, taskSourceLabel, type HomeTask, type HomeTaskSnapshot, type TaskBucket } from "../../store/home-tasks.ts";
+import { BotAvatar } from "./BotAvatar.tsx";
 import { useTheme } from "../../theme/ThemeProvider.tsx";
 import { forgeSemanticTokens, forgeTheme } from "./forge-theme.ts";
 import {
-  BotMicroIcon,
   CheckCircleMicroIcon,
   ClockMicroIcon,
   GitPrIcon,
@@ -59,7 +59,7 @@ export interface HomeDualDashboardProps {
   readonly offline?: boolean;
   readonly visible?: boolean;
   readonly openingKey: string | null;
-  readonly onOpenItem: (item: HomeTask) => void;
+  readonly onOpenItem: (item: HomeTask, presentation?: "sheet" | "full") => void;
   readonly onOpenTaskList: (bucket: TaskBucket, itemKey?: string) => void;
   readonly forge: HomeForgeDashboardProps;
 }
@@ -131,7 +131,7 @@ function summarizeTasks(snapshot: HomeTaskSnapshot, offline: boolean) {
     if (!readable.has(item.sourceKey)) continue;
     groups[item.bucket].push(item);
   }
-  const formatCount = (n: number) => (full ? String(n) : n > 0 ? `${n}+` : "0");
+  const formatCount = (n: number) => (full ? String(n) : n > 0 ? `${n}+` : "—");
   return { groups, full, formatCount };
 }
 
@@ -144,7 +144,7 @@ export function HomeDualDashboard({
   onOpenTaskList,
   forge,
 }: HomeDualDashboardProps) {
-  const { resolvedScheme } = useTheme();
+  const { resolvedScheme, motionPaused } = useTheme();
   const t = forgeTheme(resolvedScheme);
   const fonts = useCodexFonts();
   const { width: windowWidth } = useWindowDimensions();
@@ -155,13 +155,12 @@ export function HomeDualDashboard({
 
   const summary = useMemo(() => summarizeTasks(snapshot, offline), [snapshot, offline]);
   const { todo, running, waiting, paused, done } = summary.groups;
-  const approvals = useMemo(() => todo.filter((i) => i.todoKind === "approval"), [todo]);
-  const pendingItems = approvals.length > 0 ? approvals : todo;
+  const pendingItems = todo;
   const visiblePending = allPending ? pendingItems : pendingItems.slice(0, 1);
 
   const showForgeSlide = forge.eligible;
   const slideWidth = Math.max(240, pagerWidth);
-  const sidePad = slideWidth <= 360 ? 14 : 18;
+  const sidePad = slideWidth <= 360 ? 14 : 20;
 
   useEffect(() => {
     if (!showForgeSlide && activeSlide !== 0) {
@@ -170,14 +169,18 @@ export function HomeDualDashboard({
     }
   }, [activeSlide, showForgeSlide]);
 
+  useEffect(() => {
+    if (showForgeSlide) pagerRef.current?.scrollTo({ x: activeSlide * slideWidth, animated: false });
+  }, [slideWidth, showForgeSlide]);
+
   const jumpToSlide = (idx: 0 | 1) => {
     if (!showForgeSlide && idx === 1) return;
     setActiveSlide(idx);
-    pagerRef.current?.scrollTo({ x: idx * slideWidth, animated: true });
+    pagerRef.current?.scrollTo({ x: idx * slideWidth, animated: !motionPaused });
   };
 
   // ==================== Left Slide: 「正在执行」 1A-2 Floating Card ====================
-  const runningTop3 = running.slice(0, 3);
+  const runningTop3 = runningPreview(running);
   const renderRunningSlide = () => (
     <View style={{ width: showForgeSlide ? slideWidth : undefined, paddingHorizontal: sidePad, paddingTop: 2 }}>
       <View style={styles.cardHeader}>
@@ -204,7 +207,7 @@ export function HomeDualDashboard({
         {runningTop3.length === 0 ? (
           <View style={styles.cardEmpty}>
             <Text style={text(fonts.small, { color: t.textSecondary, weight: "500" })}>
-              {offline ? "当前离线，恢复后自动同步执行状态" : "当前没有正在执行的任务"}
+              {offline ? "当前离线，恢复后自动同步执行状态" : !summary.full ? "当前仅能核实部分来源" : "当前没有正在执行的任务"}
             </Text>
             <Text style={text(fonts.tiny, { color: t.textTertiary, marginTop: 3 })}>
               点右上角「全部任务」查看等待、暂停与已完成记录
@@ -228,16 +231,17 @@ export function HomeDualDashboard({
               const percent = taskPercent(task);
               const isBot = task.origin.kind === "bot";
               const ringColor = isBot ? t.purple : percent === undefined ? t.greenText : t.brand;
-              const stageText = [task.source, task.step || task.state].filter(Boolean).join(" · ");
-              const rightLabel = percent !== undefined ? `${percent}%` : "运行中";
+              const stageText = task.targetHost ? taskSourceLabel(task) : [task.source, task.step].filter(Boolean).join(" · ");
+              const rightLabel = percent !== undefined ? `${percent}%` : task.reply ? task.state : "运行中";
               return (
                 <Pressable
                   key={task.key}
                   accessibilityRole="button"
                   accessibilityLabel={`${task.title}，${stageText}，${rightLabel}`}
-                  onPress={() => onOpenTaskList("running", task.key)}
+                  onPress={() => task.reply || task.planKey ? onOpenItem(task, "full") : onOpenTaskList("running", task.key)}
                   style={({ pressed }) => [
                     styles.cardRow,
+                    slideWidth <= 360 && { paddingHorizontal: 11, gap: 8 },
                     slotIdx < 2 ? { borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: t.rowDivider } : null,
                     pressed ? { backgroundColor: t.pressRow } : null,
                   ]}
@@ -249,7 +253,7 @@ export function HomeDualDashboard({
                     </Text>
                     <View style={styles.rowSub}>
                       {isBot
-                        ? <BotMicroIcon size={12} color={t.textSecondary} />
+                        ? <BotAvatar size={16} avatar={task.avatar} name={task.source} />
                         : <MonitorIcon size={12} color={t.textSecondary} />}
                       <Text numberOfLines={1} style={text(fonts.tiny, { color: t.textSecondary, flexShrink: 1 })}>
                         {stageText}
@@ -295,7 +299,7 @@ export function HomeDualDashboard({
           onPress={() => onOpenTaskList("paused")}
           style={({ pressed }) => [styles.bottomSegment, pressed ? { backgroundColor: t.pressFoot } : null]}
         >
-          <PauseIcon size={13.5} color={t.amberText} />
+          <PauseIcon size={13} color={t.textSecondary} />
           <Text style={text(fonts.tiny + 0.5, { color: t.textSecondary })}>暂停</Text>
           <Text style={text(fonts.tiny + 0.5, { color: t.text, weight: "600", fontVariant: ["tabular-nums"] })}>
             {summary.formatCount(paused.length)}
@@ -308,7 +312,7 @@ export function HomeDualDashboard({
           onPress={() => onOpenTaskList("done")}
           style={({ pressed }) => [styles.bottomSegment, pressed ? { backgroundColor: t.pressFoot } : null]}
         >
-          <CheckCircleMicroIcon size={13.5} color={t.greenText} />
+          <CheckCircleMicroIcon size={13} color={t.textSecondary} />
           <Text style={text(fonts.tiny + 0.5, { color: t.textSecondary })}>已完成</Text>
           <Text style={text(fonts.tiny + 0.5, { color: t.text, weight: "600", fontVariant: ["tabular-nums"] })}>
             {summary.formatCount(done.length)}
@@ -596,13 +600,13 @@ export function HomeDualDashboard({
           {pendingItems.length > 1 ? (
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel={allPending ? "收起审批" : `再看 ${pendingItems.length - 1} 项审批`}
+              accessibilityLabel={allPending ? "收起审批" : `再看 ${pendingItems.length - 1} 项待办`}
               accessibilityState={{ expanded: allPending }}
               onPress={() => setAllPending((v) => !v)}
               style={({ pressed }) => [styles.approvalToggle, { opacity: pressed ? 0.65 : 1 }]}
             >
               <Text style={text(fonts.tiny, { color: t.amberText, weight: "500" })}>
-                {allPending ? "收起审批" : `再看 ${pendingItems.length - 1} 项${approvals.length > 0 ? "审批" : "待办"}`}
+                {allPending ? "收起审批" : `再看 ${pendingItems.length - 1} 项待办`}
               </Text>
               <View style={{ transform: [{ rotate: allPending ? "180deg" : "0deg" }] }}>
                 <ChevronDownIcon size={11} color={t.amberText} />
@@ -690,7 +694,7 @@ const styles = StyleSheet.create({
     gap: 4,
   },
   cardHeader: {
-    height: 38,
+    minHeight: 38,
     flexDirection: "row",
     alignItems: "center",
   },

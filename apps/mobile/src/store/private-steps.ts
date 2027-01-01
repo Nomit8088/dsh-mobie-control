@@ -1,4 +1,4 @@
-import type { BotPrivateCard, BotPrivateOperation, BotPrivateStep, BotPushFrame } from "@dsh-mobile/protocol";
+import { botComputerStepLabel, type BotPrivateCard, type BotPrivateOperation, type BotPrivateStep, type BotPushFrame } from "@dsh-mobile/protocol";
 
 type Progress = Extract<BotPushFrame, { t: "bot/tool/progress" }>;
 type State = BotPrivateStep["state"];
@@ -16,13 +16,13 @@ function label(name: string, summary?: string) {
   if (name === "bot_dsh_dispatch" && summary === DISPATCH_PREVIEW_STEP) return DISPATCH_PREVIEW_STEP;
   if (name === "bot_web_search") return "搜索公开资料";
   if (name === "bot_read_public_url") return "阅读网页";
-  if (name.startsWith("bot_computer_")) return "操作电脑";
+  if (name.startsWith("bot_computer_")) return botComputerStepLabel(name);
   if (name.startsWith("bot_gitlab_")) return "处理 GitLab 请求";
   if (name.startsWith("bot_knowledge_")) return "查询知识库";
   return "处理工具请求";
 }
 
-type Group = { threadId: string; steps: readonly BotPrivateStep[]; total: number; expanded?: boolean; operation?: BotPrivateOperation };
+type Group = { threadId: string; steps: readonly BotPrivateStep[]; total: number; expanded?: boolean; folded?: boolean; operation?: BotPrivateOperation };
 type Listener = () => void;
 const pending = (s: BotPrivateStep) => s.state === "preparing" || s.state === "running" || s.state === "waiting";
 
@@ -63,6 +63,10 @@ export class PrivateStepStore {
     this.turns.clear();
     this.listeners.forEach(group => group.forEach(listener => listener()));
   }
+  fold(id: string) {
+    const group = this.get(id);
+    if (group) this.put(id, { ...group, folded: !group.folded });
+  }
   toggle(id: string) {
     const group = this.get(id);
     if (!group) return;
@@ -74,9 +78,11 @@ export class PrivateStepStore {
   progress(frame: Progress, cards: readonly BotPrivateCard[] = []) {
     const { turnId, toolCallId, toolName, phase, seq } = frame;
     const old = this.get(turnId);
+    if (old && old.threadId !== frame.threadId) return;
     const steps = [...(old?.steps ?? [])];
     const index = steps.findIndex(s => s.toolCallId === toolCallId);
     const current = steps[index];
+    if (current && this.live.has(current) && current.revision >= seq) return;
     const state = states[phase];
     if (state === "waiting" && old?.operation && dispatched(old.operation, toolCallId, cards)) return;
     if (current && (current.state === state || state === "preparing" || (!pending(current)
@@ -100,6 +106,7 @@ export class PrivateStepStore {
   restore(operation: BotPrivateOperation, cards: readonly BotPrivateCard[] = []) {
     const id = operation.source.turnId;
     const old = this.get(id);
+    if (old && old.threadId !== operation.source.threadId) return;
     if (old?.operation && old.operation.revision > operation.revision) return;
     // A newly visible card can prove dispatch even when the operation revision is unchanged.
     const resumed = old?.steps.filter(s => s.state === "waiting" && dispatched(operation, s.toolCallId, cards));
@@ -114,6 +121,6 @@ export class PrivateStepStore {
         && before.label === s.label && before.retryable === s.retryable ? before : s;
     });
     for (const step of remaining.values()) if (this.live.has(step)) steps.push(step);
-    this.put(id, { threadId: operation.source.threadId, steps, expanded: old?.expanded, total: Math.max(operation.total, steps.length), operation });
+    this.put(id, { threadId: operation.source.threadId, steps, folded: old?.folded, expanded: old?.expanded, total: Math.max(operation.total, steps.length), operation });
   }
 }

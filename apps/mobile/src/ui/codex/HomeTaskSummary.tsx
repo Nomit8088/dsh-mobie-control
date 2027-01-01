@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ComponentRef, type Ref } from "react";
 import { AccessibilityInfo, Pressable, StyleSheet, Text, useWindowDimensions, View } from "react-native";
 import Svg, { Circle } from "react-native-svg";
-import { taskPercent, type HomeTask, type HomeTaskSnapshot, type TaskBucket } from "../../store/home-tasks.ts";
+import { taskPercent, taskSourceLabel, type HomeTask, type HomeTaskSnapshot, type TaskBucket } from "../../store/home-tasks.ts";
 import { useTheme } from "../../theme/ThemeProvider.tsx";
 import { BotAvatar } from "./BotAvatar.tsx";
 import { CardIconTile } from "./FileTypeBadge.tsx";
@@ -17,7 +17,7 @@ export interface TaskEntryProps {
   offline?: boolean;
   listSyncedAt?: number;
   openingKey: string | null;
-  onOpenItem: (item: HomeTask) => void;
+  onOpenItem: (item: HomeTask, presentation?: "sheet" | "full", group?: boolean) => void;
 }
 
 export const bucketNames = { todo: "待我处理", running: "正在执行", waiting: "等待", paused: "暂停", done: "已完成" } as const;
@@ -35,7 +35,8 @@ export function taskView(snapshot: HomeTaskSnapshot, filter?: string, offline = 
   const groups: Record<TaskBucket, HomeTask[]> = { todo: [], running: [], waiting: [], paused: [], done: [] };
   let loaded = 0;
   for (const task of snapshot.items) {
-    if (!readable.has(task.sourceKey)) continue;
+    if (!readable.has(task.sourceKey) && !(task.targetHost && filter === `host:${task.targetHost.hostId}`
+      && readable.has(filter) && snapshot.sources.some(s => s.key === task.sourceKey && (s.status === "complete" || s.status === "partial")))) continue;
     groups[task.bucket].push(task);
     loaded++;
   }
@@ -83,7 +84,7 @@ export function TaskNotice({ view, listSyncedAt, onPress }: { view: TaskView; li
 function taskLabel(item: HomeTask) {
   const percent = taskPercent(item);
   return [item.source, item.title, item.state, item.step, percent !== undefined && `加权进度 ${percent}%`,
-    item.bucket === "todo" ? "打开原始请求" : "查看任务详情"].filter(Boolean).join("，");
+    item.reply ? "返回原话题" : item.bucket === "todo" ? "打开原始请求" : "查看任务详情"].filter(Boolean).join("，");
 }
 
 const circumference = Math.PI * 50;
@@ -158,13 +159,13 @@ export function TaskRow({ item, tone, openingKey, onPress, buttonRef, nextApprov
       <View style={styles.row}>
         <Text numberOfLines={2} style={text(fonts.body, { color: colors.text, flex: 1, weight: "600" })}>{item.title}</Text>
         {opening ? <BusyIndicator color={colors.textSecondary} /> : running ? <View style={[styles.row, { maxWidth: "45%", gap: 5 }]}>
-          {percent === undefined && <RunningDots active={active} ink={ink} size={4} />}
+          {percent === undefined && !item.planKey && !item.reply && <RunningDots active={active} ink={ink} size={4} />}
           <Text style={text(percent === undefined ? fonts.small : fonts.body, { color: ink, weight: "700", flexShrink: 1 })}>{percent !== undefined ? `${percent}%` : item.state}</Text>
         </View>
           : <ChevronRightIcon size={14} color={colors.textTertiary} />}
       </View>
       <Text numberOfLines={2} style={text(fonts.small, { color: colors.textSecondary })}>
-        {[item.source, !running && item.state !== "待审批" && item.state, item.step].filter(Boolean).join(" · ")}
+        {[taskSourceLabel(item), !running && item.state !== "待审批" && item.state, item.step].filter(Boolean).join(" · ")}
       </Text>
       {percent !== undefined && <View style={{ height: 4, marginTop: 5, borderRadius: 2, backgroundColor: surface }}>
         <View style={{ height: 4, borderRadius: 2, backgroundColor: ink, width: `${percent}%` }} />
@@ -209,7 +210,8 @@ type HomeTaskSummaryProps = TaskEntryProps & {
 };
 
 export function HomeTaskSummary(props: HomeTaskSummaryProps) {
-  if (!props.compact && props.forge) {
+  if (props.compact) return <BotPendingSummary {...props} />;
+  if (props.forge) {
     return (
       <HomeDualDashboard
         snapshot={props.snapshot}
@@ -225,7 +227,32 @@ export function HomeTaskSummary(props: HomeTaskSummaryProps) {
   return <LegacyHomeTaskSummary {...props} />;
 }
 
-function LegacyHomeTaskSummary({ snapshot, openingKey, onOpenItem, onOpenCenter, compact = false, visible = true,
+function BotPendingSummary({ snapshot, offline, onOpenCenter, visible }: HomeTaskSummaryProps) {
+  const colors = useCodexColors();
+  const fonts = useCodexFonts();
+  const { width } = useWindowDimensions();
+  const count = taskView(snapshot, undefined, offline).groups.todo.length;
+  const trigger = useRef<Button>(null);
+  const opened = useRef(false);
+  useEffect(() => {
+    if (!opened.current || !visible) return;
+    opened.current = false;
+    if (trigger.current) AccessibilityInfo.sendAccessibilityEvent(trigger.current, "focus");
+  }, [visible]);
+  if (!offline && !count) return null;
+  return <View style={[styles.row, { marginHorizontal: width <= 360 ? 16 : 20, minHeight: 44,
+    borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.hairline }]}>
+    {offline ? <Text style={text(fonts.tiny, { color: colors.textSecondary })}>离线 · 仅读本机记录</Text> :
+      <Pressable ref={trigger} accessibilityRole="button" accessibilityLabel={`待处理 ${count}`}
+        onPress={() => { opened.current = true; onOpenCenter("todo"); }}
+        style={({ pressed }) => [styles.link, { opacity: pressed ? 0.65 : 1 }]}>
+        <Text style={text(fonts.small, { color: colors.text, weight: "600" })}>{`待处理 ${count}`}</Text>
+        <ChevronRightIcon size={14} color={colors.textTertiary} />
+      </Pressable>}
+  </View>;
+}
+
+function LegacyHomeTaskSummary({ snapshot, openingKey, onOpenItem, onOpenCenter, visible = true,
   offline, listSyncedAt, onShowComputers }: HomeTaskSummaryProps) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
@@ -281,7 +308,7 @@ function LegacyHomeTaskSummary({ snapshot, openingKey, onOpenItem, onOpenCenter,
   const quiet = !pending.length && !running.length && !view.groups.waiting.length && !view.groups.paused.length;
   return <View style={{ marginHorizontal: width <= 360 ? metrics.space.lg : metrics.space.xl, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.hairline }}>
     <TaskNotice view={view} listSyncedAt={listSyncedAt} onPress={onShowComputers} />
-    {compact || quiet ? <View style={[styles.row, { justifyContent: todo.length ? "space-between" : "flex-end" }]}>
+    {quiet ? <View style={[styles.row, { justifyContent: todo.length ? "space-between" : "flex-end" }]}>
       {!!todo.length && link(`待处理 ${view.count(todo.length)}`, "todo")}{link("全部任务", undefined, true)}
     </View> : <>
       {pending.length > 0 && <>

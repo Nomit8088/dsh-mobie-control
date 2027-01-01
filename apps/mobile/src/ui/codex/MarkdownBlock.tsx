@@ -66,16 +66,16 @@ function blockContent(
     const key = `${node.type}:${String(index)}`;
     if (node.type === "paragraph" || node.type === "heading") {
       const heading = node.type === "heading";
-      const sizes = reply ? [20, 18] : [26, 23, 20, 18, 16, 15];
+      const sizes = reply ? [17, 17] : [26, 23, 20, 18, 16, 15];
       const baseSize = heading ? sizes[node.level - 1] ?? (reply ? 16 : metrics.font.body) : 16;
       const size = heading ? Math.round(baseSize * fontScale * 2) / 2 : fonts.body;
-      const lineHeight = Math.round(reply ? (heading ? baseSize + 8 : 25) * fontScale : size * 1.5);
+      const lineHeight = Math.round(reply ? (heading ? baseSize * 1.75 : 24) * fontScale : size * 1.5);
       return (
         <Text
           key={key}
           selectable={selectable}
           accessibilityRole={heading ? "header" : undefined}
-          style={text(size, { color: colors.text, weight: heading ? "700" : "400", lineHeight })}
+          style={text(size, { color: colors.text, weight: heading ? reply ? "600" : "700" : "400", lineHeight })}
         >
           {inlineContent(node.children, colors, fonts, linksEnabled)}
         </Text>
@@ -119,8 +119,7 @@ export const MarkdownBlock = memo(function MarkdownBlock({ source, nodes, linksE
   const fonts = useCodexFonts();
   const fontScale = useCodexFontScale();
   const blocks = useMemo(() => nodes ?? parseMarkdown(source), [source, nodes]);
-  const ramp = nodes ? { ...fonts, body: fonts.title, small: Math.round(14 * fontScale * 2) / 2 } : fonts;
-  return <View style={{ alignSelf: "stretch", maxWidth: "100%", minWidth: 0, gap: nodes ? 6 : metrics.space.md }}>
-    {blockContent(blocks, colors, ramp, fontScale, linksEnabled, onCopyCode, selectable, !!nodes)}
+  return <View style={{ alignSelf: "stretch", maxWidth: "100%", minWidth: 0, gap: nodes ? 8 : metrics.space.md }}>
+    {blockContent(blocks, colors, fonts, fontScale, linksEnabled, onCopyCode, selectable, !!nodes)}
   </View>;
 });

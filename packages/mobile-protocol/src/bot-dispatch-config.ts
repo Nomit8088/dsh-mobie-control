@@ -29,6 +29,8 @@ import { isBotCoordTopicId, isBotThreadId } from "./bot-threads.ts";
 import { utf8 } from "./util.ts";
 
 export const BOT_CAP_DISPATCH_CONFIG = "bot/v1/dispatch-config" as const;
+export const BOT_CAP_DISPATCH_PLAN = "bot/v1/dispatch-plan" as const;
+export const BOT_DISPATCH_PLAN_MAX_ITEMS = 16;
 /** Optional capability gating `DispatchWireTask.receiptMessageId` and `BotHistoryItem.{turnId,dispatchReceipt}`. */
 export const BOT_CAP_DISPATCH_RECEIPTS = "bot/v1/dispatch-receipts" as const;
 export const BOT_DSH_CONFIG = "dispatch/config-v1" as const;
@@ -71,7 +73,18 @@ export const BOT_DSH_CONFIG_METHODS = [
 export type BotDshConfigMethod = (typeof BOT_DSH_CONFIG_METHODS)[number];
 export type BotDispatchRoute = "ordinary" | "personal";
 
+const BOT_DISPATCH_PLAN_RPC_METHODS = [
+  "bot/dispatch/plans",
+  "bot/dispatch/plan",
+  "bot/dispatch/control",
+] as const;
+
+export function isBotDispatchPlanMethod(method: unknown): method is (typeof BOT_DISPATCH_PLAN_RPC_METHODS)[number] {
+  return typeof method === "string" && (BOT_DISPATCH_PLAN_RPC_METHODS as readonly string[]).includes(method);
+}
+
 export const BOT_DISPATCH_CONFIG_RPC_METHODS = [
+  ...BOT_DISPATCH_PLAN_RPC_METHODS,
   "bot/dispatch/origin",
   "bot/dispatch/options",
   "bot/dispatch/prepare",
@@ -259,6 +272,10 @@ export interface DispatchWireProgress {
 
 export interface DispatchWireTask {
   readonly dispatchId: string;
+  /** Do not relabel one surviving receipt as the entire plan. */
+  readonly planMember?: true;
+  /** A verified checklist belongs to this attempt, including a standalone dispatch. */
+  readonly goalVerified?: true;
   readonly attemptId: string;
   readonly sendRequestId: string;
   readonly source: BotPrivateSource;
@@ -318,7 +335,62 @@ export interface DispatchPersonalInspectResult {
   readonly items: readonly DispatchPersonalInspectItem[];
 }
 
+export interface DispatchPendingPage {
+  readonly schemaVersion: 1;
+  readonly entries: readonly {
+    readonly previewId: string;
+    readonly originRevision: number;
+    readonly turnId: string;
+    readonly state: "pending" | "waiting";
+  }[];
+  readonly nextCursor?: string;
+}
+
+export interface DispatchPlanItem {
+  readonly previewId: string;
+  readonly title: string;
+  /** Earlier preview ids in the same immutable graph, never client-supplied indices. */
+  readonly dependsOn: readonly string[];
+  readonly state: "pending" | "waiting" | "submitted" | "cancelled" | "expired";
+  readonly dispatchId?: string;
+  readonly attemptId?: string;
+}
+
+export interface DispatchPlan {
+  readonly schemaVersion: 1;
+  readonly turnId: string;
+  readonly revision: number;
+  readonly paused: boolean;
+  readonly items: readonly DispatchPlanItem[];
+  readonly operationRecorded?: boolean;
+}
+
+export interface DispatchPlanAuthorization {
+  readonly previewId: string;
+  readonly confirmId: string;
+  readonly expectedRevision: number;
+  readonly bindingDigest: string;
+  readonly choice: DispatchModelChoice;
+}
+
+export type DispatchPlanControl = BotPrivateTopic & {
+  readonly schemaVersion: 1;
+  readonly turnId: string;
+  readonly operationId: string;
+  readonly expectedRevision: number;
+} & (
+  | { readonly action: "authorize"; readonly items: readonly DispatchPlanAuthorization[] }
+  | { readonly action: "withdraw" | "cancel"; readonly previewIds: readonly string[] }
+  | { readonly action: "pause" | "resume" }
+);
+
 export interface BotDispatchConfigRpcArgsMap {
+  "bot/dispatch/plans": BotPrivateTopic & { readonly schemaVersion: 1; readonly cursor?: string };
+  "bot/dispatch/plan": BotPrivateTopic & { readonly schemaVersion: 1; readonly operationId?: string } & (
+    | { readonly previewId: string }
+    | { readonly turnId: string }
+  );
+  "bot/dispatch/control": DispatchPlanControl;
   "bot/dispatch/origin": DispatchOriginInput;
   "bot/dispatch/options": BotPrivateTopic & {
     readonly schemaVersion: 1;
@@ -354,6 +426,7 @@ export interface BotDispatchConfigRpcArgsMap {
   } & (
     | { readonly targetRef: string; readonly optionsRevision: number }
     | { readonly pick: DispatchModelPick }
+    | { readonly instruction: string }
   );
   "bot/dispatch/confirm": BotPrivateTopic & {
     readonly schemaVersion: 1;
@@ -412,6 +485,9 @@ export type DispatchResolveResult = { readonly schemaVersion: 1 } & (
 );
 
 export interface BotDispatchConfigResults {
+  "bot/dispatch/plans": DispatchPendingPage;
+  "bot/dispatch/plan": DispatchPlan;
+  "bot/dispatch/control": DispatchPlan;
   "bot/dispatch/origin": { readonly schemaVersion: 1; readonly originRef: string; readonly originRevision: number; readonly expiresAt: number; readonly previewId?: string };
   "bot/dispatch/options": { readonly schemaVersion: 1 } & DispatchOptionPage;
   "bot/dispatch/prepare": DispatchPrepareResult;
@@ -808,6 +884,8 @@ const wireTaskCheck: Check = x => {
     target: checkDispatchTarget,
     ...opt(x, "boundSessionId", idToken),
     ...opt(x, "taskId", idToken),
+    ...opt(x, "planMember", v => v === true),
+    ...opt(x, "goalVerified", v => v === true),
     ...opt(x, "runId", idToken),
     revision: positive,
     title: noControl(160),
@@ -840,6 +918,7 @@ const wireTaskCheck: Check = x => {
   const target = x.target as DispatchTarget;
   if (target.mode === "continue" && x.boundSessionId !== undefined && x.boundSessionId !== target.sessionId) return false;
   if (x.result === "succeeded" && (x.delivery !== "accepted" || x.verification !== "matched" || !x.runId || !x.evidenceRef)) return false;
+  if (x.goalVerified && (x.result !== "succeeded" || x.freshness !== "current" || !x.taskId)) return false;
   return true;
 };
 
@@ -948,6 +1027,32 @@ export function isBotDispatchPreviewChanged(value: unknown): value is BotDispatc
   });
 }
 
+function planIds(value: unknown): value is string[] {
+  return Array.isArray(value) && value.length <= BOT_DISPATCH_PLAN_MAX_ITEMS && value.every(shortId)
+    && new Set(value).size === value.length;
+}
+
+function planItems(value: unknown): boolean {
+  if (!Array.isArray(value) || value.length > BOT_DISPATCH_PLAN_MAX_ITEMS) return false;
+  const previous = new Set<string>(), attempts = new Set<string>(), dispatches = new Set<string>();
+  for (const item of value) {
+    if (!rec(item) || !platformExact(item, {
+      previewId: shortId, title: noControl(160), dependsOn: planIds,
+      state: oneOf("pending", "waiting", "submitted", "cancelled", "expired"),
+      ...(item.state === "submitted" ? { dispatchId: shortId, attemptId: shortId } : {}),
+    })) return false;
+    const row = item as unknown as DispatchPlanItem;
+    if (previous.has(row.previewId) || !row.dependsOn.every(id => previous.has(id))) return false;
+    previous.add(row.previewId);
+    if (row.attemptId && row.dispatchId) {
+      if (attempts.has(row.attemptId) || dispatches.has(row.dispatchId)) return false;
+      attempts.add(row.attemptId);
+      dispatches.add(row.dispatchId);
+    }
+  }
+  return true;
+}
+
 export function parseBotDispatchConfigRpcArgs<M extends BotDispatchConfigMethod>(
   method: M,
   raw: unknown,
@@ -956,6 +1061,21 @@ export function parseBotDispatchConfigRpcArgs<M extends BotDispatchConfigMethod>
     if (!rec(x)) return false;
     const base = { ...version, ...topicFields(x) };
     switch (method) {
+      case "bot/dispatch/plans":
+        return platformExact(x, { ...base, ...opt(x, "cursor", shortId) });
+      case "bot/dispatch/plan":
+        return platformExact(x, { ...base, ...(Object.hasOwn(x, "previewId") ? { previewId: shortId } : { turnId: shortId }),
+          ...opt(x, "operationId", isBotPrivateOperationId) });
+      case "bot/dispatch/control": {
+        const common = { ...base, turnId: shortId, operationId: isBotPrivateOperationId, expectedRevision: positive };
+        if (x.action === "authorize") return platformExact(x, { ...common, action: oneOf("authorize"),
+          items: rows => Array.isArray(rows) && rows.length > 0 && rows.length <= BOT_DISPATCH_PLAN_MAX_ITEMS
+            && rows.every(row => platformExact(row, { previewId: shortId, confirmId: shortId, expectedRevision: positive,
+              bindingDigest: digest, choice: checkDispatchModelChoice })) && planIds(rows.map(row => row.previewId)) });
+        if (x.action === "withdraw" || x.action === "cancel") return platformExact(x, { ...common, action: oneOf("withdraw", "cancel"),
+          previewIds: ids => planIds(ids) && ids.length > 0 });
+        return platformExact(x, { ...common, action: oneOf("pause", "resume") });
+      }
       case "bot/dispatch/origin": {
         const common = { ...base, operationId: isBotPrivateOperationId };
         switch (x.kind) {
@@ -1011,13 +1131,13 @@ export function parseBotDispatchConfigRpcArgs<M extends BotDispatchConfigMethod>
       case "bot/dispatch/revise": {
         const hasTarget = Object.hasOwn(x, "targetRef");
         const hasPick = Object.hasOwn(x, "pick");
-        if (hasTarget === hasPick) return false;
+        if (Number(hasTarget) + Number(hasPick) + Number(Object.hasOwn(x, "instruction")) !== 1) return false;
         return platformExact(x, {
           ...base,
           previewId: shortId,
           operationId: isBotPrivateOperationId,
           expectedRevision: positive,
-          ...(hasTarget ? { targetRef: idToken, optionsRevision: positive } : { pick: modelPickCheck }),
+          ...(hasTarget ? { targetRef: idToken, optionsRevision: positive } : hasPick ? { pick: modelPickCheck } : { instruction: instructionText }),
         });
       }
       case "bot/dispatch/confirm":
@@ -1077,6 +1197,15 @@ export function parseBotDispatchConfigResult<M extends BotDispatchConfigMethod>(
   return platformParseData(raw, x => {
     if (!rec(x) || utf8(JSON.stringify(x)).length > BOT_PRIVATE_PAGE_BYTES) return false;
     switch (method) {
+      case "bot/dispatch/plans":
+        return platformExact(x, { ...version, ...opt(x, "nextCursor", shortId),
+          entries: rows => Array.isArray(rows) && rows.length <= BOT_PRIVATE_MAX_LIMIT
+            && rows.every(item => platformExact(item, { previewId: shortId, originRevision: positive, turnId: shortId, state: oneOf("pending", "waiting") }))
+            && new Set(rows.map(row => row.previewId)).size === rows.length });
+      case "bot/dispatch/plan":
+      case "bot/dispatch/control":
+        return platformExact(x, { ...version, turnId: shortId, revision: positive, paused: bool, items: planItems,
+          ...opt(x, "operationRecorded", bool) });
       case "bot/dispatch/origin":
         return platformExact(x, {
           ...version,

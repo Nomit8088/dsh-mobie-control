@@ -1,5 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
-import { type BotPrivateCard, type BotPrivateDecideArgs, type BotPrivateDecision, type BotPrivateExecution, type BotPrivateLookupArgs, type BotPrivateLookupResult, type BotPrivateOperation, type BotPrivateRecordsArgs, type BotPrivateRecordsResult, type BotPrivateRetryReadArgs, type BotPrivateSource, type BotPrivateStep, type BotAuthEpoch, type BotDeliverableSummary, type BotPrivateTopic, type BotTurnSpaceRoute, type BotTurnTerminalStatus, type BotTurnUsage } from "@dsh-mobile/protocol";
+import { type BotPrivateCard, type BotPrivateDecideArgs, type BotPrivateDecision, type BotPrivateExecution, type BotPrivateReviseArgs, type BotPrivateLookupArgs, type BotPrivateLookupResult, type BotPrivateOperation, type BotPrivateRecordsArgs, type BotPrivateRecordsResult, type BotPrivateRetryReadArgs, type BotPrivateSource, type BotPrivateStep, type BotAuthEpoch, type BotDeliverableSummary, type BotPrivateTopic, type BotTurnSpaceRoute, type BotTurnTerminalStatus, type BotTurnUsage } from "@dsh-mobile/protocol";
 import type { Retirement } from "./engine/approval-retirement.ts";
 import type { BotActorScope } from "./types.ts";
 import { type ReplyRead } from "./reply-action-read.ts";
@@ -120,6 +120,20 @@ export declare class PrivateLedger {
     checkpoint(confirmId: string, phase: number): void;
     activate(confirmId: string, now: number, settle: (transfer: ApprovalTransfer) => void): void;
     liveDecision(confirmId: string, decision: Exclude<BotPrivateDecision, "pending">, now: number, grantScope?: "once" | "turn"): void;
+    editable(scope: BotActorScope, args: BotPrivateReviseArgs, now: number): Stored;
+    revise(scope: BotActorScope, args: BotPrivateReviseArgs, now: number, update: {
+        argsDigest: string;
+        sealed?: string;
+        live?: {
+            title: string;
+            summary: string;
+            argsPreview: Record<string, unknown>;
+            target: string;
+            impact: string;
+            risk: string;
+            connectorBinding?: string;
+        };
+    }): BotPrivateCard;
     decide(scope: BotActorScope, args: BotPrivateDecideArgs, now: number, live: () => void): {
         execute: boolean;
         card: BotPrivateCard;

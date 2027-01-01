@@ -22,6 +22,7 @@ export type BotComputerPreviewMode = "live_operating" | "live_completed" | "expi
 
 export interface BotComputerPreviewCardProps {
   mode: BotComputerPreviewMode;
+  compact?: boolean;
   stateMode?: BotComputerStateMode | null;
   display?: BotComputerDisplay | null;
   /** Volatile in-memory data URI (`data:image/jpeg;base64,...`); ignored when expired_locked. */
@@ -37,6 +38,7 @@ export interface BotComputerPreviewCardProps {
 
 export function BotComputerPreviewCard({
   mode,
+  compact,
   stateMode,
   display,
   thumbnailUri,
@@ -48,6 +50,18 @@ export function BotComputerPreviewCard({
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   const resolution = display ? `${display.width}×${display.height}` : null;
+
+  if (compact) {
+    if (!onPress || mode === "expired_locked") return null;
+    const label = stateMode === "human_takeover" ? "你正在控制" : stateMode === "estop" ? "已急停" : "查看电脑画面";
+    return <Pressable accessibilityRole="button" accessibilityLabel={`${label}，全屏查看`} onPress={onPress}
+      style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", minHeight: 40, paddingHorizontal: 12,
+        gap: 8, backgroundColor: colors.v2Tint, borderRadius: 12, opacity: pressed ? 0.65 : 1 })}>
+      <MonitorIcon size={16} color={colors.replyActionInk} />
+      <Text style={text(fonts.small, { color: colors.replyActionInk, flex: 1 })}>{label}</Text>
+      <ChevronRightIcon size={13} color={colors.replyActionInk} />
+    </Pressable>;
+  }
 
   if (mode === "expired_locked") {
     return (

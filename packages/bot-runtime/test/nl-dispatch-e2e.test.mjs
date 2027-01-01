@@ -365,7 +365,7 @@ test("T01, T10, T11, T14: natural-language dispatch mounts ordinary DSH tools (n
   assert.equal(h.counts().openCalls, 1);
   assert.equal(h.counts().sendCalls, 1);
   assert.equal(confirmed.task.delivery, "accepted");
-  assert.equal(confirmed.task.result, "running");
+  assert.equal(confirmed.task.result, "pending");
   assert.equal(h.counts().sentPayloads[0].text, "统计 dsh-mobie-control 项目的待开发需求，按模块分类输出清单和总数。");
 });
 

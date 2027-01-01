@@ -107,7 +107,7 @@ test("CET-066 App: resolveTaskAnchors pins task below Bot reply on cold history 
   assert.deepEqual(viaTurn.byMessageId.get("msg_asst_2")?.map(t => t.attemptId), ["att_1"]);
   assert.equal(viaTurn.byMessageId.has("drec:att_1:succeeded"), false);
 
-  // Case 3: falls back to `user:turn_1` strictly when no assistant reply exists yet.
+  // No authenticated assistant reply yet. Never attach a live card to a user bubble.
   const noReply = resolveTaskAnchors({
     messages: [userMsg],
     locatedMessages: new Map([[userMsg.messageId, userMsg]]),
@@ -115,7 +115,8 @@ test("CET-066 App: resolveTaskAnchors pins task below Bot reply on cold history 
     threadId: "th_a",
     turnIdFor: () => undefined,
   });
-  assert.deepEqual(noReply.byMessageId.get("user:turn_1")?.map(t => t.attemptId), ["att_1"]);
+  assert.equal(noReply.byMessageId.size, 0);
+  assert.deepEqual(noReply.unanchored.map(t => t.attemptId), ["att_1"]);
 
   // Case 4: multi-topic task isolation — tasks from another thread are skipped.
   const otherTopicTask = makeTask({ attemptId: "att_other", source: { ...makeTask().source, threadId: "th_b" } });

@@ -354,7 +354,7 @@ const renderTest = (title, run) => test(title, { skip: !renderer && 'requires re
       return { ...React, memo: fn => React.memo(props => { count(props.step?.toolCallId ?? props.turnId ?? props.messageId); return fn(props); }) };
     },
     load(component, m) {
-      for (const name of ['Composer', 'PrivateComposer', 'PrivateSteps']) m[name + '.tsx'] = component('ui/codex/' + name);
+      for (const name of ['Composer', 'PrivateComposer', 'PrivateSteps', 'BotTaskPushSettings']) m[name + '.tsx'] = component('ui/codex/' + name);
       return component('screens/BotChatScreen').BotChatScreen;
     },
   } });
@@ -396,5 +396,6 @@ renderTest('R7 电脑与选择器真实阶段变化只刷新对应步骤与汇�
   }
   const delta = Object.fromEntries(Object.entries(counts).map(([k, n]) => [k, n - (before[k] ?? 0)]));
   console.log('R7 render delta', delta);
-  assert.deepEqual(delta, { history: 0, previous: 0, 'previous-step': 0, user: 0, input: 0, t1: 6 });
+  assert.deepEqual(delta, { history: 0, previous: 0, 'previous-step': 0, user: 0, input: 0, t1: 6,
+    search: 1, mac: 3, [intentId]: 3 }, '电脑组展开时旧行只挂载一次，后续只重绘对应步骤及汇总');
 });

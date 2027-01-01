@@ -8,7 +8,7 @@
  */
 import { randomBytes } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
-import { BOT_DISPATCH_ACTUAL_MAX_INLINE, BotError, platformCanonicalJson, sameDispatchModelChoice, } from "@dsh-mobile/protocol";
+import { BOT_DISPATCH_ACTUAL_MAX_INLINE, BOT_PRIVATE_MAX_LIMIT, BotError, platformCanonicalJson, sameDispatchModelChoice, } from "@dsh-mobile/protocol";
 import { nodeSha256Hex } from "./admission.js";
 import { dispatchReceiptText } from "./dispatch-receipt-text.js";
 const sha256 = (value) => nodeSha256Hex(Buffer.from(value));
@@ -23,6 +23,10 @@ const EXECUTION_DONE_RESULTS = new Set(["not_sent", "cancelled", "turn_end", "su
 export function currentDispatchFiles(intent) {
     return intent.freshness === "current" && intent.filesReported && intent.runId && intent.delivery === "accepted"
         ? intent.files.filter(f => f.hostId === intent.target.hostId && f.sessionId === intent.boundSessionId) : [];
+}
+export function dispatchDependencyMet(intent) {
+    return !!intent && intent.result === "succeeded" && intent.delivery === "accepted" && intent.verification === "matched"
+        && !!intent.runId && intent.completedGoalRunId === intent.runId && !!intent.evidenceRef && intent.freshness === "current";
 }
 function holdsExecutionOccupancy(intent) {
     if (intent.delivery === "denied")
@@ -93,6 +97,8 @@ export class DispatchConfigLedger {
       ) STRICT;
       CREATE INDEX IF NOT EXISTS dispatch_preview_owner ON dispatch_preview(owner, topic_key, state);
       CREATE INDEX IF NOT EXISTS dispatch_preview_account ON dispatch_preview(account_id, bot_id);
+      CREATE INDEX IF NOT EXISTS dispatch_preview_turn ON dispatch_preview(owner, topic_key, json_extract(data,'$.preview.source.turnId'))
+        WHERE json_type(data,'$.plan')='object';
 
       CREATE TABLE IF NOT EXISTS dispatch_intent (
         dispatch_id TEXT PRIMARY KEY,
@@ -222,6 +228,11 @@ export class DispatchConfigLedger {
         let lockedResources = 0;
         for (const row of rows) {
             const intent = JSON.parse(row.data);
+            if (intent.delivery === "accepted" && !EXECUTION_DONE_RESULTS.has(intent.result) && intent.freshness === "current") {
+                intent.freshness = "stale";
+                intent.revision++;
+                this.writeIntentRow(intent);
+            }
             if (intent.delivery === "creating" || intent.delivery === "configuring" || intent.delivery === "sending") {
                 intent.delivery = "unknown";
                 intent.result = "unknown";
@@ -231,6 +242,10 @@ export class DispatchConfigLedger {
                 intent.updatedAt = Math.max(intent.updatedAt, now);
                 this.writeIntentRow(intent);
                 recoveredIntents++;
+            }
+            if (intent.boundSessionId) {
+                this.db.prepare("DELETE FROM dispatch_occupancy WHERE resource_key=? AND dispatch_id=?")
+                    .run(workspaceResourceKey(intent.target.hostId, intent.target.workspaceId), intent.dispatchId);
             }
             if (holdsExecutionOccupancy(intent)) {
                 const key = intent.boundSessionId
@@ -387,12 +402,161 @@ export class DispatchConfigLedger {
             .get(confirmId, dispatchOwnerKey(owner));
         return row ? JSON.parse(row.data) : null;
     }
-    getLatestPendingPreview(owner, topic, now) {
+    getLatestPendingPreview(owner, topic, now, includePlans = false) {
         const row = this.db.prepare(`SELECT data FROM dispatch_preview
-      WHERE owner=? AND topic_key=? AND state='pending' AND expires_at > ?
+      WHERE owner=? AND topic_key=? AND ((state='pending' AND expires_at > ?)
+        OR (? AND state='planned' AND COALESCE(json_extract(data,'$.plan.grant.executeBy'),expires_at)>?))
       ORDER BY rowid DESC LIMIT 1`)
-            .get(dispatchOwnerKey(owner), dispatchTopicKey(topic), now);
+            .get(dispatchOwnerKey(owner), dispatchTopicKey(topic), now, Number(includePlans), now);
         return row ? JSON.parse(row.data) : null;
+    }
+    pendingPage(owner, topic, cursor, now, visible) {
+        const key = dispatchOwnerKey(owner), tk = dispatchTopicKey(topic);
+        const start = cursor ? this.db.prepare(`SELECT rowid FROM dispatch_preview WHERE owner=? AND topic_key=? AND preview_id=?`)
+            .get(key, tk, cursor)?.rowid : Number.MAX_SAFE_INTEGER;
+        if (!start)
+            throw new BotError("private/stale");
+        const entries = [];
+        const accessible = new Map();
+        for (const row of this.db.prepare(`SELECT data FROM dispatch_preview WHERE owner=? AND topic_key=? AND rowid<?
+      AND state IN ('pending','planned') AND COALESCE(json_extract(data,'$.plan.grant.executeBy'),expires_at)>?
+      ORDER BY rowid DESC`).iterate(key, tk, start, now)) {
+            const entry = JSON.parse(String(row.data));
+            const { previewId, source: { turnId } } = entry.preview;
+            if (entry.originalWork || !visible(entry))
+                continue;
+            if (entry.plan) {
+                // A mixed plan must disappear as a unit on revocation. Never expose a renumbered subset.
+                if (!accessible.has(turnId))
+                    accessible.set(turnId, this.planRows(owner, topic, turnId).every(item => visible(item.entry)));
+                if (!accessible.get(turnId))
+                    continue;
+            }
+            const origin = this.getOrigin(owner, entry.preview.originRef);
+            if (!origin || origin.state !== "active" || origin.previewId !== previewId)
+                continue;
+            if (entries.length === BOT_PRIVATE_MAX_LIMIT)
+                return { schemaVersion: 1, entries, nextCursor: entries.at(-1).previewId };
+            entries.push({ previewId, turnId, originRevision: origin.revision, state: entry.plan?.grant ? "waiting" : "pending" });
+        }
+        return { schemaVersion: 1, entries };
+    }
+    savePlan(owner, rows, now) {
+        this.atomic(() => {
+            const first = rows[0].entry;
+            if (this.planRows(owner, first.topic, first.preview.source.turnId).length)
+                throw new BotError("private/conflict");
+            for (const { origin, entry } of rows) {
+                this.saveOrigin(owner, origin.originRef, sha256(origin.originRef), origin, now);
+                this.savePreview(owner, undefined, undefined, entry, now);
+            }
+        });
+    }
+    planRows(owner, topic, turnId) {
+        return this.db.prepare(`SELECT p.data AS preview, i.data AS intent FROM dispatch_preview p
+      LEFT JOIN dispatch_intent i ON p.owner=i.owner AND p.preview_id=i.preview_id AND p.topic_key=i.topic_key
+      WHERE p.owner=? AND p.topic_key=? AND json_type(p.data,'$.plan')='object'
+        AND json_extract(p.data,'$.preview.source.turnId')=? ORDER BY p.rowid`)
+            .all(dispatchOwnerKey(owner), dispatchTopicKey(topic), turnId).map(row => ({
+            entry: JSON.parse(String(row.preview)),
+            intent: row.intent ? JSON.parse(String(row.intent)) : undefined,
+        }));
+    }
+    waitingPlans(owner, actor, now) {
+        return this.db.prepare(`SELECT DISTINCT p.thread_id, json_extract(p.data,'$.preview.source.turnId') AS turn_id
+      FROM dispatch_preview p LEFT JOIN dispatch_intent i ON p.owner=i.owner AND p.preview_id=i.preview_id AND p.topic_key=i.topic_key
+      WHERE p.owner=? AND json_extract(p.data,'$.plan.grant.actor')=? AND json_extract(p.data,'$.plan.grant.executeBy')>?
+        AND (p.state='planned' OR (p.state='claimed' AND (i.delivery='unknown' OR
+          (i.delivery='accepted' AND i.result IN ('pending','running','needs_user'))))) LIMIT 50`).all(dispatchOwnerKey(owner), actor, now)
+            .map(row => ({ threadId: String(row.thread_id), turnId: String(row.turn_id) }));
+    }
+    planView(owner, topic, turnId, now, visible, operationId) {
+        const rows = this.planRows(owner, topic, turnId);
+        const op = operationId && this.lookup(owner, topic, "control", operationId);
+        return {
+            schemaVersion: 1, turnId, paused: !!rows[0]?.entry.plan.paused,
+            revision: rows.reduce((n, { entry }) => n + entry.plan.version + entry.preview.revision, 1),
+            ...(operationId && { operationRecorded: !!op && op.kind === "preview" && op.previewId === rows[0]?.entry.preview.previewId }),
+            items: rows.map(({ entry, intent }) => {
+                if (!visible(entry))
+                    throw new BotError("permission/denied");
+                const { plan, preview } = entry;
+                const common = { previewId: preview.previewId, title: plan.title, dependsOn: plan.dependsOn };
+                if (intent)
+                    return { ...common, state: "submitted", dispatchId: intent.dispatchId, attemptId: intent.attemptId };
+                if (entry.state === "claimed")
+                    throw new BotError("private/stale");
+                return { ...common, state: entry.state === "cancelled" ? "cancelled"
+                        : (plan.grant?.executeBy ?? preview.expiresAt) <= now ? "expired" : plan.grant ? "waiting" : "pending" };
+            }),
+        };
+    }
+    /** Record the entire user selection before scheduling any work, including independent roots. */
+    controlPlan(owner, args, actor, executeBy, now, visible, verify) {
+        this.assertReady();
+        return this.atomic(() => {
+            const { turnId, operationId, action } = args;
+            const key = dispatchOwnerKey(owner), digest = sha256(platformCanonicalJson(args));
+            const prior = this.getOp(key, dispatchTopicKey(args), "control", operationId);
+            if (prior) {
+                if (prior.digest !== digest)
+                    throw new BotError("private/conflict");
+                return false;
+            }
+            const view = this.planView(owner, args, turnId, now, visible);
+            if (!view.items.length)
+                throw new BotError("confirm/not-found");
+            if (view.revision !== args.expectedRevision)
+                throw new BotError("private/stale");
+            if (action === "authorize" && view.paused)
+                throw new BotError("private/stale");
+            const rows = this.planRows(owner, args, turnId);
+            const first = rows[0].entry;
+            const save = (entry) => {
+                entry.plan.version++;
+                entry.updatedAt = now;
+                this.db.prepare("UPDATE dispatch_preview SET state=?, data=? WHERE owner=? AND preview_id=?")
+                    .run(entry.state, JSON.stringify(entry), key, entry.preview.previewId);
+            };
+            if (!("items" in args) && !("previewIds" in args)) {
+                first.plan.paused = action === "pause";
+                save(first);
+            }
+            else {
+                const ids = "items" in args ? args.items.map(item => item.previewId) : args.previewIds;
+                for (const id of ids) {
+                    const index = view.items.findIndex(item => item.previewId === id);
+                    if (index < 0)
+                        throw new BotError("confirm/not-found");
+                    const { entry } = rows[index];
+                    if (entry.state !== "planned" || view.items[index]?.state !== (action === "withdraw" ? "waiting" : "pending")) {
+                        throw new BotError("confirm/already-consumed");
+                    }
+                    if (action === "authorize") {
+                        const item = args.items.find(a => a.previewId === id);
+                        verify(entry, item);
+                        entry.plan.grant = { ...item, operationId: randomId("plan"), actor, executeBy };
+                    }
+                    else if (action === "withdraw") {
+                        delete entry.plan.grant;
+                    }
+                    else {
+                        const origin = this.getOrigin(owner, entry.preview.originRef);
+                        if (!origin || origin.state !== "active")
+                            throw new BotError("private/stale");
+                        origin.state = "cancelled";
+                        origin.instruction = "";
+                        origin.revision++;
+                        this.updateOrigin(origin);
+                        entry.state = "cancelled";
+                        entry.preview = { ...entry.preview, instruction: "已取消", ready: false };
+                    }
+                    save(entry);
+                }
+            }
+            this.putOp(owner, key, first.topic, "control", operationId, digest, { kind: "preview", previewId: first.preview.previewId }, now + 7 * 86_400_000);
+            return true;
+        });
     }
     pendingWorkPreviews(owner, threadId, now, previewId) {
         return this.db.prepare(`SELECT data FROM dispatch_preview WHERE owner=? AND topic_key=? AND thread_id=?
@@ -452,8 +616,11 @@ export class DispatchConfigLedger {
                 throw new BotError("confirm/not-found");
             if (current.originalWork)
                 throw new BotError("confirm/mismatch");
-            if (current.state !== "pending")
+            if (current.state !== "pending" && (current.state !== "planned" || current.plan?.grant))
                 throw new BotError("confirm/already-consumed");
+            if (current.plan && this.planRows(owner, topic, current.preview.source.turnId)
+                .some(({ entry }) => entry.plan.grant && entry.plan.dependsOn.includes(previewId)))
+                throw new BotError("private/conflict");
             if (current.preview.expiresAt <= now) {
                 current.state = "expired";
                 this.db.prepare("UPDATE dispatch_preview SET state='expired', data=? WHERE preview_id=?").run(JSON.stringify(current), previewId);
@@ -472,6 +639,18 @@ export class DispatchConfigLedger {
             }
             const next = updater(structuredClone(current));
             const origin = this.getOrigin(owner, current.preview.originRef);
+            if (next.preview.instruction !== current.preview.instruction) {
+                if (!origin || origin.state !== "active" || (origin.kind !== "message" && origin.kind !== "direct")
+                    || current.preview.target.route !== "ordinary" || origin.replaceItemId || next.preview.instructionDigest !== sha256(next.preview.instruction)) {
+                    throw new BotError("confirm/mismatch");
+                }
+                origin.instruction = next.preview.instruction;
+                origin.instructionDigest = next.preview.instructionDigest;
+                // Preserve the original message revocation guard, but never enqueue edited text as verbatim input.
+                origin.edited = true;
+                origin.revision++;
+                this.updateOrigin(origin);
+            }
             // Modifying options NEVER extends preview expiresAt or personal executeBy!
             if (next.preview.expiresAt > current.preview.expiresAt)
                 throw new BotError("protocol/args-invalid");
@@ -525,9 +704,23 @@ export class DispatchConfigLedger {
                 throw new BotError("confirm/mismatch");
             if (entry.state === "cancelled")
                 throw new BotError("confirm/closed");
-            if (entry.state !== "pending")
+            const grant = entry.plan?.grant;
+            if (entry.plan || params.planActor) {
+                if (entry.state !== "planned" || !grant || !params.planActor || grant.actor !== params.planActor
+                    || grant.operationId !== params.operationId || grant.bindingDigest !== params.bindingDigest
+                    || grant.expectedRevision !== params.expectedRevision || grant.confirmId !== params.confirmId
+                    || entry.preview.target.route !== "ordinary" || !sameDispatchModelChoice(grant.choice, params.choice))
+                    throw new BotError("confirm/mismatch");
+                const rows = this.planRows(params.owner, params.topic, entry.preview.source.turnId);
+                if (rows[0]?.entry.plan.paused || !entry.plan?.dependsOn.every(id => {
+                    const previous = rows.find(r => r.entry.preview.previewId === id)?.intent;
+                    return dispatchDependencyMet(previous);
+                }))
+                    throw new BotError("turn/busy");
+            }
+            else if (entry.state !== "pending")
                 throw new BotError("confirm/already-consumed");
-            if (entry.preview.expiresAt <= params.now) {
+            if ((grant?.executeBy ?? entry.preview.expiresAt) <= params.now) {
                 entry.state = "expired";
                 this.db.prepare("UPDATE dispatch_preview SET state='expired', data=? WHERE preview_id=?").run(JSON.stringify(entry), params.previewId);
                 throw new BotError("confirm/expired");
@@ -547,7 +740,7 @@ export class DispatchConfigLedger {
             const origin = this.getOrigin(params.owner, entry.preview.originRef);
             if (!origin || origin.state !== "active")
                 throw new BotError("confirm/closed");
-            if (origin.expiresAt <= params.now)
+            if ((grant?.executeBy ?? origin.expiresAt) <= params.now)
                 throw new BotError("confirm/expired");
             if (entry.preview.target.route === "personal") {
                 const effectiveCeiling = origin.executeBy ?? entry.preview.executeBy;
@@ -619,7 +812,7 @@ export class DispatchConfigLedger {
                 catalogRevision: entry.preview.catalog.catalogRevision,
                 configRevision: entry.preview.catalog.configRevision,
                 instructionDigest: entry.preview.instructionDigest,
-                executeBy: entry.preview.executeBy ?? entry.preview.expiresAt,
+                executeBy: grant?.executeBy ?? entry.preview.executeBy ?? entry.preview.expiresAt,
                 originRevision: origin.revision,
                 sourceRevision: entry.preview.source.sourceRevision,
                 revision: 1,
@@ -630,6 +823,8 @@ export class DispatchConfigLedger {
                 updatedAt: params.now,
             };
             entry.state = "claimed";
+            if (entry.plan)
+                entry.plan.version++;
             entry.updatedAt = params.now;
             this.db.prepare("UPDATE dispatch_preview SET state='claimed', data=? WHERE preview_id=?").run(JSON.stringify(entry), params.previewId);
             origin.state = "claimed";
@@ -676,6 +871,8 @@ export class DispatchConfigLedger {
                         this.putOp(params.owner, ok, params.topic, "dismiss", params.operationId, params.argsDigest, { kind: "task", dispatchId: intent.dispatch_id, attemptId: intent.attempt_id }, params.now + 86_400_000);
                     return res;
                 }
+                if (entry.state === "planned")
+                    throw new BotError("confirm/mismatch");
                 if (entry.state !== "pending")
                     return { state: "cancelled" };
                 if (entry.preview.revision !== params.expectedRevision)
@@ -785,6 +982,7 @@ export class DispatchConfigLedger {
                 runId: intent.runId ?? null,
                 taskId: intent.taskId ?? null,
                 evidenceRef: intent.evidenceRef ?? null,
+                completedGoalRunId: intent.completedGoalRunId ?? null,
                 reasonCode: intent.reasonCode ?? null,
                 freshness: intent.freshness,
                 progress: intent.progress ?? null,
@@ -801,6 +999,7 @@ export class DispatchConfigLedger {
                 intent.actual = [];
                 intent.actualTruncated = false;
                 delete intent.evidenceRef;
+                delete intent.completedGoalRunId;
                 delete intent.receiptMessageId;
                 delete intent.progress;
                 intent.files = [];
@@ -809,6 +1008,13 @@ export class DispatchConfigLedger {
             }
             if (intent.route === "ordinary" && intent.delivery === "unknown" && patch.delivery === "accepted")
                 intent.recoveredDelivery = true;
+            if (patch.boundSessionId && patch.boundSessionId !== intent.boundSessionId) {
+                if (intent.boundSessionId)
+                    throw new BotError("private/conflict");
+                // A lost create reply can first bind the session during a read-only inspection.
+                this.db.prepare("DELETE FROM dispatch_occupancy WHERE resource_key=? AND dispatch_id=?")
+                    .run(workspaceResourceKey(intent.target.hostId, intent.target.workspaceId), intent.dispatchId);
+            }
             Object.assign(intent, patch);
             if (patch.actual)
                 intent.actual = patch.actual.slice(0, BOT_DISPATCH_ACTUAL_MAX_INLINE);

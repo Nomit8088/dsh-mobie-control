@@ -176,7 +176,8 @@ export class OriginalDispatch {
           sessionId: peer.boundSessionId }, signal));
       check();
       if (!live || live.delivery !== 'accepted' || live.sessionId !== peer.boundSessionId || live.runId !== peer.runId
-        || live.executionEnded !== false || !live.sessionBusy || live.pendingInteraction || live.verification !== 'pending'
+        || live.executionEnded !== false || !live.sessionBusy || live.pendingInteraction || live.verification !== 'matched'
+        || live.nextCursor || live.actualTruncated || !isDeepStrictEqual(live.actual, peer.actual)
         || live.revision !== peer.inspectRevision || live.observedAt < peer.verifiedAt! || live.observedAt > this.now()
         || this.now() - live.observedAt > 60_000 || !sameDispatchModelChoice(live.applied, peer.requested)
         || live.boundConfigRevision !== (peer.boundConfigRevision ?? peer.configRevision)) throw changed();

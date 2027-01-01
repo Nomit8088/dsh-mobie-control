@@ -33,9 +33,9 @@ import {
   BOT_SHARED_GROUP_ANCHOR,
   parseBotDispatchConfigResult,
   parseBotClientFrame,
-  parseBotPrivateRpcArgs, type BotPrivateCard, type BotPrivateOperation, type BotPrivateStep, type BotPrivateTopic,
+  isCompleteBrowserPreview, isCompleteComputerExecPreview, parseBotPrivateRpcArgs, type BotPrivateCard, type BotPrivateOperation, type BotPrivateStep, type BotPrivateTopic,
   type BotPrivateCardResult, type BotPrivateLookupResult, type BotWireAction, type BotActionResult,
-  type BotPrivateDecideResult, type BotPrivateRetryReadResult,
+  type BotPrivateDecideResult, type BotPrivateRetryReadResult, type BotPrivateRevision,
   BOT_CAP_COORD_VIEW,
   BOT_COORD_TOPICS_CHANGED,
   BOT_COORD_TOPICS_RESET,
@@ -256,7 +256,7 @@ import {
   supportsBotKnowledgeHub,
   supportsBotModelOptions,
   supportsBotRouteOptions,
-  supportsBotPrivateApproval, supportsBotPrivateRecords, supportsBotReplyActions,
+  supportsBotPrivateApproval, supportsBotPrivateRecords, supportsBotPrivateRevise, supportsBotReplyActions,
   supportsBotSpaces,
   supportsBotTaskFiles,
   supportsBotTaskQueue,
@@ -305,7 +305,7 @@ import { ReplyActions } from "./reply-actions.ts";
 import { newer, privateTopic, readPrivateRecords } from "./private-records.ts";
 import { dispatchReceiptText, receiptLabels } from "./dispatch-receipt-text.ts";
 import { dispatchFiles, PrivateDispatchController, type PrivateDispatchOptions } from "./private-dispatch.ts";
-import { supportsBotDispatchConfig } from "../transport/bot-connection.ts";
+import { supportsBotDispatchConfig, supportsBotDispatchPlan } from "../transport/bot-connection.ts";
 import { requestedConnector, type ConnectorRequest } from "./bot-connector-guide.ts";
 import { BotKnowledgeStore, withKnowledgeReference } from "./bot-knowledge.ts";
 import { BotSpacePolicyStore } from "./bot-space-policy.ts";
@@ -441,6 +441,8 @@ export interface BotRouteChoice extends BotRouteListResponse {
   readonly error?: string;
 }
 
+const approvalEditTools = new Set(["bot_google_gmail_write", "bot_mail_write", "bot_google_calendar_write", "bot_google_drive_write", "bot_gitlab_write"]);
+
 export interface BotConfirmationEntry {
   readonly routeChanged?: boolean;
   readonly confirmation: BotPendingConfirmation;
@@ -480,6 +482,8 @@ export interface ActiveBotSessionSnapshot {
   readonly privateCards?: readonly BotPrivateCard[];
   readonly privateOperations?: readonly BotPrivateOperation[];
   readonly privateServerOffset?: number;
+  /** First authoritative private page after foreground or connection change. No cached authority. */
+  readonly privateRecovery?: { readonly syncedAt: number; readonly attempts: readonly string[] };
   readonly privateChecking?: readonly string[];
   readonly actionUncertain?: boolean;
   readonly cancellingTurnId?: string;
@@ -1530,7 +1534,7 @@ export class BotStore {
         next = { ...next, active: { ...next.active, cancellingTurnId: undefined, turnRecovery: null,
           inFlightRequest: switched ? { requestId: pending.requestId, createdAt: pending.createdAt, threadId: pending.threadId,
             turnId: pending.turnId, outcome: pending.outcome } : pending,
-          privateCards: undefined, privateChecking: undefined, privateOperations: undefined, privateServerOffset: undefined, actionUncertain: undefined } };
+          privateCards: undefined, privateChecking: undefined, privateOperations: undefined, privateRecovery: undefined, privateServerOffset: undefined, actionUncertain: undefined } };
       }
       if (next.active?.connectionState === "connected" && supportsBotPrivateRecords(next.active.context)) {
         const epoch = this.privateEpoch;
@@ -1759,6 +1763,7 @@ export class BotStore {
     ++this.privateEpoch;
     if (supportsBotAutoReview(this.snapshot.active?.context)) this.updateActive(a => ({ ...a, autoReview: undefined }));
     if (!foreground) this.replyActions.clear(true);
+    if (!foreground && this.snapshot.active?.privateRecovery) this.updateActive(a => ({ ...a, privateRecovery: undefined }));
     if (foreground) void this.refreshPrivateRecords();
     if (!foreground) this.coordCenter.close();
     this.coord.bind(this.snapshot.active, this.connection);
@@ -2181,11 +2186,12 @@ export class BotStore {
     }
   }
 
-  prepareHomeTask(item: HomeTask): boolean {
+  prepareHomeTask(item: HomeTask, presentation?: BotHomeTarget["presentation"], group = false): boolean {
     const entry = this.homeLinks.get(item);
     if (!entry || this.homeTaskScope() !== entry.scope || this.options.account.sampleTrustedTime().now >= entry.target.expiresAt
       || this.homeDestination) return false;
-    this.homeDestination = entry.target;
+    this.homeDestination = presentation && (entry.target.link.kind === "dispatch" || entry.target.link.kind === "preview")
+      ? { ...entry.target, presentation, group } : entry.target;
     return true;
   }
 
@@ -2235,6 +2241,39 @@ export class BotStore {
     const allowed = () => same() && unscoped() && this.snapshot.active?.dshAccess?.context === context && (link.kind === "goal"
       ? this.supportsCoordTopics() : !!link.hostId && this.snapshot.active.dshAccess.hosts.has(link.hostId));
     if (!allowed()) return false;
+    if (link.kind === "preview") {
+      if (!supportsBotDispatchPlan(context)) return false;
+      const { previewId, turnId, originRef, originRevision, revision, state } = link;
+      const result = parseBotDispatchConfigResult("bot/dispatch/preview", await conn.rpc("bot/dispatch/preview",
+        { schemaVersion: 1, threadId, previewId }, { signal }));
+      const preview = result?.preview;
+      if (!allowed() || !preview || preview.previewId !== previewId || preview.originRef !== originRef
+        || preview.source.threadId !== threadId || preview.source.turnId !== turnId || preview.source.spaceId || preview.source.contextId
+        || preview.revision !== revision || preview.target.hostId !== link.hostId) return false;
+      // A deferred grant has its own lifetime. Only the current plan can prove it still exists.
+      if (link.planRevision !== undefined || state === "waiting") {
+        const plan = parseBotDispatchConfigResult("bot/dispatch/plan", await conn.rpc("bot/dispatch/plan",
+          { schemaVersion: 1, threadId, turnId }, { signal }));
+        if (!allowed() || !plan || plan.turnId !== turnId || plan.revision !== link.planRevision
+          || !plan.items.some(item => item.previewId === previewId && item.state === state)) return false;
+      }
+      if (state === "pending") {
+        if (result?.expired || preview.expiresAt <= this.options.account.sampleTrustedTime().now) return false;
+        await this.privateDispatch.openFromActionResult({ previewId, originRef, originRevision }, undefined,
+          { expectedRevision: revision, current: allowed, autoOpen: true });
+        if (!allowed()) return false;
+        const { sheet } = this.privateDispatch.getSnapshot();
+        if (sheet.plan?.turnId === turnId && sheet.plan.items.some(i => i.previewId === previewId && i.state === state)) {
+          this.privateDispatch.reviewPlan(sheet.plan, previewId);
+        }
+        const shown = this.privateDispatch.getSnapshot().sheet;
+        return shown.open && shown.preview?.previewId === previewId && shown.preview.revision === revision;
+      }
+      await this.privateDispatch.refreshPlan(turnId);
+      const { plans, previews } = this.privateDispatch.getSnapshot();
+      return allowed() && previews[previewId]?.revision === revision && plans[turnId]?.revision === link.planRevision
+        && plans[turnId]?.items.some(item => item.previewId === previewId && item.state === state) === true;
+    }
     if (link.kind === "goal") {
       await this.openCoord({ kind: "topic", threadId, goalId: link.goalId, minRevision: link.revision });
       return allowed() && this.coordCenter.getSnapshot()?.detail?.goal.goalId === link.goalId;
@@ -4334,7 +4373,7 @@ export class BotStore {
   async sendMessage(
     text: string,
     options: { attachments?: readonly BotAttachmentRef[]; modelOverride?: string; expectedScope?: string; expectedConnectionSerial?: number;
-      draftCurrent?: () => boolean } = {},
+      draftCurrent?: () => boolean; outcomeCurrent?: () => boolean; workAsk?: ReturnType<BotWork['askPosition']> } = {},
   ): Promise<{ ok: true; turnId?: string; status: string } | { ok: false; code: string; message: string }> {
     if (this.preparingTurn || this.invokingAction) return { ok: false, code: "turn/busy", message: "当前已有回合正在执行" };
     this.preparingTurn = true;
@@ -4362,6 +4401,7 @@ export class BotStore {
     const preserveText = (PRIVATE_CHAT_V2 && supportsBotPrivateRecords(conn.context))
       || (conn.context.tasks && conn.context.negotiatedCaps.includes(BOT_CAP_TASKS));
     const reference = this.knowledge.getSnapshot().reference;
+    if (reference && options.outcomeCurrent) return { ok: false, code: "permission/denied", message: "请先移除知识库引用" };
     if (reference && !this.knowledge.referenceValid(reference)) {
       return { ok: false, code: "permission/denied", message: "引用的笔记已不可用，请移除引用或重新选择。" };
     }
@@ -4390,6 +4430,7 @@ export class BotStore {
     const spaceTarget = supportsBotSpaces(conn.context) ? this.spaces.sendTarget(targetThreadId) : undefined;
     const modelOverride = options.modelOverride;
     const current = () => this.privateEpoch === epoch && this.isCurrentAuthorizedConnection(conn)
+      && (options.outcomeCurrent?.() ?? true)
       && (reference ? this.knowledge.referenceValid(reference) : !this.knowledge.getSnapshot().reference)
       && draftScope === this.privateDraftScope() && active.selectedModel === this.snapshot.active?.selectedModel
       && active.selectedReasoningEffort === this.snapshot.active?.selectedReasoningEffort;
@@ -4398,7 +4439,15 @@ export class BotStore {
       return { ok: false, code: "permission/denied", message: "会话授权或话题已变更" };
     }
     const workRoute = this.workRoute(text);
-    const plain = !reference && !attachments.length && !modelOverride && !decodeQuotes(text).quotes.length;
+    if (options.outcomeCurrent && (!current() || workRoute.kind !== 'local')) {
+      return { ok: false, code: 'permission/denied', message: '请在原话题核对文件后提问。' };
+    }
+    const plain = !options.outcomeCurrent && !reference && !attachments.length && !modelOverride && !decodeQuotes(text).quotes.length;
+    if (options.workAsk) {
+      const handled = plain && await this.work.ask(options.workAsk, text, workRoute, () => current() && options.draftCurrent?.() === true);
+      return handled ? { ok: true, status: 'lookup' }
+        : { ok: false, code: 'turn/cancelled', message: '无法核实原追问，请清空草稿后重新选择查询结果。' };
+    }
     if (plain && workRoute.kind === 'local' && !this.work.isolated && managedDetailQuestion(text)
       && (conn.context.managedSkillSpaceId || this.work.enabled && supportsWorkEntry(conn))) {
       const scope = botTaskScopeKey(conn.context, targetThreadId);
@@ -4406,7 +4455,7 @@ export class BotStore {
         && this.isCurrentTaskScope(conn, conn.context, targetThreadId, scope));
       return { ok: true, status: 'lookup' };
     }
-    const work = workRoute.kind !== 'local' || this.work.enabled || this.work.isolated ? await this.work.beforeSend(text, workRoute, plain,
+    const work = !options.outcomeCurrent && (workRoute.kind !== 'local' || this.work.enabled || this.work.isolated) ? await this.work.beforeSend(text, workRoute, plain,
       () => current() && (options.draftCurrent?.() ?? true)) : undefined;
     if (work === 'blocked') return { ok: false, code: 'capability/unavailable', message: '未发送，请核对来源与当前授权。' };
     if (work === 'handled') return { ok: true, status: 'lookup' };
@@ -4674,8 +4723,8 @@ export class BotStore {
       clearTimeout(this.dispatchReceiptRetryTimer);
       this.dispatchReceiptRetryTimer = null;
     }
-    this.updateActive(a => !a.privateCards && !a.privateOperations && !a.actionUncertain && !a.autoReview ? a : {
-      ...a, privateCards: undefined, privateOperations: undefined, privateChecking: undefined, privateServerOffset: undefined, actionUncertain: undefined, autoReview: undefined,
+    this.updateActive(a => !a.privateCards && !a.privateOperations && !a.privateRecovery && !a.actionUncertain && !a.autoReview ? a : {
+      ...a, privateCards: undefined, privateOperations: undefined, privateChecking: undefined, privateRecovery: undefined, privateServerOffset: undefined, actionUncertain: undefined, autoReview: undefined,
     });
   }
 
@@ -4955,20 +5004,15 @@ export class BotStore {
       const privateChecking = pending.flatMap(row => row.namespace === "decide" ? [row.confirmId] : []);
       const same = <T>(before: readonly T[] | undefined, after: readonly T[]) => before?.length === after.length && after.every((v, i) => before[i] === v);
       const privateServerOffset = page.serverTime - this.now();
-      if (!same(active.privateCards, privateCards) || !same(active.privateOperations, privateOperations)
+      if (!active.privateRecovery || !same(active.privateCards, privateCards) || !same(active.privateOperations, privateOperations)
         || !same(active.privateChecking, privateChecking) || Math.abs(privateServerOffset - (active.privateServerOffset ?? 0)) > 1000) {
-        this.updateActive(a => ({ ...a, privateCards, privateOperations, privateChecking, privateServerOffset }));
+        const privateRecovery = active.privateRecovery ?? { syncedAt: this.now(),
+          attempts: page.tasks.filter(task => visible(task.source)).map(task => task.attemptId) };
+        this.updateActive(a => ({ ...a, privateCards, privateOperations, privateChecking, privateServerOffset, privateRecovery }));
       }
       for (const row of pending) {
         if (row.namespace !== "decide" || !current() || this.deciding.has(row.confirmId)) continue;
-        const lookup = await conn.rpc("bot/private/lookup", { schemaVersion: 1, ...privateTopic(row), namespace: "decide",
-          operationId: row.requestId }) as BotPrivateLookupResult;
-        if (!current() || (lookup.state === "recorded" && (lookup.ref.kind !== "card" || lookup.ref.confirmId !== row.confirmId))) continue;
-        const detail = await this.loadPrivateCard(row.confirmId);
-        if (current() && detail && detail.card.decision !== "pending") {
-          await this.options.cache.requests.retire(r => r.scope === owner.scope && r.namespace === "decide" && r.requestId === row.requestId);
-          if (current()) this.updateActive(a => ({ ...a, privateChecking: a.privateChecking?.filter(id => id !== row.confirmId) }));
-        }
+        await this.lookupPrivateDecision(conn, row, current);
       }
       if (current() && supportsBotDispatchConfig(conn.context)) void this.privateDispatch.reconcilePending();
       if (current() && supportsBotReplyActions(conn.context)) void this.refreshReplyActions();
@@ -4976,6 +5020,32 @@ export class BotStore {
       if (!current()) return;
       if (error instanceof BotError && error.code === "permission/denied") this.dropPrivateRecords();
       else this.updateActive(a => ({ ...a, lastError: "未能更新操作记录，请刷新核实" }));
+    }
+  }
+
+  private async lookupPrivateDecision(conn: BotConnectionHandle,
+    row: BotPrivateTopic & { scope: string; confirmId: string; requestId: string }, current: () => boolean) {
+    const lookup = await conn.rpc("bot/private/lookup", { schemaVersion: 1, ...privateTopic(row), namespace: "decide",
+      operationId: row.requestId }) as BotPrivateLookupResult;
+    if (!current() || (lookup.state === "recorded" && (lookup.ref.kind !== "card" || lookup.ref.confirmId !== row.confirmId))) return;
+    const detail = await this.loadPrivateCard(row.confirmId);
+    if (current() && detail && detail.card.decision !== "pending" && detail.card.source.spaceId === row.spaceId
+      && detail.card.source.contextId === row.contextId) {
+      await this.options.cache.requests.retire(r => r.scope === row.scope && r.namespace === "decide" && r.requestId === row.requestId);
+      if (current()) this.updateActive(a => ({ ...a, privateChecking: a.privateChecking?.filter(id => id !== row.confirmId) }));
+    }
+  }
+
+  /** A verification tap must never dispatch another decision or start unrelated work. */
+  async verifyPrivateDecision(confirmId: string): Promise<void> {
+    const session = this.privateSession(true);
+    if (!session || this.deciding.has(confirmId) || !this.snapshot.active?.privateChecking?.includes(confirmId)) return;
+    const { conn, owner, current, visible } = session;
+    try {
+      const row = (await this.options.cache.requests.list(owner.scope)).find(r => r.namespace === "decide" && r.confirmId === confirmId && visible(r));
+      if (row?.namespace === "decide" && current()) await this.lookupPrivateDecision(conn, row, current);
+    } catch (error) {
+      if (current() && error instanceof BotError && error.code === "permission/denied") this.dropPrivateRecords();
     }
   }
 
@@ -5009,6 +5079,41 @@ export class BotStore {
     }
   }
 
+  async revisePrivateCard(card: BotPrivateCard, revision: BotPrivateRevision): Promise<BotPrivateCardResult | null> {
+    const session = this.privateSession(true);
+    const { confirmId, turnId, toolCallId, argsDigest, revision: expectedRevision } = card;
+    const detail = this.details.get(card);
+    const active = this.snapshot.active;
+    if (!session || !supportsBotPrivateRevise(session.conn.context) || this.deciding.has(confirmId)
+      || !active?.privateCards?.includes(card) || !session.visible(card.source) || !detail?.editable?.length
+      || !approvalOptions(active, detail, this.now()).canApprove || Object.keys(revision).some(key => key !== "prompt" && key !== "changes")) return null;
+    if (card.mode === "live") {
+      const grant = active.pendingConfirmations.find(c => c.confirmation.confirmId === confirmId)?.confirmation;
+      if (!grant || grant.turnId !== turnId || grant.toolCallId !== toolCallId || grant.allowTurnGrant
+        || (card.revision === 1 && grant.argsDigest !== argsDigest) || !approvalEditTools.has(grant.toolName)) return null;
+    }
+    const args = parseBotPrivateRpcArgs("bot/private/revise", { schemaVersion: 1, ...privateTopic(card.source),
+      confirmId, turnId, toolCallId, argsDigest, expectedRevision, ...revision });
+    if (!args) return null;
+    this.deciding.add(confirmId);
+    try {
+      const result = await session.conn.rpc("bot/private/revise", args) as BotPrivateCardResult;
+      if (!session.current() || !session.visible(result.card.source) || result.card.source.requestId !== card.source.requestId
+        || result.card.source.sourceMessageId !== card.source.sourceMessageId || result.card.argsDigest === argsDigest) return null;
+      const next = this.mergePrivateCard(result.card);
+      if (!sameApproval(next, result.card)) return null;
+      const updated = { ...result, card: next };
+      this.details.set(next, updated);
+      return updated;
+    } catch (error) {
+      if (session.current()) {
+        if (error instanceof BotError && error.code === "permission/denied") this.dropPrivateRecords();
+        else await this.loadPrivateCard(confirmId);
+      }
+      return null;
+    } finally { this.deciding.delete(confirmId); }
+  }
+
   async decidePrivateCard(card: BotPrivateCard, decision: BotConfirmDecision): Promise<boolean> {
     const session = this.privateSession(true);
     if (!session || this.deciding.has(card.confirmId)) return false;
@@ -5023,9 +5128,14 @@ export class BotStore {
       if (!options.canReject || card.mode === "dispatch") return false;
       if (card.mode === "live") {
         const grant = active.pendingConfirmations.find(c => c.confirmation.confirmId === confirmId)?.confirmation;
-        if (!grant || grant.turnId !== turnId || grant.toolCallId !== toolCallId || grant.argsDigest !== argsDigest
+        // The original live frame is immutable. Only an authenticated, editable revision can supersede its digest.
+        const revised = grant && approvalEditTools.has(grant.toolName) && card.revision > 1 && detail?.editable?.length && supportsBotPrivateRevise(conn.context)
+          && !card.allowTurnGrant && !grant?.allowTurnGrant && !card.review;
+        if (!grant || grant.turnId !== turnId || grant.toolCallId !== toolCallId || (grant.argsDigest !== argsDigest && !revised)
           || isBotDshWriteTool(grant.toolName) || isBotRouteApproval(grant.toolName)
-          || (grant.toolName.startsWith("bot_computer_") && !this.isCurrentComputerConnection(conn))) return false;
+          || (grant.toolName.startsWith("bot_computer_") && !this.isCurrentComputerConnection(conn))
+          || (choice.approved && grant.toolName === "bot_computer_exec" && !isCompleteComputerExecPreview(grant.argsPreview))
+          || (choice.approved && grant.toolName === "bot_computer_browser_confirm" && !isCompleteBrowserPreview(grant.argsPreview ?? {}))) return false;
       }
       return !choice.approved || (options.canApprove && (choice.grantScope !== "turn" || options.canGrantTurn));
     };
@@ -5047,7 +5157,21 @@ export class BotStore {
       const retire = () => this.options.cache.requests.retire(r => r.scope === owner.scope && r.namespace === "decide" && r.requestId === operationId);
       if (!valid()) { await retire(); return false; }
       dispatched = true;
-      const result = await conn.rpc("bot/private/decide", args) as BotPrivateDecideResult;
+      let result: BotPrivateDecideResult;
+      try { result = await conn.rpc("bot/private/decide", args) as BotPrivateDecideResult; }
+      catch (error) {
+        // An explicit version refusal plus the replacement preview proves this decision did not run.
+        if (current() && error instanceof BotError && (error.code === "private/stale" || error.code === "confirm/mismatch")) {
+          const latest = (await this.loadPrivateCard(confirmId))?.card;
+          if (current() && latest?.decision === "pending" && latest.revision > expectedRevision && latest.turnId === turnId
+            && latest.toolCallId === toolCallId && latest.source.requestId === card.source.requestId && latest.argsDigest !== argsDigest
+            && latest.source.spaceId === card.source.spaceId && latest.source.contextId === card.source.contextId) {
+            await retire();
+            return false;
+          }
+        }
+        throw error;
+      }
       if (!current() || !visible(result.card.source)) return false;
       this.mergePrivateCard(result.card);
       await retire();
@@ -5061,7 +5185,10 @@ export class BotStore {
       return false;
     } finally {
       this.deciding.delete(confirmId);
-      if (dispatched && current()) void this.refreshPrivateRecords();
+      if (dispatched && current()) {
+        if (this.snapshot.active?.privateChecking?.includes(confirmId)) void this.verifyPrivateDecision(confirmId);
+        else void this.refreshPrivateRecords();
+      }
     }
   }
 
@@ -5109,11 +5236,19 @@ export class BotStore {
     const conn = this.connection;
     if (!active || !conn || !conn.isOpen()) return false;
     const entry = active.pendingConfirmations.find(c => c.confirmation.confirmId === confirmId);
-    if (PRIVATE_CHAT_V2 && entry && (!this.isCurrentAuthorizedConnection(conn) || active.revokedReason || active.offlineReadOnly
+    if (PRIVATE_CHAT_V2 && entry && (!this.foreground || entry.error || !this.isCurrentAuthorizedConnection(conn) || active.revokedReason || active.offlineReadOnly
+      || entry.confirmation.expiresAt <= this.now() + (active.privateServerOffset ?? 0)
+      || (entry.confirmation.toolName.startsWith("bot_computer_") && ["human_takeover", "yielding", "estop"].includes(active.computerStateMode ?? ""))
+      || decision.approved && decision.grantScope === "turn" && (entry.confirmation.toolName !== "bot_computer_exec" || !entry.confirmation.allowTurnGrant)
       || !this.isApprovalInThread(entry.confirmation.turnId, this.currentThreadId(conn)))) return false;
     if (entry && !usesLiveConfirmation(conn.context, entry.confirmation)) return false;
     if (this.deciding.has(confirmId) || active.privateChecking?.includes(confirmId) || active.privateCards?.some(c => c.confirmId === confirmId)) return false;
     if (!entry || entry.submitting || (entry.routeChanged && decision.approved)) return false;
+    if (decision.approved && entry.confirmation.toolName.startsWith("bot_computer_")) {
+      const { toolName, argsPreview } = entry.confirmation;
+      if (!this.isCurrentComputerConnection(conn) || (toolName === "bot_computer_exec" && !isCompleteComputerExecPreview(argsPreview))
+        || (toolName === "bot_computer_browser_confirm" && !isCompleteBrowserPreview(argsPreview ?? {}))) return false;
+    }
     if (decision.approved && isBotRouteApproval(entry.confirmation.toolName)) {
       const turnId = entry.confirmation.turnId;
       const progress = this.turnProgress.get(turnId);

@@ -14,7 +14,7 @@ const unavailableBots: readonly HomeTaskSource[] = [{ key: "bot:directory", labe
 
 export function useHomeTasks({ enabled, hasWorkbench, registrationId, epoch, directory, business, botStore, accountId, client, unread }: {
   enabled: boolean; hasWorkbench: boolean; registrationId?: string | null; epoch?: number; directory: PlatformComputersSnapshot;
-  business?: PlatformBusinessStore; botStore?: BotStore; accountId: string; client: PlatformAccountClient; unread: NotificationPrefsState["unread"];
+  business?: PlatformBusinessStore; botStore?: BotStore; accountId: string; client?: PlatformAccountClient; unread: NotificationPrefsState["unread"];
 }) {
   const live = useSyncExternalStore(business?.subscribe ?? noSubscription, () => enabled && hasWorkbench ? business?.getSnapshot() : undefined);
   const [generation, refresh] = useState(0);
@@ -97,7 +97,7 @@ export function useHomeTasks({ enabled, hasWorkbench, registrationId, epoch, dir
   }, [reader, business, registrationId, revisions]);
   useEffect(() => () => detailRead.current?.controller.abort(), [onDetailChange]);
 
-  const current = useMemo(() => live && activeHostOverview(live, client.sampleTrustedTime().now),
+  const current = useMemo(() => live && client && activeHostOverview(live, client.sampleTrustedTime().now),
     [client, active, live?.policyRevision, live?.pending, live?.pendingSettlements, live?.sessions, live?.recentTurns,
       live?.timeline, live?.caps, live?.archivedFilter, live?.accessLost]);
   const overview = hosts && hosts.reader === reader ? hosts.rows : empty;
@@ -106,6 +106,7 @@ export function useHomeTasks({ enabled, hasWorkbench, registrationId, epoch, dir
   const busy = botBusy || Boolean(hosts && hosts.reader === reader && hosts.busy);
   const directoryStatus = botStore?.getSnapshot().directoryStatus;
   const snapshot = useMemo(() => {
+    if (!client) return { sources: [], items: [] };
     const now = client.sampleTrustedTime().now;
     const sources = available.map(row => {
       const fetched = overview.get(row.hostId);
@@ -128,7 +129,7 @@ export function useHomeTasks({ enabled, hasWorkbench, registrationId, epoch, dir
   useEffect(() => {
     order.current = new Map(snapshot.items.map((item, index) => [item.key, index]));
     const next = snapshot.items.reduce((min, row) => Math.min(min, row.expiresAt ?? Infinity), Infinity);
-    if (!Number.isFinite(next)) return;
+    if (!Number.isFinite(next) || !client) return;
     const timer = setTimeout(() => tick(value => value + 1), Math.min(2_147_483_647, Math.max(1, next - client.sampleTrustedTime().now)));
     return () => clearTimeout(timer);
   }, [snapshot, client]);

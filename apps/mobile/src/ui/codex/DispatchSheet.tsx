@@ -1,5 +1,5 @@
 /**
- * CET-055 V2 pre-dispatch confirmation sheet & inline pending card:
+ * Dispatch confirmation sheet, sharing a single set of editable controls across plan items.
  *  - Compact single-screen layout:
  *      1. Task summary box (tap directly to expand/collapse full instruction)
  *      2. Host row (inline picker)
@@ -11,9 +11,9 @@
  *  - Expired / stale previews expose one-tap「重新核对」in both the sheet and inline card.
  *  - Responsive scroll height + sticky footer for short screens (T24) and light/dark contrast.
  */
-import { useRef, useState, type ComponentRef } from "react";
-import { AccessibilityInfo, Pressable, ScrollView, Text, useWindowDimensions, View } from "react-native";
-import type { DispatchModelChoice, DispatchModelOption, DispatchTargetOption } from "@dsh-mobile/protocol";
+import { useRef, useState, type ComponentRef, type ReactNode } from "react";
+import { AccessibilityInfo, Pressable, ScrollView, Text, TextInput, useWindowDimensions, View } from "react-native";
+import type { DispatchModelChoice, DispatchModelOption, DispatchPreview, DispatchTargetOption } from "@dsh-mobile/protocol";
 import type { PrivateDispatchController, DispatchSheetState } from "../../store/private-dispatch.ts";
 import { useTheme } from "../../theme/ThemeProvider.tsx";
 import {
@@ -25,6 +25,8 @@ import {
   ClockIcon,
   FolderIcon,
   LaptopIcon,
+  MonitorIcon,
+  PencilIcon,
   QuestionCircleIcon,
   ReceiptIcon,
   RefreshIcon,
@@ -101,6 +103,10 @@ export function PendingDispatchCard({
   const fonts = useCodexFonts();
   const preview = state.preview;
   if (!preview) return null;
+  if (state.plan) {
+    const count = state.plan.items.filter(item => item.state === "pending").length;
+    return <SheetRow title="派发工作计划" note={`待派发 ${count}`} onPress={onOpen ?? (() => void controller.reopen())} />;
+  }
 
   const softBg = colors.v2Soft ?? colors.bgRow;
   const tintBg = colors.v2Tint ?? colors.accentSoft;
@@ -245,15 +251,18 @@ export function DispatchSheet({
   controller,
   state,
   bottomInset,
+  onDetail,
 }: {
   controller: PrivateDispatchController;
   state: DispatchSheetState;
   bottomInset: number;
+  onDetail?: (turnId: string, initialId: string) => void;
 }) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   const { height: windowHeight } = useWindowDimensions();
-  const sheetBodyMaxHeight = Math.max(300, Math.min(580, Math.round((windowHeight || 800) * 0.76)));
+  const sheetBodyMaxHeight = Math.max(140, Math.round(windowHeight * 0.86) - bottomInset - 114);
+  const [editor, setEditor] = useState<{ preview: DispatchPreview; value: string } | null>(null);
   const scrollRef = useRef<ComponentRef<typeof ScrollView> | null>(null);
   const { reduceMotion } = useTheme();
   const effortPosition = useRef({ section: 0, panel: 0, control: 0 });
@@ -314,7 +323,8 @@ export function DispatchSheet({
     void controller.reviseModel(model, choice);
   };
 
-  const sheetTitle = preview && !reselectingTarget
+  const { plan, selected = [], previews = {} } = state;
+  const sheetTitle = plan ? "派发工作计划" : preview && !reselectingTarget
     ? state.unverifiedOperationId ? "派发结果待核实" : confirming ? "等待派发回执" : "派发前核对"
     : state.optionStep === "host"
       ? "选择目标电脑"
@@ -324,22 +334,137 @@ export function DispatchSheet({
 
   const hostLabel = preview ? (preview.hostName || preview.target.hostId) : "";
   const workspaceLabel = preview ? (preview.workspaceName || preview.target.workspaceId) : "";
+  const muted = text(fonts.small, { color: colors.textSecondary });
+  const link = text(fonts.small, { color: accentInk, weight: "600" });
+  const pending = plan?.items.filter(item => item.state === "pending") ?? [];
+  const selectedJobs = pending.filter(item => selected.includes(item.previewId));
+  const blocked = (id: string) => {
+    const row = previews[id];
+    return editingDisabled || !!state.needsRefresh || !!plan?.paused || !row?.choice || !row.ready || row.expiresAt <= Date.now() || !!row.needsSecondCheck;
+  };
+  const dependencies = (ids: readonly string[]) => plan?.items.flatMap((item, index) => {
+    if (!ids.includes(item.previewId)) return [];
+    const task = item.attemptId ? controller.getSnapshot().tasks[item.attemptId] : undefined;
+    return task?.freshness === "current" && task.result === "succeeded" ? [] : [index + 1];
+  }) ?? [];
+  const later = selectedJobs.filter(item => dependencies(item.dependsOn).length).length;
+  const restoreOffset = useRef(state.instructionScrollY);
+  const scrollOffset = useRef(state.instructionScrollY);
+  const edit = (row: DispatchPreview) => <Pressable accessibilityRole="button" disabled={editingDisabled}
+    onPress={() => {
+      restoreOffset.current = scrollOffset.current;
+      if (plan && row !== preview) controller.reviewPlan(plan, row.previewId);
+      setEditor({ preview: row, value: row.instruction });
+    }} style={{ minHeight: 34, flexDirection: "row", alignItems: "center", gap: 8 }}>
+    <PencilIcon size={16} color={accentInk} /><Text style={link}>编辑指令</Text>
+  </Pressable>;
+  const formForPlan = (form: ReactNode) => {
+    if (!plan) return form;
+    const snapshot = controller.getSnapshot();
+    const hosts = new Set(plan.items.map(item => snapshot.previews[item.previewId]?.target.hostId
+      ?? (item.attemptId && snapshot.tasks[item.attemptId]?.target.hostId)).filter(Boolean));
+    const workspaces = new Set(plan.items.map(item => snapshot.previews[item.previewId]?.workspaceName
+      ?? (item.attemptId && snapshot.tasks[item.attemptId]?.workspaceName)).filter(Boolean));
+    return <View>
+      <View style={{ flexDirection: "row", gap: 8, alignItems: "center" }}>
+        <Text style={[muted, { flex: 1 }]}>{workspaces.size === 1 ? `${workspaceLabel} · ` : ""}{hosts.size} 台电脑 · {plan.items.length} 项工作</Text>
+        <Pressable accessibilityRole="button" hitSlop={8} disabled={editingDisabled} onPress={() => controller.selectPlanItem(state)}>
+          <Text style={link}>{selected.length === pending.length ? "清空选择" : "全选"}</Text>
+        </Pressable>
+      </View>
+      {plan.paused && <Hint style={{ color: amberInk }}>后续派发已暂停，请到计划详情恢复。</Hint>}
+      {plan.items.map((item, index) => {
+        const id = item.previewId, row = previews[id], expanded = state.expandedId === id;
+        const toggle = () => controller.reviewPlan(plan, expanded ? undefined : id);
+        const checked = selected.includes(id), deps = dependencies(item.dependsOn);
+        const number = String(index + 1).padStart(2, "0");
+        if (!row || item.state !== "pending") return <Pressable key={id} accessibilityRole="button" disabled={!onDetail || editingDisabled}
+          onPress={() => onDetail?.(plan.turnId, id)} style={{ minHeight: 54, flexDirection: "row", alignItems: "center",
+          borderBottomWidth: 1, borderBottomColor: colors.hairline, gap: 6 }}>
+          <Text style={[muted, { flex: 1 }]}>{number}　{item.title}</Text>
+          <Text style={link}>{{ waiting: "等待中", submitted: "已派发", expired: "已过期", cancelled: "已取消", pending: "待核实" }[item.state]}</Text>
+          {onDetail && <ChevronRightIcon size={14} color={colors.textSecondary} />}
+        </Pressable>;
+        const disabled = blocked(id);
+        return <View key={id} style={{ paddingVertical: 7, borderBottomWidth: 1, borderBottomColor: colors.hairline }}>
+          <View style={{ flexDirection: "row", gap: 10, alignItems: "center", paddingBottom: 6 }}>
+            <Pressable accessibilityRole="checkbox" accessibilityLabel={`选择${item.title}`} accessibilityState={{ checked }}
+              disabled={editingDisabled} hitSlop={8} onPress={() => controller.selectPlanItem(state, id)}
+              style={{ height: 20, width: 20, borderWidth: 1, borderColor: checked ? actionBg : colors.borderStrong, borderRadius: 6,
+                backgroundColor: checked ? actionBg : "transparent", justifyContent: "center", alignItems: "center" }}>
+              {checked && <CheckIcon size={14} color={actionInk} />}
+            </Pressable>
+            <Pressable accessibilityRole="button" accessibilityState={{ expanded }} disabled={editingDisabled} onPress={toggle}
+              style={{ flex: 1, minHeight: 30, flexDirection: "row", gap: 7, alignItems: "center" }}>
+              <Text style={text(fonts.tiny, { color: colors.textSecondary })}>{number}</Text>
+              <Text style={text(fonts.body, { color: colors.text, weight: "600", flex: 1 })}>{item.title}</Text>
+              <ChevronDownIcon size={15} color={colors.text} style={{ transform: [{ rotate: expanded ? "180deg" : "0deg" }] }} />
+            </Pressable>
+          </View>
+          {expanded ? form : <Pressable accessibilityRole="button" disabled={editingDisabled} onPress={toggle} style={{ paddingLeft: 30, gap: 5 }}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}><MonitorIcon size={16} color={colors.textSecondary} />
+              <Text style={[muted, { flex: 1 }]}>{row.hostName} · {row.workspaceName}</Text></View>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}><SparkIcon size={16} color={colors.textSecondary} />
+              <Text style={[muted, { flex: 1 }]}>{shortModelName(row.catalog.models, row.pick)} · {effortShortText(row.choice)} · {row.target.mode === "create" ? "新建会话" : row.sessionName ?? row.target.sessionId}</Text></View>
+          </Pressable>}
+          {deps.length > 0 && <Text style={text(fonts.tiny, { color: amberInk, paddingTop: 6, paddingLeft: 30 })}>等待第 {deps.join("、")} 项完成，就绪后自动派发</Text>}
+          {row.expiresAt <= Date.now() && <Hint style={{ color: amberInk }}>派发预览已过期</Hint>}
+          <View style={{ flexDirection: "row", justifyContent: "space-between", marginTop: 6, flexWrap: "wrap", gap: 6 }}>
+            {edit(row)}
+            <Pressable accessibilityRole="button" disabled={disabled} onPress={() => void controller.controlPlan(plan, "authorize", [id], state)}
+              style={{ borderRadius: 22, minHeight: 34, paddingHorizontal: 13, backgroundColor: colors.bgPill, justifyContent: "center", opacity: disabled ? 0.42 : 1 }}>
+              <Text style={text(fonts.small, { color: colors.text, weight: "600" })}>{deps.length ? "就绪后派发" : `派发到 ${row.hostName}`}</Text>
+            </Pressable>
+          </View>
+        </View>;
+      })}
+      <Text style={text(fonts.tiny, { color: colors.textSecondary, paddingVertical: 9 })}>只派发已选择的工作，新增操作仍需单独审批。</Text>
+    </View>;
+  };
+  const invalidSelection = selected.length === 0 || selected.some(blocked);
+  const closeEditor = () => setEditor(null);
+  if (editor && preview?.previewId === editor.preview.previewId) {
+    const stale = editor.preview.bindingDigest !== preview.bindingDigest || editor.preview.revision !== preview.revision;
+    const saveDisabled = stale || editingDisabled || !editor.value.trim();
+    return <CodexSheet visible={state.open} bottomInset={bottomInset} title="编辑指令" onClose={closeEditor} onBack={closeEditor} avoidKeyboard
+      headerAction={<Pressable accessibilityRole="button" disabled={saveDisabled} hitSlop={8} onPress={async () => {
+        if (await controller.reviseInstruction(preview, editor.value)) closeEditor();
+      }}><Text style={[link, { opacity: saveDisabled ? 0.42 : 1 }]}>保存</Text></Pressable>}>
+      <View style={{ paddingHorizontal: 18, gap: 8 }}>
+        <Text style={muted}>{plan?.items.find(i => i.previewId === preview.previewId)?.title ?? summarizeTask(preview.instruction)}</Text>
+        <TextInput accessibilityLabel="任务指令" multiline textAlignVertical="top" editable={!stale && !editingDisabled}
+          value={editor.value} maxLength={Math.max(3000, preview.instruction.length)} onChangeText={value => setEditor({ ...editor, value })}
+          style={text(fonts.body, { color: colors.text, backgroundColor: colors.bgRow, borderWidth: 1, borderColor: colors.border,
+            paddingHorizontal: 12, paddingVertical: 10, borderRadius: 12, height: Math.min(windowHeight * .42, fonts.body * 10) })} />
+        <Hint accessibilityLiveRegion="polite">{stale ? "此项已变化，请重新核对" : state.error ?? "保存后仅更新这项工作，请重新核对派发。"}</Hint>
+      </View>
+    </CodexSheet>;
+  }
 
   return (
     <CodexSheet
       visible={state.open}
       bottomInset={bottomInset}
       title={sheetTitle}
-      subtitle={!preview || reselectingTarget ? "确认前不会创建会话、修改配置或执行任务" : `配置版本 ${preview.revision}`}
+      subtitle={plan ? undefined : !preview || reselectingTarget ? "确认前不会创建会话、修改配置或执行任务" : `配置版本 ${preview.revision}`}
       onClose={() => controller.minimize()}
       scroll={false}
     >
       <View style={{ maxHeight: sheetBodyMaxHeight, flexShrink: 1, minHeight: 0 }}>
         <ScrollView
           ref={scrollRef}
+          showsVerticalScrollIndicator={false}
+          onContentSizeChange={() => {
+            if (!restoreOffset.current || !state.preview) return;
+            scrollRef.current?.scrollTo({ y: restoreOffset.current, animated: false });
+            restoreOffset.current = 0;
+          }}
           style={{ flexShrink: 1, minHeight: 0 }}
           contentContainerStyle={{ paddingHorizontal: 18, paddingBottom: 12, gap: 8 }}
-          onScroll={e => controller.setInstructionScrollY(e.nativeEvent.contentOffset.y)}
+          onScroll={e => {
+            scrollOffset.current = e.nativeEvent.contentOffset.y;
+            controller.setInstructionScrollY(scrollOffset.current);
+          }}
           scrollEventThrottle={16}
           keyboardShouldPersistTaps="handled"
         >
@@ -376,7 +501,7 @@ export function DispatchSheet({
                 <ActionButton label="返回当前预览" onPress={() => controller.cancelTargetReselect()} />
               ) : null}
             </View>
-          ) : (
+          ) : formForPlan(
             <>
               {/* Task summary box — tap directly to expand/collapse full dispatch instruction */}
               {state.anchor?.draftSnapshot && <Hint>只带入当前话题的正文，引用和附件仍留在草稿中。</Hint>}
@@ -391,9 +516,9 @@ export function DispatchSheet({
                   <Text
                     selectable={instructionExpanded}
                     numberOfLines={instructionExpanded ? undefined : 2}
-                    style={text(fonts.small, { color: colors.text, weight: instructionExpanded ? "400" : "600", flex: 1, lineHeight: 20 })}
+                    style={text(fonts.small, { color: colors.text, flex: 1, lineHeight: Math.round(fonts.small * 1.54) })}
                   >
-                    {instructionExpanded ? preview.instruction : summarizeTask(preview.instruction)}
+                    {preview.instruction}
                   </Text>
                   <ChevronDownIcon size={13} color={colors.textSecondary} style={{ marginTop: 4 }} />
                 </View>
@@ -417,7 +542,7 @@ export function DispatchSheet({
                   onPress={() => void controller.openFieldPicker("host")}
                   style={{ minHeight: 46, flexDirection: "row", alignItems: "center", gap: 9 }}
                 >
-                  <LaptopIcon size={17} color={colors.textSecondary} />
+                  {state.canEditInstruction ? <MonitorIcon size={17} color={colors.textSecondary} /> : <LaptopIcon size={17} color={colors.textSecondary} />}
                   <Text style={text(fonts.small, { color: colors.textSecondary, flex: 1 })}>目标电脑</Text>
                   <Text numberOfLines={1} style={text(fonts.small, { color: colors.text, weight: "600", maxWidth: "56%" })}>
                     {hostLabel}
@@ -786,13 +911,14 @@ export function DispatchSheet({
               </View>
 
               {/* Safety & scope disclosure (compact) */}
-              <View style={{ gap: 3, paddingTop: 2 }}>
+              {!plan && <View style={{ gap: 3, paddingTop: 2 }}>
+                {state.canEditInstruction && edit(preview)}
                 <Hint>确认后才会新建会话或执行任务。关闭仅收起。</Hint>
                 <Hint>{state.disclosure}</Hint>
                 {preview.executeBy ? (
                   <Hint>队列执行截止：{new Date(preview.executeBy).toLocaleTimeString()}</Hint>
                 ) : null}
-              </View>
+              </View>}
 
               {preview.needsSecondCheck ? (
                 <Pressable
@@ -820,7 +946,25 @@ export function DispatchSheet({
           <View style={{ paddingHorizontal: 18, gap: 8, paddingVertical: 12 }}>
             <VerifyDispatch controller={controller} operationId={state.unverifiedOperationId} />
           </View>
-        ) : confirming ? null : preview && !reselectingTarget ? (
+        ) : confirming ? null : plan ? (
+          <View style={{ borderTopColor: colors.hairline, borderTopWidth: 1, paddingHorizontal: 18, paddingTop: 9, gap: 9 }}>
+            {selected.length > 0 && <Text style={text(fonts.tiny, { color: colors.textSecondary, textAlign: "center" })}>
+              {selected.length - later} 项立即派发 · {later} 项满足条件后自动派发
+            </Text>}
+            <View style={{ flexDirection: "row", gap: 8 }}>
+              <Pressable accessibilityRole="button" disabled={editingDisabled} onPress={() => void controller.dismiss()}
+                style={{ minHeight: 42, justifyContent: "center", paddingHorizontal: 15, borderRadius: 22, backgroundColor: colors.bgPill }}>
+                <Text style={text(fonts.body - 1, { color: colors.text, weight: "600" })}>{pending.length === plan.items.length ? "取消" : "取消剩余"}</Text>
+              </Pressable>
+              <Pressable accessibilityRole="button" disabled={invalidSelection} accessibilityState={{ disabled: invalidSelection }}
+                onPress={() => void controller.controlPlan(plan, "authorize", selected, state)}
+                style={{ flex: 1, minHeight: 42, alignItems: "center", justifyContent: "center", paddingHorizontal: 15, borderRadius: 22,
+                  backgroundColor: actionBg, opacity: invalidSelection ? .42 : 1 }}>
+                <Text style={text(fonts.body - 1, { color: actionInk, weight: "600" })}>派发{selected.length === plan.items.length ? "全部" : "选中"} {selected.length} 项</Text>
+              </Pressable>
+            </View>
+          </View>
+        ) : preview && !reselectingTarget ? (
           <View style={{ flexShrink: 0, borderTopWidth: 1, borderTopColor: colors.border, paddingHorizontal: 18, paddingTop: 10, gap: 9 }}>
             <View style={{
               borderRadius: 10,

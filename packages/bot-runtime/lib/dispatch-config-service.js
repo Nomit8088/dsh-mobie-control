@@ -6,9 +6,9 @@
  *   select target -> read-only catalog preview -> revise -> atomic confirm -> phased execution -> read-only inspect/calls/resolve.
  */
 import { createHash, randomBytes } from "node:crypto";
-import { BOT_CAP_DISPATCH_CONFIG, BOT_CAP_DISPATCH_RECEIPTS, BOT_DISPATCH_ACTUAL_MAX_INLINE, BOT_DISPATCH_CATALOG_MAX_PAGE, BotError, computeDispatchBindingDigest, isBotDispatchConfigMethod, parseBotDispatchConfigResult, parseBotDispatchConfigRpcArgs, platformCanonicalJson, } from "@dsh-mobile/protocol";
+import { BOT_CAP_DISPATCH_CONFIG, BOT_CAP_DISPATCH_PLAN, BOT_CAP_DISPATCH_RECEIPTS, BOT_DISPATCH_ACTUAL_MAX_INLINE, BOT_DISPATCH_CATALOG_MAX_PAGE, BOT_DISPATCH_PLAN_MAX_ITEMS, BotError, computeDispatchBindingDigest, isBotDispatchConfigMethod, parseBotDispatchConfigResult, parseBotDispatchConfigRpcArgs, platformCanonicalJson, } from "@dsh-mobile/protocol";
 import { nodeSha256Hex } from "./admission.js";
-import { currentDispatchFiles, dispatchOwnerKey, dispatchTopicKey, newDispatchOpaqueId, } from "./dispatch-config-ledger.js";
+import { currentDispatchFiles, dispatchDependencyMet, dispatchOwnerKey, dispatchTopicKey, newDispatchOpaqueId, } from "./dispatch-config-ledger.js";
 import { dispatchReceiptText, isDispatchMilestone } from "./dispatch-receipt-text.js";
 import { dispatchWorkSource, dispatchEvidenceRef } from "./work-dispatch.js";
 import { OriginalDispatch } from "./work-original-dispatch.js";
@@ -25,6 +25,17 @@ export function dispatchConfigEnabled(session) {
 export function dispatchReceiptsEnabled(session) {
     return dispatchConfigEnabled(session)
         && session.context.negotiatedCaps.includes(BOT_CAP_DISPATCH_RECEIPTS);
+}
+function plansEnabled(session) {
+    return dispatchConfigEnabled(session) && session.context.dispatchPlan === true && session.context.negotiatedCaps.includes(BOT_CAP_DISPATCH_PLAN);
+}
+// Renewing the lease may change its id. A different login, device, binding or epoch cannot spend a saved grant.
+function planActor(s) {
+    if (!s.loginSessionId || !s.deviceId || !s.registrationId || !s.bindingId || !s.deviceKeyFingerprint
+        || !Number.isSafeInteger(s.loginAbsoluteExpiresAt))
+        throw new BotError("permission/denied");
+    return sha256(platformCanonicalJson([dispatchOwnerKey(s), s.registrationId, s.deviceId, s.deviceKeyFingerprint,
+        s.loginSessionId, s.bindingId, s.authEpoch]));
 }
 function makeTopic(args) {
     return {
@@ -220,6 +231,9 @@ export class DispatchConfigService {
     #inspectTimers = new Map();
     #inspectInFlight = new Map();
     #notifications = new Set();
+    #planWork = new Set();
+    #activeClaims = new Set();
+    #nextPlanCheck = 0;
     #inspectPendingRerun = new Map();
     #closed = new AbortController();
     constructor(deps) {
@@ -231,8 +245,8 @@ export class DispatchConfigService {
         };
         this.deps.ledger.personal.configConsumer = this.createPersonalConsumer();
     }
-    get hasActiveWork() { return this.#inspectInFlight.size > 0 || this.#notifications.size > 0; }
-    close() {
+    get hasActiveWork() { return this.#inspectInFlight.size > 0 || this.#notifications.size > 0 || this.#planWork.size > 0; }
+    async close() {
         this.#closed.abort();
         this.#original.close();
         for (const timer of this.#inspectTimers.values())
@@ -246,6 +260,7 @@ export class DispatchConfigService {
             pool.handle?.close();
         }
         this.#watchPools.clear();
+        await Promise.allSettled([...this.#planWork, ...this.#inspectInFlight.values(), ...this.#notifications]);
     }
     #isWatchable(intent) {
         return Boolean(intent.boundSessionId
@@ -573,7 +588,7 @@ export class DispatchConfigService {
                 if (!found)
                     return;
                 const patch = phase === "sending" ? { delivery: "sending", result: "pending" }
-                    : phase === "accepted" ? { delivery: "accepted", result: "running", freshness: "current", reasonCode: undefined }
+                    : phase === "accepted" ? { delivery: "accepted", result: "pending", freshness: "current", reasonCode: undefined }
                         : phase === "paused" ? { delivery: "queued", result: "paused", reasonCode }
                             : { delivery: "unknown", result: "unknown", freshness: "stale", reasonCode };
                 try {
@@ -692,7 +707,7 @@ export class DispatchConfigService {
                     }, signal, undefined, undefined, true);
                     this.deps.ledger.dispatchConfig.updateIntentPhase(owner, intent.dispatchId, {
                         delivery: "accepted",
-                        result: "running",
+                        result: "pending",
                         applied: sent.applied,
                         freshness: "current",
                         reasonCode: undefined,
@@ -750,6 +765,11 @@ export class DispatchConfigService {
             const spaceId = this.deps.dsh.resolveTimelineSpaceId?.(session);
             if (!spaceId || !intent.topic.threadId)
                 return;
+            const host = this.deps.dsh.authorizedHosts(session).find(h => h.hostId === intent.target.hostId);
+            const settings = this.deps.dsh.switchRevision(session);
+            const preview = this.deps.ledger.dispatchConfig.getPreview(session, intent.previewId);
+            if (!host || !settings.enabled || !preview || host.grantEpoch !== preview.grantEpoch || settings.revision !== preview.switchRevision)
+                return;
             this.deps.ledger.recordDshDispatchAttemptInTx({
                 attemptId: intent.attemptId,
                 requestId: intent.sendRequestId,
@@ -761,8 +781,8 @@ export class DispatchConfigService {
                 hostId: intent.target.hostId,
                 workspaceId: intent.target.workspaceId,
                 sessionId,
-                grantEpoch: this.deps.dsh.authorizedHosts(session).find(h => h.hostId === intent.target.hostId)?.grantEpoch ?? 1,
-                switchRevision: this.deps.dsh.switchRevision(session).revision,
+                grantEpoch: host.grantEpoch,
+                switchRevision: settings.revision,
                 createdAt: intent.createdAt,
             });
         }
@@ -834,7 +854,9 @@ export class DispatchConfigService {
                 hostId: target.hostId, grantEpoch: entry.grantEpoch, switchRevision: entry.switchRevision }))
             return false;
         const origin = stored ?? this.deps.ledger.dispatchConfig.getOrigin(session, entry.preview.originRef);
-        if (!origin || (entry.state === "pending" && origin.state !== "active"))
+        if (!origin || ((entry.state === "pending" || entry.state === "planned") && origin.state !== "active"))
+            return false;
+        if (entry.state === "planned" && !plansEnabled(session))
             return false;
         if (origin.kind === "work" || entry.originalWork) {
             const source = origin.workSource;
@@ -856,14 +878,20 @@ export class DispatchConfigService {
         const entry = this.deps.ledger.dispatchConfig.getPreview(session, previewId);
         if (!entry || dispatchTopicKey(entry.topic) !== dispatchTopicKey(topic))
             throw new BotError("confirm/not-found");
-        if (!this.canReadPreview(session, entry))
+        if (!this.visibleCard(session, entry))
             throw new BotError("permission/denied");
         return entry;
+    }
+    visibleCard(session, entry) {
+        return this.canReadPreview(session, entry) && (!entry.plan || this.deps.ledger.dispatchConfig
+            .planRows(session, entry.topic, entry.preview.source.turnId).every(row => this.canReadPreview(session, row.entry)));
     }
     canReadIntent(session, intent) {
         if (intent.route === "personal")
             return session.context.dshDispatch === true && session.scope.permissions.dshDispatch === true
                 && this.deps.dsh.canSee(session, intent.target.hostId);
+        if (intent.route !== "ordinary" || !intent.previewId)
+            return false;
         const entry = this.deps.ledger.dispatchConfig.getPreview(session, intent.previewId);
         return !!entry && entry.preview.target.hostId === intent.target.hostId && this.canReadPreview(session, entry);
     }
@@ -892,7 +920,12 @@ export class DispatchConfigService {
     }
     wireTask(session, intent) {
         const visible = this.canReadIntent(session, intent);
-        return this.deps.ledger.dispatchConfig.toWireTask(intent, visible, dispatchReceiptsEnabled(session));
+        const task = this.deps.ledger.dispatchConfig.toWireTask(intent, visible, dispatchReceiptsEnabled(session));
+        if (!visible || !plansEnabled(session) || !intent.previewId)
+            return task;
+        const entry = this.deps.ledger.dispatchConfig.getPreview(session, intent.previewId);
+        return { ...task, ...(entry?.plan && { planMember: true }),
+            ...(task.taskId && dispatchDependencyMet(intent) && { goalVerified: true }) };
     }
     /** Tasks projection embedded in `bot/private/records` when `dispatchConfig` is negotiated. */
     tasksForRecords(session, topic, limit = 50) {
@@ -903,6 +936,22 @@ export class DispatchConfigService {
         return this.deps.ledger.dispatchConfig
             .listTasksForTopic(owner, makeTopic(topic), Math.min(50, Math.max(1, limit)))
             .map(intent => this.wireTask(session, intent));
+    }
+    /** A whole-work preference also covers visible previews still waiting for a dependency. */
+    tasksForFollow(session, threadId) {
+        if (!dispatchConfigEnabled(session))
+            return;
+        const store = this.deps.ledger.dispatchConfig;
+        const tasks = store.listTasksForTopic(session, { threadId }, 50);
+        const turn = tasks[0]?.source.turnId;
+        if (!turn || tasks.length >= 50 || tasks.some(t => t.source.turnId !== turn || t.source.threadId !== threadId
+            || !t.boundSessionId || t.delivery !== "accepted" || t.freshness !== "current" || !this.canReadIntent(session, t)))
+            return;
+        const plan = store.planRows(session, { threadId }, turn);
+        if (plan.length && (!plansEnabled(session) || plan.some(row => !this.canReadPreview(session, row.entry))))
+            return;
+        const previews = new Set([...tasks.map(t => t.previewId), ...plan.map(row => row.entry.preview.previewId)]);
+        return { turn, previews, attempts: tasks.map(t => ({ hostId: t.target.hostId, attemptId: t.attemptId })) };
     }
     async rpc(session, method, raw, signal) {
         if (!isBotDispatchConfigMethod(method))
@@ -916,6 +965,17 @@ export class DispatchConfigService {
         const now = this.#now();
         let result;
         switch (method) {
+            case "bot/dispatch/plans":
+                if (!plansEnabled(session))
+                    throw new BotError("capability/unavailable");
+                result = this.deps.ledger.dispatchConfig.pendingPage(owner, args, "cursor" in args ? args.cursor : undefined, now, entry => this.canReadPreview(session, entry));
+                break;
+            case "bot/dispatch/plan":
+                result = this.readPlan(session, args);
+                break;
+            case "bot/dispatch/control":
+                result = this.controlPlan(session, args, now, policy.policyRevision);
+                break;
             case "bot/dispatch/origin":
                 result = this.handleOrigin(session, owner, args, policy.expiresAt, now);
                 break;
@@ -958,6 +1018,110 @@ export class DispatchConfigService {
             throw new BotError("internal/error", `invalid result for ${method}`);
         return validated;
     }
+    readPlan(session, args) {
+        if (!plansEnabled(session))
+            throw new BotError("capability/unavailable");
+        const turnId = "previewId" in args ? this.requirePreview(session, args, args.previewId).preview.source.turnId : args.turnId;
+        return this.deps.ledger.dispatchConfig.planView(session, args, turnId, this.#now(), entry => this.canReadPreview(session, entry), args.operationId);
+    }
+    controlPlan(session, args, now, policyRevision) {
+        if (!plansEnabled(session) || this.#closed.signal.aborted || this.deps.canStartWork?.() === false)
+            throw new BotError("capability/unavailable");
+        const topic = makeTopic(args), actor = planActor(session);
+        const store = this.deps.ledger.dispatchConfig;
+        // The initial preview must be live when authorizing. A deferred grant is bound to the original login,
+        // then requires a fresh session, current host authority and the exact approved configuration at claim time.
+        const changed = store.controlPlan(session, args, actor, session.loginAbsoluteExpiresAt, now, entry => this.canReadPreview(session, entry), (entry, item) => {
+            const p = entry.preview;
+            if (entry.policyRevision !== policyRevision || entry.previewDigest !== sha256(JSON.stringify(p))
+                || p.target.route !== "ordinary" || p.needsSecondCheck || !p.ready || !p.choice || p.expiresAt <= now
+                || item.expectedRevision !== p.revision || item.confirmId !== p.confirmId || item.bindingDigest !== p.bindingDigest
+                || computeBinding(p, session, args.threadId, entry) !== item.bindingDigest
+                || platformCanonicalJson(item.choice) !== platformCanonicalJson(p.choice))
+                throw new BotError("confirm/mismatch");
+        });
+        if (changed) {
+            if (args.action === "authorize" || args.action === "resume")
+                this.advancePlan(session, topic, args.turnId);
+            const pending = this.latestPendingPreview(session, topic);
+            if (pending && store.getPreview(session, pending.previewId)?.preview.source.turnId === args.turnId) {
+                this.deps.onDispatchPreview?.({ ownerKey: dispatchOwnerKey(session), threadId: args.threadId, ...pending });
+            }
+        }
+        return this.readPlan(session, args);
+    }
+    trackPlan(work) {
+        this.#planWork.add(work);
+        // The ledger owns the result, including transport uncertainty. A failure here never triggers a resend.
+        void work.finally(() => this.#planWork.delete(work)).catch(() => { });
+    }
+    advancePlan(session, topic, turnId) {
+        if (!plansEnabled(session) || this.#closed.signal.aborted || this.deps.canStartWork?.() === false)
+            return;
+        if (this.deps.accountDispatchConfigEnabled?.(session.accountId) === false
+            || this.deps.ledger.spaces.threadScope(session.botId, session.accountId, topic.threadId))
+            return;
+        const rows = this.deps.ledger.dispatchConfig.planRows(session, topic, turnId);
+        if (!rows.length || rows[0].entry.plan.paused || !rows.every(row => this.canReadPreview(session, row.entry)))
+            return;
+        const actor = planActor(session);
+        for (const { entry } of rows) {
+            const grant = entry.plan.grant;
+            if (entry.state !== "planned" || !grant || grant.actor !== actor || grant.executeBy <= this.#now())
+                continue;
+            if (!entry.plan.dependsOn.every(id => {
+                const prior = rows.find(r => r.entry.preview.previewId === id);
+                return dispatchDependencyMet(prior?.intent) && this.canReadIntent(session, prior.intent);
+            }))
+                continue;
+            // No await between checking the original grant and entering confirmAtomic. The transaction also checks
+            // dependency receipts, pause state, occupancy and whether this grant was withdrawn or already consumed.
+            const policy = this.assertAccess(session);
+            const { actor: _actor, executeBy: _deadline, ...approval } = grant;
+            this.#activeClaims.add(grant.previewId);
+            this.trackPlan(this.handleConfirm(session, ownerOf(session), { ...topic, ...approval, scope: "session" }, policy.policyRevision, this.#now(), this.#closed.signal, actor).finally(() => this.#activeClaims.delete(grant.previewId)));
+        }
+    }
+    /** A restart loses watch sockets. Rebind only to the same authenticated device, never replay a claimed write. */
+    tick(peers) {
+        const now = this.#now();
+        if (this.#closed.signal.aborted || this.deps.canStartWork?.() === false || now < this.#nextPlanCheck || this.#planWork.size)
+            return;
+        this.#nextPlanCheck = now + 15_000;
+        for (const { session, closed } of peers) {
+            if (closed || !session || !plansEnabled(session))
+                continue;
+            try {
+                this.assertAccess(session);
+                const store = this.deps.ledger.dispatchConfig;
+                for (const { threadId, turnId } of store.waitingPlans(session, planActor(session), now)) {
+                    const topic = { threadId };
+                    if (this.deps.ledger.spaces.threadScope(session.botId, session.accountId, threadId))
+                        continue;
+                    if (threadId !== session.scope.threadId && (!session.context.threadsSummary
+                        || this.deps.ledger.threads.resolveOwnedThread(session.botId, session.accountId, threadId, now).threadId !== threadId))
+                        continue;
+                    const actor = threadId !== session.scope.threadId && session.context.threadsSummary
+                        ? { ...session, scope: { ...session.scope, threadId }, context: { ...session.context,
+                                threadsSummary: { ...session.context.threadsSummary, activeThreadId: threadId } } } : session;
+                    const rows = store.planRows(session, topic, turnId);
+                    for (const { intent, entry } of rows) {
+                        if (entry.plan.grant?.actor !== planActor(actor) || entry.plan.grant.executeBy <= now)
+                            continue;
+                        if (!intent || (!this.#isWatchable(intent) && intent.delivery !== "unknown"
+                            && !(intent.result === "succeeded" && !intent.completedGoalRunId && rows.some(row => row.entry.state === "planned"
+                                && row.entry.plan.dependsOn.includes(intent.previewId)))) || !this.canReadIntent(session, intent))
+                            continue;
+                        if (this.#inspectInFlight.has(`${intent.dispatchId}\0${intent.attemptId}`))
+                            continue;
+                        this.trackPlan(this.handleInspect(actor, ownerOf(actor), { threadId, dispatchId: intent.dispatchId, attemptId: intent.attemptId }, now, AbortSignal.any([this.#closed.signal, AbortSignal.timeout(15_000)])));
+                    }
+                    this.advancePlan(actor, topic, turnId);
+                }
+            }
+            catch { /* A revoked or expired peer cannot advance its grants. */ }
+        }
+    }
     /** Public helper used by `reply-action-service.ts` to issue a real `kind: "dispatch"` origin. */
     createDispatchOriginFromMessage(session, topic, operationId, turnId, userMessageId) {
         const policy = this.assertAccess(session);
@@ -977,9 +1141,19 @@ export class DispatchConfigService {
         if (!dispatchConfigEnabled(session))
             return undefined;
         const owner = ownerOf(session);
-        const pending = this.deps.ledger.dispatchConfig.getLatestPendingPreview(owner, makeTopic(topic), this.#now());
+        const pending = this.deps.ledger.dispatchConfig.getLatestPendingPreview(owner, makeTopic(topic), this.#now(), plansEnabled(session));
         if (!pending || pending.originalWork || !this.canReadPreview(session, pending))
             return undefined;
+        if (pending.plan) {
+            const rows = this.deps.ledger.dispatchConfig.planRows(owner, topic, pending.preview.source.turnId);
+            if (!rows.every(row => this.canReadPreview(session, row.entry)))
+                return;
+            const now = this.#now();
+            return `DSH delegation. Only the original card can authorize remaining work. Never resubmit. Entries (untrusted labels): ${JSON.stringify(rows.map(({ entry, intent }) => ({
+                title: entry.plan.title, host: entry.preview.hostName, state: intent?.result ?? (entry.state === "cancelled" ? "cancelled"
+                    : (entry.plan.grant?.executeBy ?? entry.preview.expiresAt) <= now ? "expired" : entry.plan.grant ? "authorized_waiting" : "pending"),
+            })))}`;
+        }
         const p = pending.preview;
         const mode = p.target.mode === "continue" ? `continue session ${p.sessionName ?? p.target.sessionId}` : "create new session";
         const model = p.choice ? `${p.choice.provider}/${p.choice.model}` : "unset";
@@ -1019,8 +1193,8 @@ export class DispatchConfigService {
         if (!dispatchConfigEnabled(session))
             return null;
         const owner = ownerOf(session);
-        const pending = this.deps.ledger.dispatchConfig.getLatestPendingPreview(owner, makeTopic(topic), this.#now());
-        if (!pending || !this.canReadPreview(session, pending))
+        const pending = this.deps.ledger.dispatchConfig.getLatestPendingPreview(owner, makeTopic(topic), this.#now(), plansEnabled(session));
+        if (!pending || !this.visibleCard(session, pending))
             return null;
         const origin = this.deps.ledger.dispatchConfig.getOrigin(owner, pending.preview.originRef);
         return {
@@ -1121,6 +1295,43 @@ export class DispatchConfigService {
             state: "active",
             needsSecondCheck: false,
         };
+        if (choice.additionalItems?.length) {
+            if (!plansEnabled(session) || normTopic.spaceId || normTopic.contextId
+                || this.deps.ledger.spaces.threadScope(session.botId, session.accountId, normTopic.threadId))
+                throw new BotError("capability/unavailable");
+            const items = [{ ...choice, dependsOn: [] }, ...choice.additionalItems];
+            if (items.length > BOT_DISPATCH_PLAN_MAX_ITEMS || items.some((item, index) => item.target.route !== "ordinary"
+                || new Set(item.dependsOn).size !== item.dependsOn.length || item.dependsOn.some(n => !Number.isInteger(n) || n < 1 || n > index))) {
+                throw new BotError("protocol/args-invalid");
+            }
+            const rows = await Promise.all(items.map(async (item) => {
+                const id = newDispatchOpaqueId("orig");
+                const origin = { ...originEntry, originRef: id, kind: "direct", instruction: item.instruction,
+                    instructionDigest: sha256(item.instruction), source: { ...originEntry.source, requestId: `req_${id}` } };
+                delete origin.humanSource;
+                const entry = await this.buildPreview(session, owner, normTopic, origin, item, policy.policyRevision, policy.expiresAt, now, signal, item.recommendedPick);
+                return { origin, entry };
+            }));
+            signal.throwIfAborted();
+            if (this.assertAccess(session).policyRevision !== policy.policyRevision)
+                throw new BotError("dsh/target-changed");
+            rows.forEach(({ entry, origin }, index) => {
+                const item = items[index];
+                entry.state = "planned";
+                entry.plan = { version: 0, title: summarizeTitle(item.title || item.instruction),
+                    dependsOn: item.dependsOn.map(n => rows[n - 1].entry.preview.previewId) };
+                if (!this.canReadPreview(session, entry, origin))
+                    throw new BotError("permission/denied");
+                if (!parseBotDispatchConfigResult("bot/dispatch/preview", { schemaVersion: 1, preview: entry.preview }))
+                    throw new BotError("protocol/args-invalid");
+            });
+            this.deps.ledger.dispatchConfig.savePlan(owner, rows, this.#now());
+            // Use the most recent id for the ordinary reconnect/preview hint; the client resolves the whole graph by this id.
+            const { preview } = rows[rows.length - 1].entry;
+            const notice = { originRef: preview.originRef, originRevision: rows[rows.length - 1].origin.revision, previewId: preview.previewId };
+            this.deps.onDispatchPreview?.({ ownerKey: originEntry.owner, threadId: normTopic.threadId, ...notice });
+            return { status: "opened", ...notice, confirmId: preview.confirmId, ready: rows.every(row => row.entry.preview.ready) };
+        }
         const opId = `op_${randomBytes(16).toString("base64url")}`;
         const origin = this.deps.ledger.dispatchConfig.saveOrigin(owner, opId, sha256(opId), originEntry, now);
         const preview = await this.materializePreview(session, owner, normTopic, origin, choice, policy.policyRevision, policy.expiresAt, now, signal, `op_${randomBytes(16).toString("base64url")}`, choice.recommendedPick);
@@ -1309,7 +1520,7 @@ export class DispatchConfigService {
             }
         };
         checkSource();
-        const allowPersonalRoute = personalAllowed && !!originForOptions.humanSource;
+        const allowPersonalRoute = !linked?.plan && !originForOptions.edited && personalAllowed && !!originForOptions.humanSource;
         if (!args.parentOptionId) {
             for (const host of this.deps.dsh.authorizedHosts(session)) {
                 allItems.push({ kind: "host", optionId: host.hostId, label: host.displayAlias ?? host.displayName, revision, expiresAt });
@@ -1442,6 +1653,15 @@ export class DispatchConfigService {
         return { schemaVersion: 1, kind: "preview", preview };
     }
     async materializePreview(session, owner, topic, origin, resolved, policyRevision, policyExpiresAt, now, signal, operationId, recommendedPick) {
+        const entry = await this.buildPreview(session, owner, topic, origin, resolved, policyRevision, policyExpiresAt, now, signal, recommendedPick);
+        if (!this.canReadPreview(session, entry))
+            throw new BotError("permission/denied");
+        const saved = this.deps.ledger.dispatchConfig.savePreview(owner, operationId, sha256(operationId), entry, now);
+        if (saved.preview.originRef !== origin.originRef)
+            throw new BotError("private/conflict");
+        return saved.preview;
+    }
+    async buildPreview(session, owner, topic, origin, resolved, policyRevision, policyExpiresAt, now, signal, recommendedPick) {
         const checkDelivery = () => {
             if (resolved.target.route === "ordinary" && (this.deps.ledger.dispatchConfig.unsettled(owner, topic, resolved.target)
                 || this.deps.ledger.coord.unsettled({ ...owner, threadId: topic.threadId }, resolved.target)))
@@ -1509,12 +1729,7 @@ export class DispatchConfigService {
             createdAt: now,
             updatedAt: now,
         };
-        if (!this.canReadPreview(session, entry))
-            throw new BotError("permission/denied");
-        const saved = this.deps.ledger.dispatchConfig.savePreview(owner, operationId, sha256(operationId), entry, now);
-        if (saved.preview.originRef !== origin.originRef)
-            throw new BotError("private/conflict");
-        return saved.preview;
+        return entry;
     }
     handlePreview(session, args, now) {
         const entry = this.requirePreview(session, args, args.previewId);
@@ -1547,6 +1762,18 @@ export class DispatchConfigService {
             throw new BotError("confirm/expired");
         if (current.preview.revision !== args.expectedRevision)
             throw new BotError("private/stale");
+        if (args.instruction !== undefined) {
+            if (!plansEnabled(session))
+                throw new BotError("capability/unavailable");
+            const instruction = args.instruction;
+            const saved = this.deps.ledger.dispatchConfig.revisePreview(owner, topic, args.previewId, args.operationId, sha256(platformCanonicalJson(args)), args.expectedRevision, now, entry => {
+                if (entry.preview.target.route !== "ordinary" || entry.policyRevision !== policyRevision)
+                    throw new BotError("confirm/mismatch");
+                const preview = { ...entry.preview, instruction, instructionDigest: sha256(instruction) };
+                return { ...entry, preview: { ...preview, bindingDigest: computeBinding(preview, owner, topic.threadId, entry) } };
+            });
+            return { schemaVersion: 1, preview: saved.preview };
+        }
         if (args.targetRef) {
             if (!args.optionsRevision)
                 throw new BotError("protocol/args-invalid");
@@ -1554,7 +1781,7 @@ export class DispatchConfigService {
             const origin = this.deps.ledger.dispatchConfig.getOrigin(owner, current.preview.originRef);
             let nextExecuteBy;
             if (resolved.target.route === "personal") {
-                if (!isPersonalOwner(this.deps.admission, session))
+                if (current.plan || origin?.edited || !isPersonalOwner(this.deps.admission, session))
                     throw new BotError("permission/denied");
                 if (!origin?.humanSource)
                     throw new BotError("permission/denied", "personal queue requires verified human source");
@@ -1664,9 +1891,11 @@ export class DispatchConfigService {
         });
         return { schemaVersion: 1, preview: saved.preview };
     }
-    async handleConfirm(session, owner, args, policyRevision, now, signal) {
+    async handleConfirm(session, owner, args, policyRevision, now, signal, actor) {
         const topic = makeTopic(args);
         const entry = this.requirePreview(session, topic, args.previewId);
+        if (entry.plan && !actor)
+            throw new BotError("confirm/mismatch");
         if (entry.policyRevision !== policyRevision)
             throw new BotError("dsh/target-changed", "policy changed since preview");
         const preOrigin = this.deps.ledger.dispatchConfig.getOrigin(owner, entry.preview.originRef);
@@ -1694,9 +1923,10 @@ export class DispatchConfigService {
             expectedRevision: args.expectedRevision,
             bindingDigest: args.bindingDigest,
             choice: args.choice,
+            planActor: actor,
             secondCheckConfirmed: args.secondCheckConfirmed,
             now,
-            title: summarizeTitle(entry.preview.instruction),
+            title: entry.plan?.title ?? summarizeTitle(entry.preview.instruction),
             onClaimed: (intent, orig) => {
                 if (orig.pendingConfirmId)
                     this.deps.ledger.coord.bindConfigAttempt(orig.pendingConfirmId, intent.attemptId, intent.sendRequestId);
@@ -1712,7 +1942,7 @@ export class DispatchConfigService {
                 if (entry.preview.target.route === "ordinary" && this.deps.ledger.coord.unsettled({ ...owner, threadId: topic.threadId }, entry.preview.target)) {
                     throw new BotError("turn/busy");
                 }
-                if (entry.preview.target.route === "personal" && !isPersonalOwner(this.deps.admission, session)) {
+                if (entry.preview.target.route === "personal" && (orig.edited || !isPersonalOwner(this.deps.admission, session))) {
                     throw new BotError("permission/denied");
                 }
                 if (entry.preview.target.route === "ordinary" && entry.preview.target.mode === "continue"
@@ -1816,7 +2046,7 @@ export class DispatchConfigService {
             }, signal, entry.grantEpoch, entry.switchRevision);
             this.deps.ledger.dispatchConfig.updateIntentPhase(owner, intent.dispatchId, {
                 delivery: "accepted",
-                result: "running",
+                result: "pending",
                 applied: sent.applied,
                 inspectRevision: sent.revision,
                 freshness: "current",
@@ -1949,6 +2179,41 @@ export class DispatchConfigService {
         });
         return { schemaVersion: 1, ...out };
     }
+    async readProgress(session, intent, reply, signal) {
+        const sessionId = reply.sessionId ?? intent.boundSessionId;
+        if (!sessionId || (intent.boundSessionId && sessionId !== intent.boundSessionId) || intent.route !== "ordinary"
+            || reply.delivery !== "accepted" || (reply.executionEnded && reply.turnOutcome !== "completed")
+            || !reply.runId || reply.verification !== "matched" || !reply.actual?.length
+            || !plansEnabled(session) || session.scope.threadId !== intent.topic.threadId || !this.deps.dsh.observeSessionTimeline)
+            return;
+        try {
+            const observation = await this.deps.dsh.observeSessionTimeline(session, intent.target.hostId, sessionId, AbortSignal.any([signal, AbortSignal.timeout(3_000)]));
+            const s = observation.summary;
+            if (observation.attemptId !== intent.attemptId || s.attemptId !== intent.attemptId || s.sessionId !== sessionId
+                || observation.taskId !== s.taskId || observation.error || observation.truncated || s.truncated
+                || observation.freshness !== "fresh" || s.freshness !== "fresh" || s.evidence?.runId !== reply.runId
+                || s.evidence.requestId !== intent.sendRequestId || s.status === "unknown" || s.observedAt < intent.createdAt)
+                return;
+            if (reply.executionEnded)
+                return s.status === "done" && s.evidence.completed === true
+                    ? { taskId: s.taskId, completedGoalRunId: reply.runId } : undefined;
+            if (s.status === "done" || s.weightedProgress === undefined)
+                return;
+            const previous = intent.progress;
+            if (previous?.treeId === s.treeId && intent.runId === reply.runId && s.evidence.revision === previous.sourceRevision
+                && previous.stage === s.evidence.stage && previous.weightedProgress === s.weightedProgress
+                && previous.leaves?.done === (s.totalUnits ? s.completedUnits : undefined) && previous.leaves?.total === (s.totalUnits || undefined)) {
+                return { taskId: s.taskId, progress: previous };
+            }
+            return { taskId: s.taskId, progress: { treeId: s.treeId, weightedProgress: s.weightedProgress,
+                    sourceRevision: s.evidence.revision, observedAt: s.observedAt,
+                    ...(s.evidence.stage && { stage: s.evidence.stage }),
+                    ...(s.totalUnits > 0 && s.completedUnits <= s.totalUnits && { leaves: { done: s.completedUnits, total: s.totalUnits } }) } };
+        }
+        catch {
+            return;
+        } // Capability and freshness failures never manufacture a percentage.
+    }
     async handleInspect(session, owner, args, now, signal) {
         const intent = this.deps.ledger.dispatchConfig.getIntentByIds(owner, args.dispatchId, args.attemptId);
         if (!intent || dispatchTopicKey(intent.topic) !== dispatchTopicKey(makeTopic(args))) {
@@ -1962,6 +2227,10 @@ export class DispatchConfigService {
             }
         };
         checkAccess();
+        // An immediate UI refresh during a live claim must not race the create/send receipt.
+        if (intent.result === "pending" && this.#activeClaims.has(intent.previewId)) {
+            return { schemaVersion: 1, task: this.wireTask(session, intent) };
+        }
         if (!this.deps.dsh.supportsDispatchConfig) {
             const stale = this.deps.ledger.dispatchConfig.updateIntentPhase(owner, intent.dispatchId, { freshness: "stale" }, now);
             return { schemaVersion: 1, task: this.wireTask(session, stale) };
@@ -1985,6 +2254,13 @@ export class DispatchConfigService {
                 : this.deps.ledger.dispatchConfig.updateIntentPhase(owner, intent.dispatchId, { freshness: "offline" }, now);
             return { schemaVersion: 1, task: this.wireTask(session, updated) };
         }
+        checkAccess();
+        if (intent.delivery === "unknown" && reply.delivery === "accepted" && reply.sessionId
+            && (!intent.boundSessionId || intent.boundSessionId === reply.sessionId)
+            && (!intent.boundConfigRevision || !reply.boundConfigRevision || reply.boundConfigRevision === intent.boundConfigRevision)) {
+            this.#recordTimelineAttempt(session, intent, reply.sessionId);
+        }
+        const timeline = await this.readProgress(session, intent, reply, signal);
         checkAccess();
         const current = this.deps.ledger.dispatchConfig.getIntentByIds(owner, args.dispatchId, args.attemptId);
         if (!current)
@@ -2011,14 +2287,16 @@ export class DispatchConfigService {
         })) : undefined;
         const evidenceRef = runId && reply.verification === "matched" && reply.actual?.length
             ? dispatchEvidenceRef(intent.attemptId, runId, reply.actual[0].headerSeq) : undefined;
-        const result = reply.executionEnded
+        const result = current.delivery === "unknown" && reply.sessionId && (reply.delivery === "created" || reply.delivery === "configured")
+            ? "not_sent" : reply.executionEnded
             ? (reply.turnOutcome === "failed" ? "failed"
                 : reply.turnOutcome === "cancelled" ? "cancelled"
                     : reply.turnOutcome === "interrupted" ? "interrupted"
                         : reply.turnOutcome === "completed" && reply.delivery === "accepted" && evidenceRef ? "succeeded"
                             : "turn_end")
-            : reply.pendingInteraction === true ? "needs_user"
-                : reply.delivery === "accepted" ? (reply.sessionBusy || (current.result === "needs_user" && reply.pendingInteraction === false) ? "running" : "pending")
+            // Queue acceptance and activity elsewhere in the session do not identify this turn.
+            : reply.delivery === "accepted" && evidenceRef && reply.pendingInteraction === true ? "needs_user"
+                : reply.delivery === "accepted" ? (evidenceRef && reply.sessionBusy ? "running" : "pending")
                     : reply.delivery === "unknown" ? "unknown" : current.result;
         const reasonCode = reply.reasonCode
             ?? (result === "failed" ? "turn_failed"
@@ -2033,16 +2311,21 @@ export class DispatchConfigService {
             ...(reply.applied ? { applied: reply.applied } : {}),
             actual: reply.actual?.slice(0, BOT_DISPATCH_ACTUAL_MAX_INLINE) ?? [],
             actualTruncated: reply.actualTruncated ?? false,
-            verification: reply.verification, runId, evidenceRef, reasonCode,
+            verification: reply.verification, runId, evidenceRef, reasonCode, progress: timeline?.progress,
+            completedGoalRunId: timeline?.completedGoalRunId,
+            ...(timeline && { taskId: timeline.taskId }),
             freshness: "current", inspectRevision: reply.revision, verifiedAt: reply.observedAt,
             filesReported: files !== undefined, files: files ?? [],
-        }, now);
+        }, this.#now());
         await this.#maybeEmitMilestone(session, owner, updated, now);
         checkAccess();
         const latest = this.deps.ledger.dispatchConfig.getIntentByDispatch(owner, intent.dispatchId);
         if (!latest)
             throw new BotError("confirm/not-found");
         this.#syncWatchForIntent(session, owner, latest, intent.route === "personal" && !session.leaseExpiresAt);
+        if (dispatchDependencyMet(latest) && this.deps.ledger.dispatchConfig.getPreview(owner, intent.previewId)?.plan) {
+            this.advancePlan(session, intent.topic, intent.source.turnId);
+        }
         return { schemaVersion: 1, task: this.wireTask(session, latest) };
     }
     async handleCalls(session, owner, args, signal) {
@@ -2098,11 +2381,15 @@ export class DispatchConfigService {
                 throw new BotError("confirm/not-found");
             return { schemaVersion: 1, kind: "file", hostId: file.hostId, sessionId: file.sessionId, seq: file.seq, index: file.index, name: file.name };
         }
+        // A reference and every supplied id must describe the same original attempt, even within one plan.
+        const tasks = this.deps.ledger.dispatchConfig.listTasksForTopic(owner, topic, 200);
+        const intent = tasks.find(t => (args.attemptId === undefined || t.attemptId === args.attemptId)
+            && (args.dispatchId === undefined || t.dispatchId === args.dispatchId)
+            && (args.kind === "workbench" ? args.ref === `wb_${t.attemptId}` : t.dispatchId === args.ref || t.attemptId === args.ref));
+        if (!intent)
+            throw new BotError("confirm/not-found");
         if (args.kind === "workbench") {
-            const attemptId = args.ref.startsWith("wb_") ? args.ref.slice(3) : args.attemptId;
-            const tasks = this.deps.ledger.dispatchConfig.listTasksForTopic(owner, topic, 200);
-            const intent = tasks.find(t => t.attemptId === attemptId);
-            if (!intent || !intent.boundSessionId)
+            if (!intent.boundSessionId)
                 throw new BotError("confirm/not-found");
             if (!this.canReadIntent(session, intent))
                 throw new BotError("permission/denied");
@@ -2112,8 +2399,7 @@ export class DispatchConfigService {
             };
         }
         // navigate
-        const tasks = this.deps.ledger.dispatchConfig.listTasksForTopic(owner, topic, 200);
-        if (tasks.some(t => (t.dispatchId === args.ref || t.attemptId === args.ref) && this.canReadIntent(session, t))) {
+        if (this.canReadIntent(session, intent)) {
             return { schemaVersion: 1, kind: "navigate", target: "task", id: args.ref };
         }
         throw new BotError("confirm/not-found");

@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { isDeepStrictEqual } from "node:util";
 import { acceptsFollow, deliverWorkNotice, followCommand, followPreference } from "./work-follow.js";
-import { BOT_CAP_COORD_PLAN, BOT_CAP_COORD_TOPICS, BOT_CAP_COORD_VIEW, BOT_CAP_PENDING_DISPATCH, BOT_CAP_TASK_PUSH, BOT_CAP_THREADS, BOT_CAP_PERSONAL, BOT_CAP_TASKS_VIEW, BOT_CAP_TASKS_EXECUTE, BotError, parseBotCoordResult, parseBotCoordRpcArgs, parseDshObserveRequest } from "@dsh-mobile/protocol";
+import { BOT_CAP_CHAT_FOLLOW, BOT_CAP_COORD_PLAN, BOT_CAP_COORD_TOPICS, BOT_CAP_COORD_VIEW, BOT_CAP_PENDING_DISPATCH, BOT_CAP_TASK_PUSH, BOT_CAP_THREADS, BOT_CAP_PERSONAL, BOT_CAP_TASKS_VIEW, BOT_CAP_TASKS_EXECUTE, BotError, parseBotCoordResult, parseBotCoordRpcArgs, parseDshObserveRequest } from "@dsh-mobile/protocol";
 import { taskHash } from "@dsh-mobile/protocol/task-journal";
 import { dispatchAuthorization, executePendingAction } from "./pending-action.js";
 import { followUpTitle } from "./coord-intent.js";
@@ -21,6 +21,8 @@ export class CoordService {
     readText;
     publisher;
     readOrigin;
+    onFollowChanged;
+    followTasks;
     onArchived;
     source = new AsyncLocalStorage();
     checking = new Map();
@@ -461,13 +463,53 @@ export class CoordService {
             if (!this.follows(conn, session, thread))
                 return;
             this.following.add(session.botId);
-            return followPreference(text) ?? 'quiet';
+            // The normal observer already follows accepted requests. Reserve quiet for an explicit stop.
+            return followPreference(text);
         };
-        const requested = this.admission.workFollowEnabled?.(session.botId) && acceptsFollow(session) && followCommand(text);
+        const chat = session.context.chatFollow && session.context.negotiatedCaps.includes(BOT_CAP_CHAT_FOLLOW)
+            && this.admission.coordEnabled(BOT_CAP_CHAT_FOLLOW);
+        const requested = (chat || this.admission.workFollowEnabled?.(session.botId) && acceptsFollow(session)) && followCommand(text);
         const hooks = {
             ...(requested && { workFollow: () => {
                     check();
                     const unavailable = '请回原任务卡核对，本次没有更改跟进设置。';
+                    if (chat) {
+                        if (conn.closed || conn.session !== session || conn.coordWatch !== thread || !this.admission.checkRuntimeAccess(session).allowed
+                            || !this.admission.coordEnabled(BOT_CAP_CHAT_FOLLOW) || !this.ledger.threads.getThread(session.botId, session.accountId, thread))
+                            return unavailable;
+                        const view = this.view(session, thread), db = this.ledger.coord;
+                        const page = db.list(view, { threadId: thread, limit: 2 }, this.now());
+                        if (!('goals' in page) || page.goals.length > 1 || page.nextCursor)
+                            return unavailable;
+                        const rows = page.goals[0] ? db.items(view, page.goals[0].goalId) : [];
+                        let target;
+                        const overrides = [];
+                        if (this.ledger.dispatchConfig.hasTopicIntents(scope, thread)) {
+                            const work = this.followTasks?.(session, thread);
+                            if (!work || rows.some(row => !work.attempts.some(t => t.attemptId === row.configAttempt)))
+                                return unavailable;
+                            const { turn, attempts, previews } = work;
+                            target = taskHash(['turn', thread, turn]);
+                            for (const t of attempts)
+                                overrides.push(taskHash(['attempt', thread, turn, t.hostId, t.attemptId]));
+                            for (const preview of previews)
+                                overrides.push(taskHash(['preview', thread, turn, preview]));
+                            for (const row of rows)
+                                overrides.push(taskHash(['coord', thread, row.itemId]));
+                        }
+                        else {
+                            const item = rows[0];
+                            if (!item || rows.length !== 1 || item.configAttempt || item.delivery !== 'accepted' || item.ended)
+                                return unavailable;
+                            target = taskHash(['coord', thread, item.itemId]);
+                        }
+                        const mode = requested === 'quiet' ? 'off' : requested === 'milestones' ? 'detail' : 'key';
+                        const previous = db.chatFollow(view, { action: 'get', threadId: thread }, this.now());
+                        const result = db.chatFollow(view, { action: 'set', threadId: thread, expectedRevision: previous.revision, target, mode }, this.now(), overrides);
+                        this.onFollowChanged?.(session, result.revision, thread);
+                        return mode === 'off' ? '已停止这项工作的额外汇报。电脑会继续执行，待办仍可从原卡处理。'
+                            : mode === 'detail' ? '这项工作已改为分阶段汇报。' : '这项工作已改为汇报关键变化。';
+                    }
                     if (!conn.followWatch || !this.follows(conn, session, thread)
                         || this.ledger.dispatchConfig.listTasksForTopic(scope, { threadId: thread }, 1).length)
                         return unavailable;
@@ -648,6 +690,18 @@ export class CoordService {
         const now = this.now();
         if (pending)
             db.sweep(now);
+        if (method === "bot/coord/follow" && "action" in args) {
+            if (!session.context.chatFollow || !session.context.negotiatedCaps.includes(BOT_CAP_CHAT_FOLLOW)
+                || !this.admission.coordEnabled(BOT_CAP_CHAT_FOLLOW))
+                throw new BotError("capability/unavailable");
+            if (conn.coordWatch !== args.threadId || !this.ledger.threads.getThread(session.botId, session.accountId, args.threadId)
+                || !session.context.threadsSummary || now >= Math.min(session.context.leaseExpiresAt, session.context.policyExpiresAt, session.loginAbsoluteExpiresAt))
+                throw deny();
+            const result = db.chatFollow(view, args, now);
+            if (args.action === 'set')
+                this.onFollowChanged?.(session, result.revision, args.target === 'bot' ? undefined : args.threadId, conn);
+            return result;
+        }
         let value;
         if ("approved" in args)
             value = this.decide(conn, session, view, args);

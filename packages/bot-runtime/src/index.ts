@@ -44,6 +44,7 @@ import {
 import { ComputerBridgeServer } from "./computer-bridge.ts";
 import { BotDshDispatch, type DshTimelineReadRequest } from "./dsh-dispatch.ts";
 import { DispatchConfigService } from "./dispatch-config-service.ts";
+import { dispatchNotificationKind } from "./work-follow.ts";
 import { createDshTaskCall, createDshTaskExportReader, createDshTaskLookup, createDshTaskPendingReader } from "./dsh-task-call.ts";
 import { createTaskFileAuthorityCheck } from "./task-files.ts";
 import { DshTailnetRelayServer, openDirectDshSocket, type DshDialer } from "./dsh-transport.ts";
@@ -660,7 +661,7 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
           if (!notificationsRef) return;
           const access = admission.checkAccountBotAccess(session.botId, session.accountId);
           if (!access.allowed) return;
-          const kind = milestone === "needs_user" ? "bot/task-attention" : "bot/task-result";
+          const kind = dispatchNotificationKind(milestone);
           const eventId = makeBotPushEventId(
             config.nodeId,
             session.botId,
@@ -1129,7 +1130,7 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
     reviewClient?.stop();
     stopPolling?.();
     unsubscribeComputerBridgeEngine?.();
-    dispatchConfig?.close();
+    await dispatchConfig?.close();
     if (control) await server.close();
     await ledger.personal.close();
     dshDispatch?.close();

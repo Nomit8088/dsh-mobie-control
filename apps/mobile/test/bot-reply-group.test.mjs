@@ -8,7 +8,9 @@ import { replyRows } from "../src/chat/bot-reply-view.ts";
 import { createPluginClipboard } from "../src/plugins/clipboard.ts";
 import { canManageConnector } from "../src/store/bot-connector-guide.ts";
 import { scopedDshHosts } from "../src/store/bot-dsh-view.ts";
+import { visibleDispatch, visiblePlan } from "../src/chat/bot-task-anchors.ts";
 import * as markdown from "../src/ui/codex/markdown.ts";
+import * as highlight from "../src/ui/codex/diff-highlight.ts";
 import { metrics, scaledCodexFonts, codexColors } from "../src/ui/codex/palette.ts";
 import * as mentions from "../src/chat/group-mentions.ts";
 import { encodeQuotes, decodeQuotes, hasQuote } from "../src/chat/quote-cards.ts";
@@ -74,7 +76,7 @@ test("T19 routed private chat never probes account hosts, including missing and 
   const hosts = new Set(["host", "other"]);
   const env = { exports: {}, PRIVATE_CHAT_V2: true, AbortController, useMemo: f => f(), useState: () => [state, value => { state = value; }], useEffect: f => f(),
     noSubscription: () => {}, useSyncExternalStore: (_, read) => read(), revoked: false,
-    privateDispatchSnap: { sheet: { preview: { target: { hostId: "host" } } } },
+    visibleDispatch, visiblePlan, privateDispatchSnap: { sheet: { preview: { target: { hostId: "host" }, source: { threadId: "t" } } } },
     appForeground: true, active: { context, tasks: { items: [], summaryItems: [] }, messages: [], pendingConfirmations: [], dshAccess: { context, hosts } },
     botStore: { isCurrentDshConnection: () => true, spaces: { sendTarget() {} }, dshConnection: async () => { lists++; } },
     spacesSnapshot: { threadRoutes: {}, turnRoutes: {}, items: [] }, detailsOpen: false, taskCenterRequested: false, botId: "A", nodeId: "N", scopedDshHosts,
@@ -139,13 +141,14 @@ test("旧私聊实际复制回调等待写入，拒绝不报告成功，缺失�
   assert.deepEqual(notices, [['复制失败','warn']]);
 });
 
-test("同轮多章节只画一次署名、时间、业务卡及完整复制，流式长按保留选中时刻的公开正文", async () => {
+test("同轮多章节只画一次署名、业务卡及完整复制，时间由日期分隔行显示，流式长按保留公开正文", async () => {
   const f = fixture();
   const source = {text:'## 标题\n正文。\n\n'.repeat(100),scope:'s',turnId:'t',sourceRevision:1};
   const rows = replyRows({kind:'message',key:'m'},planReply(source));
   assert.ok(rows.length > 1);
   const tree = rows.map(r=>f.render(source.text,{sources:[{}]},'message',r.section));
-  for (const type of ['Time','Avatar','Sources','Action']) assert.equal(all(tree,type).length,1);
+  for (const type of ['Avatar','Sources','Action']) assert.equal(all(tree,type).length,1);
+  assert.equal(all(tree,'Time').length,0);
   all(tree,'Action')[0].props.onPress();
   await tick();
   assert.deepEqual(f.copied, [source.text]);
@@ -280,13 +283,14 @@ function fixture(dev = true, scale = 1, scheme = "light") {
   const modules = { react, "react/jsx-runtime": { jsx, jsxs: jsx, Fragment: "Fragment" }, "react-native": native,
     "./tokens.ts": tokens, "./Primitives.tsx": { text }, "./ChatRows.tsx": { MessageTime: "Time", BubbleAction: "Action" },
     "./ParagraphActions.tsx": { ParagraphActions: "ParagraphActions" },
-    "./icons.tsx": { MoreIcon: "MoreIcon" },
+    "./icons.tsx": { MoreIcon: "MoreIcon", CopyIcon: "CopyIcon" }, "./diff-highlight.ts": highlight,
     "./MessageAttachments.tsx": { MessageAttachmentGroup: "MessageAttachmentGroup" },
     "./ChatEffects.tsx": { ChatReveal: "Reveal" }, "../../chat/group-mentions.ts": mentions,
     "./markdown.ts": { ...markdown, parseMarkdown(value) { parsed.push(value); return markdown.parseMarkdown(value); } },
     "../../chat/bot-reply-plan.ts": { planReply(input) { plans.push(input); return planReply(input); } } };
   const env = { __DEV__: false, PRIVATE_CHAT_V2: dev, DISPATCH_CONFIG: false, dispatchConfigEnabled: false, privateDispatchSnap: null, require: id => modules[id], setTimeout: () => 1, ...native, text, metrics, useMemo,
     PrivateSteps: "Steps", privateCards: [], location: { focus: {}, bind() {} }, windowWidth: 390, replyTurnId: () => undefined,
+    taskAnchors: { byMessageId: new Map(), turnByMessageId: new Map() }, inlineComputer: false, dispatchScope: {}, threadCapsule: { label: "主话题" },
     setSelectionOpen() {}, setApprovalSheetOpen() {},
     active: { context: { accountId: "A", threadId: "T" }, connectionState: "connected", activeThreadId: "T" },
     nodeId: "N", botId: "B", session: { accountId: "A" }, platformAccount: { currentGeneration: () => 1 },
@@ -352,22 +356,32 @@ test("正式构建可独立回退旧气泡及 source，开启后用户、流式�
 
 const table = "|序号|名称|\r\n|---|---|\r\n|1|a\\|b|";
 const mixed = `好🐋。\r\n\r\n再看。\r\n\r\n## 清单\r\n${table}\r\n\r\n\x60\x60\x60js\r\nfoo()\r\n\x60\x60\x60\r\n\r\n补充。`;
-test("短泡转宽、标题表格代码独立、外侧收口，节点无需再次解析", () => {
+test("V3 长文整轮宽排、标题表格代码独立，节点无需再次解析", () => {
   const f = fixture();
   const tree = f.render(mixed);
   const parts = all(tree, "View").filter(p => p.props.children?.type === "ParagraphActions");
   assert.deepEqual(all(tree, "View").filter(v => v.key).map(v => v.key), planReply(f.plans[0]).parts.map(p => p.key));
-  assert.deepEqual(parts.map(p => p.props.style.alignSelf), ["flex-start", "flex-start", "stretch", "stretch", "stretch", "flex-start"]);
-  assert.deepEqual(parts.map(p => !!p.props.style.backgroundColor), [true, true, false, false, false, true]);
-  const rows = all(tree, "View").filter(v => v.props.style.gap === 9 && v.props.style.alignItems === "flex-start");
-  assert.deepEqual(rows.map(r => !!r.props.children[0]), [true, true, false, false, false, false]);
-  assert.deepEqual(all(tree, "Avatar").map(a => [a.props.size, a.props.accessory]), [[34, "cap"]]);
-  assert.equal(all(tree, "Time").length, 1);
+  assert.deepEqual(parts.map(p => p.props.style.alignSelf), Array(6).fill("stretch"));
+  assert.deepEqual(parts.map(p => !!p.props.style.backgroundColor), Array(6).fill(false));
+  assert.deepEqual(all(tree, "Avatar").map(a => [a.props.size, a.props.accessory]), [[28, "cap"]]);
+  assert.equal(all(tree, "Time").length, 0);
   const blocks = f.blocks(tree);
   const [sheet] = all(blocks, f.env.ReplyTable);
   assert.ok(JSON.stringify(sheet.props.node.rows).includes("a|b"));
   assert.equal(all(blocks, f.env.CodeBlock)[0].props.code, "foo()");
   assert.deepEqual(f.parsed, []);
+});
+
+test("V3 短答长按，44 字或携带来源转宽并只出现一份操作", () => {
+  const f = fixture();
+  for (const [content, extra, wide] of [["鲸".repeat(43), {}, false], ["鲸".repeat(44), {}, true], ["有五项", {sources:[{}]}, true]]) {
+    const tree = f.render(content, extra);
+    const wrapper = all(tree, "View").find(p => p.props.children?.type === "ParagraphActions");
+    assert.equal(!!wrapper.props.style.backgroundColor, !wide);
+    assert.equal(all(tree, 'Avatar').length, 1);
+    assert.equal(all(tree, 'Action').length, wide ? 1 : 0);
+    assert.equal(typeof all(tree, 'ParagraphActions')[0].props.onMenu, "function");
+  }
 });
 
 test("同一历史行跳过无关帧，等长修订、身份、话题、空间和重连均失效", () => {
@@ -447,7 +461,7 @@ test("长按和读屏按 UTF-16 复制，整组保留首尾空行，代码只取
   paragraph.onCopy(paragraph.text);
   paragraph.onQuote("再看");
   assert.deepEqual(quoted, [["assistant", "再看", true, "m", content.indexOf("再看")]]);
-  const footer = all(tree, "Pressable").at(-1).props;
+  const footer = all(tree, "Action").find(a => a.props.kind === "copy").props;
   for (const actionName of ["copy", "part-3"]) footer.onAccessibilityAction({ nativeEvent: { actionName } });
   const code = all(f.blocks(tree), f.env.CodeBlock)[0];
   const codeTree = code.type(code.props);
@@ -486,22 +500,22 @@ test("安全容器、横屏上限、浅深色和字号矩阵只断言组件布�
   for (const scheme of ["light", "dark"]) for (const scale of [1, 1.3, 2]) {
     const f = fixture(true, scale, scheme);
     const wide = f.render("一级\r\n===\r\n## 二级\n### 三级\n正文\n\n> - 列表\n>   - 嵌套");
-    assert.equal(all(wide, "Avatar")[0].props.size, 29);
+    assert.equal(all(wide, "Avatar")[0].props.size, 28);
     const labels = all(f.blocks(wide), "Text");
-    assert.deepEqual(labels.slice(0, 4).map(t => t.props.style.fontSize), [20, 18, 16, 16].map(n => Math.round(n * scale * 2) / 2));
-    assert.equal(labels[3].props.style.lineHeight, Math.round(25 * scale));
+    assert.deepEqual(labels.slice(0, 4).map(t => t.props.style.fontSize), [17, 17, 16, 15].map(n => Math.round(n * scale * 2) / 2));
+    assert.equal(labels[3].props.style.lineHeight, Math.round(24 * scale));
     assert.equal(labels[3].props.style.color, codexColors(scheme).text);
     const nested = f.render("- 父\n  - 子");
     const wrapper = tree => all(tree, "View").find(p => p.props.children?.type === "ParagraphActions").props.style;
     assert.equal(wrapper(nested).alignSelf, "stretch");
     const short = wrapper(f.render("短句"));
     assert.equal(short.backgroundColor, codexColors(scheme).bubblePeer);
-    assert.deepEqual([short.paddingHorizontal, short.paddingVertical], [13, 9]);
+    assert.deepEqual([short.paddingHorizontal, short.paddingVertical], [14, 10]);
     const style = wide.props.style;
     assert.equal(style.width, "100%");
     assert.equal(style.marginTop + metrics.space.md, 16);
-    for (const [width, expected] of [[320, 296], [360, 336], [390, 358], [412, 380], [900, 660]]) {
-      const available = width - 2 * (width <= 370 ? 12 : metrics.space.lg);
+    for (const [width, expected] of [[320, 296], [360, 328], [390, 358], [430, 398], [900, 660]]) {
+      const available = width - 2 * (width <= 354 ? 12 : metrics.space.lg);
       assert.equal(Math.min(available, style.maxWidth) - 2 * (style.paddingHorizontal ?? 0), expected);
     }
   }
@@ -512,7 +526,7 @@ function codeView(f) {
   const tree = f.render(sample, { sources: [{}], reasoning: "内部", truncated: true });
   const code = all(f.blocks(tree), f.env.CodeBlock)[0];
   const button = all(code.type(code.props), "Pressable")[0].props;
-  return { tree, button, label: button.accessibilityLabel, caption: button.children.props.children };
+  return { tree, button, label: button.accessibilityLabel, caption: all(button.children, "Text")[0].props.children };
 }
 
 for (const shape of ["全缺", "仅复制", "仅所有者", "null"]) {
@@ -529,7 +543,7 @@ for (const shape of ["全缺", "仅复制", "仅所有者", "null"]) {
     const presses = all(tree, "Pressable");
     assert.ok(all(tree, "ParagraphActions").every(p => !p.props.onCopy));
     assert.ok(presses.every(p => p.props.onAccessibilityAction === undefined));
-    assert.equal(all(tree, "Time").length, 1);
+    assert.equal(all(tree, "Time").length, 0);
     assert.equal(all(tree, "Sources")[0].props.linksEnabled, false);
     assert.deepEqual([calls.length, f.shared.length], [0, 0]);
     button.onPress();
@@ -579,7 +593,7 @@ test("完整适配器等待成功，写入拒绝、过期、撤权或所有者�
     assert.equal(f.env.pluginClipboard.available, true);
     const { button, label, tree } = codeView(f);
     assert.equal(label, "复制代码");
-    assert.ok(all(tree, "Pressable").some(p => p.props.accessibilityActions?.length));
+    assert.ok(all(tree, "Action").some(p => p.props.accessibilityActions?.length));
     assert.deepEqual([owners.length, writes.length], [0, 0]);
     const start = Date.now();
     button.onPress();

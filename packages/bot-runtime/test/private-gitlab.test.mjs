@@ -6,11 +6,13 @@ import { createServer, request } from "node:http";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
+import { BOT_CAP_PRIVATE_APPROVAL, BOT_CAP_PRIVATE_RECORDS, BOT_CAP_PRIVATE_REVISE } from "@dsh-mobile/protocol";
 import { BotAppConnectionStore } from "../lib/app-connection-store.js";
 import { BotAppConnections } from "../lib/app-connections.js";
 import { gitlabReadActionSchema } from "../lib/gitlab-api.js";
 import { digestApproval } from "../lib/pending-action.js";
 import { PrivateGitlab } from "../lib/private-gitlab.js";
+import { PrivateService } from "../lib/private-service.js";
 import { BotLedger, MastraEngine, validateBotRuntimeConfig } from "../lib/index.js";
 import { setup } from "./p2-engine-fixture.mjs";
 import { IDS } from "./p7-fixture.mjs";
@@ -48,7 +50,7 @@ async function fixture(t) {
     if (req.headers["private-token"] !== token) return res.writeHead(401).end();
     if (req.method === "POST") {
       state.writes++;
-      assert.equal(req.url, notes);
+      assert.equal(req.url, state.expectedPath ?? notes);
       assert.ok(state.hasPermit ? state.hasPermit() : state.starts > 0);
       assert.deepEqual(JSON.parse(Buffer.concat(chunks)), { body: state.expectedBody ?? body });
       state.afterPost?.();
@@ -243,6 +245,121 @@ async function gitlabEngine(t, actor, service, adapter, options = {}) {
   const threadId = f.ledger.threads.createThread(actor.botId, actor.accountId, "test").threadId;
   return { f, engine, turn, scope, model, threadId };
 }
+
+test("V3 GitLab 合并请求评论完整核对，旧端无法批准截断版本，只发送人工修订内容", async t => {
+  const { actor, service, adapter, state } = await fixture(t);
+  const { f, engine, turn, scope, threadId } = await gitlabEngine(t, actor, service, adapter);
+  const ctx = { actor, scope: scope(threadId), revisions: true, signal: new AbortController().signal, assertAccess() {} };
+  const request = { action: "comment_merge_request", projectId: 23, iid: 7, body };
+  const session = { ...actor, scope: ctx.scope, context: { privateRecords: true, privateApproval: true, gitlabConnection: true,
+    negotiatedCaps: [BOT_CAP_PRIVATE_RECORDS, BOT_CAP_PRIVATE_APPROVAL, BOT_CAP_PRIVATE_REVISE] } };
+  const peer = { session, id: "gitlab", closed: false, closedSignal: new AbortController() };
+  const admission = { nodeId: actor.nodeId, checkRuntimeAccess: () => ({ allowed: true, policy: { policyRevision: 1 } }),
+    checkAccountBotAccess: () => ({ allowed: true }), getAccountPolicy: () => ({ status: "enabled", permissions: ctx.scope.permissions }),
+    privateChatEnabled: () => true };
+  const svc = new PrivateService({ ledger: f.ledger, engine, admission, appConnections: service, privateGitlab: adapter },
+    { peers: [], visible: () => true, send: assert.fail });
+  t.after(() => svc.close());
+  state.expectedBody = "请核对。".repeat(150);
+  state.expectedPath = `${api}/projects/23/merge_requests/7/notes`;
+  const result = await turn(threadId, "请给 GitLab MR 添加评论", { steps: [[["bot_gitlab_write", { request }]]], onApproval: async ({ confirmation }) => {
+    const { confirmId, turnId, toolCallId, argsDigest } = confirmation;
+    const topic = { schemaVersion: 1, threadId, confirmId };
+    const original = { ...topic, turnId, toolCallId, argsDigest, expectedRevision: 1 };
+    const old = { ...ctx, revisions: false };
+    assert.equal((await engine.privateDetails(old, topic)).complete, false);
+    assert.equal((await engine.privateDetails(ctx, topic)).editable.find(field => field.key === "body").value, body);
+    const revise = () => svc.rpc(peer, session, "bot/private/revise", { ...original, changes: [{ key: "body", value: state.expectedBody }] });
+    await assert.rejects(revise(), { code: "capability/unavailable" });
+    session.context.privateRevise = true;
+    const latest = await revise();
+    assert.equal(latest.details.find(field => field.label === "body").value, state.expectedBody);
+    assert.equal(f.ledger.getConfirmation(confirmId).argsPreview.request.body.length, 513);
+    const permit = { ...original, argsDigest: latest.card.argsDigest, expectedRevision: 2, operationId: `op_${randomBytes(16).toString("base64url")}`,
+      decision: { approved: true, grantScope: "once" } };
+    await assert.rejects(engine.decidePrivate(old, permit), { code: "private/stale" });
+    assert.equal(state.writes, 0);
+    state.hasPermit = () => f.ledger.privateRecords.card(ctx.scope, confirmId).execution === "running";
+    assert.equal((await engine.decidePrivate(ctx, permit)).card.decision, "approved");
+    return true;
+  } });
+  assert.equal(state.writes, 1, JSON.stringify(result.events).slice(-1300));
+});
+
+test("V3 GitLab 改稿使用独立无工具模型，仍只允许同对象、同权限、最新版评论出站一次", async t => {
+  const { actor, service, adapter, state } = await fixture(t);
+  const { f, engine, turn, scope, model, threadId } = await gitlabEngine(t, actor, service, adapter);
+  const ctx = { actor, scope: scope(threadId), revisions: true, signal: new AbortController().signal, assertAccess() {} };
+  await turn(threadId, "添加评论", { plan: [["bot_gitlab_write", args]], onApproval: () => assert.fail("expected detached approval") });
+  const { confirmId, turnId, toolCallId, argsDigest, revision } = f.ledger.privateRecords.records(ctx.scope,
+    { schemaVersion: 1, threadId, filter: "pending" }, () => true, "peer1", Date.now()).cards[0];
+  const input = { schemaVersion: 1, threadId, confirmId, turnId, toolCallId, argsDigest, expectedRevision: revision };
+  const operationId = `op_${randomBytes(16).toString("base64url")}`;
+  const decision = { ...input, operationId, decision: { approved: true, grantScope: "once" } };
+  state.hasPermit = () => f.ledger.privateRecords.card(ctx.scope, confirmId).execution === "running";
+  await assert.rejects(engine.revisePrivate(ctx, { ...input, changes: [{ key: "body", value: "/close" }] }));
+  const next = await engine.revisePrivate(ctx, { ...input, changes: [{ key: "body", value: "请核对原稿。" }] });
+  assert.equal(next.card.revision, 2);
+  await assert.rejects(engine.decidePrivate(ctx, decision), { code: "confirm/mismatch" });
+  let generated = 0;
+  state.expectedBody = state.note.body = "烦请核对。";
+  model.doGenerate = async opts => {
+    generated++;
+    assert.equal(opts.tools?.length ?? 0, 0);
+    assert.doesNotMatch(JSON.stringify(opts.prompt), /仅用于回环验证|gitlab-credential-for-unit-test/);
+    assert.match(JSON.stringify(opts.prompt), /请核对原稿/);
+    return { content: [{ type: "text", text: JSON.stringify([{ key: "body", value: state.note.body }]) }], finishReason: "stop",
+      usage: { inputTokens: 123, outputTokens: 4, totalTokens: 127 }, warnings: [] };
+  };
+  const before = f.ledger.getAccountDailyUsage(actor.accountId);
+  const prompt = { ...input, argsDigest: next.card.argsDigest, expectedRevision: 2, prompt: "再简短一点" };
+  await assert.rejects(engine.revisePrivate(ctx, { ...prompt, prompt: "password unsafe-value" }), { code: "protocol/args-invalid" });
+  assert.equal(generated, 0);
+  const result = await engine.revisePrivate(ctx, prompt);
+  assert.equal(generated, 1);
+  assert.equal(f.ledger.getAccountDailyUsage(actor.accountId).tokensUsed, before.tokensUsed + 127);
+  assert.equal(result.card.revision, 3);
+  assert.equal(result.card.decision, "pending");
+  assert.equal(result.details.at(-1).value, state.note.body);
+  assert.equal(state.writes, 0);
+  await assert.rejects(engine.revisePrivate(ctx, prompt), { code: "private/stale" });
+  assert.equal(generated, 1);
+  const permit = { ...decision, argsDigest: result.card.argsDigest, expectedRevision: 3 };
+  const settled = await engine.decidePrivate(ctx, permit);
+  assert.equal(settled.card.execution, "succeeded");
+  assert.deepEqual(await engine.decidePrivate(ctx, permit), settled);
+  assert.equal(state.writes, 1);
+});
+
+test("V3 GitLab 授权在改稿期间撤销，迟到结果和并发改稿均不得替换原文", async t => {
+  const { actor, service, adapter, state } = await fixture(t);
+  const { f, engine, turn, scope, model, threadId } = await gitlabEngine(t, actor, service, adapter);
+  const signal = new AbortController().signal;
+  let authorized = true;
+  const ctx = { actor, scope: scope(threadId), revisions: true, signal, assertAccess() { if (!authorized) throw new Error("revoked"); } };
+  await turn(threadId, "添加评论", { plan: [["bot_gitlab_write", args]], onApproval: () => assert.fail("expected detached approval") });
+  const { confirmId, turnId, toolCallId, argsDigest, revision } = f.ledger.privateRecords.records(ctx.scope,
+    { schemaVersion: 1, threadId, filter: "pending" }, () => true, "peer1", Date.now()).cards[0];
+  const input = { schemaVersion: 1, threadId, confirmId, turnId, toolCallId, argsDigest, expectedRevision: revision };
+  const started = Promise.withResolvers(), finish = Promise.withResolvers();
+  model.doGenerate = async () => {
+    started.resolve();
+    await finish.promise;
+    return { content: [{ type: "text", text: JSON.stringify([{ key: "body", value: "不应保存" }]) }], finishReason: "stop",
+      usage: { inputTokens: 1000, outputTokens: 4, totalTokens: 1004 }, warnings: [] };
+  };
+  const result = engine.revisePrivate(ctx, { ...input, prompt: "缩短评论" });
+  await Promise.race([started.promise, result]);
+  await assert.rejects(engine.revisePrivate(ctx, { ...input, changes: [{ key: "body", value: "并发" }] }), { code: "turn/busy" });
+  authorized = false;
+  finish.resolve();
+  await assert.rejects(result, /revoked/);
+  const saved = f.ledger.privateRecords.card(ctx.scope, confirmId);
+  assert.equal(saved.revision, revision);
+  assert.equal(saved.argsDigest, argsDigest);
+  assert.equal(saved.decision, "pending");
+  assert.equal(state.writes, 0);
+});
 
 test("GitLab restarted engine only upgrades a receipt with the approved visibility and identity", async t => {
   const { actor, service, adapter, state } = await fixture(t);

@@ -61,39 +61,35 @@ test("暂缓单项的原入口只核对指定项，不用取消或整组暂停�
   assert.deepEqual(calls, []);
 });
 
-test("T29 查看和关闭不作决定，二次确认绑定当前预览，换卡或关面板后重新核对", () => {
+test("T29 查看和关闭不作决定，允许和拒绝单击提交当前预览", () => {
   const { entry, snapshot, calls, button, text, sheet } = mount();
   button("普通派发待确认 · 1").onPress();
   assert.equal(sheet().visible, true);
   assert.match(text(), /普通派发.*Mac.*项目.*接续.*12345678.*脱敏.*看首页/);
-  button("允许本次派发").onPress();
-  assert.ok(button("再次点击 · 确认派发"));
   snapshot.pending = [{ ...entry, revision: 2 }];
-  assert.equal(button("再次点击 · 确认派发"), undefined);
-  button("允许本次派发").onPress();
   sheet().onClose();
   assert.equal(button("再次点击 · 确认派发"), undefined);
   assert.deepEqual(calls, [["refresh", undefined]]);
   button("普通派发待确认 · 1").onPress();
   button("允许本次派发").onPress();
-  button("再次点击 · 确认派发").onPress();
+  assert.equal(button("再次点击 · 确认派发"), undefined);
   assert.deepEqual(calls.at(-1), ["decide", snapshot.pending[0], true]);
   button("拒绝派发").onPress();
   assert.deepEqual(calls.at(-1), ["decide", snapshot.pending[0], false]);
 });
 
-test("B 清空后即使复用原对象也必须重新点两次才允许派发", () => {
+test("B 清空后不保留决定入口，复用原对象不自动授权", () => {
   const { entry, snapshot, calls, button, render, text } = mount();
   button("普通派发待确认 · 1").onPress();
-  button("允许本次派发").onPress();
-  assert.ok(button("再次点击 · 确认派发"));
   snapshot.pending = [];
   render();
+  assert.equal(button("允许本次派发"), undefined);
   assert.doesNotMatch(text(), /看首页/);
   snapshot.pending = [entry];
   assert.equal(button("再次点击 · 确认派发"), undefined);
-  button("允许本次派发").onPress();
   assert.deepEqual(calls, [["refresh", undefined]]);
+  button("允许本次派发").onPress();
+  assert.deepEqual(calls.at(-1), ["decide", entry, true]);
 });
 
 test("T07 收起时保留最新重要摘要，普通进度不覆盖异常，终态更新原入口，不弹窗不发请求", () => {

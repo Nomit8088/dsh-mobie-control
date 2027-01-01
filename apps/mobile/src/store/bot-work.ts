@@ -4,7 +4,7 @@ import {
   BOT_CAP_WORK_ENTRY, parseBotWorkEntryResult, type BotWorkEntry,
   type BotWorkLookupArgs, type BotWorkQuery, type BotWorkView, type BotWorkViewFrame,
 } from '@dsh-mobile/protocol';
-import { planOrdinal, workFile, workOrder, workSelection, type WorkOrder } from '../chat/work-order.ts';
+import { planOrdinal, workFile, workOrder, workSelection, type WorkOrder, type WorkPosition } from '../chat/work-order.ts';
 import { WorkProgress, workDraftGuard, workTimer, type WorkDisplay } from '../chat/work-progress.ts';
 import { lookupWorkSource, routeWorkSource, type WorkSource } from '../chat/work-source.ts';
 import type { PlatformSessionRecord } from '../contracts/platform-session.ts';
@@ -294,6 +294,28 @@ export class BotWork {
     if (this.read?.selection === undefined || order.tasks.length > 1) this.list = order;
     this.focus = order.tasks.length === 1 ? position(order, 1) : undefined;
   };
+  // WorkOrder creates new position objects even for a later snapshot of the same page.
+  // A tap binds to the displayed row, not the list retained for spoken ordinals.
+  askPosition(state: WorkDisplay | null, ordinal: number) {
+    const view = state?.view, order = this.shown;
+    if (state !== this.state || view?.outcome !== 'found' || !order || order.seq !== view.seq || order.seq !== this.seq
+      || order.requestId !== view.requestId || order.viewRef !== view.viewRef || !this.origin || !this.valid(this.origin)) return;
+    return order.tasks[ordinal - 1];
+  }
+  async ask(positionAtTap: WorkPosition, text: string, route: ReturnType<BotWork['route']>, draftCurrent: () => boolean) {
+    const page = this.page(), source = this.origin?.source, order = this.shown;
+    if (!page || !order || !draftCurrent() || this.askPosition(this.state, positionAtTap.ordinal) !== positionAtTap) return false;
+    if (source ? route.kind !== 'remote' || !same(route.source, source) : route.kind !== 'local') return false;
+    const selected = workSelection(order, text) ?? shownSelection(this.state?.view, order, text);
+    if (selected === 'choose' || selected && selected.ordinal !== positionAtTap.ordinal || operationWords.test(text)
+      || /不是|换回|改问|另一台|另一个电脑|不对|我说的是/.test(text) || managedDetailQuestion(text)) return false;
+    const preview = displayOnly.test(text);
+    const need = content.test(text) ? 'content' : preview || /份|文件/.test(text) ? 'artifact' : blocker.test(text) ? 'blocker' : 'status';
+    const scope = this.read?.query.scope;
+    const result = await this.run(page, source, { selection: position(order, positionAtTap.ordinal), preview,
+      query: { need, ...(scope && { scope }) } }, text, draftCurrent);
+    return result === 'handled';
+  }
   private note(message: string) {
     this.resetRequest();
     this.publish({ message, source: this.remote && label(this.remote.source) });

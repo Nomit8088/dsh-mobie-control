@@ -1,4 +1,4 @@
-type Fragment = { key: string; groupKey?: string; start?: number };
+type Fragment = { key: string; groupKey?: string; start?: number; messageId?: string };
 export type ReadingCell = { row: Fragment; y: number; height: number };
 export type ReadingAnchor = { row: Fragment; top: number };
 export type ReadingPosition = { following: boolean; anchors: ReadingAnchor[]; hasNewBody: boolean };
@@ -19,11 +19,12 @@ export function readingAnchor(cells: Iterable<ReadingCell>, offset: number, view
 /** Chapter boundaries can move on finalization. Prefer the section containing the old UTF-16 start. */
 export function readingIndex(rows: readonly Fragment[], target: Fragment) {
   const exact = rows.findIndex(row => row.key === target.key);
-  if (exact >= 0 || !target.groupKey) return exact;
+  if (exact >= 0 || (!target.groupKey && !target.messageId)) return exact;
   let result = -1, best = -Infinity;
   rows.forEach((row, index) => {
     const start = row.start ?? 0;
-    if (row.groupKey === target.groupKey && start <= (target.start ?? 0) && start > best) {
+    const same = target.messageId ? row.messageId === target.messageId : row.groupKey === target.groupKey;
+    if (same && start <= (target.start ?? 0) && start > best) {
       best = start;
       result = index;
     }

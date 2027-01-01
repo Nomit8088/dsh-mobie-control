@@ -1,6 +1,6 @@
 import { Mastra } from "@mastra/core";
 import { Memory } from "@mastra/memory";
-import { type BotActiveTurnSnapshot, type BotHistoryArgs, type BotHistoryPage, type BotPrivateCardArgs, type BotPrivateTrustArgs, type BotPrivateSource, type BotPrivateDecideArgs, type BotSchedule, type BotThreadSummary } from "@dsh-mobile/protocol";
+import { type BotActiveTurnSnapshot, type BotHistoryArgs, type BotHistoryPage, type BotPrivateCardArgs, type BotPrivateReviseArgs, type BotPrivateTrustArgs, type BotPrivateSource, type BotPrivateDecideArgs, type BotSchedule, type BotThreadSummary } from "@dsh-mobile/protocol";
 import { type BotAdmissionController } from "../admission.ts";
 import type { BotBrowserManager } from "../capabilities/browser.ts";
 import { type BotBrowserToolsProvider, type BotToolMap } from "../capabilities/registry.ts";
@@ -238,6 +238,8 @@ export declare class MastraEngine implements BotEngine {
     cancelTurn(scope: BotActorScope, turnId: string, reason?: string): Promise<void>;
     respondConfirmation(input: BotRespondConfirmationInput): Promise<void>;
     privateDetails(ctx: PrivateContext, args: BotPrivateCardArgs): Promise<import("@dsh-mobile/protocol").BotPrivateCardResult>;
+    revisePrivate(ctx: PrivateContext, args: BotPrivateReviseArgs): Promise<import("@dsh-mobile/protocol").BotPrivateCardResult>;
+    private rewritePreview;
     prepareSave(ctx: PrivateContext, source: BotPrivateSource, target: ReplyIssue): Promise<{
         register: () => import("@dsh-mobile/protocol").BotPrivateCard;
         targetRevision: string;

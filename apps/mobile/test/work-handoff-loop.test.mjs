@@ -154,7 +154,8 @@ for (const [text, prepare, expected, instruction] of cases) test(`签名手机�
   }
   if (expected === 'unsupported') assert.match(row.answer, /无法只停止.*工作台/);
   if (expected === 'plan') {
-    assert.match(row.answer, /计划第2项.*检查打包.*查看原记录/);
+    assert.match(row.answer, /计划第2项.*检查打包/);
+    assert.ok(f.ui.view('WorkView').some(n => /^查看原记录 .*计划第2项.*检查打包/.test(n.props.accessibilityLabel) && !n.props.disabled));
     assert.match(f.terminal().text, /无法单独暂停.*原入口.*尚未更改/);
   }
   if (!expected || expected === 'unverified' || expected === 'no-change') {

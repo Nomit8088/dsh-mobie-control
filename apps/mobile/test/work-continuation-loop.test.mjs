@@ -16,7 +16,7 @@ function addPlan(f) {
   ], { title: '计划', maxPerBot: 100 });
 }
 
-for (const variant of ['唯一完成', '没有历史', '两件完成', '撤权', '配置换版', '假答复', '没有完成', '核实时已完成', '出卡后又完成一件']) {
+for (const variant of ['唯一完成', '没有历史', '两件完成', '撤权', '配置换版', '假答复', '没有完成', '核实时已完成', '核实时只有会话忙', '出卡后又完成一件']) {
   test(`继续修改按原委托选会话，保留在跑项、待定预览和计划，${variant}`, async t => {
     const f = await handoffPhone(t);
     const first = await f.seed('生成全国表', { sessionId: 's1', running: variant === '没有完成' });
@@ -31,6 +31,7 @@ for (const variant of ['唯一完成', '没有历史', '两件完成', '撤权',
     if (variant === '撤权') t.mock.method(f.dshDispatch, 'canSee', () => false);
     if (variant === '配置换版') f.host.configRevision = 'd'.repeat(64);
     if (variant === '核实时已完成') f.sessions.get(busy.dispatchId).busy = false;
+    if (variant === '核实时只有会话忙') f.sessions.get(busy.dispatchId).unverified = true;
     // Background observation advances its own revision without changing the plan or its decisions.
     const snapshot = () => ['* FROM dispatch_intent', '* FROM coord_plan_item', 'goalId,hold FROM coord_goal',
       `itemId,ordinal,json_extract(record,'$.execution'),json_extract(record,'$.delivery'),json_extract(record,'$.pending') FROM coord_item`,

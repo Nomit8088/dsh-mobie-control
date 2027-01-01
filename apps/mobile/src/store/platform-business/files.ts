@@ -42,7 +42,8 @@ export interface DeliverableHostContext {
   readonly closeFile: () => void;
 }
 
-function buildFileRequest(host: DeliverableHostContext, target: DeliverableTarget) {
+function buildFileRequest(host: DeliverableHostContext, target: DeliverableTarget, current?: () => boolean) {
+  if (current && !current()) throw denied();
   const active = host.requireSessionRead();
   const { sessionId } = host.getState();
   if (sessionId === null) throw lostSession();
@@ -55,7 +56,7 @@ function buildFileRequest(host: DeliverableHostContext, target: DeliverableTarge
   host.closeFile();
   const controller = new AbortController();
   host.setCurrentFile(controller);
-  const isCurrent = () => !controller.signal.aborted && host.getCurrentFile() === controller && guard.request.isCurrent();
+  const isCurrent = () => !controller.signal.aborted && host.getCurrentFile() === controller && guard.request.isCurrent() && (current?.() ?? true);
   const check = () => { guard.check(); if (!isCurrent()) throw lostSession(); };
   const args = { sessionId, target: { seq, index } };
   const request = { sessionId, isCurrent };
@@ -100,6 +101,22 @@ export async function loadDeliverableFiles(host: DeliverableHostContext): Promis
   host.publish({ ...host.getState(), files: result.items, filesTruncated: result.truncated });
 }
 
+/** Recheck the original presentation without replacing the current preview (e.g. the other half of a comparison). */
+export async function verifyDeliverableVersion(host: DeliverableHostContext, source: {
+  hostId: string; sessionId: string; seq: number; index: number; name: string; version: string;
+}): Promise<void> {
+  const active = host.requireSessionRead();
+  const { hostId, sessionId, seq, index, name, version } = source;
+  const state = host.getState();
+  if (state.active?.hostId !== hostId || state.sessionId !== sessionId || !state.caps.includes("file") || !version ||
+      !Number.isSafeInteger(seq) || seq < 0 || !Number.isSafeInteger(index) || index < 0) throw denied();
+  const guard = host.selection(active, sessionId);
+  const stat = await guard.settle(active.rpc.request("file/stat", { sessionId, target: { seq, index } }, guard.request), true);
+  guard.check();
+  if (!stat || businessRecord(stat)?.absent === true || (stat.inWorkspace !== true && active.context.mode !== "exclusive")) throw denied();
+  if (stat.version !== version || stat.name !== name) throw new PlatformBusinessRpcError("file/conflict");
+}
+
 export async function previewDeliverableText(host: DeliverableHostContext, target: DeliverableTarget): Promise<void> {
   const { active, args, check, stat: getStat, request, settle } = buildFileRequest(host, target);
   const stat = await getStat();
@@ -123,10 +140,12 @@ export async function readDeliverableFile(
   host: DeliverableHostContext,
   target: DeliverableTarget,
   requestedMode: "download" | "pdf" | "view" | "preview" = "preview",
+  options?: { current(): boolean; checkSource(value: { name: string; sourceVersion: string; target: DeliverableTarget }): void },
 ): Promise<void> {
-  const { active, args, check, request, settle, stat: getStat, signal } = buildFileRequest(host, target);
+  const { active, args, check, request, settle, stat: getStat, signal } = buildFileRequest(host, target, options?.current);
   const stat = await getStat();
   if (stat.bytes === undefined) throw new PlatformBusinessRpcError("file/unavailable");
+  options?.checkSource({ name: stat.name, sourceVersion: stat.version, target: args.target });
   const kind = previewMode(stat.name, stat.kind);
   const mode = requestedMode === "preview" ? deliverablePreviewAction(stat.name, stat.kind, host.getState().caps) : requestedMode;
   const storedMode = mode === "view" ? viewableDeliverableMode(stat.name, stat.kind) : mode;
@@ -211,7 +230,7 @@ export async function readDeliverableFile(
         name: stat.name, mode: storedMode, bytes, ...(missingFonts === undefined ? {} : { missingFonts }),
         ...(tempFileUri === undefined ? {} : { tempFileUri, byteLength }),
         ...(derived ? { derived: true } : {}),
-        ...(mode === "download" ? {} : { sourceVersion: stat.version, target: args.target }),
+        ...(mode === "download" && !options ? {} : { sourceVersion: stat.version, target: args.target }),
       },
     });
   } finally {

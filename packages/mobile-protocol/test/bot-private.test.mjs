@@ -20,6 +20,7 @@ const args = {
   lookup: { ...topic, namespace: "decide", operationId },
   retryRead: { ...topic, operationId, toolCallId: step.toolCallId, expectedRevision: step.revision, requestId: "r1" },
   trust: { ...topic, turnId: key.turnId, action: "get" },
+  revise: { ...topic, ...key, expectedRevision: 8, changes: [{ key: "body", value: "修订后的评论" }] },
 };
 const results = {
   records: { schemaVersion: 1, operations: [operation], cards: [card], tasks: [], snapshotRevision: 3, serverTime: 100 },
@@ -28,7 +29,34 @@ const results = {
   lookup: { schemaVersion: 1, state: "recorded", ref: { kind: "card", confirmId: key.confirmId } },
   retryRead: { schemaVersion: 1, requestId: "r1", turnId: "t2" },
   trust: { schemaVersion: 1, turnId: key.turnId },
+  revise: { schemaVersion: 1, card: { ...card, revision: 9, argsDigest: "b".repeat(64) }, complete: true,
+    details: [{ label: "评论全文", value: "修订后的评论" }], editable: args.revise.changes },
 };
+
+test("V3 host previews must identify one complete command and working directory when present", () => {
+  for (const preview of [{ command: "npm run test" }, { bin: "npm", args: ["run", "test"], cwd: "~/app", timeoutMs: 1000 }]) {
+    assert.equal(p.isCompleteComputerExecPreview(preview), true);
+  }
+  for (const preview of [null, {}, { command: " " }, { command: "cmd…" }, { command: "cmd... " }, { command: "cmd", bin: "cmd" },
+    { command: "cmd", args: ["ignored"] }, { bin: "npm", args: ["run", "test…"] }, { bin: "npm", args: [42] },
+    { command: "cmd", cwd: "[REDACTED]" }, { bin: "cmd", args: "run" }, { command: "cmd", extra: true }]) {
+    assert.equal(p.isCompleteComputerExecPreview(preview), false);
+  }
+});
+
+test("V3 edits carry no execution rights, no authority fields and no ambiguous replacements", () => {
+  const method = "bot/private/revise";
+  const { changes, ...base } = args.revise;
+  assert.ok(p.parseBotPrivateRpcArgs(method, { ...base, prompt: "再简短一点" }));
+  for (const patch of [{}, { prompt: "" }, { changes, prompt: "重写" }, { prompt: "a".repeat(241) }, { changes: [] },
+    { changes: [...changes, ...changes] }, { changes, decision: { approved: true } }, { changes, expectedRevision: 0 },
+    ...["__proto__", "projectId", "action", "ifMatch", "sendUpdates", "eventId", "parentId"].map(key => ({ changes: [{ key, value: "x" }] }))]) {
+    assert.equal(p.parseBotPrivateRpcArgs(method, { ...base, ...patch }), null);
+  }
+  for (const patch of [{ complete: false }, { card: results.decide.card }, { card: { ...card, mode: "dispatch" } }, { editable: [] }]) {
+    assert.equal(p.parseBotPrivateResult(method, { ...results.revise, ...patch }), null);
+  }
+});
 
 test("turn trust can only grant or revoke a server-defined scope, independently of pending decisions", () => {
   const trust = { scopeId: "s1", active: false, hostId: "mac1", project: "group/repo", origin: "https://gitlab.com",

@@ -1,12 +1,12 @@
 import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { AccessibilityInfo, AppState, Pressable, StyleSheet, Text, TextInput, View } from "react-native";
-import { isBotChatModelId, type BotConfirmDecision, type BotConfirmGrantScope, type BotPrivateCard } from "@dsh-mobile/protocol";
+import { isBotChatModelId, type BotConfirmDecision, type BotPrivateCard, type BotPrivateEdit } from "@dsh-mobile/protocol";
 import type { BotConfirmationEntry, BotStore } from "../../store/bot-store.ts";
-import { approveActionLabel, approvalOptions, approvalStatus, approvalThread, BOT_REJECTION_LIMIT, currentApproval, latestApprovals,
+import { approvalFields, approvalService, approvalOptions, approvalStatus, approvalThread, BOT_REJECTION_LIMIT, currentApproval, latestApprovals,
   pendingApprovalIds, reviewBasis, sameApproval } from "../../chat/private-approval.ts";
 import { CardFocus, ChatReveal } from "./ChatEffects.tsx";
-import { CardIconTile } from "./FileTypeBadge.tsx";
-import { AlertCircleIcon, CheckIcon, ChevronRightIcon, ClockIcon, CloseIcon, QuestionCircleIcon, RefreshIcon, ShieldIcon, SuccessIcon } from "./icons.tsx";
+import { ConnectorIcon } from "./ConnectorIcon.tsx";
+import { AlertCircleIcon, CheckIcon, ChevronRightIcon, ClockIcon, CloseIcon, FitIcon, MonitorIcon, PencilIcon, QuestionCircleIcon, RefreshIcon, ShieldIcon, SparkIcon, SuccessIcon } from "./icons.tsx";
 import { ActionButton, text } from "./Primitives.tsx";
 import { CodexSheet, SheetRow } from "./Sheet.tsx";
 import { formatRemainingTtl } from "./bot-ui-helpers.ts";
@@ -54,7 +54,8 @@ export function usePendingApprovalIds(store: BotStore | undefined, legacy: reado
   return useSyncExternalStore(getIds().length ? subscribeClock : noClock, getIds);
 }
 
-type ApprovalProps = { store: BotStore; confirmId: string };
+type ApprovalProps = { store: BotStore; confirmId: string; onOpenComputer?: () => void };
+type EditMode = "edit" | "ask";
 type Loaded = NonNullable<Awaited<ReturnType<BotStore["loadPrivateCard"]>>>;
 
 function useApproval({ store, confirmId }: ApprovalProps) {
@@ -65,7 +66,7 @@ function useApproval({ store, confirmId }: ApprovalProps) {
   return { card, checking, ttl: formatRemainingTtl(card?.expiresAt ?? 0, Date.now() + offset) };
 }
 
-function CheckDecision({ store }: { store: BotStore }) {
+function CheckDecision({ store, confirmId }: ApprovalProps) {
   const [busy, setBusy] = useState(false);
   const colors = useCodexColors();
   const fonts = useCodexFonts();
@@ -73,7 +74,7 @@ function CheckDecision({ store }: { store: BotStore }) {
     <Text accessibilityLiveRegion="polite" style={text(fonts.small, { color: colors.v2Amber })}>决定待核实，可能已经送达。请先查询原请求。</Text>
     <ActionButton label={busy ? "正在核实…" : "核实原请求"} icon={<RefreshIcon size={16} color={colors.text} />} disabled={busy} onPress={() => {
       setBusy(true);
-      void store.refreshPrivateRecords().catch(() => {}).finally(() => setBusy(false));
+      void store.verifyPrivateDecision(confirmId).catch(() => {}).finally(() => setBusy(false));
     }} />
   </>;
 }
@@ -98,29 +99,85 @@ function Result({ card }: { card: BotPrivateCard }) {
   </ChatReveal>;
 }
 
-function Summary({ card }: { card: BotPrivateCard }) {
+function Heading({ card, store, status }: { card: BotPrivateCard; store: BotStore; status: string }) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
+  const active = store.getSnapshot().active;
+  const service = approvalService(card, active?.pendingConfirmations.find(c => c.confirmation.confirmId === card.confirmId)?.confirmation.toolName);
+  const Icon = service.computer ? MonitorIcon : ShieldIcon;
+  return <View style={[styles.row, { flex: 1 }]}>
+    {service.icon ? <ConnectorIcon kind={service.icon} size={36} /> : <View style={[styles.mark, { backgroundColor: colors.bg, borderColor: colors.hairline }]}>
+      <Icon size={19} color={colors.replyActionInk} />
+    </View>}
+    <View style={{ flex: 1 }}>
+      <Text style={text(fonts.body, { color: colors.text, weight: "600", lineHeight: Math.round(fonts.body * 1.48) })}>{card.title}</Text>
+      <Text style={text(fonts.tiny, { color: colors.textSecondary })}>{[service.name, status, card.revision > 1 && card.decision === "pending" && `第 ${card.revision} 版`].filter(Boolean).join(" · ")}</Text>
+    </View>
+  </View>;
+}
+
+function Summary({ card, detail, compact = false, onOpenComputer, edit, botName, tool }: {
+  card: BotPrivateCard; detail?: Loaded; compact?: boolean; onOpenComputer?: () => void; edit?: (mode: EditMode) => void; botName?: string;
+  tool?: string;
+}) {
+  const colors = useCodexColors();
+  const fonts = useCodexFonts();
+  const [expanded, setExpanded] = useState(false);
+  const rows = approvalFields(detail ?? { schemaVersion: 1, card, complete: false, details: [] }, compact, tool);
+  const label = expanded ? "收起" : rows.some(row => row.label === "正文") ? "展开正文" : "展开完整内容";
+  const link = text(fonts.small, { color: colors.replyActionInk, weight: "600", flexShrink: 1 });
   return <>
-    <Text style={text(fonts.small, { color: colors.textSecondary, lineHeight: Math.round(fonts.small * 1.55) })}>{card.impact}</Text>
-    {[["操作对象", card.target], ["操作风险", card.risk]].map(([label, value]) => <View key={label}
-      style={[styles.row, { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: colors.border, paddingVertical: 6 }]}>
-      <Text style={text(fonts.small, { color: colors.textSecondary, maxWidth: "35%" })}>{label}</Text>
-      <Text selectable style={text(fonts.small, { flex: 1, textAlign: "right", color: label === "操作风险" ? colors.v2Amber : colors.text, weight: "500" })}>{value}</Text>
-    </View>)}
+    <View style={{ gap: compact ? 0 : 7 }}>{rows.map(({ label, value, collapsible }, i) => compact && collapsible && !expanded ? null :
+      <View key={i} style={compact ? [styles.compact, { borderTopColor: colors.border }] : [styles.field, { backgroundColor: colors.bgRow }]}>
+        <Text style={text(fonts.tiny, { color: colors.textSecondary, maxWidth: compact ? "38%" : undefined })}>{label}</Text>
+        <Text selectable style={text(compact ? fonts.small : fonts.body, { flex: compact ? 1 : undefined, textAlign: compact ? "right" : "left",
+          lineHeight: Math.round((compact ? fonts.small : fonts.body) * 1.55), textDecorationLine: label === "原时间" ? "line-through" : "none",
+          color: label === "原时间" ? colors.textSecondary : label === "新时间" ? colors.v2Green : colors.text })}>{value}</Text>
+      </View>)}</View>
+    {compact && rows.some(row => row.collapsible) && <Pressable accessibilityRole="button" accessibilityState={{ expanded }}
+      accessibilityLabel={label} style={[styles.link, { minHeight: 32, marginTop: -7, alignSelf: "flex-start" }]} onPress={() => setExpanded(!expanded)}>
+      <Text style={link}>{label}</Text><View style={{ transform: [{ rotate: expanded ? "-90deg" : "90deg" }] }}><ChevronRightIcon size={12} color={colors.replyActionInk} /></View>
+    </Pressable>}
+    <Text style={text(fonts.tiny, { color: colors.textSecondary, lineHeight: Math.round(fonts.tiny * 1.6) })}>{[!compact && card.impact, card.risk].filter(Boolean).join(" · ")}</Text>
     {card.review && <Text style={text(fonts.small, { color: colors.replyActionInk })}>{reviewBasis(card)}</Text>}
+    {edit && !!detail?.editable?.length && <View style={[styles.actions, { gap: 18 }]}>
+      <Pressable accessibilityRole="button" style={styles.edit} onPress={() => edit("edit")}><PencilIcon size={15} color={colors.replyActionInk} /><Text style={link}>自己编辑</Text></Pressable>
+      <Pressable accessibilityRole="button" style={styles.edit} onPress={() => edit("ask")}><SparkIcon size={15} color={colors.replyActionInk} /><Text style={link}>让{botName ?? "Bot"}修改</Text></Pressable>
+    </View>}
+    {onOpenComputer && <Pressable accessibilityRole="button" onPress={onOpenComputer} style={[styles.preview, { backgroundColor: colors.v2Tint }]}>
+      <MonitorIcon size={16} color={colors.replyActionInk} /><Text style={[link, { flex: 1 }]}>查看电脑画面</Text>
+      <FitIcon size={14} color={colors.replyActionInk} />
+    </Pressable>}
   </>;
 }
 
 export const PrivateApprovalCard = memo(function PrivateApprovalCard(props: ApprovalProps & {
   focusPulse?: number; onDetailChange?: (open: boolean) => void; inline?: boolean;
 }) {
-  const { store, confirmId, focusPulse, onDetailChange, inline } = props;
+  const { store, confirmId, focusPulse, onDetailChange, onOpenComputer } = props;
   const { card, ttl, checking } = useApproval(props);
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   const trigger = useRef<React.ComponentRef<typeof Pressable>>(null);
-  const [panel, setPanel] = useState<"review" | "reject" | BotPrivateCard | null>(null);
+  const [panel, setPanel] = useState<"review" | EditMode | null>(null);
+  const [preview, setPreview] = useState<Loaded>();
+  const [generation, invalidate] = useState(0);
+  const context = useSyncExternalStore(store.subscribe, () => store.getSnapshot().active?.context);
+  const tool = useSyncExternalStore(store.subscribe, () => store.getSnapshot().active?.pendingConfirmations.find(c => c.confirmation.confirmId === confirmId)?.confirmation.toolName);
+  const inspect = !!card && !checking && !ttl.expired && card.decision === "pending";
+  useEffect(() => {
+    let disposed = false;
+    const clear = () => { disposed = true; setPreview(undefined); invalidate(n => n + 1); };
+    const unsubscribe = store.subscribeConnectorChanged?.(clear);
+    const app = AppState.addEventListener?.("change", clear);
+    if (inspect && AppState.currentState === "active") {
+      void store.loadPrivateCard(confirmId).then(result => {
+        if (!disposed && result && AppState.currentState === "active" && store.getSnapshot().active?.context === context
+          && sameApproval(result.card, card)) setPreview(result);
+      }, () => {});
+    }
+    return () => { disposed = true; app?.remove(); unsubscribe?.(); };
+  }, [store, confirmId, card, context, inspect, generation]);
   const openPanel = !!panel && !!card;
   useEffect(() => {
     if (!openPanel || !onDetailChange) return;
@@ -136,46 +193,42 @@ export const PrivateApprovalCard = memo(function PrivateApprovalCard(props: Appr
     });
   };
   const pending = card.decision === "pending";
-  const PendingIcon = checking ? QuestionCircleIcon : ttl.expired ? ClockIcon : ShieldIcon;
-  return <View style={inline ? { gap: metrics.space.sm } : [styles.card, { backgroundColor: colors.bgElevated, borderColor: colors.borderStrong }]}>
+  // BotStore binds the reviewed fields to this exact card object in the current session.
+  const loaded = inspect && preview?.card === card ? preview : undefined;
+  return <View style={[styles.card, { backgroundColor: colors.bgElevated, borderColor: colors.borderStrong }]}>
     {pending ? <>
-      <View style={{ gap: metrics.space.sm }}>
-        <View style={styles.row}>
-          <CardIconTile size={40} tone="amber"><PendingIcon color={colors.v2Amber} size={21} /></CardIconTile>
-          <View style={{ flex: 1, gap: 3 }}>
-            <Text style={text(fonts.body, { color: colors.text, weight: "600" })}>
-              {checking ? "决定待核实" : ttl.expired ? "请求已到期" : "这一项需要你确认"}
-            </Text>
-            <Text style={text(fonts.small, { color: colors.textSecondary })}>{card.title}</Text>
-          </View>
-          <Pressable ref={trigger} accessibilityRole="button" accessibilityLabel={`核对详情，${card.target}`} onPress={open} style={styles.link}>
-            <Text style={text(fonts.small, { color: colors.textSecondary })}>详情</Text><ChevronRightIcon color={colors.textSecondary} />
-          </Pressable>
-        </View>
-        <Summary card={card} />
-        {checking ? <CheckDecision store={store} /> : <Text style={text(fonts.tiny, { color: ttl.urgent ? colors.warn : colors.textSecondary })}>
-          {ttl.expired ? "已到期，等待节点核实" : `${ttl.label} · ${card.mode === "live" ? "处理后可发送" : "可继续追问"}`}
-        </Text>}
+      <View style={styles.row}>
+        <Heading card={card} store={store} status={checking ? "决定待核实" : ttl.expired ? "请求已到期" : "待你确认"} />
+        <Pressable ref={trigger} accessibilityRole="button" accessibilityLabel={`核对详情，${card.target}`} onPress={open} style={styles.link}>
+          <Text style={text(fonts.small, { color: colors.textSecondary, weight: "600" })}>详情</Text><ChevronRightIcon size={14} color={colors.textSecondary} />
+        </Pressable>
       </View>
-      {!ttl.expired && !checking && card.mode !== "dispatch" && <View style={styles.actions}>
-        <ActionButton label="拒绝" icon={<CloseIcon size={14} color={colors.text} />} accessibilityLabel={`拒绝，${card.target}`} style={{ flexGrow: 1, borderRadius: 24 }} onPress={() => setPanel("reject")} />
-        <ActionButton label={card.needsSecondCheck ? "核对并允许" : "允许一次"} variant="primary" icon={<CheckIcon size={16} color={colors.invert} />} style={{ flexGrow: 1, borderRadius: 24 }}
-          accessibilityLabel={`允许一次，先核对${card.target}`} onPress={() => setPanel(card)} />
-      </View>}
-    </> : <Pressable ref={trigger} onPress={open} style={styles.row} accessibilityRole="button"
-      accessibilityLabel={`查看审批记录，${card.target}，${approvalStatus(card).decision}，${approvalStatus(card).execution}`}>
-      <View style={{ flex: 1 }}><Result card={card} /></View><ChevronRightIcon color={colors.textSecondary} />
-    </Pressable>}
+      {checking ? <CheckDecision store={store} confirmId={confirmId} /> : ttl.expired ? <Text style={text(fonts.tiny, { color: colors.warn })}>已到期，等待节点核实</Text> : <>
+        <Summary key={`summary:${card.revision}`} compact card={card} detail={loaded} tool={tool} botName={store.getSnapshot().active?.displayName}
+          edit={setPanel} onOpenComputer={onOpenComputer} />
+        {card.mode !== "dispatch" && <DecisionControls key={card.revision} store={store}
+          detail={loaded ?? { schemaVersion: 1, card, complete: false, details: [] }} inline onReview={open} />}
+      </>}
+    </> : <>
+      <Pressable ref={trigger} onPress={open} style={styles.row} accessibilityRole="button"
+        accessibilityLabel={`查看审批记录，${card.target}，${approvalStatus(card).decision}，${approvalStatus(card).execution}`}>
+        <Heading card={card} store={store} status={approvalStatus(card).decision} />
+        <Text style={text(fonts.small, { color: colors.textSecondary, weight: "600" })}>详情</Text><ChevronRightIcon color={colors.textSecondary} />
+      </Pressable>
+      <Text accessibilityLiveRegion="polite" style={text(fonts.small, { color: card.execution === "succeeded" ? colors.v2Green
+        : card.execution === "failed" || card.execution === "unknown" ? colors.v2Amber : colors.textSecondary })}>{approvalStatus(card).execution}</Text>
+    </>}
     {panel && <PrivateApprovalDetails key={confirmId} store={store} confirmId={confirmId} onClose={close}
-      rejecting={panel === "reject"} initialApproval={typeof panel === "object" ? panel : undefined} />}
+      initialEdit={panel === "review" ? undefined : { mode: panel, revision: card.revision }} onOpenComputer={onOpenComputer} />}
     <CardFocus pulse={focusPulse ?? 0} />
   </View>;
 });
 
 export function PrivateApprovalDetails(props: ApprovalProps & {
-  onShown?: () => void; onUnavailable?: () => void; onClose: () => void; initialApproval?: BotPrivateCard; rejecting?: boolean;
+  onShown?: () => void; onUnavailable?: () => void; onClose: () => void; initialEdit?: { mode: EditMode; revision: number };
 }) {
-  const { store, confirmId, onClose, initialApproval } = props;
+  const { store, confirmId, onClose, onOpenComputer } = props;
+  const [edit, setEdit] = useState(props.initialEdit);
   const { card, ttl, checking } = useApproval(props);
   const colors = useCodexColors();
   const fonts = useCodexFonts();
@@ -198,7 +251,7 @@ export function PrivateApprovalDetails(props: ApprovalProps & {
       callbacks.current.onClose();
       return;
     }
-    if (validCard) return;
+    if (validCard || AppState.currentState !== "active") return;
     let disposed = false;
     void store.loadPrivateCard(confirmId).then(result => {
       if (disposed) return;
@@ -214,7 +267,8 @@ export function PrivateApprovalDetails(props: ApprovalProps & {
     });
     const appSub = typeof AppState.addEventListener === "function"
       ? AppState.addEventListener("change", next => {
-          if (next !== "active") setDetail(undefined);
+          if (next !== "active") { setDetail(undefined); setEdit(undefined); }
+          setAttempt(n => n + 1);
         })
       : undefined;
     return () => {
@@ -244,16 +298,25 @@ export function PrivateApprovalDetails(props: ApprovalProps & {
   };
   const retry = () => { setDetail(undefined); setAttempt(n => n + 1); };
   if (!valid) return null;
-  return <CodexSheet visible onClose={close} onShown={() => setShown(true)} bottomInset={0} avoidKeyboard
-    title={!card || card.decision === "pending" ? props.rejecting ? "拒绝这一步" : "核对操作" : "审批记录"}>
+  const active = store.getSnapshot().active;
+  const topic = active?.threads?.find(item => item.threadId === thread)?.title;
+  const botName = active?.displayName ?? "Bot";
+  const canEdit = validCard?.editable && card?.decision === "pending" && !ttl.expired && !checking;
+  if (canEdit && edit && validCard && edit.revision === card?.revision) return <EditPreview key={`${card.revision}:${edit.mode}`}
+    store={store} mode={edit.mode} detail={validCard} botName={botName} onCancel={() => props.initialEdit ? close() : setEdit(undefined)}
+    onSaved={updated => { setEdit(undefined); setDetail(updated); }} />;
+  return <CodexSheet key={`${confirmId}:${card?.revision}`} visible onClose={close} onShown={() => setShown(true)} bottomInset={0} avoidKeyboard
+    title={!card || card.decision === "pending" ? "核对操作" : "审批记录"}>
     <View accessibilityViewIsModal style={styles.panel}>
       {validCard && card ? <>
         <View key={card.revision} style={{ gap: 8 }} onLayout={({ nativeEvent: { layout } }) => {
           if (layout.width > 0 && layout.height > 0) setLaidOut(validCard);
         }}>
-          {card.decision === "pending" ? <Text style={text(fonts.title, { color: colors.text, weight: "600" })}>{card.title} · {ttl.label}</Text>
+          {card.decision === "pending" ? <View style={styles.row}><Heading card={card} store={store} status={checking ? "决定待核实" : ttl.expired ? "已过期" : "待你确认"} /></View>
             : <Result card={card} />}
-          <Summary card={card} />
+          <Summary key={card.revision} card={card} detail={validCard} botName={botName}
+            edit={canEdit ? mode => setEdit({ mode, revision: card.revision }) : undefined}
+            onOpenComputer={onOpenComputer && (() => { close(); onOpenComputer(); })} />
           {card.review && <>
             {(card.review.hostId || card.review.origin || card.review.project) && <Text selectable style={text(fonts.small, { color: colors.textSecondary })}>
               {[card.review.hostId, card.review.origin, card.review.project].filter(Boolean).join(" · ")}
@@ -264,17 +327,11 @@ export function PrivateApprovalDetails(props: ApprovalProps & {
             </Text>}
           </>}
         </View>
-        {validCard.details.filter(({ label, value }) => !(label === "对象" && value === card.target
-          || label === "影响" && value === card.impact || label === "风险" && value === card.risk))
-          .map(({ label, value }, i) => <View key={i} style={[styles.field, { backgroundColor: colors.bgRow }]}>
-          <Text style={text(fonts.tiny, { color: colors.textSecondary })}>{label}</Text>
-          <Text selectable style={text(fonts.body, { color: colors.text })}>{value}</Text>
-        </View>)}
         {!validCard.complete && <Text style={text(fonts.small, { color: colors.warn })}>{card.decision === "pending"
           ? "必要内容不完整或已截断，请重新生成可核对的预览。" : "仅保留审批摘要，部分参数已移除。"}</Text>}
-        <Text selectable style={text(fonts.tiny, { color: colors.textSecondary })}>来源 · {card.source.sourceMessageId}　请求 · {card.confirmId}</Text>
-        {checking ? <CheckDecision store={store} /> : card.decision === "pending" && !ttl.expired && card.mode !== "dispatch" && <DecisionControls key={`${confirmId}:${card.revision}`}
-          store={store} detail={validCard} initialApproval={initialApproval} rejecting={props.rejecting} onClose={close} />}
+        <Text selectable style={text(fonts.tiny, { color: colors.textSecondary })}>{botName} · {topic ?? thread}　请求 {card.confirmId} · 第 {card.revision} 版</Text>
+        {checking ? <CheckDecision store={store} confirmId={confirmId} /> : card.decision === "pending" && !ttl.expired && card.mode !== "dispatch" && <DecisionControls key={`${confirmId}:${card.revision}`}
+          store={store} detail={validCard} />}
         {!checking && card.decision !== "revoked" && (ttl.expired && card.decision === "pending" || card.execution === "unknown" || card.execution === "running" || card.execution === "waiting")
           && <ActionButton label={card.execution === "unknown" ? "核实原操作" : "核实原请求"} icon={<RefreshIcon size={16} color={colors.text} />} onPress={retry} />}
       </> : <>
@@ -286,56 +343,117 @@ export function PrivateApprovalDetails(props: ApprovalProps & {
   </CodexSheet>;
 }
 
-function DecisionControls({ store, detail, initialApproval, rejecting, onClose }: {
-  store: BotStore; detail: Loaded; initialApproval?: BotPrivateCard; rejecting?: boolean; onClose: () => void;
+const fieldLabel: Record<BotPrivateEdit["key"], string> = { to: "收件人", cc: "抄送", bcc: "密送", subject: "主题", body: "正文",
+  summary: "标题", start: "开始时间", end: "结束时间", attendees: "受邀人（邮箱用逗号分隔）", description: "说明", location: "地点", name: "文件名", content: "内容", title: "标题" };
+
+function EditPreview({ store, detail, mode, botName, onSaved, onCancel }: {
+  store: BotStore; detail: Loaded; mode: EditMode; botName: string; onSaved: (detail: Loaded) => void; onCancel: () => void;
+}) {
+  const colors = useCodexColors();
+  const fonts = useCodexFonts();
+  const [fields, setFields] = useState(detail.editable ?? []);
+  const [prompt, setPrompt] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(false);
+  const locked = useRef(false);
+  const { card } = detail;
+  const ask = mode === "ask";
+  const calendar = fields.some(field => field.key === "start" || field.key === "end" || field.key === "summary");
+  const changes = fields.filter(field => detail.editable?.some(item => item.key === field.key && item.value !== field.value));
+  const save = async () => {
+    if (locked.current || AppState.currentState !== "active" || !approvalOptions(store.getSnapshot().active, detail).canApprove) return;
+    locked.current = true;
+    setBusy(true); setError(false);
+    try {
+      const next = await store.revisePrivateCard(card, ask ? { prompt: prompt.trim() } : { changes });
+      if (next) onSaved(next);
+      else setError(true);
+    } catch { setError(true); }
+    finally { locked.current = false; setBusy(false); }
+  };
+  const input = (label: string, value: string, multiline: boolean, change: (value: string) => void) => <>
+    <Text style={text(fonts.tiny, { color: colors.textSecondary })}>{label}</Text>
+    <TextInput accessibilityLabel={label} value={value} onChangeText={change} multiline={multiline} editable={!busy}
+      placeholder={ask ? "想怎么调整？" : undefined} placeholderTextColor={colors.textTertiary} maxLength={ask ? 240 : 2000}
+      style={text(fonts.body, { backgroundColor: colors.bgRow, borderColor: colors.border, color: colors.text, borderRadius: 12,
+        padding: 11, borderWidth: 1, textAlignVertical: "top", lineHeight: Math.round(fonts.body * 1.45), minHeight: multiline ? ask ? 90 : 134 : 44 })} />
+  </>;
+  return <CodexSheet visible title={ask ? `让${botName}修改` : "编辑内容"} bottomInset={0} avoidKeyboard onClose={onCancel}>
+    <View accessibilityViewIsModal style={styles.panel}>
+      {ask ? <>
+        <Text style={text(fonts.small, { color: colors.textSecondary })}>{card.title} · 第 {card.revision} 版</Text>
+        {input("修改要求", prompt, true, setPrompt)}
+        <View style={styles.actions}>{(calendar ? ["改到明天下午四点", "精简说明"] : ["再简短一点", "语气更正式", "补充横屏检查"]).map(idea =>
+          <Pressable key={idea} disabled={busy} accessibilityRole="button" onPress={() => setPrompt(idea)}
+            style={{ paddingVertical: 8, paddingHorizontal: 10, borderRadius: 16, backgroundColor: colors.bgPill }}>
+            <Text style={text(fonts.small, { color: colors.text })}>{idea}</Text>
+          </Pressable>)}</View>
+      </> : fields.map(({ key, value }) => <View key={key} style={{ gap: 7 }}>
+        {input(key === "body" && card.title.includes("GitLab") ? "评论" : fieldLabel[key], value, ["body", "description", "content"].includes(key),
+          next => setFields(previous => previous.map(row => row.key === key ? { key, value: next } : row)))}
+      </View>)}
+      <Text style={text(fonts.tiny, { color: colors.textSecondary })}>仅更新待核对的内容，不会执行操作。</Text>
+      {error && <Text accessibilityRole="alert" style={text(fonts.small, { color: colors.warn })}>未能更新预览，请核对原请求和修改内容。</Text>}
+      <ActionButton label={busy ? "正在更新预览…" : ask ? "生成新预览" : "更新预览"} variant="primary"
+        disabled={busy || (ask ? !prompt.trim() : changes.length === 0)} onPress={save} />
+    </View>
+  </CodexSheet>;
+}
+
+// Protect neighbouring cards when a decision shrinks the current item under a second tap.
+const lastDecision = new WeakMap<BotStore, { threadId: string; at: number }>();
+function DecisionControls({ store, detail, inline, onReview }: {
+  store: BotStore; detail: Loaded; inline?: boolean; onReview?: () => void;
 }) {
   const { card } = detail;
   const colors = useCodexColors();
   const fonts = useCodexFonts();
-  const [grant, setGrant] = useState<BotConfirmGrantScope | null>(() => sameApproval(card, initialApproval) ? "once" : null);
   const [reason, setReason] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const locked = useRef(false);
-  useSyncExternalStore(store.subscribe, () => store.getSnapshot().active?.pendingConfirmations.find(row => row.confirmation.confirmId === card.confirmId));
+  const live = useSyncExternalStore(store.subscribe, () => store.getSnapshot().active?.pendingConfirmations.find(row => row.confirmation.confirmId === card.confirmId));
+  const mode = useSyncExternalStore(store.subscribe, () => store.getSnapshot().active?.computerStateMode);
   const { canReject, canApprove, canGrantTurn } = approvalOptions(store.getSnapshot().active, detail);
   const submit = async (decision: BotConfirmDecision) => {
     if (locked.current || AppState.currentState !== "active" || reason.length > BOT_REJECTION_LIMIT) return;
     const current = approvalOptions(store.getSnapshot().active, detail);
     if (decision.approved ? !current.canApprove || (decision.grantScope === "turn" && !current.canGrantTurn) : !current.canReject) return;
+    const previous = lastDecision.get(store);
+    if (previous?.threadId === card.source.threadId && performance.now() - previous.at < 650) return;
+    lastDecision.set(store, { threadId: card.source.threadId, at: performance.now() });
     locked.current = true;
     setBusy(true);
     setError("");
     try {
-      if (await store.decidePrivateCard(card, decision)) onClose();
-      else if (!store.getSnapshot().active?.privateChecking?.includes(card.confirmId)) {
+      if (!await store.decidePrivateCard(card, decision) && !store.getSnapshot().active?.privateChecking?.includes(card.confirmId)) {
         setError("未能提交决定，请检查连接并重新核对原请求。");
       }
     } catch { setError("决定尚未核实，请重新查看原请求。"); }
-    finally { locked.current = false; setGrant(null); setBusy(false); }
+    finally { locked.current = false; setBusy(false); }
   };
-  const primaryApprove = approveActionLabel(card, false);
-  const confirmApprove = approveActionLabel(card, true);
+  if ((live?.confirmation.toolName?.startsWith("bot_computer_") || card.review?.hostId) && mode && ["human_takeover", "yielding", "estop"].includes(mode)) {
+    return <Text style={text(fonts.small, { color: colors.v2Amber })}>{mode === "estop" ? "已急停，原操作不会自动继续。" : "你正在控制电脑，交还 Bot 后可以处理审批。"}</Text>;
+  }
+  const review = inline && card.needsSecondCheck;
   return <>
-    {!busy && detail.complete && !canApprove && <Text style={text(fonts.small, { color: colors.warn })}>当前无法安全确认，请核对原请求。</Text>}
-    {grant && canApprove ? <View style={styles.actions}>
-      <ActionButton label="取消" disabled={busy} onPress={() => setGrant(null)} />
-      <ActionButton label={grant === "turn" ? "再次确认本回合授权" : confirmApprove.label} variant={confirmApprove.dangerous ? "danger" : "primary"}
-        icon={<CheckIcon size={16} color={colors.invert} />}
-        disabled={busy || (grant === "turn" && !canGrantTurn)} onPress={() => submit({ approved: true, grantScope: grant })} />
-    </View> : <>
+    {!inline && !detail.complete && card.mode === "live" && <>
       <TextInput value={reason} onChangeText={setReason} multiline maxLength={BOT_REJECTION_LIMIT} editable={!busy}
         accessibilityLabel="拒绝原因，选填，最多 512 字符" placeholder="拒绝原因（选填）" placeholderTextColor={colors.textSecondary}
         style={text(fonts.small, { minHeight: 44, maxHeight: 120, color: colors.text, backgroundColor: colors.bgRow, borderRadius: 12, padding: 12 })} />
       {!detail.complete && card.mode === "live" && canReject && !reason && <ActionButton label="填写重新生成请求" disabled={busy}
         onPress={() => setReason("请重新生成可核对的预览，说明操作对象和变更内容，不要显示敏感信息。")} />}
-      <View style={styles.actions}>
-        <ActionButton label={rejecting ? "确认拒绝" : "拒绝"} icon={<CloseIcon size={14} color={colors.text} />} style={{ flexGrow: 1 }} disabled={busy || !canReject || reason.length > BOT_REJECTION_LIMIT}
-          onPress={() => submit({ approved: false, ...(reason.trim() ? { reason: reason.trim() } : {}) })} />
-        {!rejecting && <ActionButton label={primaryApprove.label} icon={<CheckIcon size={16} color={colors.invert} />} variant={primaryApprove.dangerous ? "danger" : "primary"} style={{ flexGrow: 1 }} disabled={busy || !canApprove} onPress={() => setGrant("once")} />}
-        {!rejecting && canGrantTurn && <ActionButton label="本回合免再问" disabled={busy} onPress={() => setGrant("turn")} />}
-      </View>
     </>}
+    <View style={styles.actions}>
+      <ActionButton label="拒绝" accessibilityLabel={`拒绝，${card.title}，${card.target}`} icon={review ? undefined : <CloseIcon size={15} color={colors.text} />}
+        style={styles.decision} disabled={busy || !canReject} onPress={() => submit({ approved: false, ...(reason.trim() ? { reason: reason.trim() } : {}) })} />
+      {review ? <ActionButton label="核对操作" accessibilityLabel={`核对操作，${card.title}，${card.target}`} variant="primary"
+        icon={<ChevronRightIcon size={14} color={colors.invert} />} style={[styles.decision, { flexDirection: "row-reverse", gap: 5 }]}
+        disabled={busy} onPress={() => onReview?.()} /> : <ActionButton label="允许" accessibilityLabel={`允许，${card.title}，${card.target}`}
+        icon={<CheckIcon size={15} color={colors.invert} />} variant="primary" style={styles.decision} disabled={busy || !canApprove}
+        onPress={() => submit({ approved: true, grantScope: "once" })} />}
+    </View>
+    {!inline && canGrantTurn && <ActionButton label="本回合免再问" disabled={busy} onPress={() => submit({ approved: true, grantScope: "turn" })} />}
     {busy && <View style={styles.row}><ClockIcon size={16} color={colors.v2Amber} />
       <Text accessibilityLiveRegion="polite" style={text(fonts.small, { color: colors.v2Amber })}>正在提交决定，等待回执…</Text></View>}
     {!!error && <Text accessibilityRole="alert" style={text(fonts.small, { color: colors.warn })}>{error}</Text>}
@@ -371,10 +489,15 @@ export function PrivateApprovalList({ store, visible, history, legacy = [], onCl
 }
 
 const styles = StyleSheet.create({
-  card: { borderRadius: metrics.radius.card, borderWidth: 1, padding: metrics.space.md, gap: metrics.space.sm },
+  card: { borderRadius: metrics.radius.card, borderWidth: 1, padding: metrics.space.md, gap: 8, marginVertical: 6 },
+  mark: { width: 36, height: 36, borderWidth: 1, borderRadius: 12, alignItems: "center", justifyContent: "center" },
+  compact: { borderTopWidth: 1, paddingVertical: 7, flexDirection: "row", gap: 8, alignItems: "baseline" },
+  edit: { minHeight: 34, flexDirection: "row", alignItems: "center", gap: 5, flexShrink: 1 },
+  decision: { flex: 1, paddingHorizontal: 7, paddingVertical: 9, minHeight: 44, borderRadius: 24 },
+  preview: { flexDirection: "row", gap: 8, alignItems: "center", padding: 10, borderRadius: 11 },
   row: { minHeight: 44, flexDirection: "row", alignItems: "center", gap: metrics.space.sm },
   link: { minHeight: 44, minWidth: 44, flexDirection: "row", alignItems: "center", gap: 4 },
   actions: { flexDirection: "row", flexWrap: "wrap", gap: metrics.space.sm },
-  panel: { paddingHorizontal: metrics.space.lg, gap: metrics.space.md },
+  panel: { paddingHorizontal: metrics.space.lg, paddingBottom: 18, gap: 13 },
   field: { borderRadius: 12, padding: metrics.space.md, gap: metrics.space.xs },
 });

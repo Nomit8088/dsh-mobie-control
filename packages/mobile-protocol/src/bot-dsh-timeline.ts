@@ -35,6 +35,17 @@ export interface DshTimelineBinding {
   readonly grantEpoch: number;
   readonly policyRevision: number;
   readonly bindingRevision: number;
+  /** When present, require a successful timeline_tasks write in the original dispatch turn. */
+  readonly requestId?: Id;
+}
+
+export interface DshTimelineEvidence {
+  readonly requestId: Id;
+  readonly runId: string;
+  readonly revision: number;
+  readonly stage?: string;
+  /** This turn completed the checklist. A finished turn alone is insufficient. */
+  readonly completed: boolean;
 }
 
 export interface DshTimelineSummary {
@@ -55,6 +66,7 @@ export interface DshTimelineSummary {
   readonly blockedItems: readonly Id[];
   readonly recentResults: readonly string[];
   readonly observedAt: number;
+  readonly evidence?: DshTimelineEvidence;
   readonly snapshotDigest?: string;
   readonly freshness: "fresh" | "stale" | "unknown" | "revoked";
   readonly truncated: boolean;
@@ -123,18 +135,23 @@ export interface DshTimelineLocateReply {
   readonly sessionId: Id;
   readonly activeTreeId: Id | null;
   readonly treeIds: readonly Id[];
+  readonly evidence?: DshTimelineEvidence;
 }
 
-const locateBinding = (v: unknown) => platformExact(v, {
+const bindingFields = (v: unknown) => ({
   accountId: id, nodeId: id, botId: id, spaceId: id, threadId: id, hostId: id,
   workspaceId: id, sessionId: id, grantEpoch: positive,
   policyRevision: positive, bindingRevision: positive,
+  ...(typeof v === "object" && v !== null && Object.hasOwn(v, "requestId") ? { requestId: id } : {}),
 });
 
-const binding = (v: unknown) => platformExact(v, {
-  accountId: id, nodeId: id, botId: id, spaceId: id, threadId: id, hostId: id,
-  workspaceId: id, sessionId: id, treeId: id, grantEpoch: positive,
-  policyRevision: positive, bindingRevision: positive,
+const locateBinding = (v: unknown) => platformExact(v, bindingFields(v));
+const binding = (v: unknown) => platformExact(v, { ...bindingFields(v), treeId: id });
+export const isDshTimelineStage = (v: unknown): v is string => typeof v === "string" && v.length <= 120
+  && !!v.trim() && !/[\p{Cc}\p{Cs}\p{Zl}\p{Zp}]/u.test(v);
+const evidence = (v: unknown) => platformExact(v, {
+  requestId: id, runId: digest, revision: positive, completed: x => typeof x === "boolean",
+  ...(typeof v === "object" && v !== null && Object.hasOwn(v, "stage") ? { stage: isDshTimelineStage } : {}),
 });
 
 /** Digest advertised by the Timeline capability offer. */
@@ -160,6 +177,7 @@ const summary = (v: unknown) => platformExact(v, {
     ? { weightedProgress: x => platformInteger(x) && (x as number) <= 10_000 } : {}),
   activeItems: arrayOf(id), pendingItems: arrayOf(id), pausedItems: arrayOf(id), blockedItems: arrayOf(id),
   recentResults: arrayOf(text(600), 32), observedAt: positive,
+  ...(typeof v === "object" && v !== null && Object.hasOwn(v, "evidence") ? { evidence } : {}),
   ...(typeof v === "object" && v !== null && Object.hasOwn(v, "snapshotDigest") ? { snapshotDigest: digest } : {}),
   freshness, truncated: x => typeof x === "boolean",
 });
@@ -180,6 +198,7 @@ export function parseDshTimelineLocateReply(v: unknown): DshTimelineLocateReply 
     sessionId: id,
     activeTreeId: x => x === null || id(x),
     treeIds: arrayOf(id, 128),
+    ...(typeof value === "object" && value !== null && Object.hasOwn(value, "evidence") ? { evidence } : {}),
   }));
   if (!parsed) return null;
   if (new Set(parsed.treeIds).size !== parsed.treeIds.length) return null;

@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { BotError } from '@dsh-mobile/protocol';
+import { BOT_DISPATCH_PLAN_MAX_ITEMS, BotError } from '@dsh-mobile/protocol';
 import { z } from 'zod';
+import { instructionOf } from "./engine/turn-intent.js";
 import { redactDshText } from "./dsh-dispatch.js";
 import { matchRelease, negative, targetLanguage, versionLabels, versionPattern, workspaceCommand } from "./target-language.js";
 export const executionTargetSchema = z.strictObject({
@@ -33,6 +34,7 @@ function hasMaterial(excerpts, kind, confirmed) {
 /** Created once for the authenticated turn. References never enter a shared or durable lookup table. */
 export class ExecutionTargets {
     expiresAt = Date.now() + 5 * 60_000;
+    planItem;
     #context;
     #scope;
     #allowed;
@@ -42,8 +44,9 @@ export class ExecutionTargets {
     #revision;
     #project;
     #invalid = false;
-    constructor(context) {
+    constructor(context, planItem) {
         this.#context = context;
+        this.planItem = planItem;
         const grant = context.service.turnGrant(context.actor);
         this.#allowed = new Set(grant?.hosts.map(h => h.hostId).filter(id => context.hosts.has(id)));
         this.#scope = this.scope(grant);
@@ -64,6 +67,34 @@ export class ExecutionTargets {
     options() {
         this.assertCurrent();
         return this.#options.map(o => ({ ...o }));
+    }
+    /** A model may point into the current request, never supply new routing instructions. */
+    forPlan(intents) {
+        this.assertCurrent();
+        const { text } = this.#context;
+        if (this.planItem || intents.length < 2 || intents.length > BOT_DISPATCH_PLAN_MAX_ITEMS || instructionOf(text) !== text)
+            throw changed();
+        const clauses = text.split(/[，,。；;！!\n]+/u).map(s => s.trim()).filter(Boolean);
+        let next = 0;
+        const positions = intents.map(intent => {
+            const index = clauses.indexOf(intent, next);
+            if (index < 0)
+                throw changed();
+            next = index + 1;
+            return index;
+        });
+        // Keep qualifiers outside the jobs (including exclusions and versions) in every scan.
+        const shared = clauses.filter((_, i) => !positions.includes(i));
+        return positions.map((index, i) => {
+            const clause = clauses[index];
+            // In parallel requests the second assignee often omits “让”, e.g. “Windows 同步检查兼容性”.
+            const local = /^[a-z][\w.+-]*(?:[ \t]+[\w.+-]+){0,7}\s*(?:同步|同时|并行|负责|检查|调整|验证|运行|执行|修复|修改|开发|优化)/iu.test(clause)
+                ? `让 ${clause}` : clause;
+            const parsed = targetLanguage(local);
+            if (parsed.terms.some(t => t.excluded) || parsed.requested.some(t => t.excluded))
+                throw changed();
+            return new ExecutionTargets({ ...this.#context, text: [local, ...shared].join('，'), checkTurn: () => this.assertCurrent() }, i + 1);
+        });
     }
     async resolve(raw) {
         const args = executionTargetSchema.safeParse(raw);

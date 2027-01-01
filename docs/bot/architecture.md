@@ -53,6 +53,12 @@ CET-078 的[独立启动入口](../../deploy/bot-runtime/README.md#仅供本人�
 
 ## 私聊记录与人工审批
 
+已协商的人工改稿由[允许字段与替换逻辑](../../packages/bot-runtime/src/engine/approval-edits.ts)限定。原确认号保持不变，参数和摘要随修订更新。本人编辑和无工具模型改稿都需生成新预览，审批只消费胜出的版本。连接器撤权、来源变化和日历版本冲突须重新核实。自动审批策略保持原有边界。
+
+多机委托由[目标解析](../../packages/bot-runtime/src/execution-target.ts)逐项核准候选，[派发服务](../../packages/bot-runtime/src/dispatch-config-service.ts)逐项准备配置并由[SQLite 账本](../../packages/bot-runtime/src/dispatch-config-ledger.ts)保存依赖及原授权。聚合模式下，分句、排除条件或本人选择无法核实就请求澄清。独立项可以并发，等待项只在当前登录仍有权使用原授权且前置达成后提交。重启时未决写入标为未知，已受理但未终结的结果标为过期。按原号补读，已核实只创建未发送时释放占用。工作台的独立批准仍在原入口完成。
+
+聊天额外汇报按 Bot、话题及原委托派生的标识存储偏好。对唯一可核实的委托说「停止跟进」会同步调整该组已有的单项覆盖，仍可重新开启。手机订阅和电脑任务不随聊天偏好改变。方法与能力协商见[私聊委托扩展](../shared/protocol.md#私聊委托扩展)。
+
 普通私聊在引擎事件和[私聊账本](../../packages/bot-runtime/src/private-ledger.ts)两处区分准备与执行。提供工具定义、发现、加载和释放均不生成业务完成步骤。保留真实调用、原审批决定、待核实状态与操作回执。仅临时交给手机的跨题结果不进入普通操作记录或重放。
 
 [技术详情](../shared/protocol.md#按需技术详情)默认随私聊记录协商，可设 `privateChat.toolTrace: false` 单独停用。[回合计量](../../packages/bot-runtime/src/engine/turn-trace.ts)按主模型实际请求、目录发现和业务调用分别累计。在途合并只计实际发起的一次，工作查询内部观察不再相加。并发按发起次序保留，耗时和结果按各自结束状态记录。批准或工具返回不证明远端整体完成。[节点](../../packages/bot-runtime/src/transport.ts)只向发起连接提供已结束回合的脱敏快照，不从历史重建，不补查业务来源或调用模型。

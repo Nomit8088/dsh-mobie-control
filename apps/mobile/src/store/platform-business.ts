@@ -156,6 +156,7 @@ import {
   previewDeliverableText,
   readDeliverableFile,
   readDeliverablePreviewResources,
+  verifyDeliverableVersion,
   type DeliverableHostContext,
 } from "./platform-business/files.ts";
 import {
@@ -3691,8 +3692,13 @@ export class PlatformBusinessStore {
     return previewDeliverableText(this.deliverableHost(), target);
   }
 
-  async readFile(target: DeliverableTarget, requestedMode: "download" | "pdf" | "view" | "preview" = "preview"): Promise<void> {
-    return readDeliverableFile(this.deliverableHost(), target, requestedMode);
+  async readFile(target: DeliverableTarget, requestedMode: "download" | "pdf" | "view" | "preview" = "preview",
+    options?: Parameters<typeof readDeliverableFile>[3]): Promise<void> {
+    return readDeliverableFile(this.deliverableHost(), target, requestedMode, options);
+  }
+
+  verifyFileVersion(source: Parameters<typeof verifyDeliverableVersion>[1]): Promise<void> {
+    return verifyDeliverableVersion(this.deliverableHost(), source);
   }
 
   /** Read viewer-discovered HTML/Markdown dependencies. The caller remounts the document without a native bridge. */

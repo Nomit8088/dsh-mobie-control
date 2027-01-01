@@ -38,5 +38,5 @@ export declare function createMailWriteTool(params: {
     readonly now: () => number;
     readonly mailWrite: MailWriteAdapter;
 }): (import("@mastra/core/tools").Tool<Record<string, unknown>, unknown, unknown, unknown, import("@mastra/core/tools").ToolExecutionContext<unknown, unknown, unknown>, "bot_mail_write", unknown> & {
-    prepareConnectorApproval: (rawArgs: unknown, toolCallId?: string) => Promise<ConnectorPreparedApproval>;
+    prepareConnectorApproval: (rawArgs: unknown, toolCallId?: string, stage?: import("./google-writes.ts").StageApproval) => Promise<ConnectorPreparedApproval>;
 }) | null;

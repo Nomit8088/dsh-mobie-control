@@ -1081,16 +1081,26 @@ export class BotDshDispatch {
             throw new BotError("permission/denied");
         if (!this.options.timelineProjection?.(session, request))
             throw new BotError("permission/denied");
+        // Persisted projections identify a tree only. Rebind every read to the original dispatch ledger row.
+        const attempt = this.options.ledger.getLatestDshDispatchAttempt(request.binding);
+        if (!attempt || !attempt.requestId || attempt.taskId !== request.taskId || attempt.attemptId !== request.attemptId
+            || attempt.bindingRevision !== request.binding.bindingRevision || attempt.workspaceId !== request.binding.workspaceId
+            || attempt.grantEpoch !== request.grantEpoch || attempt.switchRevision !== request.switchRevision)
+            throw new BotError("dsh/target-changed");
         const host = this.target(session, request.hostId, request.switchRevision);
         if (host.grantEpoch !== request.grantEpoch || request.binding.hostId !== request.hostId)
             throw new BotError("dsh/target-changed");
         return this.withHost(session, host, request.switchRevision, signal, async (client) => {
             const result = row(await client.request("session/timeline/summary", {
-                schemaVersion: 1, taskId: request.taskId, attemptId: request.attemptId, sourceRef: request.sourceRef, binding: request.binding,
+                schemaVersion: 1, taskId: request.taskId, attemptId: request.attemptId, sourceRef: request.sourceRef,
+                binding: { ...request.binding, requestId: attempt.requestId },
             }));
             const parsed = parseDshTimelineSummary(result);
             if (!parsed || parsed.taskId !== request.taskId || parsed.attemptId !== request.attemptId
-                || parsed.sessionId !== request.binding.sessionId || parsed.treeId !== request.binding.treeId) {
+                || parsed.sessionId !== request.binding.sessionId || parsed.treeId !== request.binding.treeId
+                || parsed.evidence?.requestId !== attempt.requestId || parsed.observedAt < attempt.createdAt
+                || (parsed.evidence.completed && (parsed.status !== "done" || parsed.weightedProgress !== 10_000))
+                || this.options.ledger.getLatestDshDispatchAttempt(request.binding)?.attemptId !== request.attemptId) {
                 throw new BotError("dsh/result-unknown");
             }
             return { taskId: request.taskId, attemptId: request.attemptId, sourceRef: request.sourceRef, summary: parsed,
@@ -1123,7 +1133,7 @@ export class BotDshDispatch {
         });
     }
     /**
-     * Discover the host session's real active Timeline tree via Bridge `session/timeline/locate`
+     * Discover the tree updated by this exact dispatch via Bridge `session/timeline/locate`
      * and atomically register the verified projection in BotLedger. Fails closed if the Gateway
      * lease omits `policyRevision`, the Bridge rejects the capability/binding, or the session has
      * no active Timeline tree.
@@ -1161,12 +1171,14 @@ export class BotDshDispatch {
             };
             const located = parseDshTimelineLocateReply(await client.request(BOT_DSH_TIMELINE_LOCATE_METHOD, {
                 schemaVersion: 1,
-                binding: locateBinding,
+                binding: { ...locateBinding, requestId: attempt.requestId },
             }));
             if (!located || located.sessionId !== attempt.sessionId)
                 throw new BotError("dsh/result-unknown");
-            if (!located.activeTreeId)
+            if (!located.activeTreeId || !attempt.requestId || located.evidence?.requestId !== attempt.requestId)
                 throw new BotError("timeline/not-found");
+            if (this.options.ledger.getLatestDshDispatchAttempt(attempt)?.attemptId !== attempt.attemptId)
+                throw new BotError("dsh/target-changed");
             const binding = { ...locateBinding, treeId: located.activeTreeId };
             const projection = {
                 taskId: attempt.taskId,
@@ -1210,20 +1222,8 @@ export class BotDshDispatch {
         if (attempt.grantEpoch !== host.grantEpoch || attempt.switchRevision !== settings.revision) {
             throw new BotError("dsh/target-changed");
         }
-        let projection = this.options.ledger.findTimelineProjectionForAttempt({
-            taskId: attempt.taskId,
-            attemptId: attempt.attemptId,
-            accountId: attempt.accountId,
-            nodeId: attempt.nodeId,
-            botId: attempt.botId,
-            spaceId: attempt.spaceId,
-            threadId: attempt.threadId,
-            hostId: attempt.hostId,
-            sessionId: attempt.sessionId,
-        });
-        if (!projection) {
-            projection = await this.locateAndRegisterTimelineProjection(session, attempt, signal, allowed);
-        }
+        const persisted = this.options.ledger.findTimelineProjectionForAttempt(attempt);
+        const projection = persisted ?? await this.locateAndRegisterTimelineProjection(session, attempt, signal, allowed);
         const observer = this.options.ledger.createTimelineObserver({
             read: (req, readSignal) => this.readTimelineSummary(session, {
                 hostId: attempt.hostId,
@@ -1237,7 +1237,13 @@ export class BotDshDispatch {
         });
         try {
             observer.register(projection);
-            const observed = await observer.observe(projection.taskId, projection.attemptId, signal);
+            let observed = await observer.observe(projection.taskId, projection.attemptId, signal);
+            // Older ledgers may have bound the previous turn's active tree before this turn wrote one.
+            if (persisted && observed.error === "timeline/not-found") {
+                const current = await this.locateAndRegisterTimelineProjection(session, attempt, signal, allowed);
+                observer.register(current);
+                observed = await observer.observe(current.taskId, current.attemptId, signal);
+            }
             if (observed.error || !observed.observation) {
                 const code = BOT_DSH_TIMELINE_ERROR_CODES.includes(observed.error ?? "")
                     ? observed.error
@@ -1357,7 +1363,10 @@ export class BotDshDispatch {
         if (request.action === "preflight_dispatch")
             return this.preflight(session, request, signal, settings.revision, allowed, onPreflight);
         if (request.action === "get_timeline_summary") {
-            return this.observeSessionTimeline(session, request.hostId, request.sessionId, signal, allowed);
+            const observed = await this.observeSessionTimeline(session, request.hostId, request.sessionId, signal, allowed);
+            // Dispatch request and run coordinates are internal to receipt verification.
+            const { evidence: _evidence, ...summary } = observed.summary;
+            return { ...observed, summary };
         }
         if (request.action === "get_model_catalog") {
             if (allowed && !allowed.has(request.hostId))

@@ -275,7 +275,7 @@ export function createMailWriteTool(params) {
         : z.discriminatedUnion("action", branches);
     const preparedByCallId = new Map();
     const preparedByDigest = new Map();
-    async function prepareApproval(rawArgs, toolCallId) {
+    async function prepareApproval(rawArgs, toolCallId, stage) {
         signal.throwIfAborted();
         const parsed = inputSchema.safeParse(rawArgs);
         if (!parsed.success)
@@ -324,9 +324,13 @@ export function createMailWriteTool(params) {
                 },
             };
             const entry = { argsDigest, request, snapshot, approval };
-            if (toolCallId)
-                preparedByCallId.set(toolCallId, entry);
-            preparedByDigest.set(argsDigest, entry);
+            if (stage && toolCallId)
+                stage(() => preparedByCallId.set(toolCallId, entry));
+            else {
+                if (toolCallId)
+                    preparedByCallId.set(toolCallId, entry);
+                preparedByDigest.set(argsDigest, entry);
+            }
             return approval;
         }
         // mark_read / mark_unread: inspect live folder + UIDVALIDITY + UID via EXAMINE + BODY.PEEK

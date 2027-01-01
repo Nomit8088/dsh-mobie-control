@@ -6,6 +6,8 @@ import { phone } from './support/work-loop.mjs';
 import { handoffPhone } from './work-handoff-fixture.mjs';
 import { coord, decision } from '../../../packages/bot-runtime/test/p4-fixture.mjs';
 import { BOT_WORK_READ } from '@dsh-mobile/protocol';
+import { PrivateDrafts } from '../src/chat/private-draft.ts';
+import { mount } from './p5-loop-ui.mjs';
 
 const lookup = 'bot/work/lookup', turn = 'bot/turn/send';
 const yesterday = { need: 'recap', scope: 'visible', period: { basis: 'assigned', day: 'yesterday' } };
@@ -80,6 +82,8 @@ test('同题普通计划逐项列出，失权成员所在整个目标不出现�
   const f = await phone(t, false);
   const { itemIds } = plan(f, '客户回访', ['汇总意见', '校对名单']);
   const hidden = plan(f, '内部调查', ['调查甲', '调查乙'], true);
+  // A first coord/get changes both items from accepted to running. Publish the list after that transition.
+  await f.store.coord.refresh();
   await f.send('列一下本话题的所有工作。', { need: 'recap' });
   const shown = f.display();
   const view = f.state().view;
@@ -92,10 +96,139 @@ test('同题普通计划逐项列出，失权成员所在整个目标不出现�
   assert.ok(!JSON.stringify(view).includes(hidden.goalId));
   assert.equal(view.count, undefined, '两个独立子项来自同一委托，不能按行数给出委托总数');
   assert.doesNotMatch(shown, /共 \d+ 项/);
+  await f.server.enforcePolicyNow();
   await f.send('第二项');
   assert.equal(f.calls.at(-1).args.viewRef, view.viewRef);
   assert.equal(f.calls.at(-1).args.ordinal, 2);
   assert.deepEqual(f.state().view.items.map(i => i.label), [view.items[1].label]);
+});
+
+// Render the actual row with the screen callbacks and the signed sender's drafts.
+const WorkView = mount({ renderer: {
+  configure() {},
+  react: () => ({ useRef: current => ({ current }), useState: value => [value, () => {}], useLayoutEffect: fn => fn() }),
+  load: load => load('ui/codex/WorkView').WorkView,
+} });
+const nodes = n => Array.isArray(n) ? n.flatMap(nodes) : n?.props ? [n, ...nodes(n.props.children)] : [];
+function askRow(f, ordinal, originalUnavailable = false) {
+  const screen = f.ui.render();
+  const editor = screen.find(n => n.type === 'PrivateComposer').props;
+  editor.drafts.fillWorkAsk = f.drafts.fillWorkAsk.bind(f.drafts);
+  const view = screen.find(n => n.type === 'WorkView').props;
+  if (originalUnavailable) view.canOpen = () => false;
+  f.ui.press(nodes(WorkView(view)), new RegExp(`^追问 ${ordinal}\\.`));
+}
+
+test('追问单项详情的第一行绑定当前视图，编辑后仍查原目标，口语第二项仍按原列表', async t => {
+  const f = await phone(t);
+  f.record('汇总意见');
+  f.record('校对名单');
+  await f.send('列出全部工作。', { need: 'recap' });
+  const scope = f.store.privateDraftScope(), list = f.state().view;
+  assert.equal(f.drafts.fillWorkAsk(scope, f.state(), 1), false, '未显示的视图不提供序号');
+  askRow(f, 2);
+  assert.equal(f.drafts.current().text, '第 2 项现在怎么样了？');
+  assert.equal(await f.drafts.send(scope), undefined);
+  assert.equal(f.drafts.current().workAsk, undefined);
+  assert.equal(f.calls.at(-1).args.ordinal, 2);
+  const detail = f.state().view;
+  assert.notEqual(detail.viewRef, list.viewRef);
+  assert.equal(detail.items[0].label, list.items[1].label);
+  askRow(f, 1);
+  assert.equal(f.drafts.current().text, '第 1 项现在怎么样了？');
+  f.drafts.edit(scope, '这项现在卡在哪里？');
+  assert.equal(await f.drafts.send(scope), undefined);
+  const { method, args } = f.calls.at(-1);
+  assert.deepEqual([method, args.viewRef, args.ordinal, args.query.need], [lookup, detail.viewRef, 1, 'blocker']);
+  assert.equal(f.state().view.items[0].label, list.items[1].label);
+  assert.doesNotMatch(JSON.stringify([f.active().messages, [...f.storage.map]]), /这项现在卡在哪里|第 2 项现在怎么样了|校对名单|汇总意见/);
+  f.display();
+  await f.send('第二项');
+  assert.equal(f.calls.at(-1).args.viewRef, list.viewRef);
+  assert.equal(f.calls.at(-1).args.ordinal, 2);
+});
+
+test('追问不覆盖草稿，改问其他来源或序号不发，清空后恢复普通输入', async t => {
+  const f = await phone(t, false);
+  plan(f, '客户回访', ['汇总意见', '校对名单']);
+  await f.store.coord.refresh();
+  await f.send('列出全部工作。', { need: 'recap' });
+  const scope = f.store.privateDraftScope(), calls = f.calls.length;
+  f.drafts.edit(scope, '保留原稿');
+  askRow(f, 1, true);
+  assert.equal(f.drafts.current().text, '保留原稿');
+  assert.equal(f.drafts.current().workAsk, undefined);
+  f.drafts.edit(scope, '');
+  askRow(f, 2, true);
+  const other = f.state().view.items[0].label.match(/汇总意见|校对名单/)[0];
+  for (const text of ['@另一个Bot 第二项进展如何？', '第 1 项现在怎么样了？', '第 2 项重新提交', `那个${other}进度如何？`]) {
+    f.drafts.edit(scope, text);
+    assert.match(await f.drafts.send(scope), /重新选择/);
+    assert.equal(f.drafts.current().text, text);
+    assert.equal(f.calls.length, calls);
+  }
+  f.drafts.edit(scope, '');
+  assert.equal(f.drafts.current().workAsk, undefined);
+  await f.send('第一项');
+  assert.equal(f.calls.at(-1).args.ordinal, 1);
+});
+
+test('追问后续页、关闭和撤权都要求重选，不透传原文或错查同号新记录', async t => {
+  const f = await phone(t, false);
+  batch(f);
+  await f.send('昨天派发的任务做完了几项？');
+  const scope = f.store.privateDraftScope();
+  for (const reason of ['next', 'dismiss', 'revoked']) {
+    const previous = f.state();
+    askRow(f, 2, true);
+    if (reason === 'next') await next(f, yesterday);
+    if (reason === 'dismiss') f.store.work.clear();
+    if (reason === 'revoked') { f.toggleOff(); await waitFor(() => !f.state()); }
+    const calls = f.calls.length;
+    assert.match(await f.drafts.send(scope), /重新选择/);
+    assert.equal(f.calls.length, calls);
+    f.drafts.edit(scope, '');
+    assert.equal(f.drafts.fillWorkAsk(scope, previous, 1), false);
+    if (reason === 'dismiss') await f.send('昨天派发的任务做完了几项？');
+  }
+});
+
+test('追问不跨话题、页面卸载或重挂，切回原话题不再按旧序号查找', async t => {
+  const f = await phone(t, false);
+  plan(f, '客户回访', ['汇总意见', '校对名单']);
+  await f.store.coord.refresh();
+  const other = f.ledger.threads.createThread(f.scope.botId, f.scope.accountId, randomUUID()).threadId;
+  await f.send('列出全部工作。', { need: 'recap' });
+  const scope = f.store.privateDraftScope();
+  askRow(f, 2, true);
+  const route = new PrivateDrafts(f.store, {}, 'route');
+  const close = route.mount();
+  assert.equal(route.fillWorkAsk(scope, f.state(), 1), true);
+  close();
+  const restored = new PrivateDrafts(f.store, {}, 'route');
+  t.after(restored.mount());
+  assert.equal(restored.hasContent(), false);
+  const calls = f.calls.length;
+  assert.ok(await f.store.selectThread(other));
+  assert.equal(f.drafts.hasContent(), false);
+  assert.ok(await f.store.selectThread(f.threadId));
+  assert.match(await f.drafts.send(scope), /重新选择/);
+  assert.equal(f.calls.length, calls);
+});
+
+test('追问准备期间清空后再编辑，不发旧请求也不冲掉新草稿', async t => {
+  const f = await phone(t);
+  f.record('汇总意见');
+  await f.send('列出全部工作。', { need: 'recap' });
+  const scope = f.store.privateDraftScope(), calls = f.calls.length;
+  askRow(f, 1);
+  const sending = f.drafts.send(scope);
+  f.drafts.edit(scope, '');
+  f.drafts.edit(scope, '新提问');
+  assert.match(await sending, /重新选择/);
+  assert.equal(f.calls.length, calls);
+  assert.equal(f.drafts.current().text, '新提问');
+  assert.equal(f.drafts.current().workAsk, undefined);
 });
 
 test('委托日与活动日按手机时区分别过滤，今天才更新的旧委托不算今天新增', async t => {
@@ -150,7 +283,11 @@ async function allPages(f, expected, query) {
   const ids = [];
   for (let offset = 0; offset < expected.length; offset += 20) {
     if (offset) await next(f, query);
-    const view = f.state().view, shown = f.display();
+    const view = f.state().view;
+    const summary = f.ui.view('WorkView');
+    assert.equal(summary.filter(n => /^(追问|查看原记录) \d+\./.test(n.props.accessibilityLabel)).length, Math.min(3, view.items.length));
+    f.ui.press(summary, /^查看全部查询结果$/);
+    const shown = f.display();
     assert.equal(view.outcome, 'found', JSON.stringify({offset, calls:f.calls.map(c=>c.args.query),frames:f.frames.map(v=>[v.phase,v.outcome,v.items?.length])}));
     assert.equal(view.coverage, 'partial');
     assert.equal(view.count, undefined);

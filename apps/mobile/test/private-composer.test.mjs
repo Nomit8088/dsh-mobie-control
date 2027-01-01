@@ -43,11 +43,12 @@ function fixture(t, width = 360, height = 740, fontScale = 1) {
       useMemo(() => { effect.cleanup?.(); effect.cleanup = fn(); }, deps);
     },
     memo: component => component };
+  const events = {};
   const deps = {
     react, "react/jsx-runtime": { jsx, jsxs: jsx, Fragment: "Fragment" },
     "react-native": { Text: "Text", View: "View", ScrollView: "ScrollView", Pressable: "Pressable",
-      Keyboard: { dismiss() {}, metrics: () => ({ screenY: screen.keyboardTop }) },
-      AppState: { currentState: "active", addEventListener: () => ({ remove() {} }) },
+      Keyboard: { dismiss() {}, metrics: () => ({ screenY: screen.keyboardTop }), isVisible: () => screen.keyboardTop !== undefined },
+      AppState: { currentState: "active", addEventListener(name, fn) { events[name] = fn; return { remove() {} }; } },
       useWindowDimensions: () => screen },
     "expo-file-system": {}, "../../attachments/picker.ts": {}, "../../../modules/dsh-mobile-native/index.ts": { getNativeModule: () => ({}) },
     "../hooks/useLayoutFrame.ts": { useKeyboardOpen: () => screen.keyboardTop !== undefined },
@@ -57,14 +58,18 @@ function fixture(t, width = 360, height = 740, fontScale = 1) {
     "./SessionModelPicker.tsx": { modelEffortLabel: () => "高" },
     "./Motion.tsx": { useHaptics: () => () => {}, ScalePressable: "ScalePressable", BusyIndicator: "ActivityIndicator" },
   };
+  const pending = new Set();
+  const schedule = run => { pending.add(run); return run; };
+  const settle = () => { for (const run of pending) { pending.delete(run); run(); } };
   const load = name => {
     const file = new URL(`../src/ui/codex/${name}.tsx`, import.meta.url);
     const require = createRequire(file);
     if (!compiled.has(name)) compiled.set(name, compileFunction(ts.transpileModule(readFileSync(file, "utf8"),
       { compilerOptions: { jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText,
-    ["require", "exports"]));
+    ["require", "exports", "requestAnimationFrame", "cancelAnimationFrame"]));
     const module = {};
-    compiled.get(name)(id => deps[id] ?? (id.endsWith(".tsx") ? new Proxy({}, { get: (_, key) => key }) : require(id)), module);
+    compiled.get(name)(id => deps[id] ?? (id.endsWith(".tsx") ? new Proxy({}, { get: (_, key) => key }) : require(id)), module,
+      schedule, run => pending.delete(run));
     return module;
   };
   const { CodexComposer } = deps["./Composer.tsx"] = load("Composer");
@@ -87,43 +92,106 @@ function fixture(t, width = 360, height = 740, fontScale = 1) {
       capsule: list.find(n => n.props.style?.borderWidth === 1 && n.props.style?.borderRadius)?.props,
       byLabel: label => list.find(n => label.test(n.props.accessibilityLabel ?? n.props.label ?? ""))?.props };
   };
-  return { draw, props, active, drafts, sends, project, screen };
+  return { draw, props, active, drafts, sends, project, screen, settle, events };
 }
 
-test("empty composer expands on focus, combines model and effort at 360dp, caps six lines at five", t => {
+test("V3 keeps a single-line draft compact on focus and opens model and effort only for multiple lines", t => {
   const { draw } = fixture(t);
   const initial = draw();
   assert.equal(initial.byLabel(/^对话模型/), undefined);
   assert.equal(initial.input.editable, true);
   assert.equal(initial.input.placeholder, "发消息…");
   assert.equal(initial.input.accessibilityLabel, "发送给 鲸 的消息");
-  assert.equal(initial.byLabel(/^发送消息/), undefined);
-  assert.ok(initial.list.findIndex(n => n.type === "TextInput") < initial.list.findIndex(n => n.props.label === "添加附件"));
+  assert.equal(initial.byLabel(/^发送消息/).disabled, true);
+  assert.ok(initial.list.findIndex(n => n.type === "TextInput") > initial.list.findIndex(n => n.props.label === "添加附件"));
   initial.input.onFocus();
   const focused = draw();
   assert.equal(focused.byLabel(/^发送消息/).disabled, true);
-  assert.equal(focused.input.style.paddingVertical, 10);
+  assert.equal(focused.input.style.paddingVertical, 11);
   for (const metric of ["height", "lineHeight", "paddingVertical", "paddingLeft"]) {
     assert.equal(focused.input.style[metric], initial.input.style[metric]);
   }
-  assert.equal(focused.byLabel(/^对话模型/).accessibilityLabel, "对话模型，model，思考强度 高");
+  assert.equal(focused.byLabel(/^对话模型/), undefined);
   assert.equal(focused.byLabel(/^对话思考强度/), undefined);
   assert.equal(focused.input.submitBehavior, "newline");
   assert.equal(focused.input.maxLength, undefined);
   focused.input.onChangeText("1\n2\n3\n4\n5\n6");
   const updated = draw();
-  assert.equal(updated.input.style.height, 5 * updated.input.style.lineHeight + 20);
+  assert.equal(updated.input.style.height, 138);
+  assert.equal(updated.byLabel(/^对话模型/).accessibilityLabel, "对话模型，model");
+  assert.equal(updated.byLabel(/^对话思考强度/).accessibilityLabel, "对话思考强度，高");
   assert.equal(updated.byLabel(/^发送消息/).disabled, false);
   updated.input.onChangeText("测".repeat(64001));
   assert.equal(draw().byLabel(/^发送消息/).disabled, true);
   assert.equal(draw().input.value.length, 64001);
 });
 
-test("wide toolbar exposes both model and effort controls, landscape caps three lines with fullscreen disabled", t => {
+test("V3 compact-width probe keeps the same editor when widening eliminates the original soft wrap", t => {
+  for (const [width, inner] of [[320, 169], [360, 193], [390, 223], [430, 263]]) {
+    const { draw } = fixture(t, width);
+    const render = () => draw({onVoice() {}});
+    const field = render();
+    field.input.onChangeText("测".repeat(18));
+    const probe = () => render().list.find(n => n.props.onTextLayout).props;
+    assert.equal(probe().style.width, inner);
+    assert.equal(probe().importantForAccessibility, "no-hide-descendants");
+    probe().onTextLayout({nativeEvent: {lines:[{}, {}]}});
+    const expanded = render();
+    assert.ok(expanded.byLabel(/^对话模型/));
+    assert.ok(expanded.byLabel(/^对话思考强度/));
+    assert.equal(expanded.key, field.key);
+    expanded.input.onContentSizeChange({nativeEvent: {contentSize:{height:44}}});
+    assert.ok(render().byLabel(/^对话模型/));
+    assert.equal(probe().style.width, inner);
+    expanded.input.onChangeText("短");
+    probe().onTextLayout({nativeEvent: {lines:[{}]}});
+    assert.equal(render().byLabel(/^对话模型/), undefined);
+  }
+});
+
+test("V3 only new follow-up and quote actions focus the editor, stale quote coordinates cannot jump", t => {
+  const { draw, drafts, props, settle, events } = fixture(t);
+  let focuses = 0, blurs = 0;
+  props.focusRequest = 1;
+  const jumped = [];
+  props.onJumpQuote = (id, start) => { jumped.push([id, start]); return true; };
+  draw().input.ref.current = { focus() { focuses++; }, isFocused: () => focuses > 0, blur() { blurs++; } };
+  draw();
+  assert.equal(focuses, 0);
+  props.focusRequest++;
+  draw(); draw();
+  assert.equal(focuses, 0);
+  settle();
+  assert.equal(focuses, 1);
+  events.blur();
+  drafts.quote("scope", { kind: "assistant", messageId: "m1", start: 9, end: 11, text: "引用" });
+  const card = nodes(draw().props.accessory).find(n => n.type === "QuoteCards").props;
+  settle();
+  assert.equal(focuses, 1);
+  events.focus();
+  settle();
+  assert.equal(blurs, 1);
+  assert.equal(focuses, 2);
+  assert.equal(card.onJump(0), true);
+  card.onRemove(0);
+  assert.equal(card.onJump(0), false);
+  props.focusRequest++;
+  draw();
+  props.canEdit = false;
+  props.focusRequest++;
+  draw();
+  props.canEdit = true;
+  draw();
+  settle();
+  assert.equal(focuses, 2);
+  assert.deepEqual(jumped, [["m1", 9]]);
+});
+
+test("wide toolbar exposes both model and effort controls, landscape caps the editor at 54dp with fullscreen disabled", t => {
   const wide = fixture(t, 410, 820);
   let changes = 0;
   wide.props.onModel = () => { changes++; };
-  wide.draw().input.onFocus();
+  wide.draw().input.onChangeText("a\nb");
   wide.draw().byLabel(/^对话模型/).onPress();
   wide.draw().byLabel(/^对话思考强度/).onPress();
   assert.equal(changes, 2);
@@ -131,27 +199,28 @@ test("wide toolbar exposes both model and effort controls, landscape caps three 
   landscape.draw().input.onChangeText("1\n2\n3\n4");
   const { input } = landscape.draw();
   assert.equal(input.disableFullscreenUI, true);
-  assert.equal(input.style.height, input.style.lineHeight * 3 + 2 * input.style.paddingVertical);
+  assert.equal(input.style.height, 54);
+  assert.ok(input.style.height >= 2 * input.style.lineHeight + 2 * input.style.paddingVertical);
   const zoom = fixture(t, 270, 740, 2);
-  zoom.draw().input.onFocus();
+  zoom.draw().input.onChangeText("a\nb");
   assert.equal(zoom.draw().byLabel(/^对话模型/).style({}).minWidth, 44);
   const large = zoom.draw().input.style;
   assert.ok(large.paddingVertical > 0);
   assert.ok(large.height >= large.lineHeight * 2 + large.paddingVertical * 2);
 });
 
-test("native soft wraps include the insets once and the short keyboard viewport caps at three lines", t => {
+test("native soft wraps include the insets once and the keyboard viewport caps the editor at 22 percent", t => {
   const { draw, screen } = fixture(t);
   draw().input.onChangeText("中文输入法的自动换行".repeat(20));
   const measure = height => draw().input.onContentSizeChange({ nativeEvent: { contentSize: { height } } });
   measure(68);
   assert.equal(draw().input.style.height, 68);
   measure(182);
-  assert.equal(draw().input.style.height, 140);
+  assert.equal(draw().input.style.height, 138);
   screen.keyboardTop = 390;
-  assert.equal(draw().input.style.height, 92);
+  assert.equal(draw().input.style.height, Math.floor(390 * 0.22));
   delete screen.keyboardTop;
-  assert.equal(draw().input.style.height, 140);
+  assert.equal(draw().input.style.height, 138);
   measure(44);
   assert.equal(draw().input.style.height, 44);
 });
@@ -179,7 +248,7 @@ test("IME selection and editor identity survive quoting, streaming, stop and a k
     assert.equal(view.input.selection, undefined);
     assert.equal(view.input.submitBehavior, "newline");
     assert.equal(view.input.onSubmitEditing, undefined);
-    assert.equal(view.input.style.height, 68);
+    assert.equal(view.input.style.height, 66);
   }
   assert.deepEqual(drafts.current().selection, selection);
   assert.deepEqual(sends, []);

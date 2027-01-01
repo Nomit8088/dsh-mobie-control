@@ -2,6 +2,7 @@ import type { WorkSource } from "./work-read.ts";
 import type { WorkRecord } from "./work-evidence.ts";
 import type { WorkNoticeHint } from "./work-notice.ts";
 import { type BotCoordMethod } from "@dsh-mobile/protocol";
+import type { DispatchConfigService } from "./dispatch-config-service.ts";
 import type { BotAuthenticatedSession, BotAdmissionController } from "./admission.ts";
 import type { BotLedger } from "./ledger.ts";
 import type { BotDshDispatch } from "./dsh-dispatch.ts";
@@ -26,6 +27,8 @@ export declare class CoordService {
     private readonly readText;
     private readonly publisher;
     private readonly readOrigin?;
+    onFollowChanged?: (session: BotAuthenticatedSession, revision: number, thread?: string, sender?: Peer) => void;
+    followTasks?: DispatchConfigService["tasksForFollow"];
     onArchived?: (owner: Pick<CoordScope, "accountId" | "botId" | "nodeId">, topicThreadId: string) => void;
     private readonly source;
     private readonly checking;
@@ -61,16 +64,16 @@ export declare class CoordService {
     workEvent(conn: Peer, s: BotAuthenticatedSession, hint: WorkNoticeHint, latest: (row: CoordRow) => WorkRecord | undefined): Promise<void>;
     hooks(conn: Peer, session: BotAuthenticatedSession, thread: string, turnId: string, check: () => void, text?: string): Pick<BotSendTurnInput, "coordStatus" | "workFollow" | "verifyDelivery" | "detachDispatch" | "trackDispatch">;
     private decide;
-    rpc(conn: Peer, session: BotAuthenticatedSession, method: BotCoordMethod, raw: unknown): Promise<import("@dsh-mobile/protocol").BotCoordTopic | {
-        goals: import("@dsh-mobile/protocol").BotCoordGoal[];
-        nextCursor?: string;
-        syncedAt: number;
-    } | {
+    rpc(conn: Peer, session: BotAuthenticatedSession, method: BotCoordMethod, raw: unknown): Promise<import("@dsh-mobile/protocol").BotCoordTopic | import("@dsh-mobile/protocol").BotFollowSnapshot | {
         goalId: string;
         events: import("@dsh-mobile/protocol").BotCoordEvent[];
         nextSeq: number;
         hasMore: boolean;
         resetRequired: boolean;
+    } | {
+        goals: import("@dsh-mobile/protocol").BotCoordGoal[];
+        nextCursor?: string;
+        syncedAt: number;
     } | {
         items: import("@dsh-mobile/protocol").BotDispatchPending[];
         nextCursor?: string;

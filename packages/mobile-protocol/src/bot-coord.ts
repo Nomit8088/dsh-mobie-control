@@ -9,6 +9,13 @@ export const BOT_CAP_COORD_VIEW = "bot/v1/coord-view";
 export const BOT_CAP_COORD_TOPICS = "bot/v1/coord-topics";
 /** Optional P6 plan projection and per-item cancellation. */
 export const BOT_CAP_COORD_PLAN = "bot/v1/coord-plan";
+export const BOT_CAP_CHAT_FOLLOW = "bot/v1/chat-follow";
+export const BOT_CHAT_FOLLOW_CHANGED = "chat_follow";
+export const BOT_CHAT_FOLLOW_LIMIT = 128;
+export type BotFollowMode = "off" | "quiet" | "key" | "detail" | "inherit";
+/** Opaque presentation keys. Neither a dispatch address nor an authorization. */
+export interface BotFollowChange { target: string; mode: BotFollowMode; at: number }
+export interface BotFollowSnapshot { threadId: string; revision: number; changes: BotFollowChange[] }
 /** With zero revision and sequence, invalidate only the cross-topic projection. */
 export const BOT_COORD_TOPICS_RESET = "topics";
 export const BOT_COORD_TOPICS_CHANGED = "topics_changed";
@@ -16,7 +23,7 @@ export const BOT_CAP_TASK_PUSH = "bot/v1/task-push";
 export const BOT_COORD_DEFAULT_LIMIT = 20;
 export const BOT_COORD_MAX_LIMIT = 50;
 export const BOT_COORD_PAGE_BYTES = 224 * 1024;
-export const BOT_COORD_RPC_METHODS = ["bot/dispatch/pending", "bot/dispatch/decide", "bot/coord/list", "bot/coord/get", "bot/coord/events", "bot/coord/watch", "bot/coord/topic", "bot/coord/plan", "bot/coord/hold", "bot/coord/cancel"] as const;
+export const BOT_COORD_RPC_METHODS = ["bot/dispatch/pending", "bot/dispatch/decide", "bot/coord/list", "bot/coord/get", "bot/coord/events", "bot/coord/watch", "bot/coord/topic", "bot/coord/plan", "bot/coord/hold", "bot/coord/cancel", "bot/coord/follow"] as const;
 export type BotCoordMethod = typeof BOT_COORD_RPC_METHODS[number];
 export function isBotCoordMethod(method: unknown): method is BotCoordMethod {
   return typeof method === "string" && (BOT_COORD_RPC_METHODS as readonly string[]).includes(method);
@@ -39,6 +46,7 @@ export interface BotCoordRpcArgsMap {
   "bot/coord/get": Thread & { goalId: string };
   "bot/coord/events": Thread & { goalId: string; afterSeq: number; limit?: number };
   "bot/coord/watch": Thread & { enabled: boolean };
+  "bot/coord/follow": Thread & ({ action: "get" } | { action: "set"; expectedRevision: number; target: string; mode: BotFollowMode });
   "bot/coord/plan": Thread & { goalId: string };
   "bot/coord/hold": Thread & { goalId: string; operationId: string; expectedRevision: number; held: boolean };
   "bot/coord/cancel": Thread & { goalId: string; itemId: string; operationId: string; expectedRevision: number };
@@ -78,6 +86,7 @@ export interface BotCoordResults {
   "bot/coord/get": { goal: BotCoordGoal; items: BotCoordItem[]; lastSeq: number; syncedAt: number };
   "bot/coord/events": { goalId: string; events: BotCoordEvent[]; nextSeq: number; hasMore: boolean; resetRequired: boolean };
   "bot/coord/watch": { enabled: boolean };
+  "bot/coord/follow": BotFollowSnapshot;
   "bot/coord/plan": { goalId: string; revision: number; items: BotCoordPlanItem[]; summary: BotCoordPlanSummary; syncedAt: number };
   "bot/coord/hold": { goalId: string; revision: number; held: boolean };
   "bot/coord/cancel": { goalId: string; itemId: string; revision: number; state: "cancelled" | "already-finished" | "unknown" };
@@ -90,6 +99,8 @@ const bool = (x: unknown) => typeof x === "boolean";
 const text = (max: number) => (x: unknown) => typeof x === "string" && x.length > 0 && [...x].length <= max && !x.includes("\0");
 const choice = (...values: string[]) => (x: unknown) => typeof x === "string" && values.includes(x);
 const n = platformInteger;
+const followTarget = (v: unknown) => v === "bot" || typeof v === "string" && /^[a-f0-9]{64}$/.test(v);
+const followMode = (target: unknown) => target === "bot" ? choice("quiet", "key", "detail") : choice("off", "quiet", "key", "detail", "inherit");
 const positive = (x: unknown) => typeof x === "number" && n(x) && x > 0;
 const optional = (x: object, name: string, check: (arg: unknown) => boolean) => Object.hasOwn(x, name) ? { [name]: check } : {};
 const binding = { confirmId: id, turnId: id, toolCallId: text(128), argsDigest: (x: unknown) => typeof x === "string" && /^[0-9a-f]{64}$/.test(x) };
@@ -112,6 +123,8 @@ export function parseBotCoordRpcArgs<M extends BotCoordMethod>(method: M, raw: u
       case "bot/coord/get": return platformExact(x, { threadId, goalId: key });
       case "bot/coord/events": return platformExact(x, { threadId, goalId: key, afterSeq: n, ...limit });
       case "bot/coord/watch": return platformExact(x, { threadId, enabled: bool });
+      case "bot/coord/follow": return x.action === "get" ? platformExact(x, { threadId, action: choice("get") })
+        : platformExact(x, { threadId, action: choice("set"), target: followTarget, mode: followMode(x.target), expectedRevision: n });
       case "bot/coord/plan": return platformExact(x, { threadId, goalId: key });
       case "bot/coord/hold": return platformExact(x, { threadId, goalId: key, operationId: id, expectedRevision: n, held: bool });
       case "bot/coord/cancel": return platformExact(x, { threadId, goalId: key, itemId: key, operationId: id, expectedRevision: n });
@@ -165,6 +178,9 @@ export function parseBotCoordResult<M extends BotCoordMethod>(method: M, raw: un
         && Array.isArray(x.events) && (!x.resetRequired || (!x.hasMore && !x.events.length)) && (!x.hasMore || x.events.length > 0)
         && x.events.every((e, i, all) => e.seq === Number(x.nextSeq) - all.length + i + 1);
       case "bot/coord/watch": return platformExact(x, { enabled: bool });
+      case "bot/coord/follow": return platformExact(x, { threadId, revision: n, changes: v => Array.isArray(v)
+        && v.length <= (BOT_CHAT_FOLLOW_LIMIT + 1) * 8 && v.every(change => object(change)
+          && platformExact(change, { target: followTarget, mode: followMode(change.target), at: n })) });
       case "bot/coord/plan": return platformExact(x, { goalId: key, revision: n, items: rows("itemId", planItem),
         summary: (v: unknown) => object(v) && platformExact(v, { total: n, ready: n, received: n, successful: n, failed: n, blocked: n }), syncedAt: n });
       case "bot/coord/hold": return platformExact(x, { goalId: key, revision: positive, held: bool });

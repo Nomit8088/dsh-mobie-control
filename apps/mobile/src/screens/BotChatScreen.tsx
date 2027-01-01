@@ -73,18 +73,21 @@ import { createNativeSpeechInput } from "../speech/native.ts";
 import { useAppStore } from "../store/AppStoreProvider.tsx";
 import { botAppearancePreference, botPrefKey, botThreadSuggestionKey } from "../store/bot-home-prefs.ts";
 import { replyTurnId, type BotLoadedDeliverable, type BotStoreSnapshot, type BotStore } from "../store/bot-store.ts";
-import { confirmationBinding, type BotHomeTarget } from "../store/bot-home-tasks.ts";
+import { confirmationBinding, dispatchBinding, type BotHomeTarget } from "../store/bot-home-tasks.ts";
 import { ReplyActionStrip } from "../ui/codex/ReplyActionStrip.tsx";
 import { canManageConnector, connectorGuide } from "../store/bot-connector-guide.ts";
 import { planReply, type ReplyPlan } from "../chat/bot-reply-plan.ts";
 import { replyPaintStore, replyRows } from "../chat/bot-reply-view.ts";
 import { privateRecordRows } from "../chat/bot-reply-records.ts";
-import { resolveTaskAnchors } from "../chat/bot-task-anchors.ts";
+import { dispatchTaskCount, resolveTaskAnchors, visibleDispatch, visiblePlan } from "../chat/bot-task-anchors.ts";
+import { DispatchDetail, DispatchTurnCard } from "../ui/codex/DispatchTurnCard.tsx";
+import { useOutcomeDraft } from "../ui/codex/DispatchOutcome.tsx";
+import { ChatTaskInbox } from "../ui/codex/ChatTaskInbox.tsx";
+import { OvernightCatchUp } from "../ui/codex/OvernightCatchUp.tsx";
 import type { ReadingPosition } from "../chat/bot-reading.ts";
 import { PRIVATE_CHAT_V2, DISPATCH_CONFIG } from "../chat/private-chat-variant.ts";
 import { DispatchSheet, PendingDispatchCard } from "../ui/codex/DispatchSheet.tsx";
 import { dispatchTaskStatus } from "../store/private-dispatch.ts";
-import { TaskReceipt } from "../ui/codex/TaskReceipt.tsx";
 import { attachmentLabels, inferAttachmentMimeType } from "../chat/private-attachments.ts";
 import { PrivateChatHeader } from "../ui/codex/PrivateChatHeader.tsx";
 import { PrivateReplyMenu } from "../ui/codex/PrivateReplyMenu.tsx";
@@ -92,7 +95,7 @@ import { usePrivateApprovalLocation } from "../ui/codex/PrivateApprovalLocation.
 import { DictationBar, dictationErrorMessage } from "../ui/codex/DictationBar.tsx";
 import { PrivateComposer, usePrivateDrafts } from "../ui/codex/PrivateComposer.tsx";
 import { PrivateSteps } from "../ui/codex/PrivateSteps.tsx";
-import { PrivateApprovalDetails, PrivateApprovalList, usePendingApprovalIds } from "../ui/codex/PrivateApproval.tsx";
+import { PrivateApprovalCard, PrivateApprovalDetails, PrivateApprovalList, usePendingApprovalIds } from "../ui/codex/PrivateApproval.tsx";
 import { PrivateApprovalHistory } from "../ui/codex/PrivateApprovalHistory.tsx";
 import { AutoReviewSettings } from "../ui/codex/AutoReviewSettings.tsx";
 import type { ApprovalNavigation } from "../store/notification-navigation.ts";
@@ -104,7 +107,7 @@ import { decodeQuotes, encodeQuotes, hasQuote, type ChatQuote } from "../chat/qu
 import { createEmptyBotTasksState } from "../store/bot-tasks.ts";
 import { TASK_FILE_SAVE_WARNING, type BotTaskFileContent } from "../store/bot-task-files.ts";
 import { botDshApprovalTarget, isBotDshTool, isBotRouteApproval, scopedDshHosts, scopedDshTasks } from "../store/bot-dsh-view.ts";
-import { usesLiveConfirmation } from "../chat/private-approval.ts";
+import { currentApproval, usesLiveConfirmation } from "../chat/private-approval.ts";
 import type { PlatformBusinessState } from "../store/platform-business.ts";
 import { resolveBotAppearance } from "../theme/bot-appearance.ts";
 import { useTheme } from "../theme/ThemeProvider.tsx";
@@ -129,7 +132,7 @@ import { BotConfirmationCard } from "../ui/codex/BotConfirmationCard.tsx";
 import { BotCoordCard } from "../ui/codex/BotCoordCard.tsx";
 import { BotCoordTopics } from "../ui/codex/BotCoordTopics.tsx";
 import { WorkView } from "../ui/codex/WorkView.tsx";
-import { BotTaskPushSettings } from "../ui/codex/BotTaskPushSettings.tsx";
+import { BotTaskPushSettings, useChatFollow } from "../ui/codex/BotTaskPushSettings.tsx";
 import { BotPushSettings } from "../ui/codex/BotPushSettings.tsx";
 import { BotMemoryCapsule } from "../ui/codex/BotMemoryCapsule.tsx";
 import { BotReplySources } from "../ui/codex/BotReplySources.tsx";
@@ -183,7 +186,6 @@ import {
   SparkIcon,
   LaptopIcon,
   ThinkIcon,
-  TimelineIcon,
 } from "../ui/codex/icons.tsx";
 import { MarkdownBlock } from "../ui/codex/MarkdownBlock.tsx";
 import { personalBotError, personalBotStateLabel } from "../ui/codex/personal-bot-view.ts";
@@ -220,6 +222,7 @@ import { TopBarBackButton } from "../ui/codex/TopBar.tsx";
 export interface BotChatScreenProps {
   nodeId: string;
   botId: string;
+  covered?: boolean;
   initialSettings?: boolean | undefined;
   onShowChat?: (() => void) | undefined;
   onOpenWorkBot?: (nodeId: string, botId: string) => void;
@@ -415,7 +418,7 @@ function ReplySuggestions({ store, messageId, operationTurn, onInvoke, thread }:
     thread={matches || items.length < BOT_REPLY_ACTION_MAX_ITEMS ? thread : undefined} />;
 }
 
-export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, onShowChat, onOpenWorkBot, onOpenDshReceipt, onOpenDshFile, approvalNavigation }: BotChatScreenProps) {
+export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, onShowChat, onOpenWorkBot, onOpenDshReceipt, onOpenDshFile, approvalNavigation, covered: behindDsh = false }: BotChatScreenProps) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   const { settings, reduceMotion } = useTheme();
@@ -530,12 +533,17 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
   const privateDispatchSnap = useSyncExternalStore(subscribeDispatch, getDispatchSnapshot);
   const [directDispatchOpen, setDirectDispatchOpen] = useState(false);
   const [directDispatchText, setDirectDispatchText] = useState("");
-  const [dispatchTasksSheetOpen, setDispatchTasksSheetOpen] = useState(false);
+  const [focusRequest, requestFocus] = useState(0);
+  const [inbox, setInbox] = useState<"todo" | "overview">();
+  const [taskPage, setTaskPage] = useState<{ context: BotContextV1; turnId: string; initialId: string; full: boolean;
+    returnTo: "inbox" | "home" | "chat" }>();
   const privateScope = PRIVATE_CHAT_V2 ? botStore?.privateDraftScope() ?? null : null;
+  useOutcomeDraft(privateDrafts, privateScope);
+  useLayoutEffect(() => { setInbox(undefined); setTaskPage(undefined); }, [nodeId, botId, active?.connectionSerial]);
   useLayoutEffect(() => {
     setDirectDispatchOpen(false);
     setDirectDispatchText("");
-    setDispatchTasksSheetOpen(false);
+    requestFocus(0);
   }, [privateScope, active?.connectionSerial]);
   const privateBusy = useSyncExternalStore(privateDrafts.subscribe, privateDrafts.hasContent);
   const draftKey = useCallback((thread: string | null) => {
@@ -549,6 +557,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
   useLayoutEffect(() => { draftRef.current = { scope: draftScope, composer }; }, [draftScope, composer]);
   useLayoutEffect(() => { setDrafts(new Map()); }, [draftOwner]);
   const [computerModalOpen, setComputerModalOpen] = useState(false);
+  const [computerApproval, setComputerApproval] = useState<{ id: string; binding: string; revision: number }>();
   const [appForeground, setAppForeground] = useState(() => AppState.currentState === "active");
   const [computerSupport] = useState(() => getNativeBotComputerSupport());
   const overlayState = useSyncExternalStore(
@@ -699,7 +708,9 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
   const dshHosts = !dshSpace ? botHosts : spaceAccess && spaceAccess.context === dshContext && spaceAccess.source === botHosts
     && spaceAccess.space === dshSpace && spaceAccess.revision === spaceRevision ? spaceAccess.hosts : null;
   const dshAuthorized = !!dshHosts?.size;
-  const dispatchSheet = privateDispatchSnap?.sheet.preview && !dshHosts?.has(privateDispatchSnap.sheet.preview.target.hostId)
+  const dispatchScope = useMemo(() => ({ hosts: dshHosts, threadId: dshThread, spaceId: dshSpace }), [dshHosts, dshThread, dshSpace]);
+  const dispatchSheet = privateDispatchSnap && ((privateDispatchSnap.sheet.preview && !visibleDispatch(privateDispatchSnap.sheet.preview, dispatchScope))
+    || (privateDispatchSnap.sheet.plan && !visiblePlan(privateDispatchSnap.sheet.plan, privateDispatchSnap, dispatchScope)))
     ? undefined : privateDispatchSnap?.sheet;
   const routeChoice = dshContext && active?.connectionState === "connected" && !active.offlineReadOnly
     && (dshSpace ? dshAuthorized : botHosts?.size !== 0) ? active.routeChoice : null;
@@ -808,9 +819,8 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
   }, [botStore, botHosts, dshAuthorized, dshContext, dshHosts, dshSpace, spaceRevision, onOpenDshReceipt, onOpenDshFile, showToast]);
 
   const dispatchTaskList = useMemo(() => dispatchConfigEnabled && privateDispatchSnap && dshHosts
-    ? Object.values(privateDispatchSnap.tasks).filter(task => dshHosts.has(task.target.hostId)
-      && task.source.threadId === dshThread && task.source.spaceId === dshSpace).sort((a, b) => b.updatedAt - a.updatedAt) : [],
-  [dispatchConfigEnabled, privateDispatchSnap, dshHosts, dshThread, dshSpace]);
+    ? Object.values(privateDispatchSnap.tasks).filter(task => visibleDispatch(task, dispatchScope)).sort((a, b) => b.updatedAt - a.updatedAt) : [],
+  [dispatchConfigEnabled, privateDispatchSnap, dshHosts, dispatchScope]);
 
   // Foreground read-only polling for active dispatched tasks so status & verification update automatically without manual taps.
   const activeInspectTargets = useMemo(() => {
@@ -888,8 +898,17 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
   const activeThumbnailTurnId = preferChrome ? null : streamingHasComputerActivity
     ? (active?.streaming?.turnId ?? null)
     : latestLiveComputerRecord?.turnId ?? null;
+  const inlineComputer = prefs.inlineComputerKeys.includes(currentBotKey);
+  const previewSetting = prefsStore && <View style={{ flexDirection: "row", alignItems: "center", gap: 12, minHeight: 54 }}>
+    <View style={{ flex: 1 }}>
+      <Text style={text(fonts.body, { color: colors.text })}>在聊天中自动显示电脑画面</Text>
+      <Text style={text(fonts.tiny, { color: colors.textSecondary })}>关闭时可按需全屏查看</Text>
+    </View>
+    <CodexSwitch accessibilityLabel="在聊天中自动显示电脑画面" value={inlineComputer}
+      onValueChange={value => void prefsStore.setInlineComputer(currentBotKey, value).catch(() => showToast("保存电脑画面设置失败", "error"))} />
+  </View>;
   const canPollInlineThumbnail = Boolean(
-    !preferChrome &&
+    inlineComputer && !behindDsh && !preferChrome &&
     botStore &&
     canShowComputerEntry &&
     isConnected &&
@@ -906,18 +925,28 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
   );
   const openComputerModal = useCallback(() => {
     Keyboard.dismiss();
+    setComputerApproval(undefined);
     if (isConnected && botStore) void botStore.refreshComputerStatus().catch(() => undefined);
     setComputerModalOpen(true);
   }, [botStore, isConnected]);
 
+  const screenCard = computerApproval && appForeground && !behindDsh && allowLookup
+    ? currentApproval(active, computerApproval.id) : undefined;
+  const showScreenCard = screenCard && screenCard.turnId === active?.streaming?.turnId
+    && screenCard.revision === computerApproval?.revision && confirmationBinding(screenCard) === computerApproval.binding
+    && (screenCard.review?.hostId || eligibleConfirmations.some(({ confirmation }) => isBotComputerToolName(confirmation.toolName)
+      && confirmationBinding(confirmation) === computerApproval.binding));
+  useLayoutEffect(() => { setComputerApproval(undefined); setComputerModalOpen(false); }, [nodeId, botId, active?.connectionSerial, active?.activeThreadId]);
+
   // Wipe volatile in-memory thumbnail immediately when the live turn expires or session changes.
   useEffect(() => {
-    if (!canShowComputerEntry || revoked || !isConnected || !activeThumbnailTurnId) {
+    if (!inlineComputer || !appForeground || !canShowComputerEntry || revoked || !isConnected || !activeThumbnailTurnId
+      || !active?.computer?.daemonOnline || active.computer.screenLocked || !active.computer.tccReady) {
       setLiveThumb(null);
       return;
     }
     setLiveThumb(prev => (prev && prev.turnId !== activeThumbnailTurnId ? null : prev));
-  }, [activeThumbnailTurnId, canShowComputerEntry, isConnected, revoked]);
+  }, [activeThumbnailTurnId, canShowComputerEntry, isConnected, revoked, inlineComputer, appForeground, active?.computer]);
 
   // Periodically sync downscaled 480px JPEG thumbnails strictly in volatile RAM while Bot operates Mac
   // and Tailnet is ALREADY ready (never auto-activates Tailscale for pure-Bot accounts).
@@ -966,11 +995,11 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
           ticket: opened.ticket,
           generation: platformAccount?.currentGeneration() ?? null,
         });
+        localSessionId = started?.localSessionId ?? null;
         if (cancelled || !started) {
           cleanup();
           return;
         }
-        localSessionId = started.localSessionId;
         setThumbSyncing(true);
 
         const pollOnce = async () => {
@@ -1334,12 +1363,13 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
   // History includes tool-only assistant records. Keep rows that carry reply cards or a preview.
   const stepMessages = useMemo(() => new Set(PRIVATE_CHAT_V2 ? active?.privateOperations?.filter(op =>
     op.source.threadId === spaceThreadId && op.steps.length).map(op => op.source.sourceMessageId) : []), [active?.privateOperations, spaceThreadId]);
+  const follow = useChatFollow(active, dispatchTaskList, coord?.goals, privateDispatchSnap?.plans);
   const transcriptMessages = useMemo(() => (active?.messages ?? []).filter(message =>
-    (sameRecoveryTopic || message.messageId !== recoveryMessageId) && (
+    follow.visible(message) && (sameRecoveryTopic || message.messageId !== recoveryMessageId) && (
     message.role === "user" || message.text.trim() || message.truncated || message.deliverables?.length || stepMessages.has(message.messageId) ||
     message.dshDispatches?.some(receipt => dshHosts?.has(receipt.hostId)) || message.sources?.length ||
     message.memoryEvents?.length || message.threadSuggestion || computerRecordByMessageId.has(message.messageId))
-  ), [active?.messages, computerRecordByMessageId, dshHosts, stepMessages, sameRecoveryTopic, recoveryMessageId]);
+  ), [active?.messages, computerRecordByMessageId, dshHosts, stepMessages, sameRecoveryTopic, recoveryMessageId, follow]);
   const haptic = useHaptics();
   const [turnFocus, setTurnFocus] = useState({ key: "", pulse: 0 });
   const [focusPulse, setFocusPulse] = useState(0);
@@ -1355,30 +1385,31 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
   };
   const locatedMessages = useMemo(() => new Map(transcriptMessages.map(message => [message.messageId, message] as const)), [transcriptMessages]);
   const reviewMessage = review && showKnowledge ? locatedMessages.get(review.messageId) : undefined;
-  // Anchor each dispatched task below the Bot's reply for that turn (matching Cetus-Chat-V2.html),
-  // using both live/server turnId bindings and authenticated `privateOperations` links.
+  // Keep the original reply as the anchor even after a receipt arrives.
   const taskAnchors = useMemo(() => {
     if (!DISPATCH_CONFIG || !privateDispatchSnap) {
-      return { byMessageId: new Map<string, DispatchWireTask[]>(), unanchored: [] as DispatchWireTask[] };
+      return { byMessageId: new Map<string, DispatchWireTask[]>(), unanchored: [] as DispatchWireTask[],
+        turnByMessageId: new Map<string, string>(), pendingMessageId: undefined };
     }
     return resolveTaskAnchors({
       messages: transcriptMessages,
       locatedMessages,
       tasks: dispatchTaskList,
+      sheet: dispatchSheet,
       privateOperations: active?.privateOperations,
       threadId: approvalThreadId ?? null,
       turnIdFor: replyTurnId,
     });
-  }, [active?.privateOperations, approvalThreadId, locatedMessages, privateDispatchSnap, dispatchTaskList, transcriptMessages]);
+  }, [active?.privateOperations, approvalThreadId, locatedMessages, privateDispatchSnap, dispatchSheet, dispatchTaskList, transcriptMessages]);
   const coreRows = useMemo(() => buildBotTranscriptRows({
-    ...(coord && { reports: coord.goals.flatMap(g => g.events), messageTimes: new Map(transcriptMessages.map(m => [m.messageId,m.createdAt])) }),
+    ...(coord && { reports: follow.reports, messageTimes: new Map(transcriptMessages.map(m => [m.messageId,m.createdAt])) }),
     messageIds: transcriptMessages.map(message => message.messageId),
     confirmationIds: visibleConfirmations.map(entry => entry.confirmation.confirmId),
     streaming: active?.streaming != null,
     reconnecting: isReconnecting,
     showRecovery: Boolean(recoveryRequest && !revoked && !recoveryInline),
     showTailHistory: !recentHistory && hasHistoryPage,
-  }), [coord?.goals, transcriptMessages, isStreaming, hasHistoryPage, isReconnecting, recentHistory, recoveryInline, recoveryRequest, revoked, visibleConfirmations]);
+  }), [coord?.goals, follow.reports, transcriptMessages, isStreaming, hasHistoryPage, isReconnecting, recentHistory, recoveryInline, recoveryRequest, revoked, visibleConfirmations]);
   const stream = active?.streaming;
   const baseRows = useMemo(() => !replyScope ? coreRows : privateRecordRows(coreRows, locatedMessages, spaceThreadId,
     stream?.turnId, active?.privateOperations, privateCards, replyTurnId),
@@ -1426,12 +1457,12 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
     return roles;
   }, [historyRows, locatedMessages, streamIndex, extraChapters]);
   const readingScope = replyScope?.key ?? draftScope;
-  const positions = useMemo(() => new Map<string, ReadingPosition>(), [draftOwner, active?.connectionSerial, revoked]);
+  const positions = privateDrafts.positions;
   const [menu, setMenu] = useState<{ scope: string; messageId: string; position: ReadingPosition } | null>(null);
   useLayoutEffect(() => { setMenu(null); }, [readingScope]);
   const menuMessage = menu?.scope === readingScope && !revoked ? locatedMessages.get(menu.messageId) : null;
-  const reading = useBotReading({ scope: readingScope, rows: transcriptRows, listRef: transcriptRef,
-    bodyRevision: active?.replyBodyRevision ?? 0, reduceMotion, enabled: true, positions: replyScope ? positions : undefined });
+  const reading = useBotReading({ scope: readingScope, positionScope: privateScope ?? undefined, rows: transcriptRows, listRef: transcriptRef,
+    bodyRevision: active?.replyBodyRevision ?? 0, reduceMotion, enabled: !behindDsh, positions: replyScope ? positions : undefined });
   const edge = useLiveEdge({ scope: readingScope,
     latest: latestId, streaming: !!active?.streaming, ready: isConnected && !active?.loadingHistory },
     reading.showLatest, `${latestId}:${active?.streaming?.lastSeq ?? 0}`);
@@ -1773,15 +1804,29 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
     return () => controller.abort();
   }, [request, botStore, appForeground, chatConnector, detailsOpen]);
   useEffect(() => { setChatConnector(null); }, [request]);
-  const location = usePrivateApprovalLocation({ store: botStore, scope: readingScope, navigation: approvalNavigation,
-    threadId: spaceThreadId, rows: transcriptRows, reading, foreground: appForeground, allowLookup,
-    blocked: taskCenterOpen || detailsOpen || quickOpen || !!menuMessage || threadsOpen || attachmentSheetOpen || approvalSheetOpen || selectionOpen
+  const covered = behindDsh || !!taskPage || !!inbox || taskCenterOpen || detailsOpen || quickOpen || !!menuMessage || threadsOpen || attachmentSheetOpen || approvalSheetOpen || selectionOpen
       || previewState.visible || !!taskFilePreview || deliverablesSheetOpen || memoryScreen.visible || !!chatConnector
       || skillsOpen || spacesScreenOpen || spacePickerOpen || transferSheetOpen || !!reviewMessage || computerModalOpen || schedulesOpen
-      || (!!modelPickerContext && modelPickerContext === active?.context) || !!queueContext || (!!coordCenter && (coordTopics || !!topicAccessNotice)),
+      || (!!modelPickerContext && modelPickerContext === active?.context) || !!queueContext || (!!coordCenter && (coordTopics || !!topicAccessNotice))
+      || !!dispatchSheet?.open || directDispatchOpen;
+  const location = usePrivateApprovalLocation({ store: botStore, scope: readingScope, navigation: approvalNavigation,
+    threadId: spaceThreadId, rows: transcriptRows, reading, foreground: appForeground, allowLookup, blocked: covered,
     unavailable: () => showToast(allowLookup ? "未能定位原审批，请在审批记录中核对" : "当前话题中未找到这项审批", "warn") });
   const homeTarget = homeLocation && homeLocation.context === active?.context && appForeground && !approvalNavigation
     && homeLocation.target.origin.threadId === spaceThreadId ? homeLocation.target : undefined;
+  const showTask = (turnId: string, initialId: string, target?: BotHomeTarget) => {
+    if (!active?.context || !privateDispatchSnap || revoked || !appForeground) return;
+    const index = transcriptRows.findIndex(row => row.messageId && taskAnchors.turnByMessageId.get(row.messageId) === turnId
+      && (!row.section || row.section.last));
+    if (index >= 0 && !target?.returnToInbox) {
+      setTurnFocus(previous => ({ key: transcriptRows[index]!.key, pulse: previous.pulse + 1 }));
+      reading.scrollToIndex(index, 0.75);
+    }
+    if (target && !target.presentation) return;
+    setTaskPage({ context: active.context, turnId, initialId: target?.group ? "" : initialId, full: target?.presentation === "full",
+      returnTo: target?.returnToInbox ? "inbox" : target ? "home" : "chat" });
+  };
+  useLayoutEffect(() => { setTaskPage(undefined); }, [privateScope, revoked, active?.context]);
   const focusApproval = useMemo(() => {
     const link = homeTarget?.link;
     return link?.kind === "pending" ? (row: (typeof coordPending)[number]) => row.preview.hostId === link.hostId
@@ -1795,13 +1840,13 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
     setHomeLocation(undefined);
     if (link.kind === "card" || link.kind === "live") location.locate(origin.confirmId!);
     if (link.kind === "managed" && dshHosts?.has(link.hostId) && taskState.detail?.taskId === link.taskId) setTaskCenterOpen(true);
-    if (link.kind === "dispatch" && dshHosts?.has(link.hostId)) {
-      const entry = [...taskAnchors.byMessageId].find(([, tasks]) => tasks.some(t => t.attemptId === link.attemptId));
-      const index = entry ? transcriptRows.findLastIndex(row => row.messageId === entry[0]) : -1;
-      if (index >= 0) {
-        setTurnFocus(previous => ({ key: transcriptRows[index]!.key, pulse: previous.pulse + 1 }));
-        reading.scrollToIndex(index, 0.75);
-      }
+    if (link.kind === "dispatch") {
+      const task = dispatchTaskList.find(t => t.attemptId === link.attemptId && dispatchBinding(t) === link.binding && t.revision >= link.revision);
+      if (task?.source.turnId) showTask(task.source.turnId, task.attemptId, homeTarget);
+      else showToast("无法核实原任务或审批，请返回刷新", "warn");
+    }
+    if (link.kind === "preview" && link.state === "waiting" && dshHosts?.has(link.hostId)) {
+      showTask(link.turnId, link.previewId, homeTarget);
     }
   }, [homeLocation, homeTarget]);
   const stopId = stream?.turnId ?? (isAwaitingReply && active?.inFlightRequest?.threadId === spaceThreadId
@@ -1816,6 +1861,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
     replyScope, privateScope, privateDrafts, botStore, spacesSnapshot, botRunRoles, locatedMessages, turnFocus, edge.fresh,
     title, avatar, accessory, colors, fonts, windowWidth, showToast, pluginClipboard, handleCopyText, handleOpenDeliverable,
     active?.computer, active?.computerStateMode, computerRecordByMessageId, liveThumb, overlayState, openComputerModal,
+    inlineComputer, threadCapsule.label, insets.bottom, dispatchScope,
     dshHosts, dshSpace, onOpenDshReceipt, active?.undoneMemoryEventIds, supportsMemory, threadSuggestion, request, guide,
     appForeground, recoveryMessageId, active?.privateOperations, reading.capture, handleThreadSuggestion, platformOverlay,
     isConnected, offlineReadOnly, revoked, canShowComputerEntry, privateDispatchSnap, taskAnchors, showKnowledge, knowledge, latestId,
@@ -1918,7 +1964,6 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
       return;
     }
     setQuickOpen(false);
-    setDispatchTasksSheetOpen(false);
     const { text } = privateDrafts.current();
     if (text.trim()) {
       void botStore.privateDispatch.openFromOrigin({ kind: "direct", text }, { draftSnapshot: text });
@@ -2210,7 +2255,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
     }
   };
   const renderTranscriptItem = ({ item, index }: { item: BotTranscriptRow; index: number }) => {
-    if (item.kind === "date") return <Text style={text(fonts.tiny, { textAlign: "center", color: colors.textSecondary })}>{item.date}</Text>;
+    if (item.kind === "date") return <Text style={text(fonts.micro, { textAlign: "center", color: colors.textTertiary })}>{item.date}</Text>;
     if (item.kind === "operation" && item.turnId) return <>
       {!item.groupedSteps && <PrivateSteps store={botStore} turnId={item.turnId} />}
       {actionsEnabled && <ReplySuggestions store={botStore} operationTurn={item.turnId} onInvoke={invokeAction} />}
@@ -2239,7 +2284,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
       const view = lastTool && humanizeBotTool(lastTool);
       const summary = view ? (view.detail ? `${view.label} · ${view.detail}` : view.label)
         : isThisBotOperatingMac ? "Bot 正在操作 Mac 虚拟副屏…" : "查看 Mac 虚拟副屏";
-      return <BotComputerPreviewCard mode="live_operating" stateMode={active.computerStateMode === "bot_active" && !isThisBotOperatingMac ? null : active.computerStateMode}
+      return <BotComputerPreviewCard mode="live_operating" compact={!inlineComputer} stateMode={active.computerStateMode === "bot_active" && !isThisBotOperatingMac ? null : active.computerStateMode}
         display={active.computer.display} syncingLive={thumbSyncing} summary={summary}
         thumbnailUri={!preferChrome && liveThumb?.turnId === active.streaming?.turnId ? liveThumb?.dataUri : null}
         tailnetHint={preferChrome ? "点击查看 Mac 专属 Chrome，接管后可登录"
@@ -2256,7 +2301,11 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
         return <View collapsable={false} ref={view => location.bind(id, view)}>
           <PrivateApprovalHistory key={readingScope} store={botStore} turnId={item.turnId} cards={item.approvals} pendingIds={pending}
             streaming={streaming} splitHosts={item.splitHosts} focusPulse={pulse} onDetailChange={setApprovalSheetOpen}
-            preview={controls && streaming ? livePreview() : null} onOpenComputer={controls ? openComputerModal : undefined} />
+            preview={controls && streaming && inlineComputer ? livePreview() : null} onOpenComputer={controls ? confirmId => {
+              openComputerModal();
+              const card = confirmId && item.approvals?.find(row => row.confirmId === confirmId);
+              if (card && streaming) setComputerApproval({ id: card.confirmId, binding: confirmationBinding(card), revision: card.revision });
+            } : undefined} />
         </View>;
       }
       const entry = visibleConfirmations.find(candidate => candidate.confirmation.confirmId === id);
@@ -2331,6 +2380,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
           return (
             <View style={{ alignSelf: "flex-start", width: grouped ? "100%" : "94%" }}>
               <BotComputerPreviewCard
+                compact={!inlineComputer}
                 mode={canOpenLive ? "live_completed" : "expired_locked"}
                 stateMode={canOpenLive ? active?.computerStateMode : null}
                 display={active?.computer?.display ?? null}
@@ -2403,41 +2453,6 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
             {msg.turnError.message}
           </Text>
         ) : null}
-      {DISPATCH_CONFIG && botStore && privateDispatchSnap ? (taskAnchors.byMessageId.get(msg.messageId) ?? [])
-          .map(task => (
-            <TaskReceipt
-              key={task.attemptId}
-              task={task}
-              expanded={privateDispatchSnap.expandedTaskIds.includes(task.attemptId)}
-              controller={botStore.privateDispatch}
-              extraCalls={privateDispatchSnap.extraCalls[task.attemptId]}
-              callsCursor={privateDispatchSnap.callsCursor[task.attemptId]}
-              callsDone={privateDispatchSnap.callsDone[task.attemptId]}
-              callsBusy={privateDispatchSnap.callsBusy[task.attemptId]}
-              callsError={privateDispatchSnap.callsError[task.attemptId]}
-              inspecting={Boolean(privateDispatchSnap.inspectingTaskIds?.includes(task.attemptId))}
-              openingWorkbench={privateDispatchSnap.resolvingWorkbenchId === task.attemptId}
-              onRecheck={task.delivery === "queued" && task.result === "paused" ? () => {
-                void botStore.privateDispatch.openFromOrigin({
-                  kind: "recheck",
-                  dispatchId: task.dispatchId,
-                  attemptId: task.attemptId,
-                  ...(task.queue ? { queueRevision: task.queue.revision } : {}),
-                }, { messageId: msg.messageId });
-              } : (task.result === "failed" || task.result === "not_sent") && task.source.sourceMessageId.startsWith("user:") ? () => {
-                void botStore.privateDispatch.openFromOrigin({
-                  kind: "message",
-                  turnId: task.source.sourceMessageId.slice(5),
-                  userMessageId: task.source.sourceMessageId,
-                }, { messageId: task.source.sourceMessageId });
-              } : undefined}
-              onRemoveWaiting={task.delivery === "queued" && task.queue && task.boundSessionId ? () => {
-                void botStore.privateDispatch.removeWaitingPersonalItem(
-                  task.target.hostId, task.boundSessionId!, task.queue!.itemId, task.queue!.revision,
-                );
-              } : undefined}
-            />
-          )) : null}
         {msg.role === "assistant" && msg.memoryEvents?.length && supportsMemory ? (
           <BotMemoryCapsule
             events={msg.memoryEvents}
@@ -2519,6 +2534,10 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
             ))}
           </View>
         ) : null}
+        {dispatchConfigEnabled && dshAuthorized && privateDispatchSnap && msg.role === "assistant" &&
+          <DispatchTurnCard store={botStore} snapshot={privateDispatchSnap} scope={dispatchScope} tasks={taskAnchors.byMessageId.get(msg.messageId) ?? []}
+            messageId={msg.messageId} turnId={taskAnchors.turnByMessageId.get(msg.messageId)} bottomInset={insets.bottom}
+            name={title} avatar={avatar} accessory={accessory} threadTitle={threadCapsule.label} />}
         </View>
     </>;
     if (grouped) {
@@ -2526,6 +2545,8 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
       const threadSpace = spaceThreadId ? spacesSnapshot.threadRoutes[spaceThreadId] : undefined;
       const space = route?.threadId === spaceThreadId ? route : threadSpace;
       return <BotReplyGroup scope={grouped} spaceKey={JSON.stringify([space?.spaceId, space?.contextId])}
+        taskCard={taskAnchors.byMessageId.has(msg.messageId) || taskAnchors.pendingMessageId === msg.messageId || Boolean(msg.dispatchReceipt)}
+        detailed={Boolean(msg.sources?.length || msg.deliverables?.length || msg.dshDispatches?.length || msg.dispatchReceipt || taskAnchors.byMessageId.has(msg.messageId))}
         actions={actionsEnabled && !msg.dispatchReceipt && msg.messageId === latestId && <ReplySuggestions store={botStore} messageId={msg.messageId}
           operationTurn={item.turnId ?? replyTurnId(msg)}
           onInvoke={invokeAction} thread={threadSuggestion?.messageId === msg.messageId ? {
@@ -2545,7 +2566,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
       <View style={{ gap: metrics.space.xs }}>
         <ChatReveal enter={edge.fresh === msg.messageId}>
           <ChatBubbleRow privateChat role={msg.role} content={msg.text} time={msg.createdAt} truncated={msg.truncated}
-            privateWidth={replyScope ? (windowWidth <= 370 ? "87%" : "82%") : undefined}
+            privateWidth={replyScope ? "85%" : undefined}
             onSelectionChange={replyScope ? setSelectionOpen : undefined}
             attachments={msg.attachments?.length ? msg.attachments.map(file => {
               const isImage = isBotChatImageMimeType(file.mimeType);
@@ -2622,7 +2643,8 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
         (previewState.loaded.mimeType.startsWith("text/") || previewState.loaded.mimeType === "application/json")),
   );
   const transcriptContent = PRIVATE_CHAT_V2 ? [styles.transcriptContent,
-    { paddingHorizontal: windowWidth <= 370 ? 12 : 16, maxWidth: 692, width: "100%" as const, alignSelf: "center" as const }] : styles.transcriptContent;
+    { paddingTop: 16, paddingBottom: 14, paddingHorizontal: windowWidth <= 354 ? 12 : 16, maxWidth: 692,
+      width: "100%" as const, alignSelf: "center" as const }] : styles.transcriptContent;
 
   return (
     <View style={[styles.screen, { backgroundColor: colors.bg, ...screenEdges(insets) }]}>
@@ -2630,6 +2652,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
         accessibilityElementsHidden={taskCenterOpen}
         importantForAccessibility={taskCenterOpen ? "no-hide-descendants" : "auto"}>
       {PRIVATE_CHAT_V2 ? <PrivateChatHeader name={title} avatar={avatar} accessory={accessory}
+        topic={threadCapsule.label} taskCount={canShowHeaderTasks ? dispatchTaskCount(dispatchTaskList, privateDispatchSnap, dispatchScope) : undefined}
         online={isConnected && !offlineReadOnly && appForeground} pending={pending.length} busy={isStreaming || isAwaitingReply}
         status={!appForeground ? "已暂停" : active?.cancellingTurnId ? "正在停止…" : isAwaitingReply ? "正在等待回复…" : statusLabel}
         signals={{ composing: composing || listening, idle: appForeground && isConnected && !offlineReadOnly && !active?.inFlightRequest && !isStreaming && !pending.length,
@@ -2637,17 +2660,10 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
         uncertain={hasUnknownTurn || !!privateCards?.some(card => card.execution === "unknown")
            || (dispatchConfigEnabled && (dispatchStatus?.tone === "warn" || Boolean(dispatchSheet?.unverifiedOperationId)))}
         tasks={headerTaskLabel}
-        onTasks={canShowHeaderTasks ? () => {
-          Keyboard.dismiss();
-          if (dispatchConfigEnabled && (!canShowTasksMenu || dispatchTaskList.length > 0 || hasPendingDispatchPreview)) {
-            setDispatchTasksSheetOpen(true);
-          } else {
-            openTaskCenter();
-          }
-        } : undefined}
+        onTasks={canShowHeaderTasks || (allowLookup && !revoked) ? () => { Keyboard.dismiss(); setInbox("overview"); } : undefined}
         onThreads={supportsThreads && !revoked ? openThreadsSheet : undefined}
         onOpenSettings={avatarSettings}
-        onPending={() => { Keyboard.dismiss(); if (pending.length === 1) location.locate(pending[0]!); else location.setList("pending"); }}
+        onPending={() => { Keyboard.dismiss(); if (pending.length === 1) location.locate(pending[0]!); else setInbox("todo"); }}
         onBack={() => { privateDrafts.cancel(); Keyboard.dismiss(); back(); }}
         onMore={() => { Keyboard.dismiss(); setQuickOpen(true); }} /> :
       <View style={[styles.header, { backgroundColor: colors.bg, borderBottomColor: colors.border }]}>
@@ -2918,6 +2934,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
         <FlatList
           key={readingScope}
           ref={transcriptRef}
+          showsVerticalScrollIndicator={!PRIVATE_CHAT_V2}
           inverted
           data={transcriptRows}
           keyExtractor={item => item.key}
@@ -2967,7 +2984,15 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
         )}
         </View>
         {work && workState && active && isConnected && !revoked && !offlineReadOnly && appForeground && (
-          <WorkView state={workState} onDismiss={work.clear} onConnections={openConnections}
+          <WorkView state={workState} onDismiss={work.clear} onConnections={openConnections} composing={composing}
+            bottomInset={insets.bottom} title={`${title} · ${threadCapsule.label}`}
+            onAsk={ordinal => {
+              if (work.getSnapshot() !== workState) return;
+              if (PRIVATE_CHAT_V2) {
+                if (privateDrafts.fillWorkAsk(privateScope, workState, ordinal)) requestFocus(value => value + 1);
+                else showToast(privateDrafts.hasContent() ? '请先处理当前草稿，再选择追问。' : '暂时无法追问，请重新核对查询结果。', 'warn');
+              } else if (!draftRef.current.composer.text && !draftRef.current.composer.quotes.length) updateDraft(`第 ${ordinal} 项现在怎么样了？`);
+            }}
             canOpen={ordinal => botStore.canOpenWorkEntry(workState, ordinal)} onShown={view => {
             work.shownView(view);
             if (work.preview && view.phase === 'final' && view.outcome === 'found' && view.items.length === 1
@@ -2985,45 +3010,21 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
             void botStore.openWorkEntry(workState, ordinal, (node, bot) => onOpenWorkBot?.(node, bot), onOpenDshReceipt);
           }} />
         )}
-        {DISPATCH_CONFIG && botStore && privateDispatchSnap && taskAnchors.unanchored.length > 0 ? (
-          <View style={{ paddingHorizontal: metrics.space.lg, paddingBottom: metrics.space.xs, gap: metrics.space.xs }}>
-            {taskAnchors.unanchored.map(task => (
-              <TaskReceipt
-                key={task.attemptId}
-                task={task}
-                expanded={privateDispatchSnap.expandedTaskIds.includes(task.attemptId)}
-                controller={botStore.privateDispatch}
-                extraCalls={privateDispatchSnap.extraCalls[task.attemptId]}
-                callsCursor={privateDispatchSnap.callsCursor[task.attemptId]}
-                callsDone={privateDispatchSnap.callsDone[task.attemptId]}
-                callsBusy={privateDispatchSnap.callsBusy[task.attemptId]}
-                callsError={privateDispatchSnap.callsError[task.attemptId]}
-                inspecting={Boolean(privateDispatchSnap.inspectingTaskIds?.includes(task.attemptId))}
-                openingWorkbench={privateDispatchSnap.resolvingWorkbenchId === task.attemptId}
-                onRecheck={task.delivery === "queued" && task.result === "paused" ? () => {
-                  void botStore.privateDispatch.openFromOrigin({
-                    kind: "recheck",
-                    dispatchId: task.dispatchId,
-                    attemptId: task.attemptId,
-                    ...(task.queue ? { queueRevision: task.queue.revision } : {}),
-                  });
-                } : undefined}
-                onRemoveWaiting={task.delivery === "queued" && task.queue && task.boundSessionId ? () => {
-                  void botStore.privateDispatch.removeWaitingPersonalItem(
-                    task.target.hostId, task.boundSessionId!, task.queue!.itemId, task.queue!.revision,
-                  );
-                } : undefined}
-              />
-            ))}
-          </View>
-        ) : null}
-        {dispatchConfigEnabled && botStore && dispatchSheet?.preview && !dispatchSheet.open ? (
+        {dispatchConfigEnabled && botStore && dispatchSheet?.preview && !dispatchSheet.open && !taskAnchors.pendingMessageId ? (
           <View style={{ paddingHorizontal: metrics.space.lg, paddingBottom: metrics.space.xs }}>
             <PendingDispatchCard controller={botStore.privateDispatch} state={dispatchSheet} />
           </View>
         ) : null}
         {showKnowledge && <KnowledgeChatBar store={botStore} knowledge={knowledge} open={openKnowledge} notify={showToast} />}
-        {PRIVATE_CHAT_V2 ? <PrivateComposer drafts={privateDrafts} store={botStore} title={title}
+        {PRIVATE_CHAT_V2 ? <PrivateComposer drafts={privateDrafts} store={botStore} title={title} focusRequest={focusRequest}
+          onJumpQuote={(messageId, start = 0) => {
+            const index = transcriptRows.findIndex(row => (row.messageId === messageId || (row.turnId && `turn:${row.turnId}` === messageId))
+              && (row.kind === "message" || row.kind === "streaming") && (row.start ?? 0) <= start);
+            if (index < 0) return false;
+            reading.scrollToIndex(index, 0.5);
+            setTurnFocus(previous => ({ key: transcriptRows[index]!.key, pulse: previous.pulse + 1 }));
+            return true;
+          }}
           canEdit={isConnected && !offlineReadOnly && !revoked && !noAssignedModels}
           canSend={!hasUnknownTurn && !isSending && !isAwaitingReply && !isStreaming}
           onStop={stopId && isConnected && privateScope && (!stream || stream.threadId === spaceThreadId) ? stopPrivate : undefined}
@@ -3129,65 +3130,13 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
       </KeyboardViewport>
       </View>
 
-      {dispatchConfigEnabled && botStore && dispatchSheet?.open && (
+      {!behindDsh && dispatchConfigEnabled && botStore && dispatchSheet?.open && (
         <DispatchSheet
           controller={botStore.privateDispatch}
           state={dispatchSheet}
+          onDetail={showTask}
           bottomInset={insets.bottom}
         />
-      )}
-      {dispatchConfigEnabled && dshAuthorized && botStore && dispatchTasksSheetOpen && (
-        <CodexSheet
-          visible={dispatchTasksSheetOpen}
-          title="电脑任务"
-          subtitle="本话题的派发请求与电脑任务状态"
-          bottomInset={insets.bottom}
-          onClose={() => setDispatchTasksSheetOpen(false)}
-        >
-          <View style={{ paddingHorizontal: metrics.space.xl, gap: metrics.space.sm, paddingBottom: metrics.space.md }}>
-            {dispatchSheet?.preview ? (
-              <PendingDispatchCard
-                controller={botStore.privateDispatch}
-                state={dispatchSheet}
-                onOpen={() => { setDispatchTasksSheetOpen(false); void botStore.privateDispatch.reopen(); }}
-              />
-            ) : null}
-            {dispatchTaskList.length > 0 ? dispatchTaskList.map(task => (
-              <TaskReceipt
-                key={task.attemptId}
-                task={task}
-                expanded={Boolean(privateDispatchSnap?.expandedTaskIds.includes(task.attemptId))}
-                controller={botStore.privateDispatch}
-                extraCalls={privateDispatchSnap?.extraCalls[task.attemptId]}
-                callsCursor={privateDispatchSnap?.callsCursor[task.attemptId]}
-                callsDone={privateDispatchSnap?.callsDone[task.attemptId]}
-                callsBusy={privateDispatchSnap?.callsBusy[task.attemptId]}
-                callsError={privateDispatchSnap?.callsError[task.attemptId]}
-                inspecting={Boolean(privateDispatchSnap?.inspectingTaskIds?.includes(task.attemptId))}
-                openingWorkbench={privateDispatchSnap?.resolvingWorkbenchId === task.attemptId}
-                onRecheck={task.delivery === "queued" && task.result === "paused" ? () => {
-                  setDispatchTasksSheetOpen(false);
-                  void botStore.privateDispatch.openFromOrigin({
-                    kind: "recheck",
-                    dispatchId: task.dispatchId,
-                    attemptId: task.attemptId,
-                    ...(task.queue ? { queueRevision: task.queue.revision } : {}),
-                  });
-                } : undefined}
-              />
-            )) : <Hint>本话题暂无已派发的电脑任务。直接发消息告诉 {title} 要执行的项目任务，会自动弹出配置确认卡。</Hint>}
-            {canShowTasksMenu ? (
-              <SheetRow
-                icon={<TimelineIcon size={18} color={colors.textSecondary} />}
-                title="打开任务中心"
-                note={tasksMenuSubtitle}
-                onPress={() => { setDispatchTasksSheetOpen(false); openTaskCenter(); }}
-              />
-            ) : null}
-            {dispatchConfigEnabled && <SheetRow icon={<ArrowUpIcon size={18} color={colors.replyActionInk} />}
-              title="手动派发电脑任务" note={dispatchNote} accessibilityLabel={`手动派发电脑任务，${dispatchNote}`} onPress={openDirectDispatch} />}
-          </View>
-        </CodexSheet>
       )}
       {dispatchConfigEnabled && directDispatchOpen && (
         <CodexSheet
@@ -3237,6 +3186,22 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
           </View>
         </CodexSheet>
       )}
+      {PRIVATE_CHAT_V2 && <OvernightCatchUp active={active} foreground={appForeground} tasks={dispatchTaskList} plans={privateDispatchSnap?.plans}
+        blocked={!!(covered || approvalNavigation || homeLocation || locatingHome || initialSettings || location.detail || location.list || taskCenterRequested)}
+        renderPlan={(group, close) => privateDispatchSnap && group[0]?.source.turnId && <DispatchTurnCard store={botStore} snapshot={privateDispatchSnap} onChat={close}
+          scope={dispatchScope} tasks={group} messageId={group[0].source.sourceMessageId} turnId={group[0].source.turnId}
+          bottomInset={insets.bottom} name={title} avatar={avatar} accessory={accessory} threadTitle={threadCapsule.label} />}
+        onApproval={id => location.locate(id)} onTask={task => {
+          if (task.source.turnId && visibleDispatch(task, dispatchScope)) showTask(task.source.turnId, task.attemptId);
+        }} />}
+      {taskPage && taskPage.context === active?.context && !behindDsh && appForeground && !revoked && privateDispatchSnap &&
+        <DispatchDetail store={botStore} snapshot={privateDispatchSnap} scope={dispatchScope} turnId={taskPage.turnId}
+          tasks={dispatchTaskList.filter(task => task.source.turnId === taskPage.turnId)} name={title} avatar={avatar} accessory={accessory}
+          threadTitle={threadCapsule.label} bottomInset={insets.bottom} fullScreen={taskPage.full} initialId={taskPage.initialId}
+          onChat={() => { setTaskPage(undefined); setInbox(undefined); if (dispatchSheet?.open) botStore.privateDispatch.minimize(); }}
+          onClose={() => { setTaskPage(undefined); if (taskPage.returnTo === "home") back(); }} />}
+      {inbox && !revoked && appForeground && !behindDsh && <ChatTaskInbox nodeId={nodeId} botId={botId} suspended={!!taskPage}
+        initialBucket={inbox === "todo" ? "todo" : undefined} onLocated={setHomeLocation} onClose={() => setInbox(undefined)} />}
       {location.list && <PrivateApprovalList store={botStore} visible history={location.list === "history"}
         legacy={visibleConfirmations} onClose={() => location.setList(null)} onSelect={id => location.locate(id)} />}
       {allowLookup && location.detail && <PrivateApprovalDetails key={location.detail.confirmId} store={botStore} {...location.detail} />}
@@ -3439,6 +3404,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
             canManageComputerSettings && isConnected && active?.computer
               ? {
                   enabled: active.computer.botEnabled !== false,
+                  preview: previewSetting,
                   execPolicy: active.computer.execPolicy ?? "smart",
                 }
               : undefined
@@ -3533,6 +3499,7 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
 
                 {enabled ? (
                   <View style={{ gap: metrics.space.sm }}>
+                    {previewSetting}
                     <Text style={text(fonts.small, { color: colors.textSecondary, weight: "600" })}>
                       本机命令授权模式
                     </Text>
@@ -3929,7 +3896,9 @@ export function BotChatScreen({ nodeId, botId, personalScope, initialSettings, o
           stateMode={active.computerStateMode}
           stateReason={active.computerStateReason}
           streaming={active.streaming}
-          pendingConfirmations={visibleConfirmations}
+          approval={showScreenCard && <PrivateApprovalCard key={screenCard.confirmId} store={botStore} confirmId={screenCard.confirmId} />}
+          pendingConfirmations={computerApproval || !appForeground || !isConnected ? [] : visibleConfirmations.filter(({ confirmation }) =>
+            confirmation.turnId === active.streaming?.turnId && isBotComputerToolName(confirmation.toolName))}
           botStore={botStore}
           platformAccount={platformAccount}
           platformOverlay={platformOverlay}

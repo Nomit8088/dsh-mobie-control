@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { BOT_DEFAULT_LIMITS, BotError, botResourceId, isCompleteBrowserPreview, parseBotPrivateResult, } from "@dsh-mobile/protocol";
+import { BOT_DEFAULT_LIMITS, BotError, botResourceId, isCompleteBrowserPreview, parseBotPrivateResult, isCompleteComputerExecPreview, parseBotPrivateRpcArgs, } from "@dsh-mobile/protocol";
 import { nodeSha256Hex } from "../admission.js";
 import { isCet079ConnectorWriteTool } from "../capabilities/google-writes.js";
 import { MAC_BROWSER_CONFIRM } from "../capabilities/mac-browser.js";
@@ -8,6 +8,7 @@ import { detectMemorySecret } from "../memory-guard.js";
 import { digestApproval } from "../pending-action.js";
 import { sameTopic } from "../private-ledger.js";
 import { prepareRetirement, retireApproval } from "./approval-retirement.js";
+import { editableFields, stageLiveEdit } from "./approval-edits.js";
 const protectedText = (value) => detectMemorySecret(value).rejected || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\p{Cs}]|(?:bearer|password|access[_-]?token|api[_-]?key)\s+[\w.-]+/iu.test(value);
 function livePresentation(row) {
     const { toolName, summary } = row;
@@ -25,12 +26,16 @@ function livePresentation(row) {
                 : "确认后仅执行一次外部写入，外部日历变更不可自动回滚。",
         };
     }
-    if (toolName === "bot_google_gmail_write")
-        return { title: "确认操作 Gmail", target,
-            impact: "在 Gmail 中创建草稿或发送邮件", risk: "发送邮件不可撤回，请仔细核对收件人、主题与正文。" };
+    if (toolName === "bot_google_gmail_write" || toolName === "bot_mail_write" && row.argsPreview?.["收件人"]) {
+        const service = toolName === "bot_google_gmail_write" ? "Gmail" : "QQ 邮箱";
+        const draft = String(row.argsPreview?.["动作"]).includes("草稿");
+        return { title: draft ? `保存${service}草稿` : `发送${service}邮件`, target,
+            impact: draft ? `保存到${service}草稿箱` : `通过${service}直接发送`,
+            risk: draft ? "仅保存草稿，不会发送。" : "发送后，收件人将收到这封邮件，无法撤回。" };
+    }
     if (toolName === "bot_google_drive_write")
-        return { title: "确认更新 Google Drive", target,
-            impact: "在已授权的 Google Drive 范围内创建或更新文件", risk: "可能覆盖目标文件原内容。" };
+        return { title: "创建 Google Drive 文件", target,
+            impact: "在已授权的 Google Drive 目录中创建文件", risk: "文件可能对目标目录的协作者可见。" };
     if (toolName === "bot_mail_write")
         return { title: "确认操作 QQ 邮箱", target,
             impact: "在 QQ 邮箱中创建草稿、修改已读状态或发送邮件", risk: "发送邮件不可撤回，请核对收件人与完整内容。" };
@@ -44,7 +49,8 @@ function livePresentation(row) {
         return { title: "确认调用远程 MCP 写入", target,
             impact: "向已连接的远程 MCP 服务提交单次写入调用", risk: "外部服务变更可能不可撤销；如回执丢失将保持待核实且不自动重发。" };
     if (toolName === "bot_gitlab_write")
-        return { title: "更新 GitLab", target,
+        return { title: { comment_issue: "添加 GitLab 议题评论", comment_merge_request: "评论 GitLab 合并请求",
+                create_issue: "新建 GitLab 议题", create_merge_request: "创建 GitLab 合并请求" }[String(row.argsPreview?.request?.action)] ?? "更新 GitLab", target,
             impact: "向指定项目提交变更", risk: "项目成员可能看到变更，并收到通知。" };
     if (toolName === "bot_obsidian_write")
         return { title: "修改笔记", target,
@@ -71,14 +77,18 @@ export function liveRecord(row, source, connectorBinding) {
         expiresAt, updatedAt: createdAt, decision: "pending", execution: "not_started" };
     return { card, toolName, ...(connectorBinding ? { connectorBinding } : {}) };
 }
-function liveDetails(card, row) {
+function liveDetails(card, row, editor) {
     const details = [{ label: "对象", value: card.target }, { label: "影响", value: card.impact }, { label: "风险", value: card.risk }];
-    let complete = !!row && row.status === "pending" && card.target !== "目标信息不完整" && card.impact !== "影响范围尚未核实";
+    let complete = !!row && row.status === "pending" && row.argsDigest === card.argsDigest && row.turnId === card.turnId
+        && row.toolCallId === card.toolCallId && card.target !== "目标信息不完整" && card.impact !== "影响范围尚未核实";
     if (row && complete) {
-        const args = row.toolName === "bot_gitlab_write" ? row.argsPreview.request : row.argsPreview;
+        const args = row.toolName === "bot_gitlab_write" ? editor && digestApproval(editor.args) === row.argsDigest
+            ? editor.args.request : row.argsPreview.request : row.argsPreview;
         if (!args || typeof args !== "object" || !Object.keys(args).length)
             complete = false;
         if (row.toolName === MAC_BROWSER_CONFIRM && !isCompleteBrowserPreview(row.argsPreview))
+            complete = false;
+        if (row.toolName === "bot_computer_exec" && !isCompleteComputerExecPreview(row.argsPreview))
             complete = false;
         for (const [key, raw] of Object.entries(args ?? {})) {
             if (raw == null || raw === "")
@@ -94,16 +104,23 @@ function liveDetails(card, row) {
             details.push({ label: key, value });
         }
     }
+    const editable = editor && complete && row ? editableFields(row.toolName, editor.args, row.argsPreview) : [];
+    if (editable.length && editable.every(field => !protectedText(field.value))) {
+        const result = parseBotPrivateResult("bot/private/card", { schemaVersion: 1, card, details, complete, editable });
+        if (result)
+            return result;
+    }
     const result = parseBotPrivateResult("bot/private/card", { schemaVersion: 1, card, details, complete });
     return result ?? { schemaVersion: 1, card, details: details.slice(0, 3), complete: false };
 }
 /** A legacy response must not bypass a new live card's incomplete preview. */
-export function verifyLivePreview(card, row) {
-    if (!liveDetails(card, row).complete)
+export function verifyLivePreview(card, row, editor) {
+    if (!liveDetails(card, row, editor).complete)
         throw new BotError("private/stale");
 }
 export class PrivateApprovals {
     #options;
+    #editing = new Set();
     constructor(options) { this.#options = options; }
     checkOriginal(card, digest) {
         const { ledger, original, originalAssistant } = this.#options;
@@ -275,7 +292,7 @@ export class PrivateApprovals {
                     }
                 }
             }
-            return liveDetails(card, ledger.getConfirmation(card.confirmId));
+            return liveDetails(card, ledger.getConfirmation(card.confirmId), ctx.revisions ? this.#options.editor?.(card.confirmId) : undefined);
         }
         if (!gitlab || !(sealed || receipt))
             return { schemaVersion: 1, card, details: [], complete: false };
@@ -288,7 +305,86 @@ export class PrivateApprovals {
             return { schemaVersion: 1, card: checked, details, complete: true };
         }
         access.assertAccess();
+        const body = details.find(field => field.label === "评论全文")?.value;
+        if (ctx.revisions && body && sealed && card.decision === "pending" && !protectedText(body)) {
+            return { schemaVersion: 1, card, details, complete: true, editable: [{ key: "body", value: body }] };
+        }
         return { schemaVersion: 1, card, details, complete: true };
+    }
+    async revise(ctx, args) {
+        const { ledger, now, gitlab, rewrite } = this.#options;
+        const { confirmId } = args;
+        if (!ctx.revisions || !parseBotPrivateRpcArgs("bot/private/revise", args))
+            throw new BotError("capability/unavailable");
+        const check = () => {
+            ctx.signal.throwIfAborted();
+            ctx.assertAccess("connectors");
+            return ledger.privateRecords.editable(ctx.scope, args, now());
+        };
+        const { card, sealed, textDigest, connectorBinding } = check();
+        if (this.#editing.has(confirmId))
+            throw new BotError("turn/busy");
+        this.#editing.add(confirmId);
+        try {
+            const { editable } = await this.details(ctx, args);
+            check();
+            if (!editable?.length)
+                throw new BotError("private/stale");
+            if ("prompt" in args && protectedText(args.prompt))
+                throw new BotError("protocol/args-invalid");
+            const draft = "prompt" in args ? await rewrite?.(ctx, editable, args.prompt, check) : args.changes;
+            const { turnId, toolCallId, argsDigest, expectedRevision, threadId, spaceId, contextId } = args;
+            const patch = parseBotPrivateRpcArgs("bot/private/revise", { schemaVersion: 1, threadId, confirmId, turnId,
+                toolCallId, argsDigest, expectedRevision, ...(spaceId && { spaceId }), ...(contextId && { contextId }), changes: draft });
+            if (!patch || !("changes" in patch) || !patch.changes.every(f => editable.some(e => e.key === f.key) && !protectedText(f.value))
+                || !patch.changes.some(f => editable.some(e => e.key === f.key && e.value !== f.value)))
+                throw new BotError("protocol/args-invalid");
+            check();
+            const audit = () => ledger.appendAudit({ at: now(), event: "confirmation.revised", nodeId: ctx.scope.nodeId,
+                accountId: ctx.scope.accountId, botId: ctx.scope.botId, subject: confirmId, outcome: `${"prompt" in args ? "bot" : "user"}:${expectedRevision + 1}` });
+            if (card.mode === "live") {
+                const editor = this.#options.editor?.(confirmId);
+                const original = ledger.getConfirmation(confirmId);
+                if (!original || !editor)
+                    throw new BotError("private/stale");
+                editor.check(original);
+                const staged = await stageLiveEdit(editor, original, patch.changes);
+                check();
+                editor.check(original);
+                const { row, prepared } = staged;
+                if (prepared) {
+                    const prior = parseConnectorWriteBinding(connectorBinding);
+                    if (!prior || prior.action !== prepared.connectorBinding.action || prior.service !== prepared.connectorBinding.service
+                        || digestApproval(prior.snapshot) !== digestApproval(prepared.connectorBinding.snapshot)
+                        || prior.reconcile.beforeEtag !== prepared.connectorBinding.reconcile.beforeEtag)
+                        throw new BotError("private/stale");
+                }
+                const next = { ...card, ...livePresentation(row), argsDigest: row.argsDigest };
+                const preview = liveDetails(next, row, { ...editor, args: staged.args });
+                if (!preview.complete || !preview.editable)
+                    throw new BotError("private/stale");
+                ledger.coord.atomic(() => {
+                    preview.card = ledger.privateRecords.revise(ctx.scope, args, now(), { argsDigest: row.argsDigest,
+                        live: { ...livePresentation(row), title: row.title, summary: row.summary, argsPreview: row.argsPreview,
+                            ...(prepared && { connectorBinding: JSON.stringify(prepared.connectorBinding) }) } });
+                    audit();
+                });
+                staged.commit();
+                return preview;
+            }
+            if (!gitlab || !sealed || patch.changes.length !== 1 || patch.changes[0]?.key !== "body")
+                throw new BotError("private/stale");
+            const body = patch.changes[0].value;
+            const edited = gitlab.revise(this.context(ctx, card, textDigest), sealed, body);
+            return ledger.coord.atomic(() => {
+                const updated = ledger.privateRecords.revise(ctx.scope, args, now(), edited);
+                audit();
+                return { schemaVersion: 1, card: updated, details: edited.details, complete: true, editable: [{ key: "body", value: body }] };
+            });
+        }
+        finally {
+            this.#editing.delete(confirmId);
+        }
     }
     async decide(ctx, args, consumeLive, wakeLive) {
         const { ledger, gitlab, now } = this.#options;

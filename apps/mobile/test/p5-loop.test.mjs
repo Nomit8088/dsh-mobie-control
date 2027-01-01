@@ -103,7 +103,6 @@ async function approve(p, ui) {
   ui.press(ui.card(), /^普通派发待确认/);
   await p.idle();
   ui.press(ui.card(), /^允许本次派发$/);
-  ui.press(ui.card(), /^再次点击/);
   await p.idle();
   await p.store.coord.refresh();
   assert.equal(p.snapshot().pending.length, 0);

@@ -94,6 +94,8 @@ export interface NativePlatformPush extends EventEmitter<NativePushEvents> {
   /** CET-19 Stage 2 foreground interception, privacy labels, group push, and online/FCM atomic dedup (optional on legacy APKs). */
   setAppForeground?(foreground: boolean): void;
   setDisplayPreferences?(scopeKey: string, privacyMode: "hidden" | "source", targetLabels: Record<string, string>): boolean;
+  setDeliveryPreferences?(scopeKey: string, privacyMode: "hidden" | "source", targetLabels: Record<string, string>,
+    rules: string): boolean;
   setGroupPreferenceIntent?(scopeKey: string, nodeId: string, groupId: string, shared: boolean, revision: number, kinds: BotGroupPushKind[]): boolean;
   applyGroupPreference?(scopeKey: string, channelGeneration: number, nodeId: string, groupId: string, shared: boolean, revision: number, subscriptions: BotGroupPushSubscription[]): boolean;
   retireGroupEvent?(scopeKey: string, nodeId: string, groupId: string, shared: boolean, eventId: string): boolean;

@@ -5,6 +5,7 @@ import { runInNewContext } from "node:vm";
 import ts from "typescript";
 import { planReply } from "../src/chat/bot-reply-plan.ts";
 import * as markdown from "../src/ui/codex/markdown.ts";
+import * as highlight from "../src/ui/codex/diff-highlight.ts";
 import { metrics, scaledCodexFonts, codexColors } from "../src/ui/codex/palette.ts";
 
 const jsx = (type, props, key) => ({ type, props, key });
@@ -43,7 +44,8 @@ function fixture() {
       }
     },
   };
-  const modules = { react, "react/jsx-runtime": { jsx, jsxs: jsx }, "./markdown.ts": markdown,
+  const modules = { react, "react/jsx-runtime": { jsx, jsxs: jsx }, "./markdown.ts": markdown, "./icons.tsx": { CopyIcon: 'CopyIcon' },
+    "./diff-highlight.ts": highlight,
     "../hooks/useScreenInsets.ts": { useScreenInsets: () => ({ bottom: 0 }), screenEdges: () => ({}) },
     "react-native": { View: "View", Text: "Text", Modal: "Modal", ScrollView: "ScrollView", Pressable: "Pressable",
       useWindowDimensions: () => window, Share: { share: async data => shared.push(data.message) } },
@@ -72,6 +74,7 @@ const layout = width => ({ nativeEvent: { layout: { width } } });
 const probes = tree => all(tree, "Text").filter(t => t.onLayout);
 const cells = tree => all(tree, "View").filter(v => typeof v.style?.width === "number" && v.style?.paddingHorizontal);
 const widths = tree => cells(tree).map(v => v.style.width);
+const displayed = item => typeof item === 'string' ? item : Array.isArray(item) ? item.map(displayed).join('') : displayed(item.props.children);
 const sample = "|序号|工作区名称|\n|---:|:---|\n|1|`kingeye`|";
 function renderTable(f, source = sample, partialRow = false) {
   const [node] = markdown.parseMarkdown(source);
@@ -90,12 +93,14 @@ function measure(render, width, values) {
 test("表格按表头与首行原生字形锁宽，后续长路径换行，读屏给出行号和列名", () => {
   const f = fixture();
   const tree = measure(() => renderTable(f), 358, [28, 70, 8, 53]);
-  assert.deepEqual(widths(tree), [52, 304, 52, 304]);
+  assert.deepEqual(widths(tree), [42, 316, 42, 316]);
+  assert.equal(button(tree, "全屏查看表格"), undefined);
+  assert.equal(typeof all(tree, "Text").find(n => n.accessibilityHint === "全屏查看表格").onPress, "function");
   assert.equal(probes(tree).length, 0);
   assert.equal(all(tree, "ScrollView").length, 0);
   const path = "/a/" + "任意路径_".repeat(50);
   const next = renderTable(f, `${sample}\n|99999999|${path}|`);
-  assert.deepEqual(widths(next), [52, 304, 52, 304, 52, 304]);
+  assert.deepEqual(widths(next), [42, 316, 42, 316, 42, 316]);
   assert.equal(probes(next).length, 0);
   const value = all(next, "Text").find(t => t.accessibilityLabel?.includes(path));
   assert.match(value.accessibilityLabel, /第2行.*工作区名称/);
@@ -115,7 +120,7 @@ test("首行残片只预览，测量视图不参与点击和朗读，完整首�
   assert.equal(probes(tree).length, 4);
   assert.ok(all(probes(tree)[3].children, "Text")[0].style.mono);
   const ready = measure(() => renderTable(f), 358, [31, 70, 42, 53]);
-  assert.deepEqual(widths(ready), [66, 290, 66, 290]);
+  assert.deepEqual(widths(ready), [56, 302, 56, 302]);
 });
 
 test("旋转、分屏和应用或系统字号变化重测，忽略过期回调，只有最小列宽超限才横滑", () => {
@@ -125,22 +130,22 @@ test("旋转、分屏和应用或系统字号变化重测，忽略过期回调�
   const stale = probes(render());
   for (const width of [288, 328, 358, 380, 720]) {
     const tree = measure(render, width, [28, 70, 8, 53]);
-    assert.deepEqual(widths(tree).slice(0, 2), [52, width - 54]);
+    assert.deepEqual(widths(tree).slice(0, 2), [42, width - 42]);
   }
   stale.forEach(t => t.onLayout(layout(123)));
-  assert.deepEqual(widths(render()).slice(0, 2), [52, 666]);
+  assert.deepEqual(widths(render()).slice(0, 2), [42, 678]);
   f.window.width = 844;
   assert.equal(probes(render()).length, 4);
   for (const factor of [1.3, 2]) {
     f.window.fontScale = factor;
     const [probe] = probes(render());
-    assert.equal(probe.style.fontSize, 14);
-    assert.equal(probe.style.lineHeight, 21);
+    assert.equal(probe.style.fontSize, 13);
+    assert.equal(probe.style.lineHeight, 23);
     assert.notEqual(probe.allowFontScaling, false);
     measure(render, 288, [28, 70, 8, 53].map(w => w * factor));
   }
   f.setScale(1.3);
-  assert.equal(probes(render())[0].style.fontSize, 18);
+  assert.equal(probes(render())[0].style.fontSize, 17);
   const narrow = measure(render, 110, [73, 182, 21, 138]);
   assert.ok(all(narrow, "ScrollView").some(v => v.horizontal && v.nestedScrollEnabled));
   assert.ok(widths(narrow)[0] + widths(narrow)[1] > 108);
@@ -219,9 +224,9 @@ test("多列乱序回调只收一次，短状态和数字收紧，空间不足�
   assert.equal(probes(render()).length, 8);
   samples[1].onLayout(layout(28));
   const [idx, name, note, state] = widths(render());
-  assert.equal(idx + name + note + state, 356);
-  assert.deepEqual([idx, state], [52, 52]);
-  assert.ok(name > note && note >= 80);
+  assert.equal(idx + name + note + state, 358);
+  assert.deepEqual([idx, state], [40, 40]);
+  assert.deepEqual([name, note], [204, 74]);
 });
 
 test("窄屏大字的多列表头和首行残片不挤扁，首行就绪前仅表内横滑", () => {
@@ -233,7 +238,7 @@ test("窄屏大字的多列表头和首行残片不挤扁，首行就绪前仅�
     const tree = renderTable(f, header + body, !!body);
     assert.equal(probes(tree).length, 0);
     assert.equal(cells(tree).length, body ? 12 : 6);
-    assert.ok(widths(tree).every(w => w >= 2 * 14 * 2 + 24));
+    assert.ok(widths(tree).every(w => w >= 2 * 13 * 2 + 14));
     assert.ok(all(tree, "ScrollView").some(v => v.horizontal && v.nestedScrollEnabled));
   }
 });
@@ -244,7 +249,7 @@ test("私聊 2000 行代码首屏限行、逐批展开，复制分享始终取�
   const raw = lines.join("\r\n"), source = "```ts\r\n" + raw + "\r\n```";
   const nodes = planReply({ text: source, scope: "a", sourceRevision: 1, messageId: "m" }).parts[0].nodes;
   const render = () => f.render({ nodes });
-  const visible = tree => all(tree, "Text").find(t => t.style.mono).children;
+  const visible = tree => displayed(all(tree, "Text").find(t => t.style.mono).children);
   assert.equal(visible(render()).split("\r\n").length, 100);
   await all(render(), "Pressable")[0].onPress();
   assert.deepEqual(f.shared, [raw]);
@@ -285,7 +290,7 @@ for (const mode of ["两段", "逐字", "随机"]) test(`B6 ${mode}围栏流中�
         planReply({ ...source, text: before }, undefined, "append"), planReply(rewrite, previous, "final")]) {
         const nodes = plan.parts[0].nodes, copied = [];
         const tree = f.render({ nodes, onCopyCode: async code => copied.push(code) });
-        const display = all(tree, "Text").find(t => t.style.mono).children;
+        const display = displayed(all(tree, "Text").find(t => t.style.mono).children);
         await all(tree, "Pressable")[0].onPress();
         const [share] = all(f.render({ nodes }), "Pressable");
         assert.equal(share.accessibilityLabel, "分享代码");
@@ -298,6 +303,22 @@ for (const mode of ["两段", "逐字", "随机"]) test(`B6 ${mode}围栏流中�
       assert.deepEqual(planReply({ ...source, text: "" }, previous, "final").parts, []);
     }
   }
+});
+
+test("V3 CSS 高亮保留完整字符和可复制的原始代码", async () => {
+  const f = fixture(), copied = [];
+  assert.equal(highlight.fencedCodeLanguage("Python"), "python");
+  assert.equal(highlight.fencedCodeLanguage("ts"), "typescript");
+  assert.equal(highlight.fencedCodeLanguage("constructor"), null);
+  const raw = "@media (max-width: 360px) {\n  .links { display: none; }\n}";
+  const nodes = markdown.parseMarkdown("```css\n" + raw + "\n```");
+  const tree = f.render({ nodes, onCopyCode: value => copied.push(value) });
+  const spans = all(tree, "Text");
+  assert.equal(displayed(spans.find(t => t.style.mono).children), raw);
+  assert.ok(spans.some(t => t.style.color === codexColors('dark').v2Green));
+  assert.ok(spans.some(t => t.style.color === codexColors('dark').replyActionInk));
+  await button(tree, '复制代码').onPress();
+  assert.deepEqual(copied, [raw]);
 });
 
 test("旧复制迟到成功不能覆盖最近拒绝或其他代码内容", async () => {

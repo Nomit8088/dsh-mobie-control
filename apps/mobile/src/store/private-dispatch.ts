@@ -14,14 +14,19 @@ import {
   type DispatchModelOption,
   type DispatchOptionPage,
   type DispatchPersonalInspectResult,
+  type DispatchPlan,
+  type DispatchPlanAuthorization,
+  type DispatchPlanControl,
+  type DispatchPendingPage,
   type DispatchPreview,
   type DispatchResolveResult,
   type DispatchTarget,
   type DispatchTargetOption,
   type DispatchWireTask,
 } from "@dsh-mobile/protocol";
-import { supportsBotDispatchConfig, type BotConnectionHandle } from "../transport/bot-connection.ts";
-import type { PrivateRequests } from "./private-requests.ts";
+import { supportsBotDispatchConfig, supportsBotDispatchPlan, type BotConnectionHandle } from "../transport/bot-connection.ts";
+import type { OutcomeRequest } from "../chat/dispatch-outcome.ts";
+import type { PrivateRequests, RequestOwner } from "./private-requests.ts";
 
 function sameTarget(a: DispatchTarget, b: DispatchTarget): boolean {
   return a.hostId === b.hostId
@@ -35,6 +40,17 @@ function sameTarget(a: DispatchTarget, b: DispatchTarget): boolean {
 export function dispatchFiles(task: DispatchWireTask): DispatchWireTask["files"] {
   return task.canOpenWorkbench && task.freshness === "current" && task.delivery === "accepted" && task.runId && task.boundSessionId
     ? task.files : [];
+}
+
+/** Same Timeline basis points in the workbench, chat and detail. A leaf count is not a weight. */
+export function dispatchProgressBps(task: DispatchWireTask): number | undefined {
+  const progress = task.progress;
+  const bps = progress?.weightedProgress;
+  if (task.delivery !== "accepted" || task.freshness !== "current" || (task.result !== "running" && task.result !== "paused")
+    || task.verification !== "matched" || !task.taskId || !task.runId || !progress?.treeId || !(progress.sourceRevision > 0)
+    || !(progress.observedAt > 0 && progress.observedAt <= task.updatedAt) || bps === undefined || !Number.isInteger(bps)
+    || bps < 0 || bps > 10_000) return;
+  return Math.min(9999, bps);
 }
 
 /** A receipt, its header and TalkBack must describe the same observation. */
@@ -59,7 +75,8 @@ export function dispatchTaskStatus(task: DispatchWireTask): {
   const leaves = counts && counts.total > 0 && counts.done >= 0 && counts.done <= counts.total ? counts : undefined;
   if (result === "paused") return { tone: "warn", running: false, liveLabel: "已暂停", leaves };
   if (result === "needs_user") return { tone: "warn", running: false, liveLabel: "需要你处理", leaves };
-  if (result === "succeeded") return { tone: "ok", running: false, liveLabel: "本轮执行成功 · 整项任务待核实" };
+  if (result === "succeeded") return { tone: task.goalVerified ? "ok" : "warn", running: false,
+    liveLabel: task.goalVerified ? "本项清单已完成" : "本轮执行成功 · 整项任务待核实" };
   if (delivery === "accepted" && result === "running") {
     return { tone: "accent", running: true, liveLabel: progress?.stage || "正在电脑端执行", leaves };
   }
@@ -81,6 +98,11 @@ export type DispatchInlinePicker = "host" | "workspace" | "session" | "model";
 
 export interface DispatchSheetState {
   readonly open: boolean;
+  readonly plan?: DispatchPlan;
+  readonly previews?: Readonly<Record<string, DispatchPreview>>;
+  readonly selected?: readonly string[];
+  readonly expandedId?: string;
+  readonly canEditInstruction?: boolean;
   readonly originRef?: string;
   readonly originRevision?: number;
   readonly preview?: DispatchPreview;
@@ -115,6 +137,11 @@ export interface DispatchSheetState {
 
 export interface DispatchControllerState {
   readonly sheet: DispatchSheetState;
+  readonly plans: Readonly<Record<string, DispatchPlan>>;
+  readonly previews: Readonly<Record<string, DispatchPreview>>;
+  readonly originalByAttempt?: Readonly<Record<string, DispatchPreview>>;
+  readonly checkingPlans: Readonly<Record<string, string>>;
+  readonly controlling?: string;
   readonly tasks: Readonly<Record<string, DispatchWireTask>>;
   readonly expandedTaskIds: readonly string[];
   readonly extraCalls: Readonly<Record<string, readonly DispatchActualCall[]>>;
@@ -176,10 +203,10 @@ function makeOperationId(): string {
 export interface PrivateDispatchOptions {
   readonly requests: PrivateRequests;
   readonly getConnection: () => BotConnectionHandle | null;
-  readonly getOwnerKeys: () => { readonly scope: string; readonly login: string } | null;
+  readonly getOwnerKeys: () => RequestOwner | Pick<RequestOwner, "scope" | "login"> | null;
   readonly getTopic: () => BotPrivateTopic | null;
   readonly now?: () => number;
-  readonly onOpenFile?: (coord: Extract<DispatchResolveResult, { kind: "file" }>, retry: () => Promise<void>, current: () => boolean) => void;
+  readonly onOpenFile?: (coord: Extract<DispatchResolveResult, { kind: "file" }> & { outcome?: OutcomeRequest }, retry: () => Promise<void>, current: () => boolean) => void;
   readonly onOpenWorkbench?: (coord: Extract<DispatchResolveResult, { kind: "workbench" }>) => void;
   readonly onError?: (message: string) => void;
   /** Fired when a task with a new revision or receipt message id is ingested or inspected. */
@@ -189,6 +216,18 @@ export interface PrivateDispatchOptions {
 export class PrivateDispatchController {
   #sheet: DispatchSheetState = { ...INITIAL_SHEET };
   #tasks = new Map<string, DispatchWireTask>();
+  #plans = new Map<string, DispatchPlan>();
+  #previews = new Map<string, DispatchPreview>();
+  #originalByAttempt = new Map<string, DispatchPreview>();
+  #checkingPlans = new Map<string, string>();
+  #controlling?: string;
+  #planReads = new Map<string, symbol>();
+  #planTopics = new Map<string, string>();
+  #grantRevision = 0;
+  #sheetScroll = 0;
+  #recovering?: symbol;
+  #restoredAt?: number;
+  #waitingForHosts = false;
   #hosts?: ReadonlySet<string>;
   #loadingHosts?: { gen: number; hosts: ReadonlySet<string> };
   #expanded = new Set<string>();
@@ -223,6 +262,11 @@ export class PrivateDispatchController {
   #buildSnapshot(): DispatchControllerState {
     return {
       sheet: this.#sheet,
+      plans: Object.fromEntries(this.#plans),
+      previews: Object.fromEntries(this.#previews),
+      originalByAttempt: Object.fromEntries(this.#originalByAttempt),
+      checkingPlans: Object.fromEntries(this.#checkingPlans),
+      controlling: this.#controlling,
       tasks: Object.fromEntries(this.#tasks.entries()),
       expandedTaskIds: [...this.#expanded],
       extraCalls: Object.fromEntries(this.#extraCalls.entries()),
@@ -238,6 +282,11 @@ export class PrivateDispatchController {
 
   getSnapshot(): DispatchControllerState {
     return this.#snapshot;
+  }
+
+  outcomeJournal() {
+    const owner = this.#opts.getOwnerKeys();
+    return owner && "nodeId" in owner ? { requests: this.#opts.requests, owner } : null;
   }
 
   #emit(): void {
@@ -278,13 +327,24 @@ export class PrivateDispatchController {
     ++this.#scopeGen;
     ++this.#loadGen;
     this.#confirmInFlight = false;
-    if (keepPreview && this.#sheet.preview && !this.#sheet.confirming) {
+    if (keepPreview && this.#sheet.preview && !this.#sheet.confirming && !this.#sheet.plan) {
       this.#sheet = { ...this.#sheet, busy: false, needsRefresh: true, secondCheckConfirmed: false };
     } else {
       this.#sheet = { ...INITIAL_SHEET };
       this.#minimizedPreviewId = null;
     }
     this.#tasks.clear();
+    this.#plans.clear();
+    this.#previews.clear();
+    this.#originalByAttempt.clear();
+    this.#checkingPlans.clear();
+    this.#planReads.clear();
+    this.#planTopics.clear();
+    this.#controlling = undefined;
+    this.#recovering = undefined;
+    this.#restoredAt = undefined;
+    this.#waitingForHosts = false;
+    this.#sheetScroll = this.#sheet.instructionScrollY;
     this.#hosts = undefined;
     this.#loadingHosts = undefined;
     this.#expanded.clear();
@@ -300,6 +360,16 @@ export class PrivateDispatchController {
   }
 
   #patchSheet(patch: Partial<DispatchSheetState>): void {
+    if (patch.preview) {
+      const preview = patch.preview;
+      const plan = this.#sheet.plan;
+      if (plan && plan.items.some(i => i.previewId === preview.previewId)) {
+        this.#previews.set(preview.previewId, preview);
+        patch = { ...patch, previews: { ...this.#sheet.previews, [preview.previewId]: preview } };
+      }
+      patch = { ...patch, canEditInstruction: preview.target.route === "ordinary"
+        && supportsBotDispatchPlan(this.#opts.getConnection()?.context) };
+    }
     this.#sheet = { ...this.#sheet, ...patch };
     if (this.#hosts && (patch.hostOptions || patch.options)) this.#filterHostOptions(this.#hosts);
     this.#emit();
@@ -309,13 +379,15 @@ export class PrivateDispatchController {
   #forgetPreview(): void {
     ++this.#loadGen;
     this.#minimizedPreviewId = null;
+    this.#sheetScroll = 0;
     this.#sheet = { ...INITIAL_SHEET };
   }
 
   #handleSheetDenial(scope: ScopeToken, gen: number, error: unknown): boolean {
     if (!this.#sameScope(scope) || gen !== this.#loadGen) return true;
     if (!(error instanceof BotError) || error.code !== "permission/denied") return false;
-    this.#forgetPreview();
+    if (this.#sheet.plan) this.#forgetPlan(this.#sheet.plan.turnId);
+    else this.#forgetPreview();
     this.#emit();
     this.#opts.onError?.("当前电脑或账号授权状态已变更，请重新核对授权。");
     return true;
@@ -353,7 +425,8 @@ export class PrivateDispatchController {
   }
 
   setInstructionScrollY(scrollY: number): void {
-    this.#sheet = { ...this.#sheet, instructionScrollY: Math.max(0, scrollY) };
+    this.#sheetScroll = Math.max(0, scrollY);
+    if (!this.#sheet.plan) this.#sheet = { ...this.#sheet, instructionScrollY: this.#sheetScroll };
   }
 
   setSecondCheckConfirmed(checked: boolean, shown = this.#sheet.preview): void {
@@ -384,23 +457,52 @@ export class PrivateDispatchController {
       const previous = this.#loadingHosts?.gen === this.#loadGen ? this.#loadingHosts.hosts : this.#hosts;
       this.#loadingHosts = { gen: this.#loadGen, hosts: previous ? new Set([...previous].filter(id => hosts.has(id))) : hosts };
     }
+    const narrowed = !this.#hosts || [...this.#hosts].some(host => !hosts.has(host));
     this.#hosts = hosts;
     const hostId = this.#sheet.preview?.target.hostId ?? this.#sheet.selectedHostId;
     let changed = this.#filterHostOptions(hosts);
+    if (narrowed) {
+      ++this.#grantRevision;
+      this.#planReads.clear();
+      this.#recovering = undefined;
+      this.#restoredAt = undefined;
+      for (const plan of this.#plans.values()) {
+        if (plan.items.some(item => {
+          const host = this.#previews.get(item.previewId)?.target.hostId ?? (item.attemptId && this.#tasks.get(item.attemptId)?.target.hostId);
+          return !host || !hosts.has(host);
+        })) {
+          this.#forgetPlan(plan.turnId);
+          changed = true;
+        }
+      }
+    }
     if (hostId && !hosts.has(hostId)) {
       this.#forgetPreview();
       changed = true;
     }
     for (const [id, task] of this.#tasks) {
+      if (!hosts.has(task.target.hostId) && this.#originalByAttempt.delete(id)) changed = true;
       if (hosts.has(task.target.hostId) || !(task.canOpenWorkbench || task.files.length || task.workbenchRef)) continue;
       this.#tasks.set(id, this.#withoutLinks(task));
       changed = true;
     }
     if (changed) this.#emit();
+    if (this.#waitingForHosts && hosts.size) {
+      this.#waitingForHosts = false;
+      const generation = this.#scopeGen;
+      queueMicrotask(() => {
+        if (generation !== this.#scopeGen || !this.#hosts?.size) return;
+        void this.reconcilePending();
+        for (const turn of new Set([...this.#tasks.values()].filter(t => t.target.route === "ordinary" && this.#hosts?.has(t.target.hostId)
+          && topicKeyOf(t.source) === topicKeyOf(this.#opts.getTopic())).map(t => t.source.turnId))) void this.refreshPlan(turn);
+      });
+    }
   }
 
   #retireDeniedTask(task: DispatchWireTask | undefined, error: unknown): void {
     if (task && error instanceof BotError && error.code === "permission/denied" && this.#tasks.get(task.attemptId) === task) {
+      if (task.source?.turnId) this.#forgetPlan(task.source.turnId);
+      this.#originalByAttempt.delete(task.attemptId);
       this.#tasks.set(task.attemptId, this.#withoutLinks(task));
       this.#emit();
     }
@@ -433,6 +535,208 @@ export class PrivateDispatchController {
     if (changed) {
       this.#emit();
       for (const task of updated) this.#opts.onTaskUpdated?.(task);
+      const turns = new Set(updated.filter(t => t.source?.turnId && t.target.route === "ordinary" && this.#hosts?.has(t.target.hostId) &&
+        topicKeyOf(t.source) === topicKeyOf(this.#opts.getTopic())).map(t => t.source.turnId));
+      for (const turnId of turns) void this.refreshPlan(turnId);
+    }
+  }
+
+  #forgetPlan(turnId: string): void {
+    for (const item of this.#plans.get(turnId)?.items ?? []) this.#previews.delete(item.previewId);
+    this.#plans.delete(turnId);
+    this.#planTopics.delete(turnId);
+    if (this.#sheet.plan?.turnId === turnId) this.#forgetPreview();
+  }
+
+  /** Project only a complete, re-authorized graph. Missing one host invalidates the mixed plan. */
+  async #loadPlan(plan: DispatchPlan, scope: ScopeToken, current: () => boolean, open?: boolean, seed?: DispatchPreview): Promise<void> {
+    if (!this.#sameScope(scope) || !current()) return;
+    const conn = this.#activeConn(), topic = this.#topic(), turnId = plan.turnId;
+    const prior = this.#plans.get(turnId);
+    if (prior && prior.revision > plan.revision) return;
+    const previews = new Map<string, DispatchPreview>();
+    for (const item of plan.items) {
+      if (item.state === "cancelled" || item.state === "expired") continue;
+      if (item.attemptId && item.dispatchId) {
+        const task = this.#tasks.get(item.attemptId) ?? await this.inspectTask(item.dispatchId, item.attemptId, { silent: true });
+        if (!this.#sameScope(scope) || !current()) return;
+        if (task && (task.dispatchId !== item.dispatchId || task.attemptId !== item.attemptId || task.source.turnId !== turnId
+          || topicKeyOf(task.source) !== scope.topicKey || (this.#hosts && !this.#hosts.has(task.target.hostId)))) throw new BotError("permission/denied");
+      }
+      const cached = this.#previews.get(item.previewId);
+      const read = item.previewId === seed?.previewId ? seed : item.state === "submitted" && cached ? cached
+        : (await conn.rpc("bot/dispatch/preview", { schemaVersion: 1, ...topic, previewId: item.previewId }) as { preview: DispatchPreview }).preview;
+      if (!this.#sameScope(scope) || !current()) return;
+      if (read.previewId !== item.previewId || read.source.turnId !== turnId || topicKeyOf(read.source) !== scope.topicKey
+        || read.target.route !== "ordinary" || (this.#hosts && !this.#hosts.has(read.target.hostId))) throw new BotError("permission/denied");
+      const latest = this.#previews.get(item.previewId);
+      previews.set(item.previewId, latest && (latest.revision > read.revision || (latest.revision === read.revision
+        && latest.bindingDigest === read.bindingDigest && latest.catalog.catalogRevision === read.catalog.catalogRevision
+        && latest.catalog.models.length > read.catalog.models.length)) ? latest : read);
+    }
+    if (!this.#sameScope(scope) || !current() || (this.#plans.get(turnId)?.revision ?? 0) > plan.revision) return;
+    const previous = this.#sheet.plan?.turnId === turnId ? this.#sheet : undefined;
+    for (const item of prior?.items ?? []) this.#previews.delete(item.previewId);
+    for (const [id, preview] of previews) this.#previews.set(id, preview);
+    this.#plans.set(turnId, plan);
+    this.#planTopics.set(turnId, scope.topicKey);
+    if (open !== undefined || previous) this.#showPlan(plan, open ?? !!previous?.open, previous?.expandedId);
+    this.#emit();
+  }
+
+  #showPlan(plan: DispatchPlan, open: boolean, expandedId?: string): void {
+    const previous = this.#sheet.plan?.turnId === plan.turnId ? this.#sheet : undefined;
+    const pending = plan.items.filter(i => i.state === "pending").map(i => i.previewId);
+    const expanded = expandedId && pending.includes(expandedId) ? expandedId : undefined;
+    const preview = this.#previews.get(expanded ?? pending[0] ?? "");
+    if (!preview) {
+      if (previous || this.#sheet.busy) this.#forgetPreview();
+      return;
+    }
+    const previews = Object.fromEntries(pending.map(id => [id, this.#previews.get(id)!]));
+    const selected = previous?.selected ? pending.filter(id => previous.selected!.includes(id)) : pending;
+    const sameItem = previous?.preview?.previewId === preview.previewId;
+    this.#sheet = { ...INITIAL_SHEET, plan, previews, selected, open, preview, expandedId: expanded,
+      ...(sameItem && { instructionExpanded: previous.instructionExpanded, instructionScrollY: this.#sheetScroll,
+        activePicker: previous.activePicker === "model" ? "model" : null }),
+      originRef: preview.originRef, anchor: previous?.anchor ?? this.#sheet.anchor,
+      canEditInstruction: true, unverifiedOperationId: this.#checkingPlans.get(plan.turnId),
+      expired: preview.expiresAt <= this.#now(), needsEffortScroll: preview.reasonCode === "effort_invalid" };
+  }
+
+  async refreshPlan(turnId: string, operationId?: string): Promise<void> {
+    const scope = this.#captureScope();
+    if (!turnId || !scope.conn?.isOpen() || !supportsBotDispatchPlan(scope.conn.context) || !scope.topicKey
+      || this.#controlling === turnId || (this.#checkingPlans.has(turnId) && !operationId)) return;
+    const read = Symbol();
+    this.#planReads.set(turnId, read);
+    const current = () => this.#planReads.get(turnId) === read && this.#sameScope(scope);
+    try {
+      const plan = await scope.conn.rpc("bot/dispatch/plan", { schemaVersion: 1, ...this.#topic(), turnId, ...(operationId && { operationId }) }) as DispatchPlan;
+      if (!current() || plan.turnId !== turnId || !plan.items.length) return;
+      if (!operationId && this.#plans.get(turnId)?.revision === plan.revision
+        && plan.items.every((item, i) => this.#plans.get(turnId)?.items[i]?.state === item.state)
+        && !this.#sheet.needsRefresh && !this.#sheet.busy) return;
+      await this.#loadPlan(plan, scope, current);
+      if (!current() || !operationId || !plan.operationRecorded || this.#checkingPlans.get(turnId) !== operationId) return;
+      await this.#opts.requests.retireDispatch(r => r.scope === scope.ownerScope && r.operationId === operationId && r.planTurnId === turnId);
+      if (!current()) return;
+      this.#checkingPlans.delete(turnId);
+      if (this.#sheet.plan?.turnId === turnId) this.#sheet = { ...this.#sheet, unverifiedOperationId: undefined, error: undefined };
+      this.#emit();
+    } catch (error) {
+      if (current() && error instanceof BotError && error.code === "permission/denied") {
+        this.#forgetPlan(turnId);
+        this.#emit();
+      }
+    } finally {
+      if (current()) this.#planReads.delete(turnId);
+    }
+  }
+
+  reviewPlan(plan: DispatchPlan, expandedId?: string): void {
+    if (this.#plans.get(plan.turnId) !== plan || this.#planTopics.get(plan.turnId) !== topicKeyOf(this.#opts.getTopic())
+      || this.#confirmInFlight || this.#controlling || this.#sheet.unverifiedOperationId || this.#sheet.busy || this.#sheet.modelsBusy) return;
+    ++this.#loadGen;
+    this.#showPlan(plan, true, expandedId);
+    this.#emit();
+  }
+
+  selectPlanItem(shown: DispatchSheetState, id?: string): void {
+    if (this.#sheet !== shown || !shown.plan || shown.busy || shown.confirming || shown.unverifiedOperationId) return;
+    const pending = shown.plan.items.filter(i => i.state === "pending").map(i => i.previewId);
+    const selected = new Set(shown.selected);
+    if (id && !pending.includes(id)) return;
+    if (id) { if (selected.has(id)) selected.delete(id); else selected.add(id); }
+    this.#patchSheet({ selected: id ? [...selected] : selected.size === pending.length ? [] : pending });
+  }
+
+  async reviseInstruction(shown: DispatchPreview, instruction: string): Promise<boolean> {
+    const { preview, confirming, busy, unverifiedOperationId, canEditInstruction } = this.#sheet;
+    if (!preview || preview !== shown || !canEditInstruction || confirming || busy || unverifiedOperationId
+      || preview.target.route !== "ordinary" || !instruction.trim() || instruction.length > 16_000 || preview.expiresAt <= this.#now()) return false;
+    const scope = this.#captureScope(), gen = ++this.#loadGen;
+    this.#patchSheet({ busy: true, error: undefined, secondCheckConfirmed: false });
+    try {
+      const conn = this.#activeConn(), topic = this.#topic(), operationId = makeOperationId();
+      if (!supportsBotDispatchPlan(conn.context) || !scope.ownerScope || !scope.login || !await this.#opts.requests.reserveDispatch({
+        scope: scope.ownerScope, login: scope.login, ...topic, namespace: "revise", operationId, previewId: preview.previewId, createdAt: this.#now(),
+      })) throw new BotError("internal/error", "未能保存本次修改记录");
+      if (!this.#sameScope(scope) || gen !== this.#loadGen) return false;
+      const res = await conn.rpc("bot/dispatch/revise", { schemaVersion: 1, ...topic, previewId: preview.previewId, operationId,
+        expectedRevision: preview.revision, instruction }) as { preview: DispatchPreview };
+      if (!this.#sameScope(scope) || gen !== this.#loadGen) return false;
+      if (res.preview.previewId !== preview.previewId || res.preview.revision <= preview.revision) throw new BotError("private/stale");
+      return this.#applyPreview(res.preview, preview.originRef, this.#sheet.originRevision);
+    } catch (error) {
+      if (!this.#handleSheetDenial(scope, gen, error)) this.#patchSheet({ busy: false, error: this.#formatDispatchError(error, "更新指令失败").message });
+      return false;
+    }
+  }
+
+  /** One journaled mutation for the exact selection. Only an original-operation read may clear uncertainty. */
+  async controlPlan(plan: DispatchPlan, action: DispatchPlanControl["action"], ids: readonly string[] = [], shown?: DispatchSheetState): Promise<void> {
+    const scope = this.#captureScope(), { turnId } = plan, conn = scope.conn;
+    if (!conn?.isOpen() || !supportsBotDispatchPlan(conn.context) || !scope.ownerScope || !scope.login || this.#controlling
+      || this.#plans.get(turnId) !== plan || this.#planTopics.get(turnId) !== scope.topicKey || this.#checkingPlans.has(turnId)
+      || this.#confirmInFlight || this.#sheet.busy || this.#sheet.modelsBusy || (shown && shown !== this.#sheet)) return;
+    const selected = plan.items.filter(i => ids.includes(i.previewId));
+    const operationId = makeOperationId(), topic = this.#topic();
+    const base = { schemaVersion: 1 as const, ...topic, turnId, operationId, expectedRevision: plan.revision };
+    let args: DispatchPlanControl;
+    if (action === "authorize") {
+      if (!shown || shown.plan !== plan || !shown.open || shown.needsRefresh || plan.paused || !selected.length || selected.length !== ids.length) return;
+      const items: DispatchPlanAuthorization[] = [];
+      for (const item of selected) {
+        const p = this.#previews.get(item.previewId);
+        if (item.state !== "pending" || !p?.ready || !p.choice || p !== shown.previews?.[item.previewId] || p.needsSecondCheck
+          || p.expiresAt <= this.#now() || p.target.route !== "ordinary" || (this.#hosts && !this.#hosts.has(p.target.hostId))) {
+          this.#patchSheet({ error: "配置或权限已变化，请重新核对" });
+          return;
+        }
+        items.push({ previewId: p.previewId, expectedRevision: p.revision, bindingDigest: p.bindingDigest, confirmId: p.confirmId, choice: p.choice });
+      }
+      args = { ...base, action, items };
+    } else if (action === "cancel" || action === "withdraw") {
+      if (!selected.length || selected.length !== ids.length || selected.some(i => i.state !== (action === "cancel" ? "pending" : "waiting"))) return;
+      args = { ...base, action, previewIds: ids };
+    } else args = { ...base, action };
+    this.#planReads.delete(turnId);
+    this.#controlling = turnId;
+    const current = () => this.#sameScope(scope) && this.#controlling === turnId;
+    if (this.#sheet.plan === plan) this.#sheet = { ...this.#sheet, confirming: true, error: undefined };
+    this.#emit();
+    let sent = false;
+    const retire = () => this.#opts.requests.retireDispatch(r => r.scope === scope.ownerScope && r.planTurnId === turnId && r.operationId === operationId);
+    try {
+      if (!await this.#opts.requests.reserveDispatch({ scope: scope.ownerScope, login: scope.login, ...topic,
+        namespace: "confirm", operationId, planTurnId: turnId, createdAt: this.#now() })) throw new BotError("internal/error", "未能保存派发记录，未发送");
+      if (!current() || this.#plans.get(turnId) !== plan) { await retire(); return; }
+      sent = true;
+      const next = await conn.rpc("bot/dispatch/control", args) as DispatchPlan;
+      if (!current()) return;
+      if (next.turnId !== turnId || next.revision <= plan.revision) throw new BotError("protocol/bad-frame");
+      await this.#loadPlan(next, scope, () => current() && this.#plans.get(turnId) === plan);
+      if (!current()) return;
+      await retire();
+    } catch (error) {
+      if (!current()) return;
+      const refused = error instanceof BotError && ["permission/denied", "capability/unavailable", "private/stale", "private/conflict",
+        "confirm/expired", "confirm/mismatch", "confirm/already-consumed", "confirm/not-found", "protocol/args-invalid"].includes(error.code);
+      if (sent && !refused) this.#checkingPlans.set(turnId, operationId);
+      else if (sent) await retire().catch(() => {});
+      if (!current()) return;
+      if (error instanceof BotError && error.code === "permission/denied") this.#forgetPlan(turnId);
+      const message = sent && !refused ? "未收到派发回执，请核实原请求。" : this.#formatDispatchError(error, "无法更新派发计划").message;
+      if (this.#sheet.plan?.turnId === turnId) this.#sheet = { ...this.#sheet, error: message, unverifiedOperationId: this.#checkingPlans.get(turnId) };
+      else this.#opts.onError?.(message);
+    } finally {
+      if (current()) {
+        this.#controlling = undefined;
+        if (this.#sheet.plan?.turnId === turnId) this.#sheet = { ...this.#sheet, confirming: false };
+        this.#emit();
+        if (sent && this.#plans.get(turnId) === plan && !this.#checkingPlans.has(turnId)) void this.refreshPlan(turnId);
+      }
     }
   }
 
@@ -445,7 +749,7 @@ export class PrivateDispatchController {
       | { readonly kind: "recheck"; readonly dispatchId: string; readonly attemptId: string; readonly queueRevision?: number },
     anchor?: DispatchAnchorState,
   ): Promise<void> {
-    if (this.#confirmInFlight) return;
+    if (this.#confirmInFlight || this.#controlling || this.#sheet.unverifiedOperationId) return;
     const scope = this.#captureScope();
     const gen = ++this.#loadGen;
     const preservedExpanded = this.#sheet.instructionExpanded;
@@ -548,12 +852,18 @@ export class PrivateDispatchController {
     }
     this.#minimizedPreviewId = preview.previewId;
     const anchor = this.#sheet.anchor;
-    this.#patchSheet({ open: false, activePicker: null, fieldBusy: null });
+    this.#patchSheet({ open: false, activePicker: null, fieldBusy: null, instructionScrollY: this.#sheetScroll });
     anchor?.onRestore?.();
   }
 
   /** Re-open the minimized inline pending dispatch card; automatically refreshes if expired or stale. */
   async reopen(): Promise<void> {
+    if (this.#sheet.plan) {
+      const { plan } = this.#sheet;
+      this.#patchSheet({ open: true });
+      await this.refreshPlan(plan.turnId, this.#checkingPlans.get(plan.turnId));
+      return;
+    }
     this.#minimizedPreviewId = null;
     const preview = this.#sheet.preview;
     if (!preview) return;
@@ -566,6 +876,10 @@ export class PrivateDispatchController {
 
   /** Re-prepare a fresh preview for the current task & target when expired or policy/config changed. */
   async refreshPreview(): Promise<void> {
+    if (this.#sheet.plan) {
+      await this.refreshPlan(this.#sheet.plan.turnId);
+      return;
+    }
     const prev = this.#sheet.preview;
     if (!prev || this.#sheet.unverifiedOperationId || this.#confirmInFlight) return;
     const scope = this.#captureScope();
@@ -691,7 +1005,11 @@ export class PrivateDispatchController {
     anchor?: DispatchAnchorState,
     opts?: { readonly autoOpen?: boolean; readonly expectedRevision?: number; readonly current?: () => boolean },
   ): Promise<void> {
-    if (this.#confirmInFlight || (this.#sheet.unverifiedOperationId && this.#sheet.preview?.previewId === action.previewId)) return;
+    if (this.#confirmInFlight || this.#controlling || this.#sheet.unverifiedOperationId) return;
+    if (this.#sheet.plan && action.previewId && this.#sheet.plan.items.some(i => i.previewId === action.previewId) && opts?.expectedRevision === undefined) {
+      await this.refreshPlan(this.#sheet.plan.turnId);
+      return;
+    }
     if (opts?.expectedRevision !== undefined && (!action.previewId || this.#sheet.unverifiedOperationId)) return;
     if (opts?.current && !opts.current()) return;
     const scope = this.#captureScope();
@@ -726,6 +1044,25 @@ export class PrivateDispatchController {
           this.#emit();
           if (!opts?.current || opts.current()) this.#opts.onError?.("原预览已变更，请回原话题核对。");
           return;
+        }
+        if (supportsBotDispatchPlan(conn.context) && res.preview.target.route === "ordinary" && res.preview.source) {
+          const grants = this.#grantRevision;
+          const valid = () => this.#sameScope(scope) && gen === this.#loadGen && grants === this.#grantRevision && (!opts?.current || opts.current());
+          const plan = await conn.rpc("bot/dispatch/plan", { schemaVersion: 1, ...topic, turnId: res.preview.source.turnId }) as DispatchPlan;
+          if (!valid()) {
+            if (this.#sameScope(scope) && gen === this.#loadGen) { this.#forgetPreview(); this.#emit(); }
+            return;
+          }
+          if (plan.turnId !== res.preview.source.turnId) throw new BotError("private/stale");
+          if (plan.items.length) {
+            if (!plan.items.some(i => i.previewId === action.previewId)) throw new BotError("private/stale");
+            await this.#loadPlan(plan, scope, valid, shouldOpen, res.preview);
+            if (this.#sameScope(scope) && gen === this.#loadGen && this.#sheet.busy) {
+              this.#forgetPreview();
+              this.#emit();
+            }
+            return;
+          }
         }
         if (!this.#applyPreview(res.preview, action.originRef, action.originRevision)) return;
         if (res.expired) this.#patchSheet({ expired: true, needsRefresh: true });
@@ -1271,6 +1608,12 @@ export class PrivateDispatchController {
     originRevision?: number,
     opts?: { readonly keepModelPicker?: boolean },
   ): boolean {
+    if (this.#sheet.plan && (this.#sheet.preview?.previewId !== preview.previewId || this.#sheet.plan.turnId !== preview.source?.turnId
+      || topicKeyOf(preview.source) !== topicKeyOf(this.#opts.getTopic()) || preview.target.route !== "ordinary")) {
+      this.#forgetPlan(this.#sheet.plan.turnId);
+      this.#emit();
+      return false;
+    }
     const hosts = this.#loadingHosts?.gen === this.#loadGen ? this.#loadingHosts.hosts : this.#hosts;
     this.#loadingHosts = undefined;
     if (hosts && !hosts.has(preview.target.hostId)) {
@@ -1281,6 +1624,7 @@ export class PrivateDispatchController {
     const expired = preview.expiresAt <= this.#now();
     const effortInvalid = preview.reasonCode === "effort_invalid";
     const previous = this.#sheet.preview;
+    const changedPlan = this.#sheet.plan && previous && preview.revision > previous.revision;
     // Read-only refreshes and model pagination may keep the same preview. Never carry a check to a new binding.
     const samePreview = previous?.previewId === preview.previewId && previous.revision === preview.revision
       && previous.bindingDigest === preview.bindingDigest && previous.confirmId === preview.confirmId
@@ -1289,7 +1633,7 @@ export class PrivateDispatchController {
       && sameTarget(previous.target, preview.target) && previous.pick?.provider === preview.pick?.provider && previous.pick?.model === preview.pick?.model
       && JSON.stringify(previous.choice) === JSON.stringify(preview.choice);
     this.#patchSheet({
-      busy: false,
+      busy: !!changedPlan,
       reselectingTarget: false,
       activePicker: opts?.keepModelPicker && this.#sheet.activePicker === "model" ? "model" : null,
       fieldBusy: null,
@@ -1306,12 +1650,17 @@ export class PrivateDispatchController {
       secondCheckConfirmed: !expired && samePreview && this.#sheet.secondCheckConfirmed,
       // Keep instructionExpanded and instructionScrollY strictly preserved!
     });
+    if (changedPlan) {
+      void this.refreshPlan(preview.source.turnId).finally(() => {
+        if (this.#sheet.preview === preview && this.#sheet.busy) this.#patchSheet({ busy: false, needsRefresh: true, error: "派发计划已变化，请重新核对。" });
+      });
+    }
     return true;
   }
 
   /** Single-flight confirm with mandatory durable journal write before network call. */
   async confirm(shown = this.#sheet.preview): Promise<DispatchWireTask | null> {
-    if (this.#confirmInFlight || this.#sheet.busy || this.#sheet.modelsBusy || this.#sheet.needsRefresh || this.#sheet.expired
+    if (this.#sheet.plan || this.#controlling || this.#confirmInFlight || this.#sheet.busy || this.#sheet.modelsBusy || this.#sheet.needsRefresh || this.#sheet.expired
       || this.#sheet.unverifiedOperationId || this.#sheet.reselectingTarget || this.#sheet.preview !== shown) return null;
     const { preview, secondCheckConfirmed } = this.#sheet;
     if (!preview || !preview.ready || !preview.choice || preview.expiresAt <= this.#now()) {
@@ -1346,8 +1695,12 @@ export class PrivateDispatchController {
         ...(preview.needsSecondCheck ? { secondCheckConfirmed: true as const } : {}),
       }) as { task: DispatchWireTask };
       if (!this.#sameScope(scope) || gen !== this.#loadGen) return null;
-      const task = this.#visibleTask(res.task);
+      const prior = this.#tasks.get(res.task.attemptId);
+      const task = prior && prior.revision >= res.task.revision ? prior : this.#visibleTask(res.task);
       this.#tasks.set(task.attemptId, task);
+      if (preview.source && task.source && preview.target.route === "ordinary" && preview.source.requestId === task.source.requestId
+        && preview.source.turnId === task.source.turnId && topicKeyOf(task.source) === scope.topicKey && sameTarget(task.target, preview.target)
+        && (!this.#hosts || this.#hosts.has(task.target.hostId))) this.#originalByAttempt.set(task.attemptId, preview);
       const anchor = this.#sheet.anchor;
       this.#sheet = { ...INITIAL_SHEET };
       this.#emit();
@@ -1368,13 +1721,17 @@ export class PrivateDispatchController {
       });
       return null;
     } finally {
-      this.#confirmInFlight = false;
+      if (scope.scopeGen === this.#scopeGen) this.#confirmInFlight = false;
     }
   }
 
   /** Explicit cancel: cancels un-claimed preview on server and removes the inline pending card. */
   async dismiss(): Promise<void> {
     if (this.#sheet.unverifiedOperationId || this.#confirmInFlight) return;
+    if (this.#sheet.plan) {
+      const { plan } = this.#sheet;
+      return this.controlPlan(plan, "cancel", plan.items.filter(i => i.state === "pending").map(i => i.previewId), this.#sheet);
+    }
     const scope = this.#captureScope();
     const { preview, originRef, originRevision, anchor } = this.#sheet;
     ++this.#loadGen;
@@ -1419,6 +1776,7 @@ export class PrivateDispatchController {
       const topic = this.#topic();
       const res = await conn.rpc("bot/dispatch/inspect", { schemaVersion: 1, ...topic, dispatchId, attemptId }) as { task: DispatchWireTask };
       if (!this.#sameScope(scope)) return null;
+      if (res.task.dispatchId !== dispatchId || res.task.attemptId !== attemptId || (res.task.source && topicKeyOf(res.task.source) !== scope.topicKey)) return null;
       const prev = this.#tasks.get(attemptId);
       if (prev && (res.task.revision < prev.revision || (prev !== original && (!prev.canOpenWorkbench || res.task.revision === prev.revision)))) return prev;
       const task = this.#visibleTask(res.task);
@@ -1433,10 +1791,14 @@ export class PrivateDispatchController {
       }
       return null;
     } finally {
-      this.#inspectingIds.delete(attemptId);
+      if (scope.scopeGen === this.#scopeGen) this.#inspectingIds.delete(attemptId);
       if (this.#sameScope(scope)) {
         this.#emit();
-        if (notifyTask) this.#opts.onTaskUpdated?.(notifyTask);
+        if (notifyTask) {
+          this.#opts.onTaskUpdated?.(notifyTask);
+          const turnId = notifyTask.source?.turnId;
+          if (turnId && this.#plans.has(turnId) && !this.#planReads.has(turnId)) void this.refreshPlan(turnId);
+        }
       }
     }
   }
@@ -1501,7 +1863,7 @@ export class PrivateDispatchController {
     return res;
   }
 
-  async resolveFile(dispatchId: string, attemptId: string, fileRef: string, stillVisible = () => true): Promise<void> {
+  async resolveFileTarget(dispatchId: string, attemptId: string, fileRef: string, stillVisible: () => boolean) {
     const scope = this.#captureScope();
     const conn = this.#activeConn();
     const task = this.#tasks.get(attemptId);
@@ -1520,17 +1882,24 @@ export class PrivateDispatchController {
     if (!current()) return;
     if (res.kind !== "file" || res.hostId !== task.target.hostId || res.sessionId !== task.boundSessionId
       || res.name !== file.name) throw new BotError("confirm/not-found");
+    return { res, current };
+  }
+
+  async resolveFile(dispatchId: string, attemptId: string, fileRef: string, stillVisible = () => true, outcome?: OutcomeRequest): Promise<void> {
+    const resolved = await this.resolveFileTarget(dispatchId, attemptId, fileRef, stillVisible);
+    if (!resolved?.current()) return;
+    const { res, current } = resolved;
     if (!this.#opts.onOpenFile) throw new BotError("internal/error", "当前入口不支持读取交付文件");
-    this.#opts.onOpenFile(res, async () => {
-      if (current()) await this.openFile(dispatchId, attemptId, fileRef, stillVisible);
+    this.#opts.onOpenFile(outcome ? { ...res, outcome } : res, async () => {
+      if (current()) await this.openFile(dispatchId, attemptId, fileRef, stillVisible, outcome);
     }, current);
   }
 
   /** UI actions report errors here. Callers awaiting resolveFile retain the original RPC rejection. */
-  async openFile(dispatchId: string, attemptId: string, fileRef: string, stillVisible = () => true): Promise<void> {
+  async openFile(dispatchId: string, attemptId: string, fileRef: string, stillVisible = () => true, outcome?: OutcomeRequest): Promise<void> {
     const scope = this.#captureScope();
     try {
-      await this.resolveFile(dispatchId, attemptId, fileRef, stillVisible);
+      await this.resolveFile(dispatchId, attemptId, fileRef, stillVisible, outcome);
     } catch (error) {
       if (!this.#sameScope(scope)) return;
       this.#opts.onError?.(this.#formatDispatchError(error, "无法读取交付文件，请稍后重试").message);
@@ -1569,6 +1938,44 @@ export class PrivateDispatchController {
     }
   }
 
+  /** Recover authorized but not yet executed rows even if no task receipt or live push exists. */
+  async #restorePlans(scope: ScopeToken, topic: BotPrivateTopic): Promise<void> {
+    const conn = scope.conn;
+    if (this.#recovering || !conn || !supportsBotDispatchPlan(conn.context) || topic.spaceId || topic.contextId) return;
+    if (!this.#hosts?.size) { this.#waitingForHosts = true; return; }
+    if (this.#restoredAt !== undefined && this.#now() - this.#restoredAt < 2_000) return;
+    const token = this.#recovering = Symbol();
+    const turns = new Set<string>(), cursors = new Set<string>();
+    const current = () => token === this.#recovering && this.#sameScope(scope);
+    let cursor: string | undefined;
+    try {
+      do {
+        const page = await conn.rpc("bot/dispatch/plans", { schemaVersion: 1, ...topic, ...(cursor && { cursor }) }) as DispatchPendingPage;
+        if (!current()) return;
+        for (const row of page.entries) {
+          if (turns.has(row.turnId) || this.#checkingPlans.has(row.turnId) || this.#controlling === row.turnId) continue;
+          turns.add(row.turnId);
+          await this.refreshPlan(row.turnId);
+          if (!current()) return;
+          if (!this.#plans.has(row.turnId) && !this.#sheet.open && !this.#sheet.preview && !this.#sheet.busy && !this.#sheet.unverifiedOperationId) {
+            const { preview } = await conn.rpc("bot/dispatch/preview", { schemaVersion: 1, ...topic, previewId: row.previewId }) as { preview: DispatchPreview };
+            if (!current()) return;
+            if (!this.#sheet.open && !this.#sheet.preview && !this.#sheet.busy && preview.source.turnId === row.turnId
+              && preview.previewId === row.previewId && topicKeyOf(preview.source) === scope.topicKey) {
+              await this.openFromActionResult({ ...row, originRef: preview.originRef }, undefined, { autoOpen: false, current });
+            }
+          }
+          if (!current()) return;
+        }
+        cursor = page.nextCursor;
+        if (!cursor) { this.#restoredAt = this.#now(); return; }
+        if (cursors.has(cursor)) return;
+        cursors.add(cursor);
+      } while (cursors.size < 16);
+    } catch { /* A dropped read never grants or resends a plan. */ }
+    finally { if (token === this.#recovering) this.#recovering = undefined; }
+  }
+
   async reconcilePending(operationId?: string): Promise<void> {
     const scope = this.#captureScope();
     const owner = this.#opts.getOwnerKeys();
@@ -1580,6 +1987,15 @@ export class PrivateDispatchController {
     for (const entry of entries) {
       if ((operationId && entry.operationId !== operationId) || entry.namespace !== "confirm" || entry.threadId !== topic.threadId
         || entry.spaceId !== topic.spaceId || entry.contextId !== topic.contextId) continue;
+      if (entry.planTurnId) {
+        if (entry.login !== owner.login || !supportsBotDispatchPlan(conn.context) || this.#controlling === entry.planTurnId) continue;
+        this.#checkingPlans.set(entry.planTurnId, entry.operationId);
+        if (this.#sheet.plan?.turnId === entry.planTurnId) this.#sheet = { ...this.#sheet, unverifiedOperationId: entry.operationId };
+        this.#emit();
+        await this.refreshPlan(entry.planTurnId, entry.operationId);
+        if (!this.#sameScope(scope)) return;
+        continue;
+      }
       try {
         const res = await conn.rpc("bot/private/lookup", {
           schemaVersion: 1, threadId: entry.threadId,
@@ -1603,8 +2019,14 @@ export class PrivateDispatchController {
         }
       } catch { /* Keep journal entry until authoritatively resolved. */ }
     }
+    if (!operationId && this.#sameScope(scope)) await this.#restorePlans(scope, topic);
+    if (!this.#sameScope(scope)) return;
     // T13: If a preview exists (open OR minimized to inline card) across disconnect/reconnect,
     // re-fetch its live server state without auto-confirming or losing the user's expanded instruction.
+    if (!operationId && this.#sheet.plan) {
+      if (!this.#sheet.busy) await this.refreshPlan(this.#sheet.plan.turnId);
+      return;
+    }
     if (!operationId && this.#sheet.preview && !this.#sheet.busy && !this.#confirmInFlight && !this.#sheet.unverifiedOperationId) {
       const tracked = this.#sheet.preview;
       const gen = this.#loadGen;

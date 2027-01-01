@@ -991,12 +991,12 @@ test("Round 2 Issue 4 & 5: CoordLedger pending dispatch wired into confirm/dismi
     dsh.setInspectReply(args=>{ inspected.push(args.sendRequestId); return { delivery:"accepted",sessionId:args.sessionId,revision:4,verification:"pending",observedAt:clock.now,sessionBusy:true }; });
     const before = [dsh.calls.open,dsh.calls.send];
     const status = await service.verifyDelivery(session,{threadId:THREAD},lost.dispatchId,lost.attemptId,signal);
-    assert.match(status,/已受理.*执行中/);
+    assert.match(status,/已受理.*待核实/);
     assert.deepEqual(inspected,[actual]);
     const recovered = ledger.dispatchConfig.unsettledForTopic(session,{threadId:THREAD},undefined,true);
     assert.deepEqual(recovered.map(i=>i.sendRequestId),[actual]);
     const follow = await service.verifyDelivery(session,{threadId:THREAD},lost.dispatchId,lost.attemptId,signal);
-    assert.match(follow,/已受理.*执行中/);
+    assert.match(follow,/已受理.*待核实/);
     assert.ok(inspected.every(id=>id===actual));
     assert.deepEqual([dsh.calls.open,dsh.calls.send],before);
     dsh.onSend(undefined);

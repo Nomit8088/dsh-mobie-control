@@ -174,7 +174,7 @@ export function createGoogleCalendarWriteTool(params) {
         : z.discriminatedUnion("action", branches);
     const preparedByCallId = new Map();
     const preparedByArgsDigest = new Map();
-    async function prepareApproval(rawArgs, toolCallId) {
+    async function prepareApproval(rawArgs, toolCallId, stage) {
         signal.throwIfAborted();
         const parsed = inputSchema.safeParse(rawArgs);
         if (!parsed.success) {
@@ -254,9 +254,13 @@ export function createGoogleCalendarWriteTool(params) {
                 },
             };
             const entry = { argsDigest, request, snapshot, approval };
-            if (toolCallId)
-                preparedByCallId.set(toolCallId, entry);
-            preparedByArgsDigest.set(argsDigest, entry);
+            if (stage && toolCallId)
+                stage(() => preparedByCallId.set(toolCallId, entry));
+            else {
+                if (toolCallId)
+                    preparedByCallId.set(toolCallId, entry);
+                preparedByArgsDigest.set(argsDigest, entry);
+            }
             return approval;
         }
         // update_event / delete_event require inspecting the exact live event & freezing its ETag!
@@ -351,9 +355,13 @@ export function createGoogleCalendarWriteTool(params) {
                 },
             };
             const entry = { argsDigest, request, snapshot, approval };
-            if (toolCallId)
-                preparedByCallId.set(toolCallId, entry);
-            preparedByArgsDigest.set(argsDigest, entry);
+            if (stage && toolCallId)
+                stage(() => preparedByCallId.set(toolCallId, entry));
+            else {
+                if (toolCallId)
+                    preparedByCallId.set(toolCallId, entry);
+                preparedByArgsDigest.set(argsDigest, entry);
+            }
             return approval;
         }
         // delete_event
@@ -496,7 +504,7 @@ export function createGoogleGmailWriteTool(params) {
         : z.discriminatedUnion("action", branches);
     const preparedByCallId = new Map();
     const preparedByDigest = new Map();
-    async function prepareApproval(rawArgs, toolCallId) {
+    async function prepareApproval(rawArgs, toolCallId, stage) {
         signal.throwIfAborted();
         const parsed = inputSchema.safeParse(rawArgs);
         if (!parsed.success)
@@ -547,9 +555,13 @@ export function createGoogleGmailWriteTool(params) {
             },
         };
         const entry = { argsDigest, request, snapshot, approval };
-        if (toolCallId)
-            preparedByCallId.set(toolCallId, entry);
-        preparedByDigest.set(argsDigest, entry);
+        if (stage && toolCallId)
+            stage(() => preparedByCallId.set(toolCallId, entry));
+        else {
+            if (toolCallId)
+                preparedByCallId.set(toolCallId, entry);
+            preparedByDigest.set(argsDigest, entry);
+        }
         return approval;
     }
     const tool = createTool({
@@ -603,7 +615,7 @@ export function createGoogleDriveWriteTool(params) {
     const inputSchema = driveCreateFileSchema;
     const preparedByCallId = new Map();
     const preparedByDigest = new Map();
-    async function prepareApproval(rawArgs, toolCallId) {
+    async function prepareApproval(rawArgs, toolCallId, stage) {
         signal.throwIfAborted();
         const parsed = inputSchema.safeParse(rawArgs);
         if (!parsed.success)
@@ -648,9 +660,13 @@ export function createGoogleDriveWriteTool(params) {
             },
         };
         const entry = { argsDigest, request, snapshot, resourceId: args.parentId, approval };
-        if (toolCallId)
-            preparedByCallId.set(toolCallId, entry);
-        preparedByDigest.set(argsDigest, entry);
+        if (stage && toolCallId)
+            stage(() => preparedByCallId.set(toolCallId, entry));
+        else {
+            if (toolCallId)
+                preparedByCallId.set(toolCallId, entry);
+            preparedByDigest.set(argsDigest, entry);
+        }
         return approval;
     }
     const tool = createTool({

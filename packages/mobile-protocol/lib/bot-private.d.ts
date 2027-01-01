@@ -5,12 +5,13 @@ export declare const BOT_REPLY_ACTION_MAX_ITEMS = 3;
 export declare const BOT_REPLY_ACTION_TTL_MS = 300000;
 export declare const BOT_ACTION_KINDS: readonly ["query", "brief", "plan", "save", "dispatch", "locateApproval", "locateTask", "refreshTask", "retryRead", "viewFile", "openWorkbench"];
 export declare const BOT_CAP_PRIVATE_APPROVAL = "bot/v1/private-approval";
+export declare const BOT_CAP_PRIVATE_REVISE = "bot/v1/private-revise";
 export declare const BOT_CAP_PRIVATE_LEGACY_LIVE = "bot/v1/private-legacy-live";
 export declare const BOT_PRIVATE_DEFAULT_LIMIT = 20;
 export declare const BOT_PRIVATE_MAX_LIMIT = 50;
 export declare const BOT_PRIVATE_PAGE_BYTES: number;
 export declare const BOT_PRIVATE_MAX_STEPS = 32;
-export declare const BOT_PRIVATE_RPC_METHODS: readonly ["bot/private/records", "bot/private/card", "bot/private/decide", "bot/private/lookup", "bot/private/retryRead", "bot/private/trust", "bot/action/list", "bot/action/invoke"];
+export declare const BOT_PRIVATE_RPC_METHODS: readonly ["bot/private/records", "bot/private/card", "bot/private/decide", "bot/private/lookup", "bot/private/retryRead", "bot/private/trust", "bot/private/revise", "bot/action/list", "bot/action/invoke"];
 export type BotPrivateMethod = typeof BOT_PRIVATE_RPC_METHODS[number];
 export declare function isBotPrivateMethod(method: unknown): method is BotPrivateMethod;
 interface Version {
@@ -28,6 +29,8 @@ export interface BotPrivateSource extends BotPrivateTopic {
     sourceKind: "assistant" | "operation" | "user";
     sourceRevision: number;
 }
+/** Shared, argument-free names for live steps and their ledger projections. */
+export declare function botComputerStepLabel(name: string): "查看电脑信息" | "查看电脑画面" | "操作电脑鼠标" | "操作电脑键盘" | "操作电脑应用" | "执行电脑命令" | "核对浏览器操作" | "操作电脑";
 export interface BotPrivateStep {
     toolCallId: string;
     order: number;
@@ -106,6 +109,19 @@ export interface BotPrivateRecordsResult extends Version {
 export interface BotPrivateCardArgs extends Version, BotPrivateTopic {
     confirmId: string;
 }
+export declare const BOT_PRIVATE_EDIT_FIELDS: readonly ["to", "cc", "bcc", "subject", "body", "summary", "start", "end", "attendees", "description", "location", "name", "content", "title"];
+export interface BotPrivateEdit {
+    key: typeof BOT_PRIVATE_EDIT_FIELDS[number];
+    value: string;
+}
+export type BotPrivateRevision = {
+    changes: BotPrivateEdit[];
+} | {
+    prompt: string;
+};
+export type BotPrivateReviseArgs = Version & BotPrivateTopic & CardKey & {
+    expectedRevision: number;
+} & BotPrivateRevision;
 export interface BotPrivateCardResult extends Version {
     card: BotPrivateCard;
     details: {
@@ -113,6 +129,7 @@ export interface BotPrivateCardResult extends Version {
         value: string;
     }[];
     complete: boolean;
+    editable?: BotPrivateEdit[];
 }
 export interface BotPrivateDecideArgs extends Version, BotPrivateTopic, CardKey {
     operationId: string;
@@ -219,6 +236,7 @@ export interface BotPrivateRpcArgsMap {
     "bot/action/invoke": BotActionInvokeArgs;
     "bot/private/records": BotPrivateRecordsArgs;
     "bot/private/card": BotPrivateCardArgs;
+    "bot/private/revise": BotPrivateReviseArgs;
     "bot/private/decide": BotPrivateDecideArgs;
     "bot/private/lookup": BotPrivateLookupArgs;
     "bot/private/retryRead": BotPrivateRetryReadArgs;
@@ -229,6 +247,7 @@ export interface BotPrivateResults {
     "bot/action/invoke": BotActionResult;
     "bot/private/records": BotPrivateRecordsResult;
     "bot/private/card": BotPrivateCardResult;
+    "bot/private/revise": BotPrivateCardResult;
     "bot/private/decide": BotPrivateDecideResult;
     "bot/private/lookup": BotPrivateLookupResult;
     "bot/private/retryRead": BotPrivateRetryReadResult;
@@ -238,6 +257,8 @@ export declare function isBotPrivateOperationId(x: unknown): x is string;
 export declare function parseBotPrivateRpcArgs<M extends BotPrivateMethod>(method: M, raw: unknown): BotPrivateRpcArgsMap[M] | null;
 export declare function parseBotPrivateResult<M extends BotPrivateMethod>(method: M, raw: unknown): BotPrivateResults[M] | null;
 export declare function isBotPrivateChanged(value: unknown): value is BotPrivateChanged;
+/** Both command representations must be complete before a host action can be approved. */
+export declare function isCompleteComputerExecPreview(input: unknown): boolean;
 /** Old and new confirmation paths must show the same identifiable target and change. */
 export declare function isCompleteBrowserPreview({ action, host, label, ref, option, fileName, key }: Record<string, unknown>): boolean;
 export {};

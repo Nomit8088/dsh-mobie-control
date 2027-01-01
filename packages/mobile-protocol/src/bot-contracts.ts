@@ -886,6 +886,7 @@ export interface BotContextV1 {
   readonly workLookup?: true;
   /** Explicit P6 plan projection and item cancellation support. */
   readonly coordPlan?: true;
+  readonly chatFollow?: true;
   readonly taskPush?: true;
   readonly personal?: true;
   readonly tasks?: true;
@@ -927,10 +928,12 @@ export interface BotContextV1 {
   readonly privateRecords?: true;
   readonly toolTrace?: true;
   readonly privateApproval?: true;
+  readonly privateRevise?: true;
   readonly autoReview?: BotReviewStage;
   readonly reviewRouting?: true;
   readonly replyActions?: true;
   readonly dispatchConfig?: true;
+  readonly dispatchPlan?: true;
   /** Explicit node support. Requires {@link BOT_CAP_AGENT_PROFILE}. */
   readonly agentProfile?: true;
   /** Explicit node support. Requires {@link BOT_CAP_SKILLS}. */

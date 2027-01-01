@@ -1,5 +1,7 @@
 # Android App / Cetus
 
+在[新版私聊](../../docs/app/usage.md#新版私聊)中处理人工审批、分项派发、进度、跟进和成果。开发验证与仍需现场核对的场景见[联合验证](../../docs/shared/feature-matrix.md#私聊与多机委托联合验证)。
+
 [新版私聊](../../docs/app/usage.md#新版私聊)在原回复菜单提供操作记录。[技术详情](../../docs/app/development.md#新版私聊开关)默认单独协商，仅从当前获权连接按需读取。
 
 开发树在工作台和 Bots 增加[首页任务中心](../../docs/app/usage.md#首页任务中心)，并按电脑能力提供[工作区管理](../../docs/app/usage.md#工作区管理)。宿主限制和设备验证见[现状表](../../docs/shared/feature-matrix.md#cet-031-和-cet-084)。

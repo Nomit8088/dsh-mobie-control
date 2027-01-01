@@ -336,6 +336,7 @@ export interface DshMobileNativeApi extends AccessNative, Omit<PersonalNative, "
   /** Optional on older APKs. User-initiated system dictation; no tool or host access. */
   setPluginCopyOwner?(token: string): void;
   copyPluginText?(text: string, tapExpiresAt: number, ownerToken: string): Promise<void>;
+  shareOutcome?(token: string, name: string, mime: string, tapExpiresAt: number): Promise<void>;
   speechCapabilities?(): Promise<{ available: boolean }>;
   /** Legacy entry retained for older JS bundles. */
   speechRequestPermission?(): Promise<"granted" | "denied" | "blocked">;

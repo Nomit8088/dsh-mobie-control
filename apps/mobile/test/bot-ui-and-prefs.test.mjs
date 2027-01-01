@@ -69,6 +69,9 @@ test("bot-home-prefs isolates accounts and persists pin, workbench, mode, and cl
   assert.deepEqual(storeA.getSnapshot().pinnedKeys, [key2, key1]);
 
   assert.equal(await storeA.toggleWorkbench(key1), true);
+  assert.deepEqual(storeA.getSnapshot().inlineComputerKeys, []);
+  await storeA.setInlineComputer(key1, true);
+  await assert.rejects(storeA.setInlineComputer('group:bn_1:room', true));
   await storeA.setHomeMode("bots");
   await storeA.setWorkbenchBotsCollapsed(true);
 
@@ -77,6 +80,7 @@ test("bot-home-prefs isolates accounts and persists pin, workbench, mode, and cl
   const loaded = await reloadedA.load();
   assert.deepEqual(loaded.pinnedKeys, [key2, key1]);
   assert.deepEqual(loaded.workbenchKeys, [key1]);
+  assert.deepEqual(loaded.inlineComputerKeys, [key1]);
   assert.equal(loaded.homeMode, "bots");
   assert.equal(loaded.workbenchBotsCollapsed, true);
 
@@ -89,6 +93,7 @@ test("bot-home-prefs isolates accounts and persists pin, workbench, mode, and cl
   await reloadedA.removeKey(key1);
   assert.deepEqual(reloadedA.getSnapshot().pinnedKeys, [key2]);
   assert.deepEqual(reloadedA.getSnapshot().workbenchKeys, []);
+  assert.deepEqual(reloadedA.getSnapshot().inlineComputerKeys, []);
 });
 
 test("CET-074 取消置顶回到原分组，工作台重复移除不反向添加，群聊不能进入工作台", async () => {

@@ -14,6 +14,11 @@ export interface WorkTimeline {
                 total: number;
                 before: number;
                 after: number;
+                tasks?: {
+                    id: string;
+                    status: string;
+                    title: string;
+                }[];
             } | null;
         }[];
         view: {
@@ -23,5 +28,13 @@ export interface WorkTimeline {
         };
     };
 }
-/** traceTaskInput has already proven a unique RPC → inbox → claim → user message → completed turn. */
+/** traceTaskInput has already proven a unique RPC → inbox → claim → user message. */
+export declare function verifiedTimelineChange(session: TaskSessionLike, events: readonly CordisSessionEventLike[], trace: CordisEventTrace, state: ReturnType<WorkTimeline['stateOf']>): {
+    stage?: string | undefined;
+    treeId: string;
+    observedAt: number;
+    revision: number;
+    completed: boolean;
+    total: number;
+} | undefined;
 export declare function completedChecklist(session: TaskSessionLike, events: readonly CordisSessionEventLike[], trace: CordisEventTrace, timeline: WorkTimeline): DshWorkObserveRecord['checklist'];

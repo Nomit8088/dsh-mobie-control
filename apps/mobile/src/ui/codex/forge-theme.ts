@@ -13,7 +13,7 @@ export interface ForgeThemeTokens {
   readonly filterStripBg: string;
   readonly cardBg: string;
   readonly cardGlowTop: string;
-  readonly cardGlowBottom: string;
+  readonly cardGlowOpacity: number;
   readonly cardBorder: string;
   readonly cardTopHighlight: string | null;
   readonly cardShadowColor: string;
@@ -68,8 +68,8 @@ export const FORGE_THEMES: Readonly<Record<"light" | "dark", ForgeThemeTokens>> 
     headerBg: "#F8F9FB",
     filterStripBg: "#F7F8FA",
     cardBg: "#FFFFFF",
-    cardGlowTop: "rgba(59, 102, 245, 0.045)",
-    cardGlowBottom: "rgba(255, 255, 255, 0)",
+    cardGlowTop: "#3B66F5",
+    cardGlowOpacity: 11 / 255,
     cardBorder: "rgba(15, 23, 42, 0.08)",
     cardTopHighlight: null,
     cardShadowColor: "#0F172A",
@@ -122,8 +122,8 @@ export const FORGE_THEMES: Readonly<Record<"light" | "dark", ForgeThemeTokens>> 
     headerBg: "#20232B",
     filterStripBg: "#20232B",
     cardBg: "#232733",
-    cardGlowTop: "rgba(110, 148, 255, 0.085)",
-    cardGlowBottom: "rgba(35, 39, 51, 0)",
+    cardGlowTop: "#6E94FF",
+    cardGlowOpacity: 22 / 255,
     cardBorder: "rgba(255, 255, 255, 0.085)",
     cardTopHighlight: "rgba(170, 187, 255, 0.14)",
     cardShadowColor: "#000000",

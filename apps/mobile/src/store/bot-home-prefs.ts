@@ -48,6 +48,7 @@ export interface BotHomePrefsScope {
 export interface BotHomePrefsState {
   readonly pinnedKeys: readonly string[];
   readonly workbenchKeys: readonly string[];
+  readonly inlineComputerKeys: readonly string[];
   readonly homeMode: DualHomeMode;
   readonly workbenchBotsCollapsed: boolean;
   readonly folders: readonly BotFolder[];
@@ -70,6 +71,7 @@ const MAX_RECORD_CHARS = 32_768;
 export const DEFAULT_BOT_HOME_PREFS: BotHomePrefsState = Object.freeze({
   pinnedKeys: Object.freeze([]),
   workbenchKeys: Object.freeze([]),
+  inlineComputerKeys: Object.freeze([]),
   homeMode: "workbench",
   workbenchBotsCollapsed: false,
   folders: EMPTY_BOT_FOLDERS.folders,
@@ -145,6 +147,7 @@ export function parseBotHomePrefs(raw: string | null): BotHomePrefsState {
     return {
       pinnedKeys: sanitizeKeyList(rec.pinnedKeys),
       workbenchKeys: sanitizeKeyList(rec.workbenchKeys).filter(key => !isGroupKey(key)),
+      inlineComputerKeys: sanitizeKeyList(rec.inlineComputerKeys).filter(key => !isGroupKey(key)),
       homeMode,
       workbenchBotsCollapsed: rec.workbenchBotsCollapsed === true,
       folders: folders.folders,
@@ -171,6 +174,7 @@ function serializeBotHomePrefs(state: BotHomePrefsState): string {
     version: VERSION,
     pinnedKeys: state.pinnedKeys,
     workbenchKeys: state.workbenchKeys,
+    inlineComputerKeys: state.inlineComputerKeys,
     homeMode: state.homeMode,
     workbenchBotsCollapsed: state.workbenchBotsCollapsed,
     folders: state.folders,
@@ -219,6 +223,7 @@ export interface BotHomePrefsStore {
   load(): Promise<BotHomePrefsState>;
   togglePinned(key: string, pinned?: boolean): Promise<boolean>;
   toggleWorkbench(key: string, shown?: boolean): Promise<boolean>;
+  setInlineComputer(key: string, enabled: boolean): Promise<void>;
   setHomeMode(mode: DualHomeMode): Promise<void>;
   setWorkbenchBotsCollapsed(collapsed: boolean): Promise<void>;
   createFolder(name: string, initialKey?: string): Promise<{ ok: true; id: string } | { ok: false; error: FolderNameError }>;
@@ -413,6 +418,15 @@ export function createBotHomePrefsStore(
       });
       return nextShown;
     },
+    async setInlineComputer(key, enabled) {
+      if (!validBotKey(key) || isGroupKey(key)) throw new Error("Invalid computer Bot key");
+      await commit(current => {
+        const keys = current.inlineComputerKeys;
+        if (keys.includes(key) === enabled) return current;
+        if (enabled && keys.length >= MAX_KEYS) throw new RangeError("Computer preview preference limit");
+        return { ...current, inlineComputerKeys: enabled ? [...keys, key] : keys.filter(k => k !== key) };
+      });
+    },
     async setHomeMode(mode) {
       await commit(current => current.homeMode === mode ? current : { ...current, homeMode: mode }).catch(() => {});
     },
@@ -463,11 +477,13 @@ export function createBotHomePrefsStore(
       const clearSuggestions = updateSuggestions(current => current.some(item => item.startsWith(prefix))
         ? current.filter(item => !item.startsWith(prefix)) : current).catch(() => {});
       await commit(current => {
-        if (!current.pinnedKeys.includes(key) && !current.workbenchKeys.includes(key) && !current.folders.some(folder => folder.botKeys.includes(key))) return current;
+        if (!current.pinnedKeys.includes(key) && !current.workbenchKeys.includes(key) && !current.inlineComputerKeys.includes(key)
+          && !current.folders.some(folder => folder.botKeys.includes(key))) return current;
         return applyFolderSlice({
           ...current,
           pinnedKeys: current.pinnedKeys.filter(item => item !== key),
           workbenchKeys: current.workbenchKeys.filter(item => item !== key),
+          inlineComputerKeys: current.inlineComputerKeys.filter(item => item !== key),
         }, removeBotKeyFromFolders(folderSlice(current), key));
       }).catch(() => {});
       await clearAppearance;

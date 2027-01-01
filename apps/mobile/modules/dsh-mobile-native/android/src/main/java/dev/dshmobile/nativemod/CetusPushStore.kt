@@ -81,6 +81,7 @@ internal data class CetusPushState(
   val opens: Map<String, CetusPushOpen> = emptyMap(),
   val privacyMode: String = "source",
   val targetLabels: Map<String, String> = emptyMap(),
+  val deliveryRules: CetusPushPolicy.DeliveryRules? = null,
 ) {
   fun discardChannel(): CetusPushState = copy(preparedGeneration = null, activeGeneration = null,
     preferences = preferences.mapValues { (_, value) -> value.copy(subscriptions = null) }, opens = emptyMap())
@@ -145,7 +146,8 @@ internal class CetusPushStore(context: Context) {
       val raw = labelsObj.decode(CetusPushPolicy.MAX_TARGET_LABELS) { _, value -> value as String }
       CetusPushPolicy.sanitizeTargetLabels(raw)
     } ?: emptyMap()
-    return CetusPushState(scope, clock, tokenVersion, rejected, floor, prepared, active, preferences, seen, opens, privacyMode, targetLabels)
+    val rules = obj.optJSONObject("deliveryRules")?.let(::parseDeliveryRules)
+    return CetusPushState(scope, clock, tokenVersion, rejected, floor, prepared, active, preferences, seen, opens, privacyMode, targetLabels, rules)
   }
 
   fun write(state: CetusPushState) {
@@ -165,6 +167,11 @@ internal class CetusPushStore(context: Context) {
       }))
       .put("privacyMode", state.privacyMode)
       .put("targetLabels", JSONObject(state.targetLabels))
+      .put("deliveryRules", state.deliveryRules?.let {
+        JSONObject().put("enabled", it.enabled).put("quietHoursEnabled", it.quietHoursEnabled)
+          .put("startMinute", it.startMinute).put("endMinute", it.endMinute)
+          .put("allowUrgentBypass", it.allowUrgentBypass).put("muted", JSONObject(it.muted))
+      })
     val stream = file.startWrite()
     try {
       stream.write(obj.toString().toByteArray(Charsets.UTF_8))
@@ -181,6 +188,13 @@ internal class CetusPushStore(context: Context) {
   }
 
   companion object {
+    fun parseDeliveryRules(obj: JSONObject): CetusPushPolicy.DeliveryRules {
+      val muted = obj.getJSONObject("muted")
+      require(muted.length() <= MAX_HOSTS)
+      return CetusPushPolicy.DeliveryRules(obj.getBoolean("enabled"), obj.getBoolean("quietHoursEnabled"),
+        obj.getInt("startMinute"), obj.getInt("endMinute"), obj.getBoolean("allowUrgentBypass"),
+        muted.keys().asSequence().associateWith { muted.get(it) as Boolean })
+    }
     const val MAX_HOSTS = 256
     const val MAX_OPENS = 64
   }

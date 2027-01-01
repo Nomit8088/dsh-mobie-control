@@ -103,8 +103,7 @@ async function fixture(t, { create = false, lostReply = false, multiple = false 
   const turns = terminals();
   async function submit(card, approved) {
     const before = decisions.length;
-    if (approved) ui.press(/^允许本次派发$/, card.confirmId);
-    ui.press(approved ? /再次点击/ : /^拒绝派发$/, card.confirmId);
+    ui.press(approved ? /^允许本次派发$/ : /^拒绝派发$/, card.confirmId);
     await idle();
     assert.equal(decisions.length, before + 1);
     assert.equal(decisions.at(-1).args.confirmId, card.confirmId);

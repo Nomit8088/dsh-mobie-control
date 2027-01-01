@@ -2,12 +2,13 @@
  * CET-086 Layer 2 & Layer 3 · Task Full-Bleed Minimal Stream (Linear Style)
  * and direct Task Detail drill-through screen.
  */
-import { type ComponentRef, useEffect, useMemo, useRef, useState } from "react";
-import { FlatList, Pressable, RefreshControl, StyleSheet, Text, TextInput, View } from "react-native";
-import { taskPercent, type HomeTask, type HomeTaskSnapshot, type TaskBucket } from "../store/home-tasks.ts";
+import { useEffect, useMemo, useState } from "react";
+import { BackHandler, FlatList, Keyboard, Pressable, RefreshControl, ScrollView, StyleSheet, Text, TextInput, useWindowDimensions, View } from "react-native";
+import { taskPercent, taskSourceLabel, type HomeTask, type HomeTaskSnapshot, type TaskBucket } from "../store/home-tasks.ts";
 import { formatForgeRelativeTime } from "../store/forge-review.ts";
 import { useTheme } from "../theme/ThemeProvider.tsx";
 import { forgeTheme } from "../ui/codex/forge-theme.ts";
+import { useTaskReadingPosition } from "../ui/codex/GlobalInboxSheet.tsx";
 import {
   BotMicroIcon,
   CheckCircleMicroIcon,
@@ -32,6 +33,9 @@ export function TaskListScreen({
   openingKey,
   initialTab = "running",
   initialItemKey,
+  visible = true,
+  offline = false,
+  onDetailChange,
   onBack,
   onRefresh,
   onOpenItem,
@@ -41,14 +45,19 @@ export function TaskListScreen({
   openingKey: string | null;
   initialTab?: TaskBucket;
   initialItemKey?: string;
+  visible?: boolean;
+  offline?: boolean;
+  onDetailChange?: (item?: HomeTask) => void;
   onBack: () => void;
   onRefresh: () => void;
-  onOpenItem: (item: HomeTask) => void;
+  onOpenItem: (item: HomeTask, presentation?: "sheet" | "full") => void;
 }) {
   const { resolvedScheme } = useTheme();
   const t = forgeTheme(resolvedScheme);
   const fonts = useCodexFonts();
   const insets = useScreenInsets();
+  const { width, fontScale } = useWindowDimensions();
+  const narrow = width <= 360 || fontScale > 1.2;
 
   const resolvedInitialTab: Exclude<TaskBucket, "todo"> = initialTab === "todo" ? "running" : initialTab;
   const [tab, setTab] = useState<Exclude<TaskBucket, "todo">>(resolvedInitialTab);
@@ -56,7 +65,6 @@ export function TaskListScreen({
   const [enteredDirect] = useState<boolean>(Boolean(initialItemKey));
   const [searchOpen, setSearchOpen] = useState(false);
   const [query, setQuery] = useState("");
-  const inputRef = useRef<ComponentRef<typeof TextInput>>(null);
 
   useEffect(() => {
     if (initialTab !== "todo") setTab(initialTab);
@@ -67,10 +75,10 @@ export function TaskListScreen({
   }, [initialItemKey]);
 
   const readable = useMemo(
-    () => new Set(snapshot.sources.filter((s) => s.status === "complete" || s.status === "partial").map((s) => s.key)),
-    [snapshot.sources],
+    () => new Set(snapshot.sources.filter((s) => !offline && (s.status === "complete" || s.status === "partial")).map((s) => s.key)),
+    [snapshot.sources, offline],
   );
-  const full = snapshot.sources.length > 0 && snapshot.sources.every((s) => s.status === "complete");
+  const full = !offline && snapshot.sources.length > 0 && snapshot.sources.every((s) => s.status === "complete");
   const readableItems = useMemo(
     () => snapshot.items.filter((item) => readable.has(item.sourceKey)),
     [readable, snapshot.items],
@@ -84,14 +92,14 @@ export function TaskListScreen({
     return c;
   }, [readableItems]);
 
-  const formatCount = (n: number) => (full ? String(n) : n > 0 ? `${n}+` : "0");
+  const formatCount = (n: number) => (full ? String(n) : n > 0 ? `${n}+` : "—");
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     return readableItems.filter((item) => {
       if (item.bucket !== tab) return false;
       if (!q) return true;
-      return [item.title, item.source, item.step ?? "", item.state].join(" ").toLowerCase().includes(q);
+      return [item.title, taskSourceLabel(item), item.step ?? "", item.state].join(" ").toLowerCase().includes(q);
     });
   }, [query, readableItems, tab]);
 
@@ -99,6 +107,23 @@ export function TaskListScreen({
     () => (detailKey ? readableItems.find((i) => i.key === detailKey) : undefined),
     [detailKey, readableItems],
   );
+  const reading = useTaskReadingPosition(JSON.stringify([tab, query]), filtered, visible && !detailKey, busy);
+  useEffect(() => {
+    if (visible && !detailKey) reading.onShown();
+  }, [visible, detailKey, tab, query]);
+  useEffect(() => {
+    if (!visible || !detailItem || !onDetailChange) return;
+    onDetailChange(detailItem);
+    return () => onDetailChange();
+  }, [visible, detailItem?.key, detailItem?.updatedAt, onDetailChange]);
+  useEffect(() => {
+    if (!visible || !detailKey || enteredDirect) return;
+    const sub = BackHandler.addEventListener("hardwareBackPress", () => {
+      setDetailKey(undefined);
+      return true;
+    });
+    return () => sub.remove();
+  }, [visible, detailKey, enteredDirect]);
 
   // ==================== Layer 3 · Direct Task Detail View ====================
   if (detailKey) {
@@ -130,10 +155,10 @@ export function TaskListScreen({
 
         {!detailItem ? (
           <View style={styles.emptyWrap}>
-            <Text style={text(fonts.small, { color: t.textSecondary })}>该任务已结束或当前无法核实</Text>
+            <Text style={text(fonts.small, { color: t.textSecondary })}>{busy ? "正在核实…" : "原任务已失效或当前无法访问，请重新核实。"}</Text>
           </View>
         ) : (
-          <View style={{ padding: 18, gap: 14 }}>
+          <ScrollView contentContainerStyle={{ padding: narrow ? 16 : 20, gap: 14 }}>
             <View style={{ flexDirection: "row", alignItems: "center", gap: 12 }}>
               {detailItem.bucket === "running" ? (
                 <TaskProgressRing24 percent={percent} color={accent} active />
@@ -151,17 +176,11 @@ export function TaskListScreen({
                   {detailItem.title}
                 </Text>
                 <Text style={text(fonts.tiny + 0.5, { color: t.textSecondary, marginTop: 3 })}>
-                  {[detailItem.source, detailItem.state].filter(Boolean).join(" · ")}
+                  {[taskSourceLabel(detailItem), detailItem.targetHost?.workspace || detailItem.step].filter(Boolean).join(" · ")}
                 </Text>
               </View>
-              <Text style={text(fonts.body, { color: accent, weight: "700", fontVariant: ["tabular-nums"] })}>
-                {detailItem.bucket === "running"
-                  ? (percent !== undefined ? `${percent}%` : "运行中")
-                  : detailItem.bucket === "done"
-                    ? "完成"
-                    : detailItem.bucket === "paused"
-                      ? (percent !== undefined ? `${percent}%` : "暂停")
-                      : "排队"}
+              <Text style={text(fonts.body, { color: accent, weight: "700", maxWidth: "40%", fontVariant: ["tabular-nums"] })}>
+                {percent !== undefined ? `${percent}%` : detailItem.state}
               </Text>
             </View>
 
@@ -187,7 +206,7 @@ export function TaskListScreen({
 
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel="进入所属会话"
+                accessibilityLabel={detailItem.origin.kind === "bot" && detailItem.origin.taskId ? "打开原任务" : "进入所属会话"}
               disabled={openingKey === detailItem.key}
               onPress={() => onOpenItem(detailItem)}
               style={({ pressed }) => [
@@ -203,7 +222,7 @@ export function TaskListScreen({
                 {detailItem.origin.kind === "bot" && detailItem.origin.taskId ? "打开原任务" : "进入所属会话"}
               </Text>
             </Pressable>
-          </View>
+          </ScrollView>
         )}
       </View>
     );
@@ -229,13 +248,7 @@ export function TaskListScreen({
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={searchOpen ? "收起搜索" : "搜索任务"}
-            onPress={() => {
-              setSearchOpen((prev) => {
-                const next = !prev;
-                if (next) setTimeout(() => inputRef.current?.focus(), 40);
-                return next;
-              });
-            }}
+            onPress={() => { if (searchOpen) setQuery(""); setSearchOpen(!searchOpen); }}
             style={[styles.iconBtn, searchOpen ? { backgroundColor: t.brandSoft } : null]}
           >
             <SearchIcon size={17} color={searchOpen ? t.brand : t.text} />
@@ -257,7 +270,7 @@ export function TaskListScreen({
           <View style={[styles.searchField, { backgroundColor: t.softSurface, borderColor: t.hairline }]}>
             <SearchIcon size={15} color={t.textTertiary} />
             <TextInput
-              ref={inputRef}
+              autoFocus
               accessibilityLabel="搜索任务标题、电脑、Bot 或阶段"
               value={query}
               onChangeText={setQuery}
@@ -274,18 +287,19 @@ export function TaskListScreen({
         </View>
       ) : null}
 
-      <View style={[styles.tabsRow, { borderBottomColor: t.hairline }]}>
+      <View style={[styles.tabsRow, { borderBottomColor: t.hairline }, narrow && { paddingHorizontal: 5 }]}>
         {TASK_TABS.map(({ key, label }) => {
           const active = tab === key;
           return (
             <Pressable
               key={key}
               accessibilityRole="tab"
+              accessibilityLabel={`${label} ${formatCount(counts[key])}`}
               accessibilityState={{ selected: active }}
-              onPress={() => setTab(key)}
-              style={[styles.tabBtn, { borderBottomColor: active ? t.brand : "transparent" }]}
+              onPress={() => { if (!active) { reading.capture(); setTab(key); } }}
+              style={[styles.tabBtn, { borderBottomColor: active ? t.brand : "transparent" }, narrow && { gap: 2 }]}
             >
-              <Text numberOfLines={1} style={text(fonts.small + 0.5, { color: active ? t.text : t.textSecondary, weight: active ? "600" : "500" })}>
+              <Text style={text(fonts.small + (narrow ? 0 : 0.5), { flexShrink: 1, textAlign: "center", color: active ? t.text : t.textSecondary, weight: active ? "600" : "500" })}>
                 {label}
               </Text>
               <Text style={text(fonts.micro + 0.5, { color: active ? t.brand : t.textTertiary, weight: "600", fontVariant: ["tabular-nums"] })}>
@@ -297,42 +311,44 @@ export function TaskListScreen({
       </View>
 
       <FlatList<HomeTask>
+        key={tab}
+        ref={reading.list}
+        {...reading.props}
         data={filtered}
         keyExtractor={(item) => item.key}
         keyboardShouldPersistTaps="handled"
         contentContainerStyle={{ paddingBottom: 32 + insets.bottom }}
-        refreshControl={<RefreshControl refreshing={busy} onRefresh={onRefresh} colors={[t.brand]} tintColor={t.brand} />}
+        refreshControl={<RefreshControl enabled={!offline} refreshing={busy} onRefresh={onRefresh} colors={[t.brand]} tintColor={t.brand} />}
         ListEmptyComponent={
           <View style={styles.emptyWrap}>
-            <Text style={text(fonts.small, { color: t.textSecondary })}>当前分类下暂无任务</Text>
+            <Text style={text(fonts.small, { color: t.textSecondary })}>{busy ? "正在核实…" : offline ? "离线 · 仅读本机记录"
+              : query.trim() ? "没有匹配的任务" : full ? "当前分类下暂无任务" : "暂未读取到相关任务"}</Text>
           </View>
         }
         renderItem={({ item: task }) => {
           const percent = taskPercent(task);
           const isBot = task.origin.kind === "bot";
-          const valColor = isBot
+          const valColor = task.reply
             ? t.purple
             : task.bucket === "done"
               ? t.greenText
               : task.bucket === "paused"
                 ? t.amberText
-                : percent === undefined && task.bucket === "running"
-                  ? t.greenText
-                  : t.brand;
-          const rightVal = task.bucket === "running"
-            ? (percent !== undefined ? `${percent}%` : "运行中")
-            : task.bucket === "done"
-              ? "完成"
-              : task.bucket === "paused"
-                ? (percent !== undefined ? `${percent}%` : "暂停")
-                : "排队";
-          const sub = [task.source, task.step || task.state].filter(Boolean).join(" · ");
+                : t.brand;
+          const rightVal = percent !== undefined ? `${percent}%` : task.state;
+          const sub = [taskSourceLabel(task), task.step].filter(Boolean).join(" · ");
 
           return (
             <Pressable
+              ref={node => { if (node) reading.buttons.set(task.key, node); else reading.buttons.delete(task.key); }}
               accessibilityRole="button"
               accessibilityLabel={`${task.title}，${sub}，${rightVal}`}
-              onPress={() => setDetailKey(task.key)}
+              onPress={() => {
+                reading.capture(task.key);
+                Keyboard.dismiss();
+                if (task.reply || task.planKey) onOpenItem(task, "full");
+                else setDetailKey(task.key);
+              }}
               style={({ pressed }) => [
                 styles.taskRow,
                 { borderBottomColor: t.hairline },
@@ -361,7 +377,7 @@ export function TaskListScreen({
                   </Text>
                 </View>
               </View>
-              <View style={{ alignItems: "flex-end", gap: 3 }}>
+              <View style={{ alignItems: "flex-end", gap: 3, maxWidth: "37%" }}>
                 <Text style={text(fonts.tiny + 0.5, { color: valColor, weight: "600", fontVariant: ["tabular-nums"] })}>
                   {rightVal}
                 </Text>
@@ -381,7 +397,7 @@ export function TaskListScreen({
 
 const styles = StyleSheet.create({
   topBar: {
-    height: 50,
+    minHeight: 50,
     flexDirection: "row",
     alignItems: "center",
     paddingHorizontal: 8,
@@ -426,7 +442,7 @@ const styles = StyleSheet.create({
   },
   tabBtn: {
     flex: 1,
-    height: 40,
+    minHeight: 40,
     borderBottomWidth: 2,
     flexDirection: "row",
     alignItems: "center",

@@ -11,6 +11,7 @@ import { projectUserBotDescriptor, resolveBotBrowserConfig, resolveBotComputerCo
 import { ComputerBridgeServer } from "./computer-bridge.js";
 import { BotDshDispatch } from "./dsh-dispatch.js";
 import { DispatchConfigService } from "./dispatch-config-service.js";
+import { dispatchNotificationKind } from "./work-follow.js";
 import { createDshTaskCall, createDshTaskExportReader, createDshTaskLookup, createDshTaskPendingReader } from "./dsh-task-call.js";
 import { createTaskFileAuthorityCheck } from "./task-files.js";
 import { DshTailnetRelayServer, openDirectDshSocket } from "./dsh-transport.js";
@@ -476,7 +477,7 @@ export function createBotRuntimeServer(options) {
                 const access = admission.checkAccountBotAccess(session.botId, session.accountId);
                 if (!access.allowed)
                     return;
-                const kind = milestone === "needs_user" ? "bot/task-attention" : "bot/task-result";
+                const kind = dispatchNotificationKind(milestone);
                 const eventId = makeBotPushEventId(config.nodeId, session.botId, kind, intent.topic.threadId, `dispatch:${intent.attemptId}:${milestone}`, nodeSha256Hex);
                 await notificationsRef.publishTaskOnce({
                     botId: session.botId,
@@ -950,7 +951,7 @@ export function createBotRuntimeServer(options) {
         reviewClient?.stop();
         stopPolling?.();
         unsubscribeComputerBridgeEngine?.();
-        dispatchConfig?.close();
+        await dispatchConfig?.close();
         if (control)
             await server.close();
         await ledger.personal.close();

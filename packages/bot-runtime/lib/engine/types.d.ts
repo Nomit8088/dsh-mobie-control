@@ -1,4 +1,4 @@
-import type { BotAttachmentRef, BotCliConnector, BotConnectorHint, BotConfirmClosedReason, BotConfirmDecision, BotDeliverableSummary, BotDshDispatchReceipt, BotGoogleService, BotGroupMemoryItem, BotGroupMessage, BotGroupQuotaMode, BotGroupVisibilityMode, BotMailProvider, BotMemoryChangeEvent, BotHistoryArgs, BotHistoryPage, BotPendingConfirmation, BotPrivateCard, BotPrivateSource, BotPrivateCardArgs, BotPrivateCardResult, BotPrivateDecideArgs, BotPrivateDecideResult, BotPrivateTrustArgs, BotPrivateTrustResult, BotPrivateRetryReadArgs, BotPersonaPreset, BotSchedule, BotScheduleCreateArgs, BotScheduleUpdateArgs, BotThreadSuggestion, BotThreadSummary, BotToolTraceAvailable, BotTurnSource, BotTurnTerminalStatus, BotTurnSpaceRoute, BotTurnUsage, BotWireError } from "@dsh-mobile/protocol";
+import type { BotAttachmentRef, BotCliConnector, BotConnectorHint, BotConfirmClosedReason, BotConfirmDecision, BotDeliverableSummary, BotDshDispatchReceipt, BotGoogleService, BotGroupMemoryItem, BotGroupMessage, BotGroupQuotaMode, BotGroupVisibilityMode, BotMailProvider, BotMemoryChangeEvent, BotHistoryArgs, BotHistoryPage, BotPendingConfirmation, BotPrivateCard, BotPrivateSource, BotPrivateCardArgs, BotPrivateCardResult, BotPrivateDecideArgs, BotPrivateDecideResult, BotPrivateReviseArgs, BotPrivateTrustArgs, BotPrivateTrustResult, BotPrivateRetryReadArgs, BotPersonaPreset, BotSchedule, BotScheduleCreateArgs, BotScheduleUpdateArgs, BotThreadSuggestion, BotThreadSummary, BotToolTraceAvailable, BotTurnSource, BotTurnTerminalStatus, BotTurnSpaceRoute, BotTurnUsage, BotWireError } from "@dsh-mobile/protocol";
 import type { AppConnectorAccess } from "../app-connector-access.ts";
 import type { ReplyIssue, ReplyRead } from "../reply-action-read.ts";
 import type { BotSessionActor } from "../admission.ts";
@@ -173,19 +173,7 @@ export interface BotSendTurnInput {
     /** Interactive target selection, scoped to this turn. Selection is never a write approval. */
     readonly routeChoice?: (targets: import("../execution-target.ts").ExecutionTargets, signal: AbortSignal, checkTurn: () => void) => Promise<RouteChoice | undefined>;
     /** CET-055: open the prefilled confirmation sheet instead of creating a session from the model tool. */
-    readonly presentDispatchSheet?: (choice: {
-        target: import("@dsh-mobile/protocol").DispatchTarget;
-        hostName: string;
-        workspaceName: string;
-        sessionName?: string;
-        instruction: string;
-        title?: string;
-        recommendedPick?: {
-            provider?: string;
-            model: string;
-            reasoningEffort?: string;
-        };
-    }) => Promise<{
+    readonly presentDispatchSheet?: (choice: import("../dispatch-config-service.ts").VerifiedDispatchChoice) => Promise<{
         readonly status: "opened";
         readonly originRef: string;
         readonly originRevision: number;
@@ -285,6 +273,7 @@ export interface BotRespondConfirmationInput {
     readonly decision: BotConfirmDecision;
 }
 export interface PrivateContext {
+    readonly revisions?: boolean;
     readonly scope: BotActorScope;
     readonly actor?: AppConnectorAccess;
     readonly assertAccess: (require?: BotAccessRequirement) => void;
@@ -313,6 +302,7 @@ export interface BotEngine {
     sendTurnStream(input: BotSendTurnInput): AsyncIterable<BotStreamEvent>;
     cancelTurn(scope: BotActorScope, turnId: string, reason?: string): Promise<void>;
     privateDetails?(ctx: PrivateContext, args: BotPrivateCardArgs): Promise<BotPrivateCardResult>;
+    revisePrivate?(ctx: PrivateContext, args: BotPrivateReviseArgs): Promise<BotPrivateCardResult>;
     decidePrivate?(ctx: PrivateContext, args: BotPrivateDecideArgs): Promise<BotPrivateDecideResult>;
     browserTrust?(scope: BotActorScope, args: BotPrivateTrustArgs): BotPrivateTrustResult;
     respondConfirmation(input: BotRespondConfirmationInput): Promise<void>;

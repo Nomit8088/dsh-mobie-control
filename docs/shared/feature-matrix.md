@@ -1,5 +1,38 @@
 # 功能现状与环境依赖
 
+## 私聊与多机委托联合验证
+
+CET-054、CET-056 人工审批和 CET-066 按 V3 联合核对。基线 `71007e5bda4053f710d48465c55b75a632ea3e3e` 加未提交工作区。CET-057 沿用原策略。
+
+> 让 Mac mini 调整官网移动端导航，Windows 同步检查兼容性。等新版可用后跑回归测试，再整理一份测试报告。
+
+[签名连接上的同笔委托联验](../../apps/mobile/test/v3-plan-loop.test.mjs)从手机输入发送原话，经过节点工具、SQLite 和 Bridge 任务树解析。授权前未创建或发送任务，双击只提交一次授权。第 1、2 项并发，第 1 项达成后第 3 项可运行。第 3 项先完成时仍等第 2 项，二者都达成后才派报告。首页、工作台和报告定位到同一次执行，选段追问经原连接回到同一话题。撤销 Windows 授权后，原工作台和再次追问均被拦截。
+
+上述双机用例在本机通过签名 WebSocket 连接。节点到 Bridge 的任务树读取使用进程内调用。[宿主事件](../../packages/dsh-mobile-bridge/test/support/v3-timeline-host.mjs)、电脑执行、文件内容、主机租约和模型由隔离环境提供。另以[控制器回环](../../apps/mobile/test/v3-dispatch.test.mjs)核对丢回执和重启。双机用例未在现场录制。
+
+**Android 与单台 Mac 现场复核（2027-01-01）**　按本轮范围改用「让 Mac mini 在联调工作区检查官网移动端导航，跑回归测试，再整理一份测试报告。」Android 17 真机安装独立包名的 ARM64 调试包，原应用保留。使用工作区聊天、任务抽屉和文件预览组件，原生密钥签名和加密存储。调试入口预填中文草稿，通过 ADB 操作界面，经 USB 转发和固定证书的 TLS 连接 Mac 本机 Bot Runtime。测试账号、目录与租约独立，节点与 Bridge 使用本机进程通信，报告通过仅开放原执行文件的只读入口返回。实装 DSH 0.4.0-rc.1 在独立工作区运行，本机 Qwen3 8B 的工具、动作和参数受限。
+
+同一话题连续录下人工审批、单机委托、原轮进度、报告和选段。下载审批与导航委托为独立请求。核对客户端、节点和宿主记录，拒绝第一笔后未执行，第二笔先核对再允许，隔离 Chromium 只读取一次本地下载资源。委托确认前只有目录查询，确认后创建、投递各一次。Mac Chrome 在 320、390、430、960 像素宽度对本地页面做 17 项检查，全部通过。核实当轮结束、清单完成、原生 `present` 声明和 1,125 字节报告。选中「窄屏导航默认折叠」追问前重核原号和版本，回答回到原话题，未新增派发。重启调试应用后对同版本复测，提示模型区分选段正文与定位信息。真机发现并修复了带工作区名称的单机委托被识别成查询、历史回复一直声称未发送和独立清单被归入待核实的问题。修复后原任务在抽屉的已完成分组，来源覆盖仍显示部分可用。
+
+| 场景 | 隔离证据与可见行为 | 差异或待验证 |
+| --- | --- | --- |
+| 01 多机协作 | [手机至节点与 SQLite](../../apps/mobile/test/v3-dispatch.test.mjs)核对原回复、三项摘要、展开、撤权和回执。[任务树证据](../../packages/dsh-mobile-bridge/test/v3-timeline.test.mjs)按真实事件形状核对原轮。 | 目录、电脑执行和点击使用替身。缺乏原轮权重不出百分比。 |
+| 02 聊天与阅读 | [渲染回归](../../apps/mobile/test/private-step-review.test.mjs)检查步骤更新时输入及历史不重绘。Android 模拟器完整聊天页使用隔离状态，长按、选段、引用、英文键盘和返回保留草稿已操作。 | 中文输入法、听写、TalkBack、长时间帧率和内存待真机。 |
+| 03 查询与追问 | [签名查询](../../apps/mobile/test/work-official.test.mjs)覆盖分页顺序、翻页失效、可见范围和追问。 | 结构化工作查询才有临时卡。容器清单为界面示例，尚无通用 Docker 状态来源。普通服务文字和命令输出不推测为列表。 |
+| 04 电脑与人工审批 | [全屏控制](../../apps/mobile/test/cet029-viewers.test.mjs)核对接管、急停和同号审批。[私聊卡](../../apps/mobile/test/private-store.test.mjs)验证防重与旧版失效。 | 真实 Mac 画面、接管交还与双机竞争待验。 |
+| 05 应用操作 | [审批回环](../../packages/bot-runtime/test/v3-approval.test.mjs)覆盖邮件、日历、GitLab、云盘改稿和最新版决定。 | 连接器使用替身或本地 HTTP，未写真实外部账号。 |
+| 06 派发核对 | [目标选择](../../packages/bot-runtime/test/v3-targets.test.mjs)与[计划回环](../../packages/bot-runtime/test/v3-dispatch.test.mjs)核对逐项选择、并发、等待、撤销和重启。 | 暂停仅影响尚未派发项。没有前置达成证据时保持等待，工作台审批单独处理。 |
+| 07 隔夜恢复 | [跟进偏好](../../packages/bot-runtime/test/v3-follow.test.mjs)和[手机展示](../../apps/mobile/test/v3-follow.test.mjs)分别验证原授权、撤权、静默和跨日恢复。 | 真实通知送达、系统回收、夜间锁屏和唤醒待验。 |
+| 08 成果 | [版本与选段](../../apps/mobile/test/v3-results.test.mjs)核对文件声明、内容摘要、选段和授权。模拟器实测拖动对比、并排和 CSV 行选。真机从 Mac 报告长按选段并在原话题追问。 | 比较限同次执行中可唯一识别的前后图。普通附件和受管快照沿用原预览。真机分享和系统目录写入待验。 |
+| 09 工作台 | [首页回归](../../apps/mobile/test/v3-home.test.mjs)核对真实来源去重、三行摘要、待处理和话题定位。 | 界面截图使用原生组件与隔离数据，真实多机筛选和返回待验。 |
+| 10 回执与异常 | [握手](../../apps/mobile/test/private-handshake.test.mjs)与[原号核实](../../packages/bot-runtime/test/cet066-dispatch-followup.test.mjs)覆盖能力回显、旧端降级、重复与丢回执。[同题跨电脑回执](../../packages/bot-runtime/test/v3-dispatch.test.mjs)核实混用引用和执行号时拒绝跳转。 | 异常路径仍需现场断网、设备竞争和撤权录像。 |
+
+2027-01-01 在 macOS、Node 24.22.3、pnpm 11.7.0 下运行 `pnpm verify`，使用本机 DSH RC1、匹配的 React 测试渲染器、Caddy 2、隔离 Chrome 和 Android SDK 临时签名。共 9,365 项通过，0 失败，9 项条件跳过，涉及 6 项局域网监听与配对、宿主实际会话目录、真实会话回放样本和 Windows DPAPI。最终扩展的签名联验单独连续运行 5 次通过，含该用例的 387 项跨模块专项全部通过。专项与全仓数字有重叠。
+
+`pnpm --filter @dsh-mobile/mobile export:android` 和 `pnpm --filter @dsh-mobile/mobile test:preview:browser` 通过，浏览器覆盖 15 组。Android 工程 `:dsh-mobile-native:testDebugUnitTest` 41 项通过，`:app:assembleDebug` 完成 ARM64 调试构建。首轮 Gradle 缓存缺少 Expo 核心 Java 接口，重编对应模块后通过。API 36 模拟器采集 210 张场景图、26 张操作图和 27 张复测图，含横屏对比修复前后。首轮和复测来自不同代码快照，模拟器使用隔离示例状态。
+
+单机修复后 `pnpm verify` 运行得到 9,366 通过、0 失败、9 条件跳过。选段提示最后调整后另跑 `pnpm typecheck:app` 及选段、派发和签名专项 21 项，均通过。未验正式登录和公网链路、工作台全屏导航、双机依赖与现场撤权。未覆盖线上官网、真实外部连接器写入、夜间通知或 Android 中文输入法。未做正式签名安装、发布或部署。
+
 ## CET-086 工作台接入 Forge 代码评审与 1A-2 双看板
 
 2027-01-01，基于 `da11d81c` 合入 `master` 完成一期实现，未发布、未部署。

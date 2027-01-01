@@ -106,21 +106,20 @@ function eventSelectionMarker(events, currentSel) {
     return `ev:${count}:${lastSeq}`;
 }
 export function configOwnerKey(scope, lease) {
-    return sha256Hex(platformCanonicalJson([
-        scope.accountId,
-        scope.nodeId,
-        lease.payload.botId,
-        scope.hostId ?? lease.payload.hostId,
-        lease.payload.route,
-        scope.grantEpoch ?? lease.payload.botHostGrantEpoch,
-    ]));
+    return dispatchOwnerDigest(scope.accountId, scope.nodeId, lease.payload.botId, scope.hostId ?? lease.payload.hostId, lease.payload.route, scope.grantEpoch ?? lease.payload.botHostGrantEpoch);
+}
+export function dispatchOwnerDigest(accountId, nodeId, botId, hostId, route, grantEpoch) {
+    return sha256Hex(platformCanonicalJson([accountId, nodeId, botId, hostId, route, grantEpoch]));
 }
 export function personalConfigOwnerKey(accountId, nodeId, botId, hostId, grantEpoch) {
-    return sha256Hex(platformCanonicalJson([accountId, nodeId, botId, hostId, "personal", grantEpoch]));
+    return dispatchOwnerDigest(accountId, nodeId, botId, hostId, "personal", grantEpoch);
 }
 export function configRpcId(owner, route, sendRequestId) {
     const hash = sha256Hex(platformCanonicalJson([owner, route, sendRequestId]));
     return route === "personal" ? `personal_${hash}` : `bot_dsh_${hash}`;
+}
+export function configRunId(rpcId, messageId, insertSeq) {
+    return sha256Hex(platformCanonicalJson([rpcId, messageId, insertSeq]));
 }
 function verifyChoiceMatchesHeader(requested, header) {
     const cfg = asRow(header.config);
@@ -204,7 +203,7 @@ export function collectActualCallsEvidence(events, rpcId, textDigest, inherited,
     if (trace.insertSeq === undefined || trace.insertSeq < firstSeq) {
         return { trace, actual: [], verification: "unknown", executionEnded: false, files: [], reasonCode: "seq_mismatch" };
     }
-    const runId = trace.messageId ? sha256Hex(platformCanonicalJson([rpcId, trace.messageId, trace.insertSeq])) : undefined;
+    const runId = trace.messageId ? configRunId(rpcId, trace.messageId, trace.insertSeq) : undefined;
     const executionEnded = trace.status === "completed" || trace.status === "failed" || trace.status === "cancelled";
     const turnOutcome = trace.status === "completed" ? "completed"
         : trace.status === "failed" ? "failed"

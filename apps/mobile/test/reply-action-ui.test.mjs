@@ -85,7 +85,7 @@ test('快捷操作只用本地映射，过滤未知、错配、未开放派发�
 });
 
 test('实际回复组按末段对齐，窄屏大字可折行。快捷操作在业务内容后、复制和引用前且不改变原文', () => {
-  for (const [width, scale, scheme, content, indent] of [[360, 2, 'dark', '可以', 40], [400, 1, 'light', '可以', 43],
+  for (const [width, scale, scheme, content, indent] of [[360, 2, 'dark', '可以', 41], [400, 1, 'light', '可以', 41],
     [360, 2, 'light', '好的。\n\n' + '长正文'.repeat(60), 0]]) {
     const { BotReplyGroup, ReplyActionStrip } = fixture({ width, scale, scheme });
     const copied = [], quoted = [];
@@ -99,7 +99,7 @@ test('实际回复组按末段对齐，窄屏大字可折行。快捷操作在�
     const strip = rows.find(n => n.props.style?.columnGap && n.props.style.flexWrap === 'wrap');
     assert.equal(strip.props.style.width, '100%');
     const list = buttons(rows);
-    assert.deepEqual(list.map(label), ['查询需求', '重新查询', '复制本轮完整回答', '引用本轮回答']);
+    assert.deepEqual(list.map(label), indent ? ['查询需求', '重新查询'] : ['查询需求', '重新查询', '复制本轮完整回答', '引用本轮回答']);
     for (const button of list.slice(0, 2)) {
       assert.ok(button.props.style.minWidth >= 44 && button.props.style.minHeight >= 44 && button.props.accessibilityHint);
       const children = nodes(button.props.children);
@@ -109,8 +109,10 @@ test('实际回复组按末段对齐，窄屏大字可折行。快捷操作在�
       assert.equal(title.numberOfLines, undefined);
       assert.equal(title.style.flexShrink, 1);
     }
-    list[2].props.onPress(); list[3].props.onPress();
-    assert.deepEqual([copied, quoted], [[content], [content]]);
+    if (!indent) {
+      list[2].props.onPress(); list[3].props.onPress();
+      assert.deepEqual([copied, quoted], [[content], [content]]);
+    }
     for (const extra of [{ streaming: true }, { section: { parts: [], first: true, last: false } }]) {
       assert.ok(!nodes(BotReplyGroup({ ...props, ...extra })).some(n => n.type === ReplyActionStrip));
     }
@@ -153,7 +155,7 @@ reactTest('真实聊天屏、回复组和输入区经签名回环双击一次，
   const h = await createTaskHarness(t, {
     caps: [p.BOT_CAP_CORE, p.BOT_CAP_THREADS, p.BOT_CAP_PRIVATE_RECORDS, p.BOT_CAP_REPLY_ACTIONS],
     markers: { threadsSummary: { activeThreadId: threadId, totalCount: 2 }, privateRecords: true, replyActions: true },
-    history: () => [{ messageId: 'm0', role: 'assistant', text: '查询需求，保存到目标', createdAt: 500 },
+    history: () => [{ messageId: 'm0', role: 'assistant', text: '查询需求，保存到目标。先确认你要查询的项目和相关负责人，再把项目里尚未完成的需求整理成一份摘要。', createdAt: 500 },
       { messageId: 'm1', role: 'assistant', text: '已就绪', createdAt: 1000 }],
   });
   const invokes = () => h.rpcCalls.filter(c => c.method === 'bot/action/invoke');

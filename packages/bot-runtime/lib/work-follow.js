@@ -2,6 +2,10 @@ import { createHash } from "node:crypto";
 import { BOT_CAP_COORD_VIEW, BOT_CAP_DSH_DISPATCH, BOT_CAP_TASK_PUSH, BOT_PUSH_EVENT_LIFETIME_MS, acceptsBotWork, makeBotPushEventId } from "@dsh-mobile/protocol";
 import { instructionOf, permitsDelegation } from "./engine/turn-intent.js";
 import { decideWorkNotice } from "./work-notice.js";
+/** A dispatch receipt proves a single run. Only a verified goal may use task-result. */
+export function dispatchNotificationKind(milestone) {
+    return milestone === "succeeded" || milestone === "turn_end" ? "bot/task-milestone" : "bot/task-attention";
+}
 export function acceptsFollow(s) {
     return !s.groupScope && !s.context.managedSkillSpaceId && s.context.taskPush === true && s.context.coordView === true
         && s.context.nodeId === s.nodeId && s.context.accountId === s.accountId && s.context.botId === s.botId

@@ -358,7 +358,7 @@ async function checkRetargetedGrant(t, duringOpen) {
   await hidden();
   login.mock.restore();
   const retried = await rpc("confirm", confirm);
-  assert.equal(retried.task.result, duringOpen ? "not_sent" : "running");
+  assert.equal(retried.task.result, duringOpen ? "not_sent" : "pending");
   assert.equal(retried.task.delivery, duringOpen ? "created" : "accepted");
   assert.equal(retried.task.dispatchId, task.dispatchId);
   assert.equal(history()[0].title, "原始待办");
@@ -413,7 +413,7 @@ test("CET-066 Runtime: confirm -> context awareness, real-time watch push -> nee
   };
   const confirmed = await h.service.rpc(botA, "bot/dispatch/confirm", confirmArgs, AbortSignal.timeout(5_000));
   assert.equal(confirmed.task.delivery, "accepted");
-  assert.equal(confirmed.task.result, "running");
+  assert.equal(confirmed.task.result, "pending");
 
   // Idempotent retry of confirm must never open/send a second time.
   const replayed = await h.service.rpc(botA, "bot/dispatch/confirm", confirmArgs, AbortSignal.timeout(5_000));
@@ -433,7 +433,8 @@ test("CET-066 Runtime: confirm -> context awareness, real-time watch push -> nee
   assert.equal(h.watchRegistrations[0].sessionId, "sess_mac_01");
 
   // Push `needs_user` -> authoritative inspect confirms pendingInteraction -> receipt & notification emitted once!
-  h.setInspect({ pendingInteraction: true, sessionBusy: true, executionEnded: false });
+  h.setInspect({ pendingInteraction: true, sessionBusy: true, executionEnded: false, verification: "matched", runId: "run_verified_001",
+    actual: [{ step: 1, attempt: 1, headerSeq: 2, eventSeq: 3, eventKind: "assistant/message", choice: previewRes.preview.choice }] });
   h.emitWatch(HOST_MAC, "ordinary", {
     t: "event", event: "dispatch/changed", schemaVersion: 1,
     dispatchId: confirmed.dispatchId, attemptId: confirmed.attemptId, sessionId: "sess_mac_01",
@@ -528,7 +529,7 @@ async function confirmedAttempt(t, opts) {
 test("W0 S017/S020/S021/S085: inspect confirms only this turn without claiming overall completion or delivery", async t => {
   const { h, bot, topic, task, inspect, complete } = await confirmedAttempt(t);
   assert.equal(task.delivery, "accepted");
-  assert.equal(task.result, "running");
+  assert.equal(task.result, "pending");
   assert.equal(task.verification, "pending");
   const requests = [];
   h.setInspectHook(args => requests.push(args.sendRequestId));
@@ -720,13 +721,15 @@ test("B03: a lost receipt may be rechecked while running, without re-sending or 
   assert.match(await verify(), /已受理.*待核实/);
   assert.equal(rows.unsettled(bot, topic), undefined);
   assert.equal(rows.unsettledForTopic(bot, topic, undefined, true)[0].attemptId, task.attemptId);
-  h.setInspect({ sessionBusy: true });
+  h.setInspect({ sessionBusy: true, pendingInteraction: true, runId: "K1" });
+  assert.match(await verify(), /已受理.*待核实/, "a different turn can be busy while this input is queued");
+  h.setInspect({ sessionBusy: true, pendingInteraction: false, verification: "matched", actual: complete.actual });
   assert.match(await verify(), /本轮执行中/);
   h.setInspect(complete);
   assert.match(await verify(), /本轮执行成功.*待核实/);
   assert.deepEqual(rows.unsettledForTopic(bot, topic, undefined, true), []);
   assert.equal(await verify(), undefined);
-  assert.deepEqual(reads, Array(3).fill(task.sendRequestId));
+  assert.deepEqual(reads, Array(4).fill(task.sendRequestId));
   assert.equal(h.counts().sendCalls, 1);
 });
 
@@ -839,7 +842,8 @@ test("CET-066 Runtime review hardening: receipts cap gating, fail-before-claim, 
     h.receiptMessages.push(info);
     return true;
   });
-  h.setInspect({ pendingInteraction: true, sessionBusy: true, executionEnded: false });
+  h.setInspect({ pendingInteraction: true, sessionBusy: true, executionEnded: false, verification: "matched", runId: "run_rerun_1",
+    actual: [{ step: 1, attempt: 1, headerSeq: 2, eventSeq: 3, eventKind: "assistant/message", choice: previewRes.preview.choice }] });
   const firstNeeds = await h.service.rpc(botModern, "bot/dispatch/inspect", {
     schemaVersion: 1, threadId: "topic_r", dispatchId: confirmed.dispatchId, attemptId: confirmed.attemptId,
   }, AbortSignal.timeout(5_000));
@@ -862,12 +866,12 @@ test("CET-066 Runtime review hardening: receipts cap gating, fail-before-claim, 
   assert.ok(h.service.tasksForRecords(botModern, { threadId: "topic_r" })[0]?.receiptMessageId);
   assert.equal("receiptMessageId" in (h.service.tasksForRecords(botLegacy, { threadId: "topic_r" })[0] ?? {}), false);
 
-  // Clearing pendingInteraction (even with sessionBusy: false) moves needs_user -> running and clears stale reasonCode.
+  // Clearing a prompt alone cannot prove that execution resumed.
   h.setInspect({ pendingInteraction: false, sessionBusy: false, executionEnded: false });
   const cleared = await h.service.rpc(botModern, "bot/dispatch/inspect", {
     schemaVersion: 1, threadId: "topic_r", dispatchId: confirmed.dispatchId, attemptId: confirmed.attemptId,
   }, AbortSignal.timeout(5_000));
-  assert.equal(cleared.task.result, "running");
+  assert.equal(cleared.task.result, "pending");
   assert.equal(cleared.task.reasonCode, undefined);
 
   // A `turn_end` hint arriving mid-inspect triggers one immediate follow-up inspect and is never dropped.

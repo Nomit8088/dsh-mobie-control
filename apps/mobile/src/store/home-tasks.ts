@@ -18,6 +18,12 @@ export interface HomeTask {
   readonly completed?: number;
   readonly total?: number;
   readonly avatar?: string;
+  readonly reply?: boolean;
+  readonly planKey?: string;
+  readonly topicTitle?: string;
+  readonly targetHost?: { hostId: string; label?: string; workspace?: string };
+  /** Only for an accepted current execution. Navigation still requires its original authorized row. */
+  readonly execution?: { sessionId: string; workspaceId?: string; treeId?: string };
   readonly origin: { kind: "host"; hostId: string; sessionId: string; expectedBindingId?: string; policyRevision?: number; treeId?: string;
     pending?: { kind: "approval" | "question"; pendingId: string; interactionKey?: string } }
     | { kind: "bot"; botId: string; nodeId: string; threadId: string; spaceId?: string; confirmId?: string; taskId?: string; attemptId?: string; itemId?: string };
@@ -70,7 +76,9 @@ export function hostTaskSource(host: HomeHost, overview: Overview | undefined, n
       if (row.hostId !== hostId) continue;
       const state = bucket === "running" ? "执行中" : bucket === "paused" ? "已暂停" : row.status === "blocked" ? "受阻" : "等待中";
       items.push({ key: key(row.sessionId, "timeline", row.treeId), sourceKey, source: label, title: row.sessionTitle || `会话${state}`,
-        bucket, state, updatedAt: row.updatedAt ?? 0, ...taskProgress(row), origin: { ...origin, sessionId: row.sessionId, treeId: row.treeId } });
+        bucket, state, updatedAt: row.updatedAt ?? 0, ...taskProgress(row),
+        execution: { sessionId: row.sessionId, workspaceId: row.workspaceId, treeId: row.treeId },
+        origin: { ...origin, sessionId: row.sessionId, treeId: row.treeId } });
     }
   }
   // A turn-end notification identifies one turn. Even a successful turn says nothing about a Goal.
@@ -93,7 +101,7 @@ export function taskProgress(item: Pick<PlatformHostOverviewRunningItem, "progre
     && progressBps >= 0 && progressBps <= 10_000 ? Math.min(progressBps, 9999) : undefined };
 }
 
-export function taskPercent({ progressBps, bucket }: HomeTask) {
+export function taskPercent({ progressBps, bucket }: Pick<HomeTask, "progressBps" | "bucket">) {
   if (progressBps === undefined || !Number.isInteger(progressBps) || progressBps < 0 || progressBps > 10000) return;
   return Math.min(bucket === "done" ? 100 : 99, Math.floor(progressBps / 100));
 }
@@ -122,6 +130,46 @@ export function mergeActiveOverview(current: PlatformHostOverview, fetched: Over
 
 const priority = { approval: 0, question: 1, check: 2 };
 
+export function taskSourceLabel(item: HomeTask) {
+  return item.targetHost?.label ? `${item.source} → ${item.targetHost.label}` : item.source;
+}
+
+/** Keep the leading rows stable, replacing only a surplus row when a source would be absent. */
+export function runningPreview(running: readonly HomeTask[]) {
+  const selected = new Set<HomeTask>();
+  const kinds = new Set<string>();
+  for (const item of running) {
+    const kind = item.reply ? "reply" : item.origin.kind;
+    if (kinds.has(kind)) continue;
+    kinds.add(kind);
+    selected.add(item);
+    if (selected.size === 3) break;
+  }
+  for (const item of running) {
+    if (selected.size === 3) break;
+    selected.add(item);
+  }
+  return running.filter(item => selected.has(item));
+}
+
+/** A host summary represents the one current execution in a session. Never collapse approvals,
+ * earlier turn receipts, unrelated Bot replies or attempts from different Bot scopes. */
+function removeMirroredRuns(items: Map<string, HomeTask>) {
+  const hosts = new Map<string, HomeTask>();
+  for (const row of items.values()) {
+    if (row.execution && row.origin.kind === "host") hosts.set(JSON.stringify([row.origin.hostId, row.execution.sessionId]), row);
+  }
+  for (const { execution, targetHost, origin } of items.values()) {
+    if (!execution || !targetHost || origin.kind !== "bot") continue;
+    const host = hosts.get(JSON.stringify([targetHost.hostId, execution.sessionId]));
+    if (!host?.execution) continue;
+    if (host.execution.treeId && execution.treeId && host.execution.treeId !== execution.treeId) continue;
+    if (host.execution.workspaceId && execution.workspaceId && host.execution.workspaceId !== execution.workspaceId) continue;
+    // Keep the original Bot object: BotStore binds its authorized destination by object identity.
+    items.delete(host.key);
+  }
+}
+
 export function homeTaskSnapshot(sources: readonly HomeTaskSource[], now: number, order?: ReadonlyMap<string, number>): HomeTaskSnapshot {
   const unique = new Map<string, HomeTask>();
   for (const source of sources) {
@@ -132,6 +180,7 @@ export function homeTaskSnapshot(sources: readonly HomeTaskSource[], now: number
       if (!previous || (previous.sourceKey === source.key && previous.updatedAt < item.updatedAt)) unique.set(item.key, item);
     }
   }
+  removeMirroredRuns(unique);
   const rank = (item: HomeTask) => item.bucket === "todo" ? priority[item.todoKind ?? "check"] : 3;
   // A progress update must not displace the card a person is reading or about to tap.
   const position = (item: HomeTask) => order?.get(item.key) ?? Number.MAX_SAFE_INTEGER;

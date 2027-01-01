@@ -118,6 +118,18 @@ function frameDocument(doc: Document, interactive: boolean): string {
   return "<!doctype html>\n" + doc.documentElement.outerHTML;
 }
 function renderHtml(): void {
+  // Android can only select text in the root window. Keep all untrusted elements in an inert document.
+  if (input.textOnly) {
+    const { body } = parseHtml(sourceText());
+    for (const node of body.querySelectorAll("script,style,template,iframe,object,embed,svg,noscript,[hidden],[aria-hidden=true]")) node.remove();
+    for (const node of body.querySelectorAll("br,p,div,section,article,h1,h2,h3,h4,h5,h6,li,tr,pre,blockquote")) node.after("\n");
+    for (const node of body.querySelectorAll("td,th")) node.after("\t");
+    const content = body.textContent?.replace(/\n{3,}/gu, "\n\n").trim();
+    const article = element("article", "markdown", content || "文件中没有可选取的静态正文");
+    article.style.whiteSpace = "pre-wrap";
+    root.replaceChildren(article);
+    return;
+  }
   const interactive = input.interactive === true;
   let doc: Document;
   const packed: Array<{ token: string; base64: string; mime: string }> = [];

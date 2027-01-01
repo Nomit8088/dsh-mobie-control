@@ -153,8 +153,8 @@ export function TaskReceipt({
   const isAccepted = task.delivery === "accepted";
   const files = dispatchFiles(task);
 
-  // Scenario 07: Keep the run outcome visible even when a long workspace name is truncated.
-  if (!expanded && visual.tone === "ok") {
+  // A successful run can declare files even when its overall goal still needs verification.
+  if (!expanded && current && isAccepted && task.result === "succeeded") {
     return (
       <View style={{ gap: 6, marginTop: 6 }}>
         <Pressable
@@ -173,7 +173,7 @@ export function TaskReceipt({
             opacity: pressed ? 0.8 : 1,
           })}
         >
-          <SuccessIcon size={18} color={greenInk} />
+          <StatusIcon size={18} color={tileInk} />
           <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
             <Text numberOfLines={1} style={text(fonts.small, { color: colors.text, weight: "600" })}>
               {titleText}

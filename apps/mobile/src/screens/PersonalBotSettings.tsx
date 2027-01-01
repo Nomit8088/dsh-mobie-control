@@ -50,6 +50,7 @@ type ProfileMutation = Exclude<BotPersonalMutation, { type: "create" }>;
 export interface BotComputerSettingsOption {
   readonly enabled: boolean;
   readonly execPolicy: BotComputerExecPolicy;
+  readonly preview?: React.ReactNode;
 }
 
 export interface BotDeliverablesMenuOption {
@@ -749,6 +750,7 @@ export function PersonalBotSettings({
 
               {activeComputerEnabled ? (
                 <View style={{ gap: metrics.space.sm }}>
+                  {computerSettingsOption.preview}
                   <Text style={text(fonts.small, { color: colors.textSecondary, weight: "600" })}>
                     本机命令授权模式
                   </Text>

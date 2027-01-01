@@ -1,6 +1,6 @@
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, sign as cryptoSign, verify as cryptoVerify, } from "node:crypto";
 import { isPersonalQueueActor } from "./personal-queue.js";
-import { BOT_CAP_AGENT_PROFILE, BOT_CAP_BROWSER, BOT_CAP_CHAT_FEATURES, BOT_CAP_CORE, BOT_CAP_COMPUTER, BOT_CAP_MEMORY, BOT_CAP_PERSONAL_SETTINGS, BOT_CAP_PERSONAL, BOT_CAP_ACCOUNT_CONNECTORS, BOT_CAP_CONNECTOR_ACCESS, BOT_CAP_GOOGLE_CONNECTION, BOT_CAP_CLI_CONNECTORS, BOT_CAP_MCP_CONNECTIONS, BOT_CAP_MCP_TOOL_DIRECTORY, BOT_CAP_MAIL_CONNECTION, BOT_CAP_GITLAB_CONNECTION, BOT_CAP_GITLAB_PROJECT_READ, BOT_CAP_CTEAM_CONNECTION, BOT_CAP_DSH_DISPATCH, BOT_CAP_TASKS, BOT_CAP_TASKS_VIEW, BOT_CAP_TASK_INTERACTIONS, BOT_CAP_TASK_FILES, BOT_CAP_TASK_QUEUE, BOT_CAP_TASK_REFUSAL, BOT_CAP_TASK_BIND_REFUSAL, BOT_CAP_TASK_ANCHORS, BOT_CAP_TASK_COMMAND_READ, BOT_CAP_TASKS_EXECUTE, BOT_CAP_OBSIDIAN_CONNECTION, BOT_CAP_ROUTE_OPTIONS, BOT_CAP_COORD_PLAN, BOT_CAP_COORD_TOPICS, BOT_CAP_COORD_VIEW, BOT_CAP_PENDING_DISPATCH, BOT_CAP_TASK_PUSH, BOT_CAP_WORK_LOOKUP, BOT_CAP_WORK_ENTRY, BOT_CAP_TOOL_TRACE, isBotChatModelId, isBotWorkThread, BOT_CAP_PRIVATE_RECORDS, BOT_CAP_PRIVATE_APPROVAL, BOT_CAP_PRIVATE_LEGACY_LIVE, BOT_CAP_REPLY_ACTIONS, BOT_CAP_AUTO_REVIEW, BOT_CAP_REVIEW_ROUTING, BOT_CAP_DISPATCH_CONFIG, BOT_CAP_DISPATCH_RECEIPTS, BOT_CAP_MODEL_OPTIONS, BOT_CAP_REASONING, BOT_CAP_RECENT_HISTORY, BOT_CAP_SCHEDULES, BOT_CAP_SEARCH, BOT_CAP_SKILLS, BOT_CAP_MANAGED_SKILLS, BOT_CAP_MANAGED_SKILLS_DISPATCH, BOT_CAP_THREADS, BOT_CAP_THREAD_SUGGEST, isBotCoordTopicId, BOT_CAP_TURN_SOURCES, BOT_CAP_TURN_STATUS, BOT_CHAT_ATTACHMENT_MIME_TYPES, BOT_DEFAULT_LIMITS, BOT_CAP_GROUPS, BOT_CAP_GROUP_SENDER_NAME, BOT_CAP_KNOWLEDGE, BOT_CAP_KNOWLEDGE_HUB, BOT_CAP_SPACES, BOT_CAP_MULTI_USER_GROUPS, BOT_SHARED_GROUP_ANCHOR, BOT_SHARED_GROUP_MAX_PER_ACCOUNT, BOT_GROUP_MAX_BOTS, BOT_GROUP_MAX_CHAIN_REPLIES, BOT_GROUP_MAX_GROUPS_PER_ACCOUNT, BOT_PROTOCOL_PATH, BOT_PROTOCOL_VERSION, BotError, PLATFORM_CHALLENGE_LIFETIME_MS, b64urlDecode, b64urlEncode, botAuthEpochsEqual, botMainThreadId, botSigningBytes, checkPlatformTime, computeBotBindingId, sameBotSharedGroupScope, computeBotOfferDigest, isBotChatImageMimeType, parseBotHandshakeFrame, verifyBotAppProof, verifyBotNodeProof, verifyBotSigned, } from "@dsh-mobile/protocol";
+import { BOT_CAP_AGENT_PROFILE, BOT_CAP_BROWSER, BOT_CAP_CHAT_FEATURES, BOT_CAP_CORE, BOT_CAP_COMPUTER, BOT_CAP_MEMORY, BOT_CAP_PERSONAL_SETTINGS, BOT_CAP_PERSONAL, BOT_CAP_ACCOUNT_CONNECTORS, BOT_CAP_CONNECTOR_ACCESS, BOT_CAP_GOOGLE_CONNECTION, BOT_CAP_CLI_CONNECTORS, BOT_CAP_MCP_CONNECTIONS, BOT_CAP_MCP_TOOL_DIRECTORY, BOT_CAP_MAIL_CONNECTION, BOT_CAP_GITLAB_CONNECTION, BOT_CAP_GITLAB_PROJECT_READ, BOT_CAP_CTEAM_CONNECTION, BOT_CAP_DSH_DISPATCH, BOT_CAP_TASKS, BOT_CAP_TASKS_VIEW, BOT_CAP_TASK_INTERACTIONS, BOT_CAP_TASK_FILES, BOT_CAP_TASK_QUEUE, BOT_CAP_TASK_REFUSAL, BOT_CAP_TASK_BIND_REFUSAL, BOT_CAP_TASK_ANCHORS, BOT_CAP_TASK_COMMAND_READ, BOT_CAP_TASKS_EXECUTE, BOT_CAP_OBSIDIAN_CONNECTION, BOT_CAP_ROUTE_OPTIONS, BOT_CAP_CHAT_FOLLOW, BOT_CAP_COORD_PLAN, BOT_CAP_COORD_TOPICS, BOT_CAP_COORD_VIEW, BOT_CAP_PENDING_DISPATCH, BOT_CAP_TASK_PUSH, BOT_CAP_WORK_LOOKUP, BOT_CAP_WORK_ENTRY, BOT_CAP_TOOL_TRACE, isBotChatModelId, isBotWorkThread, BOT_CAP_PRIVATE_RECORDS, BOT_CAP_PRIVATE_APPROVAL, BOT_CAP_PRIVATE_LEGACY_LIVE, BOT_CAP_REPLY_ACTIONS, BOT_CAP_AUTO_REVIEW, BOT_CAP_REVIEW_ROUTING, BOT_CAP_DISPATCH_CONFIG, BOT_CAP_DISPATCH_RECEIPTS, BOT_CAP_DISPATCH_PLAN, BOT_CAP_PRIVATE_REVISE, BOT_CAP_MODEL_OPTIONS, BOT_CAP_REASONING, BOT_CAP_RECENT_HISTORY, BOT_CAP_SCHEDULES, BOT_CAP_SEARCH, BOT_CAP_SKILLS, BOT_CAP_MANAGED_SKILLS, BOT_CAP_MANAGED_SKILLS_DISPATCH, BOT_CAP_THREADS, BOT_CAP_THREAD_SUGGEST, isBotCoordTopicId, BOT_CAP_TURN_SOURCES, BOT_CAP_TURN_STATUS, BOT_CHAT_ATTACHMENT_MIME_TYPES, BOT_DEFAULT_LIMITS, BOT_CAP_GROUPS, BOT_CAP_GROUP_SENDER_NAME, BOT_CAP_KNOWLEDGE, BOT_CAP_KNOWLEDGE_HUB, BOT_CAP_SPACES, BOT_CAP_MULTI_USER_GROUPS, BOT_SHARED_GROUP_ANCHOR, BOT_SHARED_GROUP_MAX_PER_ACCOUNT, BOT_GROUP_MAX_BOTS, BOT_GROUP_MAX_CHAIN_REPLIES, BOT_GROUP_MAX_GROUPS_PER_ACCOUNT, BOT_PROTOCOL_PATH, BOT_PROTOCOL_VERSION, BotError, PLATFORM_CHALLENGE_LIFETIME_MS, b64urlDecode, b64urlEncode, botAuthEpochsEqual, botMainThreadId, botSigningBytes, checkPlatformTime, computeBotBindingId, sameBotSharedGroupScope, computeBotOfferDigest, isBotChatImageMimeType, parseBotHandshakeFrame, verifyBotAppProof, verifyBotNodeProof, verifyBotSigned, } from "@dsh-mobile/protocol";
 import { autoReviewRollout, dshTaskQueueEnabled, dshTaskWritesEnabled, getEffectiveBotDefinition, privateChatAccountEnabled, readToolExclusion, workFollowEnabled, resolveBotMemoryConfig, resolveBotDefaultMaxSteps, resolveBotThreadsConfig, resolveEffectiveQuotas, } from "./config.js";
 import { BotModelCatalogManager } from "./model-catalog.js";
 // ---------------------------------------------------------------------------
@@ -165,7 +165,7 @@ export class BotAdmissionController {
             return false;
         if (cap === BOT_CAP_PENDING_DISPATCH)
             return dsh.pendingDispatch === true;
-        return dsh.coordView !== false && (cap === BOT_CAP_COORD_VIEW || cap === BOT_CAP_TASK_PUSH && dsh.taskPush !== false
+        return dsh.coordView !== false && (cap === BOT_CAP_COORD_VIEW || cap === BOT_CAP_CHAT_FOLLOW && workFollowEnabled(this.#config) || cap === BOT_CAP_TASK_PUSH && dsh.taskPush !== false
             || cap === BOT_CAP_COORD_TOPICS && dsh.coordTopics === true
             || cap === BOT_CAP_COORD_PLAN && dsh.coordPlan === true);
     }
@@ -886,7 +886,7 @@ export class BotAdmissionController {
         if (!scope.allowedModels.length)
             return null;
         // The personal socket can also host a group speaker. Its private approvals never travel with that speaker.
-        const { privateRecords, toolTrace, privateApproval, autoReview, reviewRouting, replyActions, dispatchConfig, ...groupContext } = anchor.context;
+        const { privateRecords, toolTrace, privateApproval, privateRevise, autoReview, reviewRouting, replyActions, dispatchConfig, dispatchPlan, chatFollow, ...groupContext } = anchor.context;
         return {
             nodeId: anchor.nodeId, botId, accountId: anchor.accountId, registrationId: anchor.registrationId, deviceId: anchor.deviceId,
             loginSessionId: anchor.loginSessionId, deviceKeyFingerprint: anchor.deviceKeyFingerprint, leaseId: anchor.leaseId,
@@ -895,7 +895,8 @@ export class BotAdmissionController {
             context: { ...groupContext, botId, threadId: scope.threadId, authEpoch: subject.authEpoch,
                 negotiatedCaps: groupContext.negotiatedCaps.filter(cap => cap !== BOT_CAP_PRIVATE_RECORDS && cap !== BOT_CAP_PRIVATE_APPROVAL
                     && cap !== BOT_CAP_TOOL_TRACE && cap !== BOT_CAP_PRIVATE_LEGACY_LIVE && cap !== BOT_CAP_REPLY_ACTIONS && cap !== BOT_CAP_DISPATCH_CONFIG
-                    && cap !== BOT_CAP_DISPATCH_RECEIPTS && cap !== BOT_CAP_AUTO_REVIEW && cap !== BOT_CAP_REVIEW_ROUTING),
+                    && cap !== BOT_CAP_DISPATCH_RECEIPTS && cap !== BOT_CAP_DISPATCH_PLAN && cap !== BOT_CAP_PRIVATE_REVISE && cap !== BOT_CAP_CHAT_FOLLOW
+                    && cap !== BOT_CAP_AUTO_REVIEW && cap !== BOT_CAP_REVIEW_ROUTING),
                 capabilityPacks: scope.capabilityPacks, modelCatalog: scope.allowedModels, selectedModel: scope.defaultModel ?? null,
                 activeTurn: null, pendingConfirmations: [] },
         };
@@ -1313,15 +1314,18 @@ export class BotNodeHandshakeSession {
                     && !isBotCoordTopicId(scope.threadId) && !!computerContext && scope.permissions.computer === true
                     && [BOT_CAP_THREADS, BOT_CAP_PRIVATE_RECORDS, BOT_CAP_PRIVATE_APPROVAL, BOT_CAP_COMPUTER, BOT_CAP_AUTO_REVIEW].every(c => this.#offeredCaps.includes(c));
             }
-            if (cap === BOT_CAP_PRIVATE_RECORDS || cap === BOT_CAP_PRIVATE_APPROVAL || cap === BOT_CAP_PRIVATE_LEGACY_LIVE || cap === BOT_CAP_REPLY_ACTIONS || cap === BOT_CAP_DISPATCH_CONFIG || cap === BOT_CAP_DISPATCH_RECEIPTS) {
+            const dispatchExtension = cap === BOT_CAP_DISPATCH_RECEIPTS || cap === BOT_CAP_DISPATCH_PLAN;
+            const approvalExtension = cap === BOT_CAP_PRIVATE_LEGACY_LIVE || cap === BOT_CAP_PRIVATE_REVISE;
+            if (cap === BOT_CAP_PRIVATE_RECORDS || cap === BOT_CAP_PRIVATE_APPROVAL || approvalExtension || cap === BOT_CAP_REPLY_ACTIONS || cap === BOT_CAP_DISPATCH_CONFIG || dispatchExtension) {
                 return !lease.groupScope && lease.botId !== BOT_SHARED_GROUP_ANCHOR && !scope.threadId.startsWith("group:")
-                    && (cap !== BOT_CAP_REPLY_ACTIONS || !isBotCoordTopicId(scope.threadId))
-                    && ((cap !== BOT_CAP_DISPATCH_CONFIG && cap !== BOT_CAP_DISPATCH_RECEIPTS) || (!isBotCoordTopicId(scope.threadId) && scope.permissions.dshDispatch === true
+                    && ((cap !== BOT_CAP_REPLY_ACTIONS && cap !== BOT_CAP_PRIVATE_REVISE) || !isBotCoordTopicId(scope.threadId))
+                    && ((cap !== BOT_CAP_DISPATCH_CONFIG && !dispatchExtension) || (!isBotCoordTopicId(scope.threadId) && scope.permissions.dshDispatch === true
                         && this.#offeredCaps.includes(BOT_CAP_PRIVATE_APPROVAL) && this.#offeredCaps.includes(BOT_CAP_DSH_DISPATCH)))
-                    && (cap !== BOT_CAP_DISPATCH_RECEIPTS || this.#offeredCaps.includes(BOT_CAP_DISPATCH_CONFIG))
+                    && (!dispatchExtension || this.#offeredCaps.includes(BOT_CAP_DISPATCH_CONFIG))
+                    && (cap !== BOT_CAP_DISPATCH_PLAN || this.#controller.ledger.getDshDispatchSettings(lease.botId, lease.accountId).enabled)
                     && this.#offeredCaps.includes(BOT_CAP_THREADS) && this.#offeredCaps.includes(BOT_CAP_PRIVATE_RECORDS)
-                    && (cap !== BOT_CAP_PRIVATE_LEGACY_LIVE || this.#offeredCaps.includes(BOT_CAP_PRIVATE_APPROVAL))
-                    && this.#controller.privateChatEnabled(lease.accountId, cap === BOT_CAP_PRIVATE_LEGACY_LIVE ? BOT_CAP_PRIVATE_APPROVAL : cap === BOT_CAP_DISPATCH_RECEIPTS ? BOT_CAP_DISPATCH_CONFIG : cap);
+                    && (!approvalExtension || this.#offeredCaps.includes(BOT_CAP_PRIVATE_APPROVAL))
+                    && this.#controller.privateChatEnabled(lease.accountId, approvalExtension ? BOT_CAP_PRIVATE_APPROVAL : dispatchExtension ? BOT_CAP_DISPATCH_CONFIG : cap);
             }
             if (cap === BOT_CAP_SPACES)
                 return spacesOffered;
@@ -1419,7 +1423,7 @@ export class BotNodeHandshakeSession {
                     && this.#offeredCaps.includes(BOT_CAP_DSH_DISPATCH) && this.#offeredCaps.includes(BOT_CAP_THREADS);
             if (cap === BOT_CAP_DSH_DISPATCH)
                 return scope.permissions.dshDispatch === true;
-            if (cap === BOT_CAP_COORD_VIEW || cap === BOT_CAP_PENDING_DISPATCH || cap === BOT_CAP_TASK_PUSH || cap === BOT_CAP_COORD_TOPICS || cap === BOT_CAP_COORD_PLAN) {
+            if (cap === BOT_CAP_COORD_VIEW || cap === BOT_CAP_CHAT_FOLLOW || cap === BOT_CAP_PENDING_DISPATCH || cap === BOT_CAP_TASK_PUSH || cap === BOT_CAP_COORD_TOPICS || cap === BOT_CAP_COORD_PLAN) {
                 return !lease.groupScope && this.#controller.coordEnabled(cap) && scope.permissions.dshDispatch === true
                     && (cap !== BOT_CAP_COORD_TOPICS && cap !== BOT_CAP_COORD_PLAN || !!admission.accountPolicy.dshHosts?.length
                         && this.#controller.ledger.getDshDispatchSettings(lease.botId, lease.accountId).enabled)
@@ -1485,6 +1489,7 @@ export class BotNodeHandshakeSession {
             ...(negotiatedCaps.includes(BOT_CAP_COORD_VIEW) ? { coordView: true } : {}),
             ...(negotiatedCaps.includes(BOT_CAP_COORD_TOPICS) ? { coordTopics: true } : {}),
             ...(negotiatedCaps.includes(BOT_CAP_COORD_PLAN) ? { coordPlan: true } : {}),
+            ...(negotiatedCaps.includes(BOT_CAP_CHAT_FOLLOW) ? { chatFollow: true } : {}),
             ...(negotiatedCaps.includes(BOT_CAP_PENDING_DISPATCH) ? { pendingDispatch: true } : {}),
             ...(negotiatedCaps.includes(BOT_CAP_TASK_PUSH) ? { taskPush: true } : {}),
             ...(negotiatedCaps.includes(BOT_CAP_PERSONAL) ? { personal: true } : {}),
@@ -1496,10 +1501,12 @@ export class BotNodeHandshakeSession {
             ...(negotiatedCaps.includes(BOT_CAP_PRIVATE_RECORDS) ? { privateRecords: true } : {}),
             ...(negotiatedCaps.includes(BOT_CAP_TOOL_TRACE) && { toolTrace: true }),
             ...(negotiatedCaps.includes(BOT_CAP_PRIVATE_APPROVAL) ? { privateApproval: true } : {}),
+            ...(negotiatedCaps.includes(BOT_CAP_PRIVATE_REVISE) && { privateRevise: true }),
             ...(autoReview && negotiatedCaps.includes(BOT_CAP_AUTO_REVIEW) ? { autoReview } : {}),
             ...(negotiatedCaps.includes(BOT_CAP_REVIEW_ROUTING) ? { reviewRouting: true } : {}),
             ...(negotiatedCaps.includes(BOT_CAP_REPLY_ACTIONS) ? { replyActions: true } : {}),
             ...(negotiatedCaps.includes(BOT_CAP_DISPATCH_CONFIG) ? { dispatchConfig: true } : {}),
+            ...(negotiatedCaps.includes(BOT_CAP_DISPATCH_PLAN) && { dispatchPlan: true }),
             ...(negotiatedCaps.includes(BOT_CAP_RECENT_HISTORY) ? { recentHistory: true } : {}),
             ...(negotiatedCaps.includes(BOT_CAP_TURN_SOURCES) ? { turnSources: true } : {}),
             ...(negotiatedCaps.includes(BOT_CAP_MEMORY)

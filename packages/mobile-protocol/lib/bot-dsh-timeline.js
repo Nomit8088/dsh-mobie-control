@@ -17,15 +17,19 @@ const text = (max) => (v) => typeof v === "string" && v.length > 0 && v.length <
 const choice = (...values) => (v) => typeof v === "string" && values.includes(v);
 const arrayOf = (check, max = 256) => (v) => Array.isArray(v) && v.length <= max && v.every(check);
 const freshness = choice("fresh", "stale", "unknown", "revoked");
-const locateBinding = (v) => platformExact(v, {
+const bindingFields = (v) => ({
     accountId: id, nodeId: id, botId: id, spaceId: id, threadId: id, hostId: id,
     workspaceId: id, sessionId: id, grantEpoch: positive,
     policyRevision: positive, bindingRevision: positive,
+    ...(typeof v === "object" && v !== null && Object.hasOwn(v, "requestId") ? { requestId: id } : {}),
 });
-const binding = (v) => platformExact(v, {
-    accountId: id, nodeId: id, botId: id, spaceId: id, threadId: id, hostId: id,
-    workspaceId: id, sessionId: id, treeId: id, grantEpoch: positive,
-    policyRevision: positive, bindingRevision: positive,
+const locateBinding = (v) => platformExact(v, bindingFields(v));
+const binding = (v) => platformExact(v, { ...bindingFields(v), treeId: id });
+export const isDshTimelineStage = (v) => typeof v === "string" && v.length <= 120
+    && !!v.trim() && !/[\p{Cc}\p{Cs}\p{Zl}\p{Zp}]/u.test(v);
+const evidence = (v) => platformExact(v, {
+    requestId: id, runId: digest, revision: positive, completed: x => typeof x === "boolean",
+    ...(typeof v === "object" && v !== null && Object.hasOwn(v, "stage") ? { stage: isDshTimelineStage } : {}),
 });
 /** Digest advertised by the Timeline capability offer. */
 export function botDshTimelineScopeDigest(input, sha256Hex) {
@@ -45,6 +49,7 @@ const summary = (v) => platformExact(v, {
         ? { weightedProgress: x => platformInteger(x) && x <= 10_000 } : {}),
     activeItems: arrayOf(id), pendingItems: arrayOf(id), pausedItems: arrayOf(id), blockedItems: arrayOf(id),
     recentResults: arrayOf(text(600), 32), observedAt: positive,
+    ...(typeof v === "object" && v !== null && Object.hasOwn(v, "evidence") ? { evidence } : {}),
     ...(typeof v === "object" && v !== null && Object.hasOwn(v, "snapshotDigest") ? { snapshotDigest: digest } : {}),
     freshness, truncated: x => typeof x === "boolean",
 });
@@ -64,6 +69,7 @@ export function parseDshTimelineLocateReply(v) {
         sessionId: id,
         activeTreeId: x => x === null || id(x),
         treeIds: arrayOf(id, 128),
+        ...(typeof value === "object" && value !== null && Object.hasOwn(value, "evidence") ? { evidence } : {}),
     }));
     if (!parsed)
         return null;

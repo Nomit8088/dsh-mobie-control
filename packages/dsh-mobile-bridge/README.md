@@ -1,5 +1,7 @@
 # DSH Mobile Bridge
 
+开发树为[普通派发观察](../../docs/bridge/development.md#普通派发只读观察)增加原回合进度证据。旧会话中的其他任务树不参与新委托的依赖判定。
+
 开发树增加[首页进度和工作区管理](../../docs/bridge/development.md#首页进度和工作区管理)。标准 RC1 可在权限允许时读取已知工作区成员，缺少原子写保护时不提供新增管理写入。
 
 开发树增加[个人扫码连接](../../docs/bridge/development.md#个人工作台的隔离验证)，仅供本人从电脑本机显式开启。请先核对[实测环境与未放行项](../../docs/shared/feature-matrix.md#cet-078-个人直连)。

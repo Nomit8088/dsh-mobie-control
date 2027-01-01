@@ -10,7 +10,7 @@ const mocks = {
   "react/jsx-runtime": "export const Fragment=Symbol(), jsx=(type,props)=>({type,props}), jsxs=jsx",
   "react-native": 'export const View="View", Text="Text", Pressable="Pressable"',
   "./Sheet.tsx": 'export const CodexSheet="Sheet"',
-  "./icons.tsx": 'export const CloseIcon="Close", ChevronRightIcon="Chevron"',
+  "./icons.tsx": 'export const CloseIcon="Close", ChevronRightIcon="Chevron", QuoteIcon="Quote"',
   "./Primitives.tsx": "export const text=()=>({})",
   "./tokens.ts": "export const metrics={space:{},radius:{}}, useCodexColors=()=>({}), useCodexFonts=()=>({})",
 };
@@ -54,4 +54,21 @@ test("multi-quote preview expands, removes by original index and closes without 
   quotes.pop();
   render().find(el => el.props?.accessibilityLabel === "删除第 1 段引用").props.onPress();
   assert.deepEqual(removed, [1, 0]);
+});
+
+test("单段草稿轻触定位原文，长按或原文不可用时只展开快照", () => {
+  const quotes = [{ kind: "assistant", text: "原文快照" }];
+  const jumps = [];
+  const render = canLocate => nodes(QuoteCards({ quotes, compact: true, onRemove: () => {},
+    onJump(index) { jumps.push(index); return canLocate; } }));
+  const preview = tree => tree.find(el => el.type === "Pressable" && el.props.onLongPress).props;
+  const sheet = () => render(true).find(el => el.type === "Sheet");
+  assert.ok(render(true).some(el => el.type === "Quote"));
+  preview(render(true)).onPress();
+  assert.equal(sheet(), undefined);
+  preview(render(true)).onLongPress();
+  sheet().props.onClose();
+  preview(render(false)).onPress();
+  assert.deepEqual(jumps, [0, 0]);
+  sheet().props.onClose();
 });

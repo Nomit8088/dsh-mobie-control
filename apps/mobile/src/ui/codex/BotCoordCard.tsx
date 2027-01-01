@@ -75,7 +75,6 @@ export function BotCoordCard({ store, snapshot, pending, bottomInset, onOpen, ho
   store: BotCoordStore; snapshot: BotCoordSnapshot; pending: BotDispatchPending[]; bottomInset: number;
 }) {
   const [open, setOpen] = useState(false);
-  const [armed, setArmed] = useState<BotDispatchPending | null>(null);
   const [loaded, setLoaded] = useState<BotCoordResults["bot/coord/plan"]>();
   const [planBusy, setPlanBusy] = useState<string | null>(null);
   const [now, setNow] = useState(Date.now);
@@ -97,9 +96,6 @@ export function BotCoordCard({ store, snapshot, pending, bottomInset, onOpen, ho
   useEffect(() => {
     if (open && !plan && !focused && !focusPending && displayed) store.shownPlan(displayed);
   }, [open, plan, focused, focusPending, displayed, store]);
-  useEffect(() => {
-    if (armed && (!online || !pending.includes(armed))) setArmed(null);
-  }, [armed, online, pending]);
   useEffect(() => {
     if (!pending.length) return;
     const timer = setInterval(() => setNow(Date.now()), 1000);
@@ -128,7 +124,7 @@ export function BotCoordCard({ store, snapshot, pending, bottomInset, onOpen, ho
       onPress={() => { Keyboard.dismiss(); setFocused(false); setOpen(true); if (online) void store.refresh(); }} />
     <CodexSheet visible={visible} title="本话题跟进" bottomInset={bottomInset} onClose={() => {
       if (plan || focusPending) store.closeOriginal();
-      setArmed(null); setOpen(false);
+      setOpen(false);
     }}>
       {visible && <View style={{ paddingHorizontal: metrics.space.xl, gap: metrics.space.md }}>
         {!online ? <Hint>离线只读，以下是上次核实的记录。</Hint> : null}
@@ -141,8 +137,6 @@ export function BotCoordCard({ store, snapshot, pending, bottomInset, onOpen, ho
           const expired = now >= row.expiresAt;
           const submit = (approved: boolean) => {
             if (disabled || expired) return;
-            if (approved && armed !== row) { setArmed(row); return; }
-            setArmed(null);
             void store.decide(row, approved);
           };
           return <Card key={row.confirmId}>
@@ -153,9 +147,9 @@ export function BotCoordCard({ store, snapshot, pending, bottomInset, onOpen, ho
             <Hint>拟发指令预览可能已脱敏或截短。批准后仅执行原请求，继续聊天或停止回复不会改变这项待办。</Hint>
             <Text selectable style={body}>{p.instruction}</Text>
             <Hint>{expired ? "已过期" : `有效期至 ${time(row.expiresAt)}`}</Hint>
-            <ActionButton label={onReviewPending ? "选择模型并核对派发" : armed === row ? "再次点击 · 确认派发" : "允许本次派发"} variant="primary" disabled={disabled || expired} onPress={() => {
+            <ActionButton label={onReviewPending ? "选择模型并核对派发" : "允许本次派发"} variant="primary" disabled={disabled || expired} onPress={() => {
+              if (disabled || expired) return;
               if (onReviewPending) {
-                setArmed(null);
                 setOpen(false);
                 if (focusPending) store.closeOriginal();
                 onReviewPending(row.confirmId);
@@ -170,7 +164,7 @@ export function BotCoordCard({ store, snapshot, pending, bottomInset, onOpen, ho
         {!focusPending && (!focused || !!plan) && goals.filter(t => !plan || t.goal.goalId === plan.goalId).map(timeline => <Card key={timeline.goal.goalId}>
           <Text style={title}>{timeline.goal.title}</Text>
           {!plan && online && onOpenTopic ? <ActionButton label="查看任务话题" accessibilityLabel={`查看任务话题 ${timeline.goal.title}`}
-            onPress={() => { setArmed(null); setOpen(false); onOpenTopic(timeline.goal.goalId); }} /> : null}
+            onPress={() => { setOpen(false); onOpenTopic(timeline.goal.goalId); }} /> : null}
           {!plan && online ? <ActionButton label={planBusy === timeline.goal.goalId ? "计划处理中…" : displayed?.goalId === timeline.goal.goalId ? "刷新独立事项" : "查看独立事项计划"}
             disabled={!!planBusy} onPress={() => void planAction(timeline.goal.goalId)} /> : null}
           {displayed && displayed.goalId === timeline.goal.goalId ? <View style={{ gap: metrics.space.xs }}>
@@ -186,7 +180,7 @@ export function BotCoordCard({ store, snapshot, pending, bottomInset, onOpen, ho
             </View>)}
           </View> : null}
           {!plan && renderCoordTimeline(timeline, body, { hosts, onOpen: online && onOpen ? receipt => {
-            setArmed(null); setOpen(false); onOpen(receipt);
+            setOpen(false); onOpen(receipt);
           } : undefined })}
         </Card>)}
         {!focused && !plan && !focusPending && snapshot.goalCursor && online ? <ActionButton label="更多跟进" disabled={busy} onPress={() => void store.refresh("goals")} /> : null}

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
-import { Alert, AppState, BackHandler, Text, View } from "react-native";
+import { Alert, AppState, BackHandler, StyleSheet, Text, View } from "react-native";
 import type { BotDshDispatchReceipt, BotPushBotResolveResponse, BotPushGroupResolveResponse } from "@dsh-mobile/protocol";
 
 import { useAppStore, useAppStoreApi } from "../store/AppStoreProvider.tsx";
@@ -32,10 +32,11 @@ import { PlatformHomeScreen } from "./PlatformHomeScreen.tsx";
 import { PlatformNasScreen } from "./PlatformNasScreen.tsx";
 import { ForgeListScreen } from "./ForgeListScreen.tsx";
 import { ForgeDetailScreen } from "./ForgeDetailScreen.tsx";
-import { TaskListScreen } from "./TaskListScreen.tsx";
-import { useHomeTasks } from "../ui/hooks/useHomeTasks.ts";
-import { DEFAULT_NOTIFICATION_PREFS } from "../store/notification-prefs.ts";
 import { DeliverablePreviewModal } from "../ui/codex/DeliverablePreview.tsx";
+import { OutcomeDraftContext, type OutcomeDraft } from "../ui/codex/DispatchOutcome.tsx";
+import { OutcomePreview } from "../ui/codex/OutcomePreview.tsx";
+import { bindOutcome, saveOutcome, type OutcomeCoord, type OutcomeRequest, type OpenedOutcome } from "../chat/dispatch-outcome.ts";
+import { pickOutcomeFolder } from "../preview/share-outcome.ts";
 import { BotChatScreen } from "./BotChatScreen.tsx";
 import { BotGroupChatScreen } from "./BotGroupChatScreen.tsx";
 import { BotGroupCreateScreen, BotGroupSettingsScreen } from "./BotGroupSettingsScreen.tsx";
@@ -121,6 +122,9 @@ export function AppNavigator() {
   const store = useAppStoreApi();
   const routes = useAppStore((state) => state.routes);
   const route = routes[routes.length - 1] ?? { name: "home" as const };
+  const parent = routes.at(-2);
+  // A workbench session opened from private chat covers it without discarding its reader or draft.
+  const botRoute = route.name === "bot_chat" ? route : route.name === "home" && parent?.name === "bot_chat" ? parent : undefined;
   const { platformBusiness: business, platformAccount, platformOverlay, platformComputers, platformRecent: recent,
     platformPush, pluginClipboard, observePlatformNotificationTaps, botStore, botCache, botAccountLibrary,
     notificationPrefs, notificationCenter, appEventStream, workbenchAvailability } = useAppStore(state => state.deps);
@@ -168,11 +172,26 @@ export function AppNavigator() {
   const closeChat = useCallback(() => {
     replaceRecovery(null);
     business?.closeSelection();
-  }, [business, replaceRecovery]);
+    const stack = store.getState().routes;
+    if (stack.at(-1)?.name === "home" && stack.at(-2)?.name === "bot_chat") store.getState().back();
+  }, [business, replaceRecovery, store]);
 
   const login = platformAccount?.getAuthorizedSession();
   const active = !newSession ? businessState?.active ?? null : null;
   const selected = active ? businessState?.sessionId ?? null : null;
+  const previewSelection = useRef<{ from: typeof route; returnTo?: typeof route; hostId: string;
+    bindingId: string; generation: number; sessionId: string } | undefined>(undefined);
+  // Keep file/stat on this session while the Bot is open. A plain Back must not enter that session.
+  useLayoutEffect(() => {
+    const last = previewSelection.current;
+    if (!last || route === last.from) return;
+    previewSelection.current = undefined;
+    const current = business?.getSnapshot();
+    if (route === last.returnTo && current?.sessionId === last.sessionId && current.active?.hostId === last.hostId
+      && current.active.bindingId === last.bindingId && current.active.connectionGeneration === last.generation) {
+      business?.closeSelection();
+    }
+  }, [route, business]);
   const cachedHost = cache?.hosts.find(host => host.hostId === recovery?.hostId);
   const cachedTarget = recovery && cachedHost && login?.loginSessionId === recovery.loginSessionId
     && recent?.isCacheTarget(recovery.hostId, recovery.sessionId, recovery.bindingId) ? recovery : null;
@@ -197,6 +216,9 @@ export function AppNavigator() {
       newSession?.hostLabel ?? (cachedChat ? cachedHost?.displayName : businessState?.hostLabel)).title
     : undefined);
   const homeVisible = route.name === "home" && !liveChat && !cachedChat && newSession === null;
+  const taskList = routes.find(item => item.name === "task_list");
+  const taskListVisible = route.name === "task_list" && !liveChat;
+  const showSession = (route.name === "home" || route.name === "task_list") && liveChat;
 
   const openCachedSession = useCallback((hostId: string, sessionId: string) => {
     const scope = recent?.getCachedScope(hostId);
@@ -257,6 +279,11 @@ export function AppNavigator() {
       const state = store.getState();
       const before = state.routes;
       if (before.at(-1)?.name === "platform_nas") return false;
+      if ((before.at(-1)?.name === "task_list" || (before.at(-1)?.name === "home" && before.at(-2)?.name === "bot_chat"))
+        && business?.getSnapshot().sessionId != null) {
+        closeChat();
+        return true;
+      }
       if (before.length > 1) {
         state.back();
         return store.getState().routes !== before;
@@ -448,7 +475,7 @@ export function AppNavigator() {
 
   const surfaceKind: ActiveSurface["kind"] = homeVisible
     ? "home"
-    : route.name === "home" && liveChat && active && selected !== null
+    : showSession && active && selected !== null
       ? "dsh"
       : route.name === "home" && cachedChat
         ? "dsh"
@@ -975,7 +1002,8 @@ export function AppNavigator() {
       if (result === "opened" && isCurrent()) {
         setNewSession(null);
         replaceRecovery(null);
-        store.setState({ routes: [{ name: "home" }] });
+        if (route.name === "bot_chat") store.getState().navigate({ name: "home" });
+        else store.setState({ routes: [{ name: "home" }] });
       } else if ((result === "unavailable" || result === "stale") && currentBot()) {
         Alert.alert("无法打开工作台会话", "请在电脑管理中检查该电脑的连接和会话访问权限。", [
           { text: "关闭", style: "cancel" },
@@ -987,20 +1015,27 @@ export function AppNavigator() {
 
   // CET-055: read a real deliverable by exact (hostId, sessionId, seq, index) over the existing
   // `file/stat` + `file/read` flow while staying on the original BotChatScreen card.
+  const outcomeDraft = useRef<OutcomeDraft | null>(null);
   const [dispatchFileModal, setDispatchFileModal] = useState<{
-    coord: { hostId: string; sessionId: string; seq: number; index: number; name: string };
+    attempt: object;
+    coord: OutcomeCoord & { outcome?: OutcomeRequest };
+    opened?: OpenedOutcome;
+    download?: OpenedOutcome["source"];
     loading: boolean;
     error: string | null;
     isCurrent: () => boolean;
     retry: () => Promise<void>;
   } | null>(null);
   const dispatchFileAttempt = useRef<object | null>(null);
+  const outcomeSave = useRef<object | null>(null);
+  useEffect(() => () => { outcomeSave.current = null; }, []);
   const openDshFile = (
-    coord: { hostId: string; sessionId: string; seq: number; index: number; name: string },
+    coord: OutcomeCoord & { outcome?: OutcomeRequest },
     isCallerCurrent: () => boolean,
     retry: () => Promise<void>,
   ) => {
     if (!platformAccount || !botStore || AppState.currentState !== "active" || route.name !== "bot_chat") return;
+    if (coord.outcome && !coord.outcome.accept()) return;
     const activeBot = botStore.getSnapshot().active;
     if (!activeBot?.context || activeBot.nodeId !== route.nodeId || activeBot.botId !== route.botId) return;
     const { context, activeThreadId } = activeBot;
@@ -1012,7 +1047,7 @@ export function AppNavigator() {
       && AppState.currentState === "active" && platformGenerationMatches(generation, platformAccount.currentGeneration())
       && botStore.isCurrentDshConnection(context)
       && botStore.getSnapshot().active?.activeThreadId === activeThreadId
-      && isCallerCurrent();
+      && isCallerCurrent() && (coord.outcome?.companion?.current() ?? true);
     if (!currentBot()) return;
     if (!business || !registrationId || registered?.registrationId !== registrationId) {
       platformOverlay?.refresh({ recover: true });
@@ -1023,11 +1058,13 @@ export function AppNavigator() {
       return;
     }
     const attempt = {};
+    outcomeSave.current = null;
     dispatchFileAttempt.current = attempt;
     const isCurrent = () => dispatchFileAttempt.current === attempt && currentBot()
       && platformOverlay?.getApprovedRegistration() === registered && platformOverlay.getReadyRegistrationId() === registrationId;
-    setDispatchFileModal({ coord, loading: true, error: null, isCurrent, retry });
+    setDispatchFileModal({ attempt, coord, loading: true, error: null, isCurrent, retry });
     void (async () => {
+      let pin: OpenedOutcome["source"] | undefined;
       try {
         const opened = await openBotDshReceipt(business, {
           hostId: coord.hostId,
@@ -1045,7 +1082,16 @@ export function AppNavigator() {
             : prev);
           return;
         }
-        await business.readFile({ seq: coord.seq, index: coord.index }, "preview");
+        const selection = business.getSnapshot();
+        if (selection.active?.hostId === coord.hostId && selection.sessionId === coord.sessionId) {
+          previewSelection.current = { from: route, returnTo: routesBefore.at(-2), hostId: coord.hostId,
+            bindingId: selection.active.bindingId, generation: selection.active.connectionGeneration, sessionId: coord.sessionId };
+        }
+        const request = coord.outcome;
+        await business.readFile({ seq: coord.seq, index: coord.index }, "preview", request ? {
+          current: isCurrent,
+          checkSource: value => { pin = bindOutcome(request.entry, coord, value, request.versions.get(request.entry)); },
+        } : undefined);
         if (!isCurrent()) {
           if (dispatchFileAttempt.current === attempt) {
             business.closeFile();
@@ -1053,13 +1099,33 @@ export function AppNavigator() {
           }
           return;
         }
+        let proof: OpenedOutcome | undefined;
+        if (request) {
+          const state = business.getSnapshot();
+          const file = state.fileBytes;
+          if (state.active?.hostId !== coord.hostId || state.sessionId !== coord.sessionId || !file) throw new Error("交付文件待核实");
+          const source = bindOutcome(request.entry, coord, file, request.versions.get(request.entry));
+          if (request.companion) await business.verifyFileVersion(request.companion.source);
+          if (!isCurrent() || file !== business.getSnapshot().fileBytes) throw new Error("交付文件已变化");
+          proof = { source, file, entry: request.entry, current: currentBot };
+          request.remember(proof);
+          if (request.revise && !request.historical && request.accept() && outcomeDraft.current?.(request.entry, source)) {
+            request.dismiss();
+            closeDispatchFile();
+            return;
+          }
+        }
         setDispatchFileModal(prev => prev && dispatchFileAttempt.current === attempt
-          ? { ...prev, loading: false, error: null }
+          ? { ...prev, loading: false, error: null, ...(proof && { opened: proof }) }
           : prev);
       } catch (err) {
         if (isCurrent()) {
+          coord.outcome?.invalidate();
+          const code = err && typeof err === "object" && "code" in err ? err.code : undefined;
+          const download = pin && (code === "file/preview-too-large" || code === "file/preview-unsupported") ? pin : undefined;
           setDispatchFileModal(prev => prev && dispatchFileAttempt.current === attempt
-            ? { ...prev, loading: false, error: err instanceof Error ? err.message : "读取交付文件失败" }
+            ? { ...prev, loading: false, ...(download && { download }),
+              error: download ? "此文件无法预览，可下载原文件" : err instanceof Error ? err.message : "读取交付文件失败" }
             : prev);
         }
       }
@@ -1070,6 +1136,24 @@ export function AppNavigator() {
     business?.closeFile();
     setDispatchFileModal(null);
   }, [business]);
+  const beginSave = () => {
+    const entry = dispatchFileModal?.coord.outcome?.entry;
+    const source = dispatchFileModal?.opened?.source ?? dispatchFileModal?.download;
+    if (!entry || !source || !dispatchFileModal?.isCurrent() || !business || !botStore || !platformAccount || outcomeSave.current) return;
+    const ticket = outcomeSave.current = {};
+    const generation = platformAccount.currentGeneration();
+    const registrationId = platformOverlay?.getReadyRegistrationId();
+    const visible = () => outcomeSave.current === ticket && AppState.currentState === "active" && store.getState().routes === routes;
+    const current = () => visible() && platformGenerationMatches(generation, platformAccount.currentGeneration()) && !!registrationId &&
+      platformOverlay?.getReadyRegistrationId() === registrationId && platformOverlay.getApprovedRegistration()?.registrationId === registrationId;
+    dispatchFileModal.coord.outcome?.cancel();
+    closeDispatchFile();
+    void saveOutcome(botStore, business, entry, source, current, pickOutcomeFolder).then(saved => {
+      if (visible()) store.getState().showToast(saved ? "已保存到所选手机文件夹" : "已取消保存");
+    }).catch(() => {
+      if (visible()) store.getState().showToast("未保存文件，请核对原版本、权限和所选文件夹后重试", "warn");
+    }).finally(() => { if (outcomeSave.current === ticket) outcomeSave.current = null; });
+  };
   const watchFileAccess = useCallback((listener: () => void) => {
     if (!botStore || !dispatchFileModal) return () => {};
     const unsubscribeBot = botStore.subscribe(listener);
@@ -1078,25 +1162,35 @@ export function AppNavigator() {
     const unsubscribeWork = botStore.work?.subscribe(listener);
     return () => { unsubscribeBot(); unsubscribeSpaces(); unsubscribeDispatch(); unsubscribeWork?.(); };
   }, [botStore, dispatchFileModal]);
-  const fileAuthorized = useSyncExternalStore(watchFileAccess, () => dispatchFileModal?.isCurrent() ?? false);
+  const fileCurrent = useSyncExternalStore(watchFileAccess, () => dispatchFileModal?.isCurrent() ?? false);
+  const fileAuthorized = fileCurrent && (!dispatchFileModal?.opened || !!businessState && !businessState.accessLost &&
+    businessState.active?.hostId === dispatchFileModal.coord.hostId && businessState.sessionId === dispatchFileModal.coord.sessionId &&
+    businessState.fileBytes === dispatchFileModal.opened.file);
   useEffect(() => {
-    if (dispatchFileModal && !fileAuthorized) closeDispatchFile();
-  }, [dispatchFileModal, fileAuthorized, closeDispatchFile]);
+    if (!dispatchFileModal || fileAuthorized || dispatchFileAttempt.current !== dispatchFileModal.attempt) return;
+    dispatchFileModal.coord.outcome?.invalidate();
+    if (!dispatchFileModal.opened || business?.getSnapshot().fileBytes === dispatchFileModal.opened.file) closeDispatchFile();
+    else {
+      dispatchFileAttempt.current = null;
+      setDispatchFileModal(null);
+    }
+  }, [dispatchFileModal, fileAuthorized, closeDispatchFile, business]);
 
-  const page = route.name !== "home" ? route.name : homeVisible ? "home" : newSession ? "draft" : "session";
-  const depth = route.name === "home" ? Number(!homeVisible) : routes.length - 1;
+  const page = showSession ? "session" : route.name !== "home" ? route.name : homeVisible ? "home" : newSession ? "draft" : "session";
+  const depth = route.name === "home" ? Number(!homeVisible) : routes.length - 1 + Number(showSession);
   return <View style={{ flex: 1, backgroundColor: colors.bg }}>
     <PageTransition page={page} depth={depth}>
-    <View style={{ flex: 1, display: homeVisible ? "flex" : "none" }}
-      accessibilityElementsHidden={!homeVisible} importantForAccessibility={homeVisible ? "auto" : "no-hide-descendants"}>
+    <View style={{ flex: 1, display: homeVisible || taskListVisible ? "flex" : "none" }}
+      accessibilityElementsHidden={!homeVisible && !taskListVisible} importantForAccessibility={homeVisible || taskListVisible ? "auto" : "no-hide-descendants"}>
       <PlatformHomeScreen visible={homeVisible} maintainConnection={route.name === "home" || route.name === "forge_list" || route.name === "forge_detail" || route.name === "task_list"}
+        taskList={taskList && { ...taskList, visible: taskListVisible, onBack: back }}
         recoveryHostId={cachedChat?.hostId ?? null} retryRecovery={retryRecovery} onConnectionStatus={setConnectionStatus}
         onOpenCachedSession={openCachedSession} onNewSession={setNewSession} />
     </View>
     {route.name === "home" && business && businessState && newSession &&
       <NewSessionScreen key={newSessionDraftKey(newSession)} target={newSession} computerTitle={computerTitle} business={business} state={businessState}
         onChangeTarget={setNewSession} onBusyChange={busy => { draftBusy.current = busy; }} onClose={() => setNewSession(null)} />}
-    {route.name === "home" && liveChat && business && businessState?.active && selected !== null &&
+    {showSession && business && businessState?.active && selected !== null &&
       <PlatformChatScreen key={`${JSON.stringify(businessState.active)}:${selected}`} business={business} state={businessState}
         reader={reader} sessionId={selected} computerTitle={computerTitle} onBack={closeChat} />}
     {cachedChat && <PlatformCachedChatScreen key={`${cachedChat.bindingId}:${cachedChat.sessionId}`}
@@ -1139,13 +1233,6 @@ export function AppNavigator() {
         }}
       />
     )}
-    {route.name === "task_list" && (
-      <TaskListRouteView
-        initialTab={route.initialTab}
-        initialItemKey={route.initialItemKey}
-        onBack={back}
-      />
-    )}
     {route.name === "platform_nas" && business && <PlatformNasScreen route={route} business={business} />}
     {route.name === "settings" && <SettingsScreen />}
     {route.name === "settings_notifications" && <SettingsNotificationsScreen />}
@@ -1183,21 +1270,24 @@ export function AppNavigator() {
     })()}
     {route.name === "bot_account_library" && botAccountLibrary && routeScope === botScope &&
       <BotAccountLibraryScreen key={route.personalScope} library={botAccountLibrary} scope={route.personalScope} onBack={back} />}
-    {route.name === "bot_chat" && (routeScope === undefined || routeScope === botScope) &&
-      <View style={{ flex: 1, display: openingBot?.routes === routes && !locating ? "none" : "flex" }}>
-        <BotChatScreen key={`${route.nodeId}:${route.botId}`} nodeId={route.nodeId} botId={route.botId} personalScope={route.personalScope}
-          initialSettings={route.initialSettings}
+    {botRoute && (botRoute.personalScope === undefined || botRoute.personalScope === botScope) &&
+      <View style={botRoute === route ? { flex: 1, display: openingBot?.routes === routes && !locating ? "none" : "flex" }
+        : [StyleSheet.absoluteFill, { opacity: 0 }]} pointerEvents={botRoute === route ? "auto" : "none"}
+        accessibilityElementsHidden={botRoute !== route} importantForAccessibility={botRoute === route ? "auto" : "no-hide-descendants"}>
+        <OutcomeDraftContext.Provider value={outcomeDraft}>
+        <BotChatScreen key={`${botRoute.nodeId}:${botRoute.botId}`} nodeId={botRoute.nodeId} botId={botRoute.botId} personalScope={botRoute.personalScope}
+          initialSettings={botRoute.initialSettings} covered={botRoute !== route}
           onOpenWorkBot={(nodeId, botId) => {
             const current = store.getState().routes;
-            if (current.at(-1) === route && botScope !== null && botStore?.getSnapshot().personal.scope === botScope) {
+            if (current.at(-1) === botRoute && botScope !== null && botStore?.getSnapshot().personal.scope === botScope) {
               store.setState({ routes: [...current.slice(0, -1), { name: 'bot_chat', nodeId, botId, personalScope: botScope }] });
             }
           }}
           onShowChat={() => {
             const current = store.getState().routes;
-            if (route.initialSettings && current.at(-1) === route
-              && (route.personalScope === undefined || route.personalScope === botStore?.getSnapshot().personal.scope)) {
-              store.setState({ routes: [...current.slice(0, -1), { ...route, initialSettings: false }] });
+            if (botRoute.initialSettings && current.at(-1) === botRoute
+              && (botRoute.personalScope === undefined || botRoute.personalScope === botStore?.getSnapshot().personal.scope)) {
+              store.setState({ routes: [...current.slice(0, -1), { ...botRoute, initialSettings: false }] });
             }
           }}
           approvalNavigation={openingBot?.routes === routes && openingBot.sequence === locating?.sequence ? locating : undefined}
@@ -1209,6 +1299,13 @@ export function AppNavigator() {
           const ready = matchedSession && !dispatchFileModal.loading && !dispatchFileModal.error;
           const fileBytes = ready ? businessState.fileBytes : null;
           const textPreview = ready ? businessState.preview : null;
+          const { opened, coord } = dispatchFileModal;
+          if (opened && coord.outcome && botStore) {
+            if (fileBytes !== opened.file) return null;
+            return <OutcomePreview key={opened.source.key} store={botStore} business={business}
+              request={coord.outcome} opened={opened} clipboard={store.getState().deps.pluginClipboard} onSave={beginSave}
+              current={dispatchFileModal.isCurrent} onClose={() => { coord.outcome?.cancel(); closeDispatchFile(); }} />;
+          }
           return (
             <DeliverablePreviewModal
               visible
@@ -1218,7 +1315,8 @@ export function AppNavigator() {
               file={fileBytes}
               textPreview={textPreview}
               loading={dispatchFileModal.loading && !dispatchFileModal.error}
-              error={dispatchFileModal.error ? { message: dispatchFileModal.error, retry: true } : null}
+              error={dispatchFileModal.error ? { message: dispatchFileModal.error, retry: !dispatchFileModal.download, download: !!dispatchFileModal.download } : null}
+              onDownloadOriginal={dispatchFileModal.download ? beginSave : undefined}
               loadResources={ready && businessState.caps.includes("file/resource")
                 ? async paths => dispatchFileModal.isCurrent() ? business.readPreviewResources(paths) : {}
                 : undefined}
@@ -1227,10 +1325,11 @@ export function AppNavigator() {
                 closeDispatchFile();
                 void dispatchFileModal.retry();
               }}
-              onClose={closeDispatchFile}
+              onClose={() => { coord.outcome?.cancel(); closeDispatchFile(); }}
             />
           );
         })()}
+        </OutcomeDraftContext.Provider>
       </View>}
     {openingBot?.routes === routes && !locating && <View style={{ flex: 1, justifyContent: "center", alignItems: "center" }}>
       <Text accessibilityLiveRegion="polite" style={{ color: colors.text }}>等待连接并核对原话题…</Text>
@@ -1272,95 +1371,4 @@ export function AppNavigator() {
     </PageTransition>
     <NotificationBannerHost onPress={handleBannerPress} />
   </View>;
-}
-
-function TaskListRouteView({
-  initialTab,
-  initialItemKey,
-  onBack,
-}: {
-  initialTab?: "todo" | "running" | "waiting" | "paused" | "done" | undefined;
-  initialItemKey?: string | undefined;
-  onBack: () => void;
-}) {
-  const store = useAppStoreApi();
-  const {
-    platformBusiness: business,
-    platformAccount,
-    platformOverlay,
-    platformComputers,
-    botStore,
-    notificationPrefs,
-    workbenchAvailability,
-  } = useAppStore((state) => state.deps);
-  const computersSnapshot = useSyncExternalStore(
-    platformComputers?.subscribe ?? noComputersSubscription,
-    platformComputers?.getSnapshot ?? emptyComputers,
-  );
-  const notifPrefs = useSyncExternalStore(
-    notificationPrefs?.subscribe ?? noBusinessSubscription,
-    notificationPrefs?.getSnapshot ?? (() => DEFAULT_NOTIFICATION_PREFS),
-  );
-  const hasWorkbench = useSyncExternalStore(
-    workbenchAvailability?.subscribe ?? noBusinessSubscription,
-    workbenchAvailability?.getSnapshot ?? (() => true),
-  );
-  const tasks = useHomeTasks({
-    enabled: Boolean(platformAccount?.getAuthorizedSession()),
-    hasWorkbench,
-    registrationId: platformOverlay?.getReadyRegistrationId() ?? null,
-    epoch: platformComputers?.getRegistration()?.epoch,
-    directory: computersSnapshot,
-    business,
-    botStore,
-    accountId: platformAccount?.getAuthorizedSession()?.accountId ?? "",
-    client: platformAccount ?? ({ sampleTrustedTime: () => ({ now: Date.now() }) } as never),
-    unread: notifPrefs.unread,
-  });
-
-  return (
-    <TaskListScreen
-      snapshot={tasks.snapshot}
-      busy={tasks.busy}
-      openingKey={null}
-      initialTab={initialTab}
-      initialItemKey={initialItemKey}
-      onBack={onBack}
-      onRefresh={tasks.requestRefresh}
-      onOpenItem={(item) => {
-        const origin = item.origin;
-        if (origin.kind === "bot") {
-          if (!botStore?.prepareHomeTask(item)) {
-            store.getState().showToast("原话题或授权已变化，请刷新后核实", "warn");
-            return;
-          }
-          const personalScope = botStore.findPersonalBot(origin.nodeId, origin.botId)
-            ? botStore.getSnapshot().personal.scope ?? undefined
-            : undefined;
-          store.setState({
-            routes: [{ name: "home" }, { name: "bot_chat", nodeId: origin.nodeId, botId: origin.botId, personalScope }],
-          });
-          return;
-        }
-        const regId = platformOverlay?.getReadyRegistrationId();
-        if (!business || !regId) {
-          store.getState().showToast("当前电脑不可用，请刷新后重试", "warn");
-          return;
-        }
-        const targetHost = computersSnapshot.rows?.find((r) => r.hostId === origin.hostId);
-        store.setState({ routes: [{ name: "home" }] });
-        void business.openHostSession({
-          hostId: origin.hostId,
-          registrationId: regId,
-          displayName: targetHost?.displayName || origin.hostId,
-          sessionId: origin.sessionId,
-          expectedBindingId: origin.expectedBindingId,
-          policyRevision: origin.policyRevision,
-          ...(origin.pending ? { pending: origin.pending } : {}),
-        }, () => true).catch(() => {
-          store.getState().showToast("无法打开目标会话，请检查电脑连接或权限", "warn");
-        });
-      }}
-    />
-  );
 }

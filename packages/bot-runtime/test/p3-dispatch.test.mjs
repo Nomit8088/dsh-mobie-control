@@ -444,6 +444,7 @@ test('A2A Timeline production wiring records independent task/attempt, locates r
   ledger.setDshDispatchEnabled(timelineActor.botId, timelineActor.accountId, true);
   let leasePolicyRevision = undefined;
   let activeTreeId = null;
+  let evidence;
   const calls = [];
   const service = new BotDshDispatch({
     admission: {
@@ -478,16 +479,21 @@ test('A2A Timeline production wiring records independent task/attempt, locates r
             response = { t: 'platform/bot-accepted', schemaVersion: 1, ...(timelineOffered ? { timeline: 'bot/v1/dsh-timeline-read' } : {}) };
           } else {
             calls.push(frame.method);
+            assert.equal(frame.args.binding.requestId, 'bot_req_2');
             if (frame.method === 'session/timeline/locate') {
-              response = { t: 'res', id: frame.id, ok: true, value: { schemaVersion: 1, sessionId: 's_real', activeTreeId, treeIds: activeTreeId ? [activeTreeId] : [] } };
+              response = { t: 'res', id: frame.id, ok: true, value: { schemaVersion: 1, sessionId: 's_real', activeTreeId, treeIds: activeTreeId ? [activeTreeId] : [], evidence } };
             } else if (frame.method === 'session/timeline/summary') {
               const { taskId, attemptId, binding } = frame.args;
+              if (binding.treeId !== activeTreeId) {
+                response = { t: 'res', id: frame.id, ok: false, error: { code: 'timeline/not-found' } };
+                return;
+              }
               response = {
                 t: 'res', id: frame.id, ok: true, value: {
                   schemaVersion: 1, taskId, attemptId, sessionId: binding.sessionId, treeId: binding.treeId,
                   title: 'Real DSH Tree', status: 'active', completedUnits: 2, totalUnits: 3, weightedProgress: 6667,
                   activeItems: ['step-3'], pendingItems: [], pausedItems: [], blockedItems: [], recentResults: ['verified'],
-                  observedAt: Date.now(), snapshotDigest: 'c'.repeat(64), freshness: 'fresh', truncated: false,
+                  observedAt: Date.now(), snapshotDigest: 'c'.repeat(64), freshness: 'fresh', truncated: false, evidence,
                 },
               };
             } else {
@@ -533,8 +539,14 @@ test('A2A Timeline production wiring records independent task/attempt, locates r
   );
   assert.equal(ledger.findTimelineProjectionForAttempt({ ...second }), null);
 
-  // 5. Real activeTreeId from Bridge is atomically registered and read via TimelineObserver.
+  // A legacy active tree or an older request's receipt cannot register this attempt.
   activeTreeId = 'tree_dsh_real_1';
+  const observe = () => service.observeSessionTimeline(timelineActor, hostId, 's_real', signal);
+  await assert.rejects(observe, { code: 'timeline/not-found' });
+  evidence = { requestId: first.requestId, runId: 'e'.repeat(64), revision: 22, completed: false };
+  await assert.rejects(observe, { code: 'timeline/not-found' });
+  assert.equal(ledger.findTimelineProjectionForAttempt(second), null);
+  evidence.requestId = second.requestId;
   const obs = await service.read(timelineActor, { action: 'get_timeline_summary', hostId, sessionId: 's_real' }, signal);
   assert.equal(obs.taskId, second.taskId);
   assert.equal(obs.attemptId, second.attemptId);
@@ -546,7 +558,18 @@ test('A2A Timeline production wiring records independent task/attempt, locates r
   assert.ok(persisted);
   assert.equal(persisted.binding.treeId, 'tree_dsh_real_1');
   assert.equal(persisted.binding.policyRevision, 2864);
-  assert.deepEqual(calls, ['session/timeline/locate', 'session/timeline/locate', 'session/timeline/summary']);
+  assert.deepEqual(calls, [...Array(4).fill('session/timeline/locate'), 'session/timeline/summary']);
+  // Every read rebinds the stored tree to the ledger's request and revalidates the host proof.
+  assert.deepEqual((await observe()).summary.evidence, evidence);
+  assert.equal(calls.at(-2), 'session/timeline/summary');
+  ledger.registerTimelineProjection({ ...persisted, binding: { ...persisted.binding, treeId: 'stale_tree_before_upgrade' } });
+  assert.equal((await observe()).summary.treeId, activeTreeId);
+  assert.deepEqual(calls.slice(-3), ['session/timeline/summary', 'session/timeline/locate', 'session/timeline/summary']);
+  assert.equal(ledger.findTimelineProjectionForAttempt(second).binding.treeId, activeTreeId);
+  evidence.requestId = first.requestId;
+  await assert.rejects(observe, { code: 'dsh/result-unknown' });
+  evidence = undefined;
+  await assert.rejects(observe, { code: 'dsh/result-unknown' });
 
   // 6. Grant revocation / epoch bump invalidates reads fail-closed.
   host.grantEpoch = 2;
@@ -571,6 +594,7 @@ test('personal Bots without explicit managedSpaces derive isolated Timeline spac
   });
   const botA = makeActor('personal_bot_a');
   const botB = makeActor('personal_bot_b');
+  const evidence = { requestId: 'bot_req_cetus', runId: 'e'.repeat(64), revision: 8, completed: false };
   const service = new BotDshDispatch({
     admission: {
       checkRuntimeAccess: () => ({ allowed: true, policy: {} }),
@@ -601,7 +625,7 @@ test('personal Bots without explicit managedSpaces derive isolated Timeline spac
           } else if (frame.t === 'platform/bot-hello') {
             response = { t: 'platform/bot-accepted', schemaVersion: 1, timeline: 'bot/v1/dsh-timeline-read' };
           } else if (frame.method === 'session/timeline/locate') {
-            response = { t: 'res', id: frame.id, ok: true, value: { schemaVersion: 1, sessionId: 's_cetus', activeTreeId: 'tree_cetus_1', treeIds: ['tree_cetus_1'] } };
+            response = { t: 'res', id: frame.id, ok: true, value: { schemaVersion: 1, sessionId: 's_cetus', activeTreeId: 'tree_cetus_1', treeIds: ['tree_cetus_1'], evidence } };
           } else if (frame.method === 'session/timeline/summary') {
             const { taskId, attemptId, binding } = frame.args;
             response = {
@@ -609,7 +633,7 @@ test('personal Bots without explicit managedSpaces derive isolated Timeline spac
                 schemaVersion: 1, taskId, attemptId, sessionId: binding.sessionId, treeId: binding.treeId,
                 title: 'New Bot Tree', status: 'active', completedUnits: 1, totalUnits: 2, weightedProgress: 5000,
                 activeItems: ['s2'], pendingItems: [], pausedItems: [], blockedItems: [], recentResults: ['ok'],
-                observedAt: Date.now(), snapshotDigest: 'e'.repeat(64), freshness: 'fresh', truncated: false,
+                observedAt: Date.now(), snapshotDigest: 'e'.repeat(64), freshness: 'fresh', truncated: false, evidence,
               },
             };
           }
@@ -642,6 +666,7 @@ test('personal Bots without explicit managedSpaces derive isolated Timeline spac
   assert.equal(attempt?.spaceId, spaceA);
   const obs = await service.read(botA, { action: 'get_timeline_summary', hostId, sessionId: 's_cetus' }, signal);
   assert.equal(obs.summary.treeId, 'tree_cetus_1');
+  assert.equal(Object.hasOwn(obs.summary, 'evidence'), false);
   assert.equal(obs.freshness, 'fresh');
   // botB cannot read botA's session projection.
   await assert.rejects(

@@ -1,7 +1,7 @@
 import { CardFocus, ChatReveal } from "./ChatEffects.tsx";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
-import type { BotConfirmDecision, BotConfirmGrantScope, BotPendingConfirmation } from "@dsh-mobile/protocol";
+import { isCompleteComputerExecPreview, type BotConfirmDecision, type BotConfirmGrantScope, type BotPendingConfirmation } from "@dsh-mobile/protocol";
 import { MAX_REJECTION_REASON_CHARS } from "../../chat/approval-risk.ts";
 import { BOT_REJECTION_LIMIT } from "../../chat/private-approval.ts";
 import { formatBotConfirmation, formatRemainingTtl, getBotConfirmationActions } from "./bot-ui-helpers.ts";
@@ -9,6 +9,7 @@ import { CardIconTile } from "./FileTypeBadge.tsx";
 import { AlertCircleIcon, CheckIcon, ClockIcon, CloseIcon, ShieldIcon } from "./icons.tsx";
 import { BusyIndicator, RotatingChevron, useHaptics } from "./Motion.tsx";
 import { ActionButton, Badge, Pill, text } from "./Primitives.tsx";
+import { CodexSheet } from "./Sheet.tsx";
 import { metrics, useCodexColors, useCodexFonts } from "./tokens.ts";
 
 const BOT_REJECTION_PRESETS = [
@@ -34,7 +35,7 @@ export interface BotConfirmationCardProps {
  *  - Natural-language structured key-value summary (replaces raw JSON wall)
  *  - Live remaining TTL countdown based on `confirmation.expiresAt`
  *  - Collapsible raw JSON args for explicit 6-tuple audit
- *  - Mandatory two-step confirmation (never weakens or auto-approves)
+ *  - Private confirmations submit one explicit decision against the original tuple.
  *  - Zero DSH workbench copy leakage
  */
 export function BotConfirmationCard({
@@ -74,7 +75,14 @@ export function BotConfirmationCard({
   const limit = privateChat ? BOT_REJECTION_LIMIT : MAX_REJECTION_REASON_CHARS;
   const allowTurnGrant = actions.allowTurnGrant && (!privateChat || confirmation.toolName === "bot_computer_exec");
   const ttl = formatRemainingTtl(confirmation.expiresAt, now);
-  const canAct = answerable && !ttl.expired && !busy && !blocked;
+  const canAct = answerable && !ttl.expired && !busy && !blocked && !(privateChat && error);
+  const needsReview = privateChat && !allowTurnGrant && confirmation.toolName !== "bot_browser_download";
+  const fields = privateChat && ["bot_mail_write", "bot_google_gmail_write", "bot_google_calendar_write", "bot_google_drive_write"].includes(confirmation.toolName)
+    ? Object.entries(confirmation.argsPreview ?? {}).flatMap(([label, value]) => typeof value === "string" && !/token|password|secret|cookie|authorization|api[_-]?key/i.test(label)
+      ? [{ label, value }] : []) : view.rows;
+  const incomplete = view.approvalDisabled || !fields.length || fields.some(row => /…$|\.\.\.$/.test(row.value))
+    || fields !== view.rows && fields.length !== Object.keys(confirmation.argsPreview ?? {}).length
+    || privateChat && confirmation.toolName === "bot_computer_exec" && !isCompleteComputerExecPreview(confirmation.argsPreview);
   const StatusIcon = busy ? ClockIcon : error || ttl.expired ? AlertCircleIcon : ShieldIcon;
 
   if (routeChanged) return (
@@ -156,7 +164,8 @@ export function BotConfirmationCard({
         </View>
       ) : null}
 
-      {busy ? <ChatReveal enter style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm }}>
+      {privateChat && error ? <Text style={text(fonts.small, { color: colors.warn })}>请先核实原请求，当前无法再次提交。</Text>
+      : busy ? <ChatReveal enter style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm }}>
         <BusyIndicator size="small" color={colors.textSecondary} />
         <Text accessibilityLiveRegion="polite" style={text(fonts.small, { color: colors.textSecondary })}>正在提交决定…</Text>
       </ChatReveal> : ttl.expired ? (
@@ -170,7 +179,32 @@ export function BotConfirmationCard({
       ) : (
         <View style={{ gap: metrics.space.sm, paddingTop: metrics.space.xs }}>
           <View style={styles.actionsRow}>
-            {confirmScope !== null ? (
+            {privateChat ? <>
+              <ActionButton label="拒绝" style={{ flex: 1, borderRadius: 24 }} disabled={!canAct}
+                onPress={() => { if (canAct) onRespond({ approved: false }); }} />
+              {needsReview ? <ActionButton label="核对操作" style={{ flex: 1, borderRadius: 24 }} variant="primary" disabled={!canAct}
+                onPress={() => { if (canAct) setCheck({ confirmation, scope: "once" }); }} />
+                : <ActionButton label="允许" style={{ flex: 1, borderRadius: 24 }} variant="primary" disabled={!canAct || incomplete}
+                    onPress={() => { if (canAct && !incomplete) onRespond({ approved: true }); }} />}
+              {allowTurnGrant && actions.turnGrantLabel && <ActionButton label={actions.turnGrantLabel} disabled={!canAct || incomplete}
+                onPress={() => { if (canAct && !incomplete) onRespond({ approved: true, grantScope: "turn" }); }} />}
+              {needsReview && confirmScope === "once" && <CodexSheet visible title="核对操作" onClose={() => setCheck(null)} bottomInset={0}>
+                <View style={{ padding: 16, gap: 12 }}>
+                  <Text style={text(fonts.body, { weight: "600", color: colors.text })}>{view.title}</Text>
+                  {fields.map(({ label, value }, index) => <View key={index} style={{ borderRadius: 12, padding: 12, gap: 4, backgroundColor: colors.bgRow }}>
+                    <Text style={text(fonts.tiny, { color: colors.textSecondary })}>{label}</Text>
+                    <Text selectable style={text(fonts.body, { color: colors.text })}>{value}</Text>
+                  </View>)}
+                  {!!view.summary && <Text style={text(fonts.small, { color: colors.textSecondary })}>{view.summary}</Text>}
+                  {incomplete && <Text style={text(fonts.small, { color: colors.warn })}>必要内容不完整，请重新生成可核对的预览。</Text>}
+                  <View style={styles.actionsRow}>
+                    <ActionButton label="拒绝" disabled={!canAct} style={{ flex: 1 }} onPress={() => { if (canAct) onRespond({ approved: false }); }} />
+                    <ActionButton label="允许" disabled={!canAct || incomplete} variant="primary" style={{ flex: 1 }}
+                      onPress={() => { if (canAct && !incomplete) onRespond({ approved: true }); }} />
+                  </View>
+                </View>
+              </CodexSheet>}
+            </> : confirmScope !== null ? (
               <>
                 <ActionButton
                   label={confirmScope === "turn" ? (actions.confirmTurnAgainLabel ?? actions.confirmOnceAgainLabel) : actions.confirmOnceAgainLabel}

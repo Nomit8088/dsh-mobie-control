@@ -113,6 +113,15 @@ try {
   assert.deepEqual(await evaluate("window.__messages"), []);
   console.log("PASS static HTML sanitization / sandbox / no resource requests");
 
+  await open("text-only.html", { mode: "html", interactive: true, textOnly: true,
+    content: '<h1>本次变更</h1><p>选中 &lt;文字&gt;</p><script src="./app.js"></script><script>alert(1)</script><span hidden>hidden</span><img src="https://example.invalid/leak">' });
+  await until("!!document.querySelector('article')");
+  assert.equal(await evaluate("document.querySelector('article').childElementCount"), 0);
+  assert.equal(await evaluate("window.getSelection().selectAllChildren(document.querySelector('article')); window.getSelection().toString()"), "本次变更\n选中 <文字>");
+  assert.deepEqual(await evaluate("window.__messages"), []);
+  assert.ok(!network.some(url => url.includes("example.invalid")));
+  console.log("PASS HTML text selection / no untrusted elements / no resource discovery");
+
   const html = '<h1>Interactive HTML</h1><script src="./assets/app.js?x=1"></script><link rel="stylesheet" href="./assets/app.css">';
   await open("discover.html", { mode: "html", content: html, interactive: true });
   const messages = await until("window.__messages", (value) => value?.length);

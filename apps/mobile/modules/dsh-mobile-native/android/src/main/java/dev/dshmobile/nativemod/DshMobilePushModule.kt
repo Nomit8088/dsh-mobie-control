@@ -82,6 +82,11 @@ class DshMobilePushModule : Module() {
     Function("setDisplayPreferences") { scopeKey: String, privacyMode: String, targetLabels: Map<String, String> ->
       push().setDisplayPreferences(scopeKey, privacyMode, targetLabels)
     }
+    Function("setDeliveryPreferences") { scopeKey: String, privacyMode: String, targetLabels: Map<String, String>, rules: String ->
+      runCatching {
+        push().setDisplayPreferences(scopeKey, privacyMode, targetLabels, CetusPushStore.parseDeliveryRules(org.json.JSONObject(rules)))
+      }.getOrDefault(false)
+    }
     Function("setGroupPreferenceIntent") { scopeKey: String, nodeId: String, groupId: String, shared: Boolean, revision: Double, kinds: List<String> ->
       val target = CetusPushPolicy.groupTargetKey(nodeId, groupId, shared)
       require(kinds.toSet().size == kinds.size && CetusPushPolicy.allowedKindsForTarget(target).containsAll(kinds))

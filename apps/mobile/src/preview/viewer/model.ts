@@ -14,6 +14,7 @@ export interface ViewerInput {
   base64?: string;
   resources?: Record<string, ViewerResource>;
   interactive?: boolean;
+  textOnly?: boolean;
   dark?: boolean;
 }
 
@@ -40,7 +41,7 @@ export function normalizeResourcePath(value: string): string | null {
 }
 
 export function viewerNeedsResourceDiscovery(input: ViewerInput): boolean {
-  return input.resources === undefined && (input.mode === "markdown" || input.mode === "html" && input.interactive === true);
+  return input.resources === undefined && (input.mode === "markdown" || input.mode === "html" && !input.textOnly && input.interactive === true);
 }
 
 export type ViewerMessage =

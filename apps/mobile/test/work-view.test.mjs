@@ -110,7 +110,7 @@ function component(require) {
       modules['react-native'].ScrollView = 'ScrollView';
       if (require) modules['react/jsx-runtime'] = require('react/jsx-runtime');
     },
-    react: () => require ? require('react') : { useRef: current => ({ current }), useLayoutEffect: fn => fn() },
+    react: () => require ? require('react') : { useRef: current => ({ current }), useState: value => [value, () => {}], useLayoutEffect: fn => fn() },
     load: load => load('ui/codex/WorkView').WorkView,
   } });
 }
@@ -121,13 +121,15 @@ test('临时卡的来源下标从零开始，选择和原入口从一开始，�
   const calls = [];
   const render = state => nodes(WorkView({ state, onSource: i => calls.push(['source', i]), onOpen: i => calls.push(['open', i]),
     onChoose: i => calls.push(['choose', i]), onDismiss: () => calls.push('close'), onNext: () => calls.push('next') }));
-  const buttons = state => render(state).filter(n => n.type === 'Button').map(n => n.props);
+  const buttons = state => render(state).filter(n => n.type === 'Button' || n.type === 'Pressable').map(({props}) => ({ ...props,
+    label: props.label ?? (props.accessibilityLabel?.startsWith('查看原记录 ') ? '查看原记录' : props.accessibilityLabel) }));
   const press = (state, label) => buttons(state).find(b => b.label === label).onPress();
   assert.deepEqual(render(null), []);
   press({ options: ['资料助手甲', '资料助手乙'] }, '资料助手乙');
   press({ view: { ...envelope, outcome: 'choose', items } }, '2. 第1份 · 导出周报');
   press({ view: final }, '查看原记录');
-  assert.deepEqual(buttons({ view: final }).map(b => b.label), ['关闭', '查看原记录']);
+  assert.deepEqual(buttons({ view: final }).map(b => b.label), ['查询结果', '关闭', '追问 1. 核对进度 本轮已结束 · 目标完成情况待核实 · 文件待核实',
+    '查看原记录', '追问 3. 项目摘要 第2份 · 文件可打开', '查看全部查询结果']);
   const state = { source: '资料助手', view: { ...final, nextCursor: 'cursor-hidden' } };
   press(state, '下一页'); press(state, '关闭');
   assert.deepEqual(calls, [['source', 1], ['choose', 2], ['open', 2], 'next', 'close']);
@@ -158,7 +160,7 @@ test('React 只上报已展示的快照，原位补齐不改输入，换页和�
     let tree;
     await act(async () => { tree = Test.create(render({ message: '正在核对' })); });
     const input = tree.root.findByType('TextInput'), card = tree.root.findByType('Card');
-    const button = label => tree.root.findAllByType('Button').find(b => b.props.label === label).props.onPress;
+    const button = label => tree.root.findAllByType('Pressable').find(b => b.props.accessibilityLabel?.startsWith(label)).props.onPress;
     assert.deepEqual(shown, []);
     await act(async () => tree.update(render({ view: partial })));
     const old = button('关闭');

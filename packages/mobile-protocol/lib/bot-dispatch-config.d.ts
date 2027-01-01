@@ -1,6 +1,8 @@
 import { isBotNodeId, type BotDshAuthEpoch, type BotDshConfigLease, type PlatformSigned } from "./platform.ts";
 import { type BotPrivateSource, type BotPrivateTopic } from "./bot-private.ts";
 export declare const BOT_CAP_DISPATCH_CONFIG: "bot/v1/dispatch-config";
+export declare const BOT_CAP_DISPATCH_PLAN: "bot/v1/dispatch-plan";
+export declare const BOT_DISPATCH_PLAN_MAX_ITEMS = 16;
 /** Optional capability gating `DispatchWireTask.receiptMessageId` and `BotHistoryItem.{turnId,dispatchReceipt}`. */
 export declare const BOT_CAP_DISPATCH_RECEIPTS: "bot/v1/dispatch-receipts";
 export declare const BOT_DSH_CONFIG: "dispatch/config-v1";
@@ -20,7 +22,9 @@ export declare const BOT_DSH_CONFIG_PERSONAL_METHODS: readonly ["dispatch/catalo
 export declare const BOT_DSH_CONFIG_METHODS: readonly ["dispatch/catalog", "dispatch/open", "dispatch/send", "dispatch/inspect"];
 export type BotDshConfigMethod = (typeof BOT_DSH_CONFIG_METHODS)[number];
 export type BotDispatchRoute = "ordinary" | "personal";
-export declare const BOT_DISPATCH_CONFIG_RPC_METHODS: readonly ["bot/dispatch/origin", "bot/dispatch/options", "bot/dispatch/prepare", "bot/dispatch/preview", "bot/dispatch/models", "bot/dispatch/revise", "bot/dispatch/confirm", "bot/dispatch/dismiss", "bot/dispatch/inspect", "bot/dispatch/calls", "bot/dispatch/personal/inspect", "bot/private/resolve"];
+declare const BOT_DISPATCH_PLAN_RPC_METHODS: readonly ["bot/dispatch/plans", "bot/dispatch/plan", "bot/dispatch/control"];
+export declare function isBotDispatchPlanMethod(method: unknown): method is (typeof BOT_DISPATCH_PLAN_RPC_METHODS)[number];
+export declare const BOT_DISPATCH_CONFIG_RPC_METHODS: readonly ["bot/dispatch/plans", "bot/dispatch/plan", "bot/dispatch/control", "bot/dispatch/origin", "bot/dispatch/options", "bot/dispatch/prepare", "bot/dispatch/preview", "bot/dispatch/models", "bot/dispatch/revise", "bot/dispatch/confirm", "bot/dispatch/dismiss", "bot/dispatch/inspect", "bot/dispatch/calls", "bot/dispatch/personal/inspect", "bot/private/resolve"];
 export type BotDispatchConfigMethod = (typeof BOT_DISPATCH_CONFIG_RPC_METHODS)[number];
 export declare const BOT_DISPATCH_ACTUAL_MAX_INLINE = 32;
 export declare const BOT_DISPATCH_CATALOG_MAX_PAGE = 50;
@@ -177,6 +181,10 @@ export interface DispatchWireProgress {
 }
 export interface DispatchWireTask {
     readonly dispatchId: string;
+    /** Do not relabel one surviving receipt as the entire plan. */
+    readonly planMember?: true;
+    /** A verified checklist belongs to this attempt, including a standalone dispatch. */
+    readonly goalVerified?: true;
     readonly attemptId: string;
     readonly sendRequestId: string;
     readonly source: BotPrivateSource;
@@ -240,7 +248,68 @@ export interface DispatchPersonalInspectResult {
     readonly reason: string;
     readonly items: readonly DispatchPersonalInspectItem[];
 }
+export interface DispatchPendingPage {
+    readonly schemaVersion: 1;
+    readonly entries: readonly {
+        readonly previewId: string;
+        readonly originRevision: number;
+        readonly turnId: string;
+        readonly state: "pending" | "waiting";
+    }[];
+    readonly nextCursor?: string;
+}
+export interface DispatchPlanItem {
+    readonly previewId: string;
+    readonly title: string;
+    /** Earlier preview ids in the same immutable graph, never client-supplied indices. */
+    readonly dependsOn: readonly string[];
+    readonly state: "pending" | "waiting" | "submitted" | "cancelled" | "expired";
+    readonly dispatchId?: string;
+    readonly attemptId?: string;
+}
+export interface DispatchPlan {
+    readonly schemaVersion: 1;
+    readonly turnId: string;
+    readonly revision: number;
+    readonly paused: boolean;
+    readonly items: readonly DispatchPlanItem[];
+    readonly operationRecorded?: boolean;
+}
+export interface DispatchPlanAuthorization {
+    readonly previewId: string;
+    readonly confirmId: string;
+    readonly expectedRevision: number;
+    readonly bindingDigest: string;
+    readonly choice: DispatchModelChoice;
+}
+export type DispatchPlanControl = BotPrivateTopic & {
+    readonly schemaVersion: 1;
+    readonly turnId: string;
+    readonly operationId: string;
+    readonly expectedRevision: number;
+} & ({
+    readonly action: "authorize";
+    readonly items: readonly DispatchPlanAuthorization[];
+} | {
+    readonly action: "withdraw" | "cancel";
+    readonly previewIds: readonly string[];
+} | {
+    readonly action: "pause" | "resume";
+});
 export interface BotDispatchConfigRpcArgsMap {
+    "bot/dispatch/plans": BotPrivateTopic & {
+        readonly schemaVersion: 1;
+        readonly cursor?: string;
+    };
+    "bot/dispatch/plan": BotPrivateTopic & {
+        readonly schemaVersion: 1;
+        readonly operationId?: string;
+    } & ({
+        readonly previewId: string;
+    } | {
+        readonly turnId: string;
+    });
+    "bot/dispatch/control": DispatchPlanControl;
     "bot/dispatch/origin": DispatchOriginInput;
     "bot/dispatch/options": BotPrivateTopic & {
         readonly schemaVersion: 1;
@@ -281,6 +350,8 @@ export interface BotDispatchConfigRpcArgsMap {
         readonly optionsRevision: number;
     } | {
         readonly pick: DispatchModelPick;
+    } | {
+        readonly instruction: string;
     });
     "bot/dispatch/confirm": BotPrivateTopic & {
         readonly schemaVersion: 1;
@@ -362,6 +433,9 @@ export type DispatchResolveResult = {
     readonly workspaceName: string;
 });
 export interface BotDispatchConfigResults {
+    "bot/dispatch/plans": DispatchPendingPage;
+    "bot/dispatch/plan": DispatchPlan;
+    "bot/dispatch/control": DispatchPlan;
     "bot/dispatch/origin": {
         readonly schemaVersion: 1;
         readonly originRef: string;

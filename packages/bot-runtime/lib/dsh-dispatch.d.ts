@@ -238,7 +238,7 @@ export declare class BotDshDispatch {
      */
     recordDispatchAttempt(session: BotSessionActor, target: DshPreparedTarget, sessionId: string, requestId: string): BotDshDispatchAttemptRecord | null;
     /**
-     * Discover the host session's real active Timeline tree via Bridge `session/timeline/locate`
+     * Discover the tree updated by this exact dispatch via Bridge `session/timeline/locate`
      * and atomically register the verified projection in BotLedger. Fails closed if the Gateway
      * lease omits `policyRevision`, the Bridge rejects the capability/binding, or the session has
      * no active Timeline tree.

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { BOT_CAP_CORE, BOT_CAP_THREADS, BOT_CAP_PRIVATE_RECORDS, BOT_CAP_PRIVATE_APPROVAL } from "@dsh-mobile/protocol";
+import { BOT_CAP_CORE, BOT_CAP_THREADS, BOT_CAP_PRIVATE_RECORDS, BOT_CAP_PRIVATE_APPROVAL, BOT_CAP_PRIVATE_REVISE } from "@dsh-mobile/protocol";
+import { BOT_CAP_DISPATCH_PLAN, BOT_CAP_DISPATCH_CONFIG, BOT_CAP_DSH_DISPATCH } from "@dsh-mobile/protocol";
 
 // The production flag is evaluated at module load, before the client constructs its signed offer.
 process.env.EXPO_PUBLIC_CETUS_PRIVATE_CHAT_V2 = "1";
@@ -29,6 +30,23 @@ async function connect(t, markers, negotiated = caps) {
   return { ...h, handle, pushes };
 }
 
+test("V3 old nodes echoing the offer keep the socket and cannot enable plan or revise", async t => {
+  const offered = [...caps, BOT_CAP_DSH_DISPATCH, BOT_CAP_DISPATCH_CONFIG, BOT_CAP_DISPATCH_PLAN, BOT_CAP_PRIVATE_REVISE];
+  const base = { threadsSummary, privateRecords: true, privateApproval: true, dshDispatch: true, dispatchConfig: true };
+  const args = { schemaVersion: 1, threadId, turnId: 'turn_1' };
+  for (const markers of [{ threadsSummary }, base]) {
+    const h = await connect(t, markers, offered);
+    await assert.rejects(h.handle.rpc('bot/dispatch/plan', args), { code: 'capability/unavailable' });
+    await assert.rejects(h.handle.rpc('bot/private/revise', cardRequest), { code: 'capability/unavailable' });
+    assert.deepEqual(h.rpcCalls, []);
+  }
+  const h = await connect(t, { ...base, dispatchPlan: true }, offered);
+  const single = { schemaVersion: 1, turnId: args.turnId, revision: 1, paused: false, items: [] };
+  h.setHandler((_, reply) => { reply(single); return true; });
+  assert.deepEqual(await h.handle.rpc('bot/dispatch/plan', args), single);
+  await assert.rejects(h.handle.rpc('bot/dispatch/plan', { ...args, turnId: 'different' }), { code: 'protocol/bad-frame' });
+});
+
 test("A08 four-step WebSocket handshake: legacy missing caps, cap echo and partial acceptance send no unsupported RPC", async t => {
   for (const offered of [[BOT_CAP_CORE, BOT_CAP_THREADS], caps]) {
     const h = await connect(t, { threadsSummary }, offered);
@@ -51,7 +69,7 @@ test("A08 four-step WebSocket handshake: legacy missing caps, cap echo and parti
 });
 
 test("A08 explicitly accepted cards validate both directions, reject another source and route only invalidations", async t => {
-  const h = await connect(t, { threadsSummary, privateRecords: true, privateApproval: true });
+  const h = await connect(t, { threadsSummary, privateRecords: true, privateApproval: true }, [...caps, BOT_CAP_PRIVATE_REVISE]);
   assert.equal(supportsBotPrivateApproval(h.handle.context), true);
   await assert.rejects(h.handle.rpc("bot/private/card", { ...cardRequest, accountId: h.accountId }), { code: "protocol/args-invalid" });
   assert.deepEqual(h.rpcCalls, []);
@@ -60,7 +78,11 @@ test("A08 explicitly accepted cards validate both directions, reject another sou
     decision: "pending", execution: "not_started", revision: 3, mode: "live", title: "操作", target: "对象",
     impact: "影响", risk: "风险", needsSecondCheck: true, allowTurnGrant: false, updatedAt: 2, expiresAt: 900 };
   const result = { schemaVersion: 1, card, complete: true, details: [{ label: "影响", value: "新增一条评论" }] };
-  for (const bad of [{}, { ...result, extra: true }, { ...result, card: { ...card, confirmId: "wrong" } },
+  const changes = [{ key: "body", value: "这是没有协商过的修改" }];
+  await assert.rejects(h.handle.rpc("bot/private/revise", { ...cardRequest, turnId: card.turnId, toolCallId: card.toolCallId,
+    argsDigest: card.argsDigest, expectedRevision: card.revision, changes }), { code: "capability/unavailable" });
+  assert.deepEqual(h.rpcCalls, []);
+  for (const bad of [{}, { ...result, editable: changes }, { ...result, extra: true }, { ...result, card: { ...card, confirmId: "wrong" } },
     { ...result, card: { ...card, source: { ...card.source, threadId: "thr_second" } } }]) {
     h.setHandler((_, reply) => { reply(bad); return true; });
     await assert.rejects(h.handle.rpc("bot/private/card", cardRequest), { code: "protocol/bad-frame" });

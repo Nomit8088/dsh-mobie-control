@@ -1,4 +1,4 @@
-import { BOT_CAP_AUTO_REVIEW, BOT_CAP_COMPUTER, BOT_CAP_REVIEW_ROUTING, BOT_CAP_PRIVATE_APPROVAL, BOT_CAP_PRIVATE_RECORDS, BOT_CAP_REPLY_ACTIONS, BOT_PUSH_EVENT_LIFETIME_MS, BotError, isBotPrivateChanged, makeBotPushEventId, parseBotPrivateResult, parseBotPrivateRpcArgs, } from "@dsh-mobile/protocol";
+import { BOT_CAP_AUTO_REVIEW, BOT_CAP_COMPUTER, BOT_CAP_REVIEW_ROUTING, BOT_CAP_PRIVATE_APPROVAL, BOT_CAP_PRIVATE_RECORDS, BOT_CAP_PRIVATE_REVISE, BOT_CAP_REPLY_ACTIONS, BOT_PUSH_EVENT_LIFETIME_MS, BotError, isBotPrivateChanged, makeBotPushEventId, parseBotPrivateResult, parseBotPrivateRpcArgs, } from "@dsh-mobile/protocol";
 import { nodeSha256Hex } from "./admission.js";
 import { appConnectorAccessForSession } from "./app-connector-access.js";
 import { privateChatAccountEnabled } from "./config.js";
@@ -211,6 +211,7 @@ export class PrivateService {
             return revision;
         };
         const revision = assertAccess();
+        const revisions = session.context.privateRevise === true && session.context.negotiatedCaps.includes(BOT_CAP_PRIVATE_REVISE) && !!engine.revisePrivate;
         const review = privateApprovalEnabled(session) && session.context.autoReview && session.context.computer
             && session.context.negotiatedCaps.includes(BOT_CAP_AUTO_REVIEW) && session.context.negotiatedCaps.includes(BOT_CAP_COMPUTER);
         let result;
@@ -263,9 +264,16 @@ export class PrivateService {
             result = { schemaVersion: 1, requestId: args.requestId, turnId: await retry(args) };
         }
         else {
-            const ctx = { scope, assertAccess, assertSubjectAccess, actor: appConnectorAccessForSession(admission, session),
+            const ctx = { scope, assertAccess, assertSubjectAccess, revisions, actor: appConnectorAccessForSession(admission, session),
                 signal: AbortSignal.any([peer.closedSignal.signal, this.#stopping.signal]) };
-            result = "decision" in args ? await engine.decidePrivate?.(ctx, args) : await engine.privateDetails?.(ctx, args);
+            if ("changes" in args || "prompt" in args) {
+                if (!revisions || !admission.privateChatEnabled(session.accountId, BOT_CAP_PRIVATE_APPROVAL))
+                    throw new BotError("capability/unavailable");
+                assertAccess("connectors");
+                result = await engine.revisePrivate(ctx, args);
+            }
+            else
+                result = "decision" in args ? await engine.decidePrivate?.(ctx, args) : await engine.privateDetails?.(ctx, args);
             assertAccess();
             this.tick();
         }
@@ -273,6 +281,8 @@ export class PrivateService {
         if (!checked)
             throw new BotError("internal/error");
         // Older clients reject unknown fields on otherwise valid private cards.
+        if ("editable" in checked && !revisions)
+            delete checked.editable;
         if (!review || !reviewRoutingEnabled(session)) {
             const cards = "cards" in checked ? checked.cards : "card" in checked ? [checked.card] : [];
             for (const card of cards) {

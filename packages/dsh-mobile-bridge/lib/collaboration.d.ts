@@ -1,4 +1,4 @@
-import { type SessionTimelineOverviewItem, type SessionActivitySendValue, type SessionTimelineValue, type DshTimelineLocateBinding, type DshTimelineLocateReply, type DshTimelineSummary } from "@dsh-mobile/protocol";
+import { type SessionTimelineOverviewItem, type SessionActivitySendValue, type SessionTimelineValue, type DshTimelineBinding, type DshTimelineLocateBinding, type DshTimelineLocateReply, type DshTimelineSummary } from "@dsh-mobile/protocol";
 import type { ActivityService, CaptureSubagent } from "./activity.ts";
 import type { SessionControllerLike } from "./sessions.ts";
 export declare const collaborationMethods: readonly ["session/timeline/get", "session/timeline/overview/get", "session/timeline/update", "session/team/get", "session/team/update", "session/activity/send"];
@@ -27,7 +27,7 @@ export declare class CollaborationService {
         taskId: string;
         attemptId: string;
         treeId: string;
-        binding?: unknown;
+        binding?: DshTimelineBinding;
     }, scope: RequestScope): Promise<DshTimelineSummary>;
     locateTimeline(args: {
         sessionId: string;

@@ -249,7 +249,9 @@ function SlidingPanel({ visible, onClose, onShown, onBack, headerAction, title, 
             borderColor: colors.border,
             paddingTop: snapped ? 0 : metrics.space.sm,
             paddingBottom: resolvedBottom + (snapped ? 0 : metrics.space.lg),
-            ...(snap ? { height: snapHeight, maxHeight: "100%" as const, marginLeft: Math.max(insets.left, snap.leftInset ?? 0), paddingRight: insets.right }
+            paddingLeft: snapped ? 0 : insets.left,
+            paddingRight: insets.right,
+            ...(snap ? { height: snapHeight, maxHeight: "100%" as const, marginLeft: Math.max(insets.left, snap.leftInset ?? 0) }
               : expanded ? { flex: 1, marginTop: insets.top + 8 } : { maxHeight: "86%" as const }),
             transform: [{ translateY: Animated.add(translateY, drag) }],
           }}

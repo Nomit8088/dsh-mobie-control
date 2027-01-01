@@ -130,6 +130,56 @@ test("topic, space and context partitions restore in memory, revoke, delete and 
   assert.equal(drafts.hasContent(), false);
 });
 
+test("V3 returning from another screen restores drafts and reading only after the original authorization is current", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 200 });
+  for (const mode of ["return", "grant", "login", "expired", "timeout", "revoke", "deleted", "differentOwner"]) {
+    const { store, active, change, scope, io, released, dispose } = fixture(t);
+    dispose();
+    let visible = true, login = 1, grant = 1;
+    active.context = { ...active.context, leaseExpiresAt: Date.now() + 600, policyExpiresAt: Date.now() + 1200, authEpoch: { botGrant: grant } };
+    if (mode === "timeout") active.context.leaseExpiresAt = active.context.policyExpiresAt = Date.now() + 600_000;
+    active.nodeId = "node"; active.botId = "bot";
+    store.getSnapshot = () => ({ active: visible ? active : null, personal: {scope:login}, directoryStatus:"ready",
+      bots: [{nodeId:"node",bot:{botId:"bot"},grantEpoch:grant}] });
+    const old = new PrivateDrafts(store, io, "route");
+    const leave = old.mount();
+    const key = scope();
+    old.edit(key, "半段草稿"); old.select(key,{start:1,end:3}); old.quote(key,source);
+    await old.attach(key,"files");
+    leave();
+    old.positions.set(key, { anchors:[{ row:{key:"m1"},top:38 }], following:false, hasNewBody:false });
+    visible = false; change({});
+    assert.equal(old.hasContent(),false);
+    if (mode === "grant") grant++;
+    if (mode === "login") login++;
+    if (mode === "expired") t.mock.timers.tick(601);
+    if (mode === "timeout") t.mock.timers.tick(300_001);
+    change({});
+    const next = new PrivateDrafts(store, io, "route");
+    const close = next.mount();
+    assert.equal(next.hasContent(),false);
+    visible = true;
+    if (mode === "revoke") change({connectionState:"revoked"});
+    if (mode === "differentOwner") change({owner:"new-owner"});
+    change({connectionState:"connected",connectionSerial:12});
+    if (mode === "deleted") next.dropThread("A");
+    if (mode === "return") {
+      assert.equal(next.current().text,"半段草稿");
+      assert.deepEqual(next.current().selection,{start:1,end:3});
+      assert.equal(next.current().quotes[0].messageId,"m1");
+      assert.equal(next.current().attachments.length,1);
+      assert.equal(next.positions.get(key).anchors[0].top,38);
+      assert.deepEqual(released,[]);
+    } else {
+      assert.equal(next.hasContent(), false);
+      assert.equal(next.positions.size,0);
+      assert.deepEqual(released,["one"]);
+    }
+    change({connectionState:"revoked"});
+    close();
+  }
+});
+
 test("late picks cannot attach on A→B→A, reconnect, edit-undo, revoke, page exit or deletion", async t => {
   for (const move of [
     ({ change }) => { change({ activeThreadId: "B" }); change({ activeThreadId: "A" }); },

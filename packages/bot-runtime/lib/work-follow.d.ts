@@ -1,8 +1,11 @@
+import { type BotDispatchReceiptMilestone, type BotTaskPushKind } from "@dsh-mobile/protocol";
 import type { BotAuthenticatedSession } from "./admission.ts";
 import type { CoordLedger, CoordRow } from "./coord-ledger.ts";
 import type { BotNotificationPublisher } from "./notifications.ts";
 import type { WorkRecord } from "./work-evidence.ts";
 import { type WorkNoticeHint, type WorkNoticePreference } from "./work-notice.ts";
+/** A dispatch receipt proves a single run. Only a verified goal may use task-result. */
+export declare function dispatchNotificationKind(milestone: BotDispatchReceiptMilestone): BotTaskPushKind;
 export declare function acceptsFollow(s: BotAuthenticatedSession): boolean;
 /** Only the owner's original dispatch can opt into an existing event stream. */
 export declare function followPreference(text?: string, standalone?: boolean): WorkNoticePreference | undefined;

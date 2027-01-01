@@ -3,18 +3,23 @@ import type { SpeechSession } from "../contracts/speech.ts";
 import { replyTurnId, type BotChatMessage, type BotStore } from "../store/bot-store.ts";
 import { SPACES_DENIED_TEXT, type BotSpacesSnapshot } from "../store/bot-spaces.ts";
 import type { InputSelection } from "./input-trigger.ts";
+import type { ReadingPosition } from "./bot-reading.ts";
+import type { WorkPosition } from "./work-order.ts";
+import type { WorkDisplay } from "./work-progress.ts";
 import { decodeQuotes, encodeQuotes, type ChatQuote } from "./quote-cards.ts";
 import { failedAttachment, inferAttachmentMimeType, privateAttachmentLimits, restoredAttachment,
   type PrivateAttachment, type PrivateAttachmentIO } from "./private-attachments.ts";
 
 // Only an explicit action on a source message can create coordinates. V1 envelopes never confer provenance.
-type SourceQuote = ChatQuote & { messageId: string; start?: number; end?: number };
-type DraftQuote = ChatQuote & { messageId?: string; start?: number; end?: number; pendingTurnId?: string };
+type OutcomeRevision = ReturnType<typeof import("./dispatch-outcome.ts").outcomeRevision>;
+type SourceQuote = ChatQuote & { messageId: string; start?: number; end?: number; outcome?: OutcomeRevision };
+type DraftQuote = Partial<SourceQuote> & ChatQuote & { pendingTurnId?: string };
 export interface PrivateDraft {
   readonly revision: number;
   readonly textRevision: number;
   readonly text: string;
   readonly selection: InputSelection;
+  readonly workAsk?: WorkPosition;
   readonly quotes: readonly DraftQuote[];
   readonly attachments: readonly PrivateAttachment[];
   readonly picking: boolean;
@@ -47,9 +52,22 @@ export function privateSendState(value: PrivateDraft, encodedLength: number, can
   };
 }
 
+/** Only retain a short-lived draft while the user returns via the chat list. Never persist it to disk. */
+const RETURN_WINDOW = 5 * 60_000;
+interface SuspendedChat {
+  owner: string;
+  expiresAt: number;
+  entries: Map<string, DraftEntry>;
+  positions: Map<string, ReadingPosition>;
+  remove: (discard: boolean) => void;
+}
+const suspended = new WeakMap<BotStore, Map<string, SuspendedChat>>();
+
 /** One instance per mounted private chat. Keys omit connection serial for reconnects, operations never do. */
 export class PrivateDrafts {
+  readonly positions = new Map<string, ReadingPosition>();
   private readonly store: BotStore | null;
+  private readonly route?: string;
   private readonly io: PrivateAttachmentIO;
   private readonly entries = new Map<string, DraftEntry>();
   private spaceItems?: BotSpacesSnapshot["items"];
@@ -66,8 +84,9 @@ export class PrivateDrafts {
   private mounted = false;
   private revision = 0;
 
-  constructor(store: BotStore | null | undefined, io: PrivateAttachmentIO) {
+  constructor(store: BotStore | null | undefined, io: PrivateAttachmentIO, route?: string) {
     this.store = store ?? null;
+    this.route = route;
     this.io = io;
   }
 
@@ -88,11 +107,55 @@ export class PrivateDrafts {
       this.mounted = false;
       unwatch?.();
       unwatchSpace?.();
-      this.scheduleExpiry(undefined);
       this.cancel();
-      this.clear();
+      if (!this.suspend()) this.clear();
+      this.scheduleExpiry(undefined);
       this.scope = null;
     };
+  }
+
+  private suspend() {
+    const { store, owner, route, expiresAt, positions, io } = this;
+    const initial = store?.getSnapshot();
+    const active = initial?.active;
+    if (!owner || !route || !store || !initial || !active?.context || !expiresAt || expiresAt <= Date.now()
+      || store.privateDraftOwner() !== owner || active.connectionState !== "connected" || active.offlineReadOnly) return false;
+    const { nodeId, botId } = active;
+    const grant = active.context.authEpoch.botGrant;
+    const login = initial.personal.scope;
+    const entries = new Map(this.entries);
+    for (const [key, entry] of entries) {
+      if (entry.draft.sending || entry.draft.workAsk || !hasContent(entry.draft) || entry.draft.quotes.some(q => q.outcome)) {
+        entries.delete(key);
+        this.release(key, entry);
+      }
+    }
+    this.entries.clear();
+    const chats = suspended.get(store) ?? new Map<string, SuspendedChat>();
+    suspended.set(store, chats);
+    chats.get(route)?.remove(true);
+    if (chats.size >= 12) chats.values().next().value?.remove(true);
+    const remove = (discard: boolean) => {
+      if (chats.get(route)?.remove !== remove) return;
+      chats.delete(route);
+      unsubscribe();
+      clearTimeout(expiry);
+      if (discard) {
+        positions.clear();
+        for (const { draft } of entries.values()) for (const a of draft.attachments) io.release(a.draft);
+      }
+    };
+    const unsubscribe = store.subscribe(() => {
+      const next = store.getSnapshot();
+      const same = next.active?.nodeId === nodeId && next.active.botId === botId;
+      if (next.personal.scope !== login || (same && next.active?.connectionState === "revoked") ||
+          (next.directoryStatus === "ready" && !next.bots.some(b => b.nodeId === nodeId && b.bot.botId === botId && b.grantEpoch === grant))) remove(true);
+    });
+    const until = Math.min(expiresAt, Date.now() + RETURN_WINDOW);
+    const expiry = setTimeout(() => remove(true), until - Date.now());
+    if (typeof expiry === "object") (expiry as { unref?: () => void }).unref?.();
+    chats.set(route, { owner, expiresAt: until, entries, positions, remove });
+    return true;
   }
 
   // A silent connection may have no intervening events before policy expiry.
@@ -118,7 +181,7 @@ export class PrivateDrafts {
     const expired = typeof expiresAt === "number" && expiresAt <= Date.now();
     this.scheduleExpiry(!expired && expiresAt && Number.isFinite(expiresAt) ? expiresAt : undefined);
     const locked = !active || active.connectionState === "revoked" || denied || expired;
-    const wipe = (locked && this.entries.size > 0) || (owner !== null && this.owner !== owner);
+    const wipe = (locked && (this.entries.size > 0 || this.positions.size > 0)) || (owner !== null && this.owner !== owner);
     const scope = locked || !owner || active.modelCatalog.length === 0 ? null : store.privateDraftScope();
     let retired = false;
     if (!wipe && spaces.loaded && this.spaceItems !== spaces.items) {
@@ -137,6 +200,22 @@ export class PrivateDrafts {
       if (owner !== null || wipe) this.owner = owner;
       this.scope = scope;
       this.serial = active?.connectionSerial;
+    }
+    const saved = this.route ? suspended.get(store)?.get(this.route) : undefined;
+    if (saved && (denied || expired || active?.connectionState === "revoked" || saved.expiresAt <= Date.now() || (owner && saved.owner !== owner))) {
+      saved.remove(true);
+    } else if (saved && scope && owner && active?.connectionState === "connected" && !active.offlineReadOnly) {
+      saved.remove(false);
+      for (const [key, entry] of saved.entries) {
+        if (entry.spaceId && spaces.loaded && !spaces.items.some(space => space.spaceId === entry.spaceId && space.revision === entry.spaceRevision)) {
+          saved.positions.delete(key);
+          for (const item of entry.draft.attachments) this.io.release(item.draft);
+          continue;
+        }
+        this.entries.set(key, entry);
+        this.revision = Math.max(this.revision, entry.draft.revision);
+      }
+      for (const [key, position] of saved.positions) this.positions.set(key, position);
     }
     const resolved = scope && active && !active.streaming && this.resolveQuotes(scope, active.messages);
     if (changed || resolved) this.publish();
@@ -170,17 +249,22 @@ export class PrivateDrafts {
 
   private clear() {
     for (const [scope, entry] of this.entries) this.release(scope, entry);
+    this.positions.clear();
     this.spaceItems = undefined;
   }
 
   private release(scope: string, entry: DraftEntry) {
     this.entries.delete(scope);
+    this.positions.delete(scope);
     for (const item of entry.draft.attachments) this.io.release(item.draft);
   }
 
   dropThread(threadId: string) {
     const active = this.store?.getSnapshot().active;
-    if ((active?.activeThreadId ?? active?.context?.threadId) === threadId) this.cancel();
+    if ((active?.activeThreadId ?? active?.context?.threadId) === threadId) {
+      this.cancel();
+      if (this.scope) this.positions.delete(this.scope);
+    }
     for (const [scope, entry] of this.entries) if (entry.threadId === threadId) this.release(scope, entry);
     this.publish();
   }
@@ -224,7 +308,7 @@ export class PrivateDrafts {
   }
 
   edit(scope: string | null, text: string) {
-    if (this.live(scope) && text !== this.current().text) this.patch(scope, { text, selection: caret(text) });
+    if (this.live(scope) && text !== this.current().text) this.patch(scope, { text, selection: caret(text), ...(!text.trim() && { workAsk: undefined }) });
   }
 
   select(scope: string | null, selection: InputSelection) {
@@ -236,6 +320,16 @@ export class PrivateDrafts {
   fillEmpty(scope: string | null, text: string) {
     if (!text || !this.live(scope) || this.hasContent() || this.current().sending) return false;
     this.edit(scope, text);
+    return true;
+  }
+
+  fillWorkAsk(scope: string | null, state: WorkDisplay, ordinal: number) {
+    if (!this.live(scope) || this.hasContent() || this.current().sending || this.operation ||
+      (this.speech && this.speech.getSnapshot().phase !== "idle")) return false;
+    const workAsk = this.store?.work.askPosition(state, ordinal);
+    if (!workAsk) return false;
+    const text = `第 ${ordinal} 项现在怎么样了？`;
+    this.patch(scope, { text, selection: caret(text), workAsk });
     return true;
   }
 
@@ -385,7 +479,8 @@ export class PrivateDrafts {
         attachments.some(ref => !active.attachmentMimeTypes?.some(mime => mime === ref.mimeType)))) return "当前附件不可用，请移除后重试";
     const model = modelOverride ?? active.selectedModel ?? active.context?.chatFeatures?.defaultModel;
     if (attachments.some(ref => isBotChatImageMimeType(ref.mimeType)) && !active.imageModels.some(id => id === model)) return "请选择支持图片的模型";
-    if (!attachments.length && !before.quotes.length && store.tryCoordQuery(text)) {
+    if (before.workAsk && (attachments.length || before.quotes.length)) return "追问只能使用文字，请先移除附件或引用。";
+    if (!before.workAsk && !attachments.length && !before.quotes.length && store.tryCoordQuery(text)) {
       if (store.supportsCoordTopics() && this.live(scope) && this.current() === before) this.edit(scope, "");
       return;
     }
@@ -393,18 +488,24 @@ export class PrivateDrafts {
     this.patch(scope, { sending: true }, false);
     const entry = this.entries.get(scope);
     if (!entry?.draft.sending || !this.live(scope, generation)) return;
-    const result = await store.sendMessage(text, { attachments, ...(modelOverride ? { modelOverride } : {}),
-      ...(store.work?.enabled && { draftCurrent: () => this.live(scope, generation) && this.entries.get(scope) === entry
-        && entry.draft.textRevision === before.textRevision && entry.draft.quotes === before.quotes }),
+    const revision = before.quotes.find(q => q.outcome)?.outcome;
+    const draftCurrent = () => this.live(scope, generation) && this.entries.get(scope) === entry
+      && entry.draft.textRevision === before.textRevision && entry.draft.quotes === before.quotes;
+    const outcomeCurrent = () => draftCurrent() && !!revision?.current();
+    const result = revision && (!await revision.verify() || !outcomeCurrent())
+      ? { ok: false as const, code: "file/conflict", message: "请回原任务重新核对文件版本和权限" }
+      : await store.sendMessage(text, { attachments, ...(modelOverride ? { modelOverride } : {}),
+      ...((store.work?.enabled || before.workAsk) && { draftCurrent }), ...(before.workAsk && { workAsk: before.workAsk }), ...(revision && { outcomeCurrent }),
       expectedScope: scope, expectedConnectionSerial: this.serial }).catch(() => ({ ok: false as const,
         code: "turn/result-unknown", message: "消息状态待核实，请先检查原请求" }));
+    if (result.ok && result.turnId) revision?.link(result.turnId);
     // A deleted draft must stay deleted. Preserve edits, including edits back to the same string.
     const target = this.entries.get(scope);
     if (!target || target !== entry || !target.draft.sending) return;
     const current = target.draft;
     const expired = !result.ok && (result.code === "attachment/expired" || result.code === "attachment/not-found");
     target.draft = { ...current, sending: false,
-      ...(result.ok && before.textRevision === current.textRevision && { text: "", selection: caret(""), textRevision: ++this.revision }),
+      ...(result.ok && before.textRevision === current.textRevision && { text: "", selection: caret(""), textRevision: ++this.revision, workAsk: undefined }),
       ...(result.ok && { quotes: current.quotes.filter(q => !before.quotes.includes(q)) }),
       ...(result.ok || expired ? { attachments: current.attachments.flatMap(item => {
         if (!before.attachments.includes(item)) return [item];

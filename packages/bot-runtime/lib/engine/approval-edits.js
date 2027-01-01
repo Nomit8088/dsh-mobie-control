@@ -1,0 +1,58 @@
+import { BotError } from "@dsh-mobile/protocol";
+import { gitlabWriteToolInputSchema } from "../gitlab-api.js";
+import { digestApproval } from "../pending-action.js";
+// Only expose actual content fields of the original action. Never accept operation, identity,
+// notification policy, project, destination folder, instance, or conditional-write keys.
+export function editableFields(tool, input, preview) {
+    const args = tool === "bot_gitlab_write" ? input.request : input;
+    if (!args)
+        return [];
+    let keys = [];
+    if ((tool === "bot_google_gmail_write" || tool === "bot_mail_write") && (args.action === "send" || args.action === "create_draft")) {
+        keys = ["to", "cc", "bcc", "subject", "body"];
+    }
+    else if (tool === "bot_google_calendar_write" && (args.action === "create_event" || args.action === "update_event")) {
+        const [start, end] = typeof preview?.修改后时间 === "string" ? preview.修改后时间.split(" ~ ") : [];
+        const attendees = Array.isArray(args.attendees) ? args.attendees.join(", ") : preview?.参会人;
+        const values = { summary: args.summary ?? preview?.修改后标题, start: args.start ?? start, end: args.end ?? end,
+            attendees: attendees === "无" ? "" : attendees, location: args.location, description: args.description };
+        return Object.keys(values).flatMap(key => typeof values[key] === "string" ? [{ key, value: values[key] }] : []);
+    }
+    else if (tool === "bot_google_drive_write" && args.action === "create_file")
+        keys = ["name", "content"];
+    else if (tool === "bot_gitlab_write")
+        keys = ["title", "description", "body"];
+    return keys.flatMap(key => typeof args[key] === "string" ? [{ key, value: args[key] }] : []);
+}
+export async function stageLiveEdit(editor, original, changes) {
+    const { toolName, toolCallId } = original;
+    const patch = Object.fromEntries(changes.map(({ key, value }) => [key, key === "attendees"
+            ? value.trim() ? value.split(/[,，]/).map(address => address.trim()) : [] : value]));
+    const gitlab = toolName === "bot_gitlab_write";
+    const args = gitlab ? { request: { ...editor.args.request, ...patch } } : { ...editor.args, ...patch };
+    let prepared;
+    let install;
+    if (gitlab) {
+        if (!gitlabWriteToolInputSchema.safeParse(args).success)
+            throw new BotError("protocol/args-invalid");
+    }
+    else {
+        prepared = await editor.prepare?.(args, toolCallId, commit => { install = commit; });
+        if (!prepared || !install)
+            throw new BotError("private/stale");
+    }
+    const row = { ...original, argsDigest: digestApproval(args, prepared?.binding), title: prepared?.title ?? original.title,
+        summary: prepared?.summary ?? original.summary, argsPreview: prepared?.preview ?? editor.preview(args) };
+    return { row, args, prepared, commit: () => { install?.(); editor.args = args; editor.commit(row, args, prepared?.binding); } };
+}
+/** Mastra resumes the original call. Swap in only the exact revision that won manual approval. */
+export function approvedInput(revised, call, tool, original) {
+    const entry = revised.get(call);
+    if (!entry)
+        return original;
+    if (entry.tool !== tool || entry.original !== digestApproval(original) || entry.digest !== digestApproval(entry.args, entry.binding)) {
+        throw new BotError("confirm/mismatch");
+    }
+    revised.delete(call);
+    return entry.args;
+}

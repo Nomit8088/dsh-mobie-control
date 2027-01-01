@@ -7,6 +7,7 @@ import ts from "typescript";
 import * as protocol from "@dsh-mobile/protocol";
 import { platformGenerationMatches } from "../src/contracts/platform-transport.ts";
 import { canCreatePersonalBot } from "../src/store/bot-store.ts";
+import { openBotDshReceipt } from "../src/store/bot-dsh-view.ts";
 import * as identity from "../src/theme/appearance-identity.ts";
 import * as appearance from "../src/theme/bot-appearance.ts";
 import * as view from "../src/ui/codex/bot-create-view.ts";
@@ -186,7 +187,7 @@ function navigator(route) {
       subscribe: () => noop, getSnapshot: () => ({ ...active, threadId: "t", online: true, goals: [{ events: ["event"] }] }),
     } },
     notificationCenter: { setAppForeground: noop, setActiveSurface: value => surfaces.push(value.kind) },
-    platformPush: { observeBotOpens: noop, observeGroupOpens: noop, retireReadEvents: (_, __, events) => retired.push(...events) },
+    platformPush: { observeOpens: noop, observeBotOpens: noop, observeGroupOpens: noop, retireReadEvents: (_, __, events) => retired.push(...events) },
     platformAccount: { currentGeneration: () => ({ ...generation }), getAuthorizedSession: () => ({ loginSessionId: "login" }) },
   } };
   const api = { getState: () => state, setState: patch => Object.assign(state, patch) };
@@ -194,15 +195,45 @@ function navigator(route) {
     react: { useEffect: fn => fn(), useLayoutEffect: fn => fn(), useRef: current => ({ current }), useCallback: fn => fn,
       useState: value => [value, noop], useSyncExternalStore: (_, read) => read() },
     "react/jsx-runtime": { jsx, jsxs: jsx, Fragment: "Fragment" },
-    "react-native": { View: "View", AppState: { currentState: "active", addEventListener: noop },
+    "react-native": { View: "View", StyleSheet: { absoluteFill: {} }, AppState: { currentState: "active", addEventListener: noop },
       BackHandler: { addEventListener: (_, press) => { state.pressBack = press; } } },
     "AppStoreProvider.tsx": { useAppStoreApi: () => api, useAppStore: selector => selector(state) },
     "tokens.ts": { useCodexColors: () => codexColors("light") }, "useScreenInsets.ts": { useScreenInsets: () => ({ bottom: 0 }) },
     "platform-session-recovery.ts": { recoveryDraftText: () => "" }, "platform-transport.ts": { platformGenerationMatches },
-    "bot-create-view.ts": view,
+    "bot-create-view.ts": view, "bot-dsh-view.ts": { openBotDshReceipt },
+    "platform-computers.ts": { emptyComputers: () => ({}), computerPresentation: () => ({ title: "Mac" }) },
   });
   return { state, personal, groups, generation, surfaces, retired, render: () => visit(AppNavigator()).find(p => p.onShowChat || p.onAccepted) };
 }
+
+test("V3 打开工作台回执时覆盖原私聊，系统返回还原原路由和任务列表", async () => {
+  const route = { name: "bot_chat", nodeId: "n", botId: "b", personalScope: 7 };
+  const h = navigator(route);
+  const list = { name: "task_list", initialBucket: "running" };
+  h.state.routes.splice(1, 0, list);
+  h.state.navigate = next => { h.state.routes = [...h.state.routes, next]; };
+  const selected = { active: null, sessionId: null };
+  h.state.deps.botStore.isCurrentDshConnection = () => true;
+  h.state.deps.platformOverlay = { getApprovedRegistration: () => ({ registrationId: "reg" }), getReadyRegistrationId: () => "reg" };
+  h.state.deps.platformBusiness = { getSnapshot: () => selected, closeSelection: () => { selected.sessionId = null; },
+    openHostSession: async ({ hostId, registrationId, sessionId }) => {
+      Object.assign(selected, { active: { hostId, registrationId, bindingId: "bound" }, sessionId });
+      return { ok: true };
+    } };
+  const bot = h.render();
+  assert.equal(bot.covered, false);
+  bot.onOpenDshReceipt({ hostId: "h", hostName: "Mac", sessionId: "s" });
+  await tick();
+  assert.equal(h.state.routes.at(-2), route);
+  assert.equal(h.render().covered, true);
+  assert.equal(h.surfaces.at(-1), "dsh");
+  assert.equal(h.state.pressBack(), true);
+  assert.equal(selected.sessionId, null);
+  assert.equal(h.state.routes.at(-1), route);
+  assert.equal(h.render().covered, false);
+  assert.equal(h.state.pressBack(), true);
+  assert.equal(h.state.routes.at(-1), list);
+});
 
 test("home settings preserve unread events until the exact active route switches to chat", () => {
   const route = { name: "bot_chat", nodeId: "n", botId: "b", personalScope: 7, initialSettings: true };

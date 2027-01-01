@@ -1,5 +1,5 @@
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { AppState, Keyboard, ScrollView, useWindowDimensions } from "react-native";
+import { memo, type ComponentRef, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { AppState, Keyboard, ScrollView, type TextInput, useWindowDimensions } from "react-native";
 import { File } from "expo-file-system";
 import { isBotChatImageMimeType } from "@dsh-mobile/protocol";
 import { getNativeModule } from "../../../modules/dsh-mobile-native/index.ts";
@@ -35,7 +35,7 @@ const picker: PrivateAttachmentIO = {
 };
 
 export function usePrivateDrafts(store: BotStore | null | undefined, owner: string) {
-  const drafts = useMemo(() => new PrivateDrafts(store, picker), [store, owner]);
+  const drafts = useMemo(() => new PrivateDrafts(store, picker, owner), [store, owner]);
   useLayoutEffect(() => drafts.mount(), [drafts]);
   return drafts;
 }
@@ -53,6 +53,8 @@ interface Props {
   onSheetChange?: (open: boolean) => void;
   bottomInset: number;
   onModel?: () => void;
+  onJumpQuote?: (messageId: string, start?: number) => boolean;
+  focusRequest?: number;
   onSpace?: () => void;
   onTransfer?: () => void;
   showToast: (message: string, tone?: "info" | "warn" | "error" | "success") => void;
@@ -94,6 +96,7 @@ export function PrivateComposer(props: Props) {
   useLayoutEffect(() => { handlers.current = props; }, [props]);
   const actions = useMemo(() => ({
     onModel: onModel && (() => { if (drafts.live(scope, generation)) handlers.current.onModel?.(); }),
+    onJumpQuote: (id: string, start?: number) => drafts.live(scope, generation) && handlers.current.onJumpQuote?.(id, start) === true,
     onSpace: onSpace && (() => { if (drafts.live(scope, generation)) handlers.current.onSpace?.(); }),
     onTransfer: onTransfer && (() => { if (drafts.live(scope, generation)) handlers.current.onTransfer?.(); }),
     onStop,
@@ -114,12 +117,56 @@ export function PrivateComposer(props: Props) {
 }
 
 const PrivateEditor = memo(function PrivateEditor({ drafts, store, scope, generation, threadId, canEdit, canSend,
-  title, model, effort, imageModel, imageAllowed, formats, note, onModel, onSpace, onTransfer, onFocusChange,
+  title, model, effort, imageModel, imageAllowed, formats, note, onModel, onJumpQuote, onSpace, onTransfer, onFocusChange, focusRequest,
   onStop, stopDisabled, bottomInset, showToast, onSheetChange, onListeningChange }: Props & {
     scope: string | null; generation: number; threadId: string | null; note?: string;
     model?: string; effort?: string; imageModel?: string; imageAllowed: boolean; formats?: readonly string[];
   }) {
   const draft = useSyncExternalStore(drafts.subscribe, drafts.current);
+  const input = useRef<ComponentRef<typeof TextInput>>(null);
+  const lastFocus = useRef(focusRequest);
+  const quoteCount = useRef(draft.quotes.length);
+  // Android gives a native Modal its own window. Wait for the chat window to regain
+  // focus before asking for the IME, including when two selection dialogs close together.
+  const windowFocused = useRef(true);
+  const pendingFocus = useRef<(() => void) | undefined>(undefined);
+  useLayoutEffect(() => {
+    const blur = AppState.addEventListener("blur", () => { windowFocused.current = false; });
+    const focus = AppState.addEventListener("focus", () => {
+      windowFocused.current = true;
+      pendingFocus.current?.();
+    });
+    const background = AppState.addEventListener("change", state => {
+      if (state !== "active") pendingFocus.current = undefined;
+    });
+    return () => { blur.remove(); focus.remove(); background.remove(); };
+  }, []);
+  useLayoutEffect(() => {
+    const requested = !!focusRequest && lastFocus.current !== focusRequest;
+    const added = draft.quotes.length > quoteCount.current;
+    quoteCount.current = draft.quotes.length;
+    lastFocus.current = focusRequest;
+    if (!canEdit || !input.current || !(requested || added)) return;
+    let frame: number | undefined;
+    const queueFocus = () => {
+      if (!windowFocused.current || frame !== undefined) return;
+      frame = requestAnimationFrame(() => {
+        frame = undefined;
+        if (!windowFocused.current || pendingFocus.current !== queueFocus) return;
+        pendingFocus.current = undefined;
+        const field = input.current;
+        if (!field || AppState.currentState !== "active" || !drafts.live(scope, generation)) return;
+        if (field.isFocused() && !Keyboard.isVisible()) field.blur();
+        field.focus();
+      });
+    };
+    pendingFocus.current = queueFocus;
+    queueFocus();
+    return () => {
+      pendingFocus.current = undefined;
+      if (frame !== undefined) cancelAnimationFrame(frame);
+    };
+  }, [draft.quotes.length, canEdit, focusRequest, drafts, scope, generation]);
   const { state: speech, session } = useDictation(drafts, scope, generation, canEdit);
   const speaking = speech.phase !== "idle";
   useEffect(() => {
@@ -164,8 +211,8 @@ const PrivateEditor = memo(function PrivateEditor({ drafts, store, scope, genera
   }, [speech.error, showToast]);
   useLayoutEffect(() => () => onFocusChange(false), [onFocusChange]);
   return <>
-    <CodexComposer value={draft.text} maxLength={null} disabled={!canEdit} canSend={ready && !needsImage}
-      privateLayout={{ hasExtras: extras || speaking, viewportHeight, attachmentDisabled: !canAttach }}
+    <CodexComposer inputRef={input} value={draft.text} maxLength={null} disabled={!canEdit} canSend={ready && !needsImage}
+      privateLayout={{ viewportHeight, attachmentDisabled: !canAttach }}
       onChange={value => { setRestoreSelection(false); if (live()) drafts.edit(scope, value); }}
       selection={restoreSelection ? draft.selection : undefined}
       onSelectionChange={value => { setRestoreSelection(false); if (live()) drafts.select(scope, value); }}
@@ -177,17 +224,20 @@ const PrivateEditor = memo(function PrivateEditor({ drafts, store, scope, genera
       voiceBusy={speaking} voicePhase={speech.phase} voiceDisabled={draft.sending || uploading} voiceLabel="语音听写"
       inputLabel={`发送给 ${title} 的消息`} sendLabel="发送消息" sending={draft.sending}
       placeholder={note ?? (canSend ? "发消息…" : "可以先写下一条消息…")}
-      bottomInset={keyboard ? metrics.space.sm : bottomInset}
+      bottomInset={keyboard ? height <= 470 ? 1 : 7 : bottomInset}
       dock={speaking && session ? <DictationBar phase={speech.phase} session={session} /> : undefined}
       accessory={extras || onSpace || tooLong || (canEdit && note) ? <ScrollView keyboardShouldPersistTaps="handled"
         style={{ maxHeight: Math.max(52, Math.min(180, viewportHeight * 0.22)) }}
         contentContainerStyle={{ gap: metrics.space.xs }}>
         {tooLong && <Hint>消息与引用合计不能超过 64000 个字符，请删减后发送。</Hint>}
         {canEdit && note && <Hint>{note}</Hint>}
-        {draft.quotes.length > 0 && <QuoteCards quotes={draft.quotes} onSheetChange={setQuoteOpen} onRemove={canEdit ? index => {
+        {draft.quotes.length > 0 && <QuoteCards compact quotes={draft.quotes} onJump={index => {
+          const q = draft.quotes[index];
+          return !!q?.messageId && drafts.current().quotes[index] === q && !!onJumpQuote?.(q.messageId, q.start);
+        }} onSheetChange={setQuoteOpen} onRemove={canEdit ? index => {
           const quote = draft.quotes[index]; if (quote && live()) drafts.removeQuote(scope, quote);
         } : undefined} />}
-        {draft.attachments.length > 0 && <ChatReveal enter><AttachmentDock drafts={draft.attachments.map(item => item.draft)}
+        {draft.attachments.length > 0 && <ChatReveal enter><AttachmentDock compact drafts={draft.attachments.map(item => item.draft)}
           uploads={Object.fromEntries(draft.attachments.map(item => [item.draft.localId, item.upload]))}
           disabled={!canEdit} onRemove={id => { if (live()) drafts.removeAttachment(scope, id); }}
           onRetry={formats?.length && canAttach ? item => void attach({ retry: item.localId }) : undefined} /></ChatReveal>}

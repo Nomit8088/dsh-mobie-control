@@ -334,7 +334,7 @@ test("CET-031 / B04 普通派发只认本轮成功，等待核对，保留权重
   assert.equal(result.items[3].todoKind, "check");
   assert.match(result.items[3].state, /本轮执行成功.*整项任务待核实/);
   assert.doesNotMatch(JSON.stringify(result), /已完成|证据已核实/);
-  assert.deepEqual(result.items.map(item => item.progressBps), [6400, undefined, undefined, undefined, undefined]);
+  assert.deepEqual(result.items.map(item => item.progressBps), [6400, undefined, 6400, undefined, undefined]);
 });
 
 test("B04 旧节点跨页的取消、受理、断线和失败不采用旧状态文字或已结束步骤", { skip: !DISPATCH_CONFIG }, async () => {

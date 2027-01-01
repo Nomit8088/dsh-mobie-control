@@ -4,10 +4,16 @@ import {
   CAP_SESSION_TIMELINE_OVERVIEW, isSessionTimelineOverviewArgs, isSessionTimelineOverviewValue, type SessionTimelineOverviewItem,
   isSessionTimelineValue, parseDshTimelineLocateReply, platformCanonicalJson, type SessionActivitySendValue, type SessionTimelineUpdateArgs,
   type SessionTimelineValue, type TimelineAnnotation, type TimelineReport, type TimelineTarget, type TimelineTree,
-  type DshTimelineLocateBinding, type DshTimelineLocateReply, type DshTimelineSummary,
+  type DshTimelineBinding, type DshTimelineEvidence, type DshTimelineLocateBinding, type DshTimelineLocateReply, type DshTimelineSummary,
 } from "@dsh-mobile/protocol";
 import type { ActivityService, CaptureSubagent } from "./activity.ts";
+import { configRpcId, configRunId, dispatchOwnerDigest } from "./dispatch-config.ts";
+import { dispatchRpcId } from "./dispatch-observation.ts";
+import { sha256Hex } from "./platform-http.ts";
 import type { SessionControllerLike } from "./sessions.ts";
+import type { TaskSessionLike } from "./task-cordis-host.ts";
+import { snapshotTaskSession, traceTaskInput } from "./task-host-trace.ts";
+import { verifiedTimelineChange, type WorkTimeline } from "./work-observation.ts";
 import type { WorkspaceRegistryLike } from "./workspaces.ts";
 
 export const collaborationMethods = ["session/timeline/get", CAP_SESSION_TIMELINE_OVERVIEW, "session/timeline/update", "session/team/get", "session/team/update", "session/activity/send"] as const;
@@ -48,12 +54,12 @@ function teamFailureError(
   };
   return { error: new BridgeError(code, undefined, details), reason, upstreamCode };
 }
-type Agent = { id: string; session: { id: string; header: { origin?: string } }; status?: string };
+type Agent = { id: string; session: TaskSessionLike & { header: { origin?: string } }; status?: string };
 type Report = TimelineReport & { policy?: string };
 type View = Pick<SessionTimelineValue, "activeTreeId" | "trees" | "annotations" | "error"> & { reports: Report[] };
 interface Timeline {
   available(session: Agent["session"]): boolean;
-  stateOf(session: Agent["session"]): { view: View };
+  stateOf(session: Agent["session"]): ReturnType<WorkTimeline["stateOf"]> & { view: View };
   edit(input: object): Promise<{ action: string; annotation?: TimelineAnnotation; dispatch?: boolean }>;
 }
 interface Teams {
@@ -172,7 +178,36 @@ function measureTimeline(sessionId: string, view: View, treeId: string) {
   return { tree, leaves, weightedProgress, status };
 }
 
-function timelineSummary(sessionId: string, view: View, taskId: string, attemptId: string, treeId: string): DshTimelineSummary {
+function dispatchChange(agent: Agent, binding: DshTimelineLocateBinding, state: ReturnType<WorkTimeline["stateOf"]>) {
+  const { accountId, nodeId, botId, hostId, grantEpoch, requestId, sessionId } = binding;
+  if (!requestId) return;
+  const events = snapshotTaskSession(agent.session, sessionId);
+  if (!events) return;
+  // Both ordinary send paths persist the original request as a scoped RPC in the host inbox.
+  const owner = dispatchOwnerDigest(accountId, nodeId, botId, hostId, "ordinary", grantEpoch);
+  const configured = configRpcId(owner, "ordinary", requestId);
+  const ordinary = dispatchRpcId(binding, requestId);
+  const messages = events.filter(e => {
+    if (e.type !== "user/message") return false;
+    const rpc = (e.data.source as { rpcId?: unknown })?.rpcId;
+    return rpc === configured || rpc === ordinary;
+  });
+  if (messages.length !== 1) return;
+  const { source, content } = messages[0].data;
+  const rpcId = (source as { rpcId: string }).rpcId;
+  if (!Array.isArray(content) || typeof content[0]?.text !== "string") return;
+  const trace = traceTaskInput(events, rpcId, sha256Hex(content[0].text), agent.session.inheritedEventCount);
+  if (!trace.messageId || trace.insertSeq === undefined || (trace.status === "running" && agent.status !== "running")) return;
+  const change = verifiedTimelineChange(agent.session, events, trace, state);
+  if (!change || agent.session.seq !== events.length) return;
+  const { treeId, observedAt, revision, completed, stage } = change;
+  const evidence: DshTimelineEvidence = { requestId, runId: configRunId(rpcId, trace.messageId, trace.insertSeq),
+    revision, completed, ...(stage && { stage }) };
+  return { treeId, observedAt, evidence };
+}
+
+function timelineSummary(sessionId: string, view: View, taskId: string, attemptId: string, treeId: string,
+  change?: ReturnType<typeof dispatchChange>): DshTimelineSummary {
   const { tree, leaves, weightedProgress, status } = measureTimeline(sessionId, view, treeId);
   const completedUnits = leaves.reduce((sum, task) => sum + Math.min(task.done[0], task.done[1]), 0);
   const totalUnits = leaves.reduce((sum, task) => sum + task.done[1], 0);
@@ -187,7 +222,8 @@ function timelineSummary(sessionId: string, view: View, taskId: string, attemptI
     pendingItems: leaves.filter(task => task.status === "pending").map(task => task.id),
     pausedItems: leaves.filter(task => task.status === "paused").map(task => task.id),
     blockedItems: leaves.filter(task => task.status === "blocked").map(task => task.id),
-    recentResults: results, observedAt: Date.now(), snapshotDigest: createHash("sha256").update(platformCanonicalJson(snapshot)).digest("hex"), freshness: "fresh", truncated: false };
+    recentResults: results, observedAt: change?.observedAt ?? Date.now(), ...(change && { evidence: change.evidence }),
+    snapshotDigest: createHash("sha256").update(platformCanonicalJson(snapshot)).digest("hex"), freshness: "fresh", truncated: false };
 }
 
 function promptText(target: TimelineTarget, note: TimelineAnnotation): string {
@@ -234,7 +270,7 @@ export class CollaborationService {
       (method === "session/timeline/update" && typeof timeline.edit === "function" && typeof this.controller.prompt === "function"));
   }
 
-  private async timelineView(sessionId: string, scope: RequestScope, input: unknown, treeId?: string): Promise<View> {
+  private async timelineView(sessionId: string, scope: RequestScope, input?: DshTimelineLocateBinding, treeId?: string) {
     const binding = input as Record<string, unknown> | undefined;
     const authorize = () => {
       scope.authorize();
@@ -259,22 +295,25 @@ export class CollaborationService {
     if (agent?.session?.id !== sessionId) throw new BridgeError("session/not-found");
     const timeline = this.get("timeline") as Timeline | undefined;
     if (!timeline?.available?.(agent.session)) throw new BridgeError("capability/unavailable");
-    const { view } = timeline.stateOf(agent.session);
+    const state = timeline.stateOf(agent.session);
+    const change = input?.requestId && dispatchChange(agent, input, state);
     authorize();
-    return view;
+    if (input?.requestId !== undefined && (!change || (treeId !== undefined && change.treeId !== treeId))) throw new BridgeError("timeline/not-found");
+    return { view: state.view, change: change || undefined };
   }
 
-  async readTimelineSummary(args: { sessionId: string; taskId: string; attemptId: string; treeId: string; binding?: unknown }, scope: RequestScope): Promise<DshTimelineSummary> {
+  async readTimelineSummary(args: { sessionId: string; taskId: string; attemptId: string; treeId: string; binding?: DshTimelineBinding }, scope: RequestScope): Promise<DshTimelineSummary> {
     const { sessionId, taskId, attemptId, treeId } = args;
-    const view = await this.timelineView(sessionId, scope, args.binding, treeId);
-    const result = timelineSummary(sessionId, view, taskId, attemptId, treeId);
+    const { view, change } = await this.timelineView(sessionId, scope, args.binding, treeId);
+    const result = timelineSummary(sessionId, view, taskId, attemptId, treeId, change);
     scope.authorize();
     return result;
   }
 
   async locateTimeline(args: { sessionId: string; binding: DshTimelineLocateBinding }, scope: RequestScope): Promise<DshTimelineLocateReply> {
     const { sessionId, binding } = args;
-    const view = await this.timelineView(sessionId, scope, binding);
+    const { view, change } = await this.timelineView(sessionId, scope, binding);
+    if (change) return { schemaVersion: 1, sessionId, activeTreeId: change.treeId, treeIds: [change.treeId], evidence: change.evidence };
     const seen = new Set<string>();
     const treeIds: string[] = [];
     for (const tree of Array.isArray(view.trees) ? view.trees : []) {

@@ -1,13 +1,14 @@
 import { useLayoutEffect, useMemo, useReducer, type ComponentProps, type RefObject } from "react";
-import { Pressable, View, type FlatList, type FlatListProps, type NativeScrollEvent, type NativeSyntheticEvent } from "react-native";
+import { Pressable, Text, View, type FlatList, type FlatListProps, type NativeScrollEvent, type NativeSyntheticEvent } from "react-native";
 import { cardOffset, readingAnchor, readingIndex, visibleAnchors, type ReadingAnchor, type ReadingCell, type ReadingPosition } from "../../chat/bot-reading.ts";
 import type { BotTranscriptRow } from "./bot-transcript.ts";
 import { ChatReveal } from "./ChatEffects.tsx";
-import { ChevronDownIcon } from "./icons.tsx";
-import { useCodexColors } from "./tokens.ts";
+import { ArrowUpIcon } from "./icons.tsx";
+import { useCodexColors, useCodexFonts } from "./tokens.ts";
 
 type Options = {
   scope: string;
+  positionScope?: string | undefined;
   rows: readonly BotTranscriptRow[];
   listRef: RefObject<FlatList<BotTranscriptRow> | null>;
   bodyRevision: number;
@@ -21,7 +22,7 @@ type Scroll = NativeSyntheticEvent<NativeScrollEvent>;
 
 export function useBotReading(options: Options) {
   const [, redraw] = useReducer(value => value + 1, 0);
-  const session = useMemo(() => createSession(options, redraw), [options.scope, options.enabled, options.listRef, options.positions]);
+  const session = useMemo(() => createSession(options, redraw), [options.scope, options.positionScope, options.enabled, options.listRef, options.positions]);
   useLayoutEffect(() => session.mount(), [session]);
   useLayoutEffect(() => session.update(options), [session, options.rows, options.bodyRevision, options.reduceMotion]);
   return { ...session.controls, ...session.indicator };
@@ -30,6 +31,7 @@ export function useBotReading(options: Options) {
 // Keep measurement callbacks and the cell component stable across streaming renders.
 function createSession(initial: Options, redraw: () => void) {
   const { listRef, enabled, positions, scope } = initial;
+  const positionKey = initial.positionScope ?? scope;
   let { rows, bodyRevision, reduceMotion } = initial;
   const cells = new Map<string, ReadingCell>();
   const indicator = { showLatest: false, hasNewBody: false };
@@ -37,7 +39,7 @@ function createSession(initial: Options, redraw: () => void) {
   let offset = 0, viewport = 0;
   let anchor: ReadingAnchor | undefined;
   let adjacent: ReadingAnchor[] = [];
-  let restoring = positions?.get(scope);
+  let restoring: ReadingPosition | undefined;
   let gesture = 0;
   let frame: number | undefined;
   let retry: ReturnType<typeof setTimeout> | undefined;
@@ -110,8 +112,8 @@ function createSession(initial: Options, redraw: () => void) {
     useLayoutEffect(() => () => { cells.delete(item.key); }, [item.key]);
     return <View style={style} onFocusCapture={onFocusCapture} onLayout={event => {
       const { y, height } = event.nativeEvent.layout;
-      const { key, groupKey, start } = item;
-      cells.set(key, { row: { key, groupKey, start }, y, height });
+      const { key, groupKey, start, messageId } = item;
+      cells.set(key, { row: { key, groupKey, start, messageId }, y, height });
       onLayout?.(event);
       reflow();
     }}>{children}</View>;
@@ -123,7 +125,8 @@ function createSession(initial: Options, redraw: () => void) {
     if (returning && offset > 0) return;
     returning = false;
     following = !moving && offset === 0;
-    show(offset > 0, offset > 0 && indicator.hasNewBody);
+    const showLatest = positions ? offset >= 65 : offset > 0;
+    show(showLatest, showLatest && indicator.hasNewBody);
     if (frame === undefined) remember();
   }
   function begin(event: Scroll) {
@@ -218,10 +221,11 @@ function createSession(initial: Options, redraw: () => void) {
       alignCard, gesture: () => gesture },
     mount() {
       active = enabled;
+      restoring = positions?.get(positionKey);
       return () => {
-        if (active && positions) {
-          if (following || !anchor) positions.delete(scope);
-          else positions.set(scope, capture());
+        if (active && positions && !restoring) {
+          if (following || !anchor) positions.delete(positionKey);
+          else positions.set(positionKey, capture());
         }
         active = false; cancel();
       };
@@ -230,7 +234,7 @@ function createSession(initial: Options, redraw: () => void) {
       rows = next.rows;
       resume();
       reduceMotion = next.reduceMotion;
-      if (active && !following && next.bodyRevision > bodyRevision) show(indicator.showLatest, true);
+      if (active && !following && indicator.showLatest && next.bodyRevision > bodyRevision) show(true, true);
       bodyRevision = next.bodyRevision;
     },
   };
@@ -238,14 +242,14 @@ function createSession(initial: Options, redraw: () => void) {
 
 export function BotLatestButton({ hasNewBody, onPress }: { hasNewBody: boolean; onPress: () => void }) {
   const colors = useCodexColors();
+  const fonts = useCodexFonts();
   return <ChatReveal enter>
     <Pressable accessibilityRole="button" accessibilityLabel={hasNewBody ? "有新内容，回到最新" : "回到最新"}
-      onPress={onPress} style={{ width: 48, height: 48, alignItems: "center", justifyContent: "center" }}>
-      <View style={{ width: 38, height: 38, borderRadius: 19, alignItems: "center", justifyContent: "center",
-        backgroundColor: colors.bgElevated, borderColor: colors.borderStrong, borderWidth: 1, elevation: 2 }}>
-        <ChevronDownIcon size={20} color={colors.text} />
-        {hasNewBody ? <View style={{ position: "absolute", top: 0, right: 0, width: 9, height: 9,
-          borderRadius: 5, backgroundColor: colors.accent }} /> : null}
+      onPress={onPress} style={{ minWidth: 48, minHeight: 48, alignItems: "center", justifyContent: "center" }}>
+      <View style={{ minWidth: 38, minHeight: 38, borderRadius: 20, flexDirection: "row", paddingHorizontal: 9, gap: 4,
+        alignItems: "center", justifyContent: "center", backgroundColor: colors.bgSheet, borderColor: colors.border, borderWidth: 1, elevation: 3 }}>
+        {hasNewBody && <Text style={{ color: colors.replyActionInk, fontSize: fonts.tiny }}>新消息</Text>}
+        <View style={{ transform: [{ rotate: "180deg" }] }}><ArrowUpIcon size={18} color={colors.replyActionInk} /></View>
       </View>
     </Pressable>
   </ChatReveal>;

@@ -8,6 +8,9 @@ export const BOT_CAP_COORD_VIEW = "bot/v1/coord-view";
 export const BOT_CAP_COORD_TOPICS = "bot/v1/coord-topics";
 /** Optional P6 plan projection and per-item cancellation. */
 export const BOT_CAP_COORD_PLAN = "bot/v1/coord-plan";
+export const BOT_CAP_CHAT_FOLLOW = "bot/v1/chat-follow";
+export const BOT_CHAT_FOLLOW_CHANGED = "chat_follow";
+export const BOT_CHAT_FOLLOW_LIMIT = 128;
 /** With zero revision and sequence, invalidate only the cross-topic projection. */
 export const BOT_COORD_TOPICS_RESET = "topics";
 export const BOT_COORD_TOPICS_CHANGED = "topics_changed";
@@ -15,7 +18,7 @@ export const BOT_CAP_TASK_PUSH = "bot/v1/task-push";
 export const BOT_COORD_DEFAULT_LIMIT = 20;
 export const BOT_COORD_MAX_LIMIT = 50;
 export const BOT_COORD_PAGE_BYTES = 224 * 1024;
-export const BOT_COORD_RPC_METHODS = ["bot/dispatch/pending", "bot/dispatch/decide", "bot/coord/list", "bot/coord/get", "bot/coord/events", "bot/coord/watch", "bot/coord/topic", "bot/coord/plan", "bot/coord/hold", "bot/coord/cancel"];
+export const BOT_COORD_RPC_METHODS = ["bot/dispatch/pending", "bot/dispatch/decide", "bot/coord/list", "bot/coord/get", "bot/coord/events", "bot/coord/watch", "bot/coord/topic", "bot/coord/plan", "bot/coord/hold", "bot/coord/cancel", "bot/coord/follow"];
 export function isBotCoordMethod(method) {
     return typeof method === "string" && BOT_COORD_RPC_METHODS.includes(method);
 }
@@ -27,6 +30,8 @@ const bool = (x) => typeof x === "boolean";
 const text = (max) => (x) => typeof x === "string" && x.length > 0 && [...x].length <= max && !x.includes("\0");
 const choice = (...values) => (x) => typeof x === "string" && values.includes(x);
 const n = platformInteger;
+const followTarget = (v) => v === "bot" || typeof v === "string" && /^[a-f0-9]{64}$/.test(v);
+const followMode = (target) => target === "bot" ? choice("quiet", "key", "detail") : choice("off", "quiet", "key", "detail", "inherit");
 const positive = (x) => typeof x === "number" && n(x) && x > 0;
 const optional = (x, name, check) => Object.hasOwn(x, name) ? { [name]: check } : {};
 const binding = { confirmId: id, turnId: id, toolCallId: text(128), argsDigest: (x) => typeof x === "string" && /^[0-9a-f]{64}$/.test(x) };
@@ -52,6 +57,8 @@ export function parseBotCoordRpcArgs(method, raw) {
             case "bot/coord/get": return platformExact(x, { threadId, goalId: key });
             case "bot/coord/events": return platformExact(x, { threadId, goalId: key, afterSeq: n, ...limit });
             case "bot/coord/watch": return platformExact(x, { threadId, enabled: bool });
+            case "bot/coord/follow": return x.action === "get" ? platformExact(x, { threadId, action: choice("get") })
+                : platformExact(x, { threadId, action: choice("set"), target: followTarget, mode: followMode(x.target), expectedRevision: n });
             case "bot/coord/plan": return platformExact(x, { threadId, goalId: key });
             case "bot/coord/hold": return platformExact(x, { threadId, goalId: key, operationId: id, expectedRevision: n, held: bool });
             case "bot/coord/cancel": return platformExact(x, { threadId, goalId: key, itemId: key, operationId: id, expectedRevision: n });
@@ -106,6 +113,9 @@ export function parseBotCoordResult(method, raw) {
                 && Array.isArray(x.events) && (!x.resetRequired || (!x.hasMore && !x.events.length)) && (!x.hasMore || x.events.length > 0)
                 && x.events.every((e, i, all) => e.seq === Number(x.nextSeq) - all.length + i + 1);
             case "bot/coord/watch": return platformExact(x, { enabled: bool });
+            case "bot/coord/follow": return platformExact(x, { threadId, revision: n, changes: v => Array.isArray(v)
+                    && v.length <= (BOT_CHAT_FOLLOW_LIMIT + 1) * 8 && v.every(change => object(change)
+                    && platformExact(change, { target: followTarget, mode: followMode(change.target), at: n })) });
             case "bot/coord/plan": return platformExact(x, { goalId: key, revision: n, items: rows("itemId", planItem),
                 summary: (v) => object(v) && platformExact(v, { total: n, ready: n, received: n, successful: n, failed: n, blocked: n }), syncedAt: n });
             case "bot/coord/hold": return platformExact(x, { goalId: key, revision: positive, held: bool });

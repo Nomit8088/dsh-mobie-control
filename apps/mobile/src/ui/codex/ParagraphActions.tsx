@@ -4,12 +4,14 @@ import { Modal, Pressable, StyleSheet, Text, View, useWindowDimensions } from "r
 import { WebView } from "react-native-webview";
 
 import { useScreenInsets } from "../hooks/useScreenInsets.ts";
-import { CloseIcon, CopyIcon, QuoteIcon } from "./icons.tsx";
+import { CloseIcon, CopyIcon, FileIcon, QuoteIcon } from "./icons.tsx";
+import { CodexSheet, SheetRow } from "./Sheet.tsx";
 import { selectedFragment, selectionDocument, selectionText, sourceSelection } from "./paragraph-selection.ts";
 import { text } from "./Primitives.tsx";
 import { useCodexColors, useCodexFonts } from "./tokens.ts";
 
 interface Actions {
+  onMenu?: (() => void) | undefined;
   onCopy?: ((value: string) => void) | undefined;
   onQuote?: ((value: string, start?: number) => void) | undefined;
   sourceOffsets?: boolean | undefined;
@@ -22,12 +24,19 @@ interface Snapshot { x: number; y: number; value: string }
 export function ParagraphActions({ text: value, children, ...actions }: Actions & { text: string; children: ReactNode }) {
   const [snapshot, setSnapshot] = useState<Snapshot>();
   const multiTouch = useRef(false);
-  if (!value || (!actions.onCopy && !actions.onQuote && !actions.sourceOffsets)) return children;
+  if (!value || (!actions.onCopy && !actions.onQuote && !actions.sourceOffsets && !actions.onMenu)) return children;
+  const privateUser = actions.plain && actions.sourceOffsets;
+  const open = (x: number, y: number) => {
+    if (actions.onMenu) actions.onMenu();
+    else setSnapshot({ x, y, value });
+  };
   return <>
-    <Pressable accessible={false} delayLongPress={400} style={{ maxWidth: "100%" }}
+    <Pressable accessible={!!privateUser} delayLongPress={400} style={{ maxWidth: "100%" }}
+      accessibilityActions={privateUser ? [{ name: "longpress", label: "回复操作" }] : undefined}
+      onAccessibilityAction={event => { if (event.nativeEvent.actionName === "longpress") open(0, 0); }}
       onTouchStart={event => { multiTouch.current = event.nativeEvent.touches.length > 1; }}
       onLongPress={({ nativeEvent }) => {
-        if (!multiTouch.current) setSnapshot({ x: nativeEvent.pageX, y: nativeEvent.pageY, value });
+        if (!multiTouch.current) open(nativeEvent.pageX, nativeEvent.pageY);
       }}>
       {children}
     </Pressable>
@@ -46,6 +55,7 @@ function ActionMenu({ snapshot, onCopy, onQuote, plain, sourceOffsets, onSelecti
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   const [selecting, setSelecting] = useState(false);
+  const [reading, setReading] = useState(false);
   const [selection, setSelection] = useState<{ value: string; start?: number } | null>(null);
   const fragment = selection?.value ?? "";
   const content = useMemo(() => selecting ? selectionText(snapshot.value, sourceOffsets || plain) : snapshot.value, [selecting, snapshot, plain, sourceOffsets]);
@@ -53,6 +63,15 @@ function ActionMenu({ snapshot, onCopy, onQuote, plain, sourceOffsets, onSelecti
     html: selectionDocument(content, randomUUID(), fonts.body, colors.text), baseUrl: "https://selection.invalid/",
   } : null, [selecting, content, fonts.body, colors.text]);
   const value = selecting ? fragment : snapshot.value;
+  if (plain && sourceOffsets && !selecting) return <CodexSheet visible bottomInset={0} onClose={close} title={reading ? "单独阅读" : "回复操作"}>
+    {reading ? <Pressable accessible={false} onLongPress={() => setSelecting(true)} style={{ padding: 16 }}>
+      <Text style={text(fonts.body, { color: colors.text })}>{value}</Text>
+    </Pressable> : <>
+      <SheetRow title="单独阅读" icon={<FileIcon color={colors.textSecondary} />} onPress={() => setReading(true)} />
+      {onCopy && <SheetRow title="复制回复" icon={<CopyIcon color={colors.textSecondary} />} onPress={() => { close(); onCopy(value); }} />}
+      {onQuote && <SheetRow title="引用回复" icon={<QuoteIcon color={colors.textSecondary} />} onPress={() => { close(); onQuote(value, 0); }} />}
+    </>}
+  </CodexSheet>;
   const button = (label: string, icon: ReactNode, action: () => void, disabled = false) =>
     <Pressable accessibilityRole="button" accessibilityLabel={label} accessibilityState={{ disabled }} disabled={disabled}
       onPress={action} style={({ pressed }) => ({ width: 44, height: 44, borderRadius: 12, alignItems: "center",

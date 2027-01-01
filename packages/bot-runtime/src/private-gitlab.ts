@@ -139,6 +139,17 @@ export class PrivateGitlab {
     }
   }
 
+  revise(ctx: GitLabApprovalContext, sealed: string, body: string) {
+    const item = this.#authorized(ctx, sealed);
+    if (item.kind !== "preview" || body.includes("\r") || body.trimEnd() !== body) throw new BotError("private/stale");
+    const input = gitlabWriteToolInputSchema.safeParse({ request: { ...item.action, body } });
+    if (!input.success || input.data.request.action !== "comment_issue") throw new BotError("protocol/args-invalid");
+    const argsDigest = digestApproval(input.data);
+    // Keep the original issue and connection snapshot. Execution will recheck both before POST.
+    const next = this.#seal(ctx.actor, { ...item, action: input.data.request, argsDigest });
+    return { argsDigest, sealed: next, details: this.details({ ...ctx, argsDigest }, next) };
+  }
+
   details(ctx: GitLabApprovalContext, sealed: string) {
     const item = this.#authorized(ctx, sealed);
     const { target, impact, risk } = summary(item);

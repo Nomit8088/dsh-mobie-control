@@ -150,6 +150,9 @@ export interface ConnectorPreparedApproval {
   readonly connectorBinding: ConnectorWriteCardBinding;
 }
 
+// An edit must not replace the live tool's prepared request until its revision wins the ledger CAS.
+export type StageApproval = (commit: () => void) => void;
+
 export interface ConnectorWriteCardBinding {
   readonly kind: "google_calendar" | "google_gmail" | "google_drive" | "qq_mail" | "github" | "feishu" | "mcp";
   readonly app: string;
@@ -254,7 +257,7 @@ export function createGoogleCalendarWriteTool(params: {
   const preparedByCallId = new Map<string, PreparedCalendarWrite>();
   const preparedByArgsDigest = new Map<string, PreparedCalendarWrite>();
 
-  async function prepareApproval(rawArgs: unknown, toolCallId?: string): Promise<ConnectorPreparedApproval> {
+  async function prepareApproval(rawArgs: unknown, toolCallId?: string, stage?: StageApproval): Promise<ConnectorPreparedApproval> {
     signal.throwIfAborted();
     const parsed = inputSchema.safeParse(rawArgs);
     if (!parsed.success) {
@@ -335,8 +338,11 @@ export function createGoogleCalendarWriteTool(params: {
         },
       };
       const entry: PreparedCalendarWrite = { argsDigest, request, snapshot, approval };
-      if (toolCallId) preparedByCallId.set(toolCallId, entry);
-      preparedByArgsDigest.set(argsDigest, entry);
+      if (stage && toolCallId) stage(() => preparedByCallId.set(toolCallId, entry));
+      else {
+        if (toolCallId) preparedByCallId.set(toolCallId, entry);
+        preparedByArgsDigest.set(argsDigest, entry);
+      }
       return approval;
     }
 
@@ -434,8 +440,11 @@ export function createGoogleCalendarWriteTool(params: {
         },
       };
       const entry: PreparedCalendarWrite = { argsDigest, request, snapshot, approval };
-      if (toolCallId) preparedByCallId.set(toolCallId, entry);
-      preparedByArgsDigest.set(argsDigest, entry);
+      if (stage && toolCallId) stage(() => preparedByCallId.set(toolCallId, entry));
+      else {
+        if (toolCallId) preparedByCallId.set(toolCallId, entry);
+        preparedByArgsDigest.set(argsDigest, entry);
+      }
       return approval;
     }
 
@@ -608,7 +617,7 @@ export function createGoogleGmailWriteTool(params: {
   const preparedByCallId = new Map<string, { argsDigest: string; request: BotGoogleToolRequest; snapshot: ConnectorExecutionSnapshot; approval: ConnectorPreparedApproval }>();
   const preparedByDigest = new Map<string, { argsDigest: string; request: BotGoogleToolRequest; snapshot: ConnectorExecutionSnapshot; approval: ConnectorPreparedApproval }>();
 
-  async function prepareApproval(rawArgs: unknown, toolCallId?: string): Promise<ConnectorPreparedApproval> {
+  async function prepareApproval(rawArgs: unknown, toolCallId?: string, stage?: StageApproval): Promise<ConnectorPreparedApproval> {
     signal.throwIfAborted();
     const parsed = inputSchema.safeParse(rawArgs);
     if (!parsed.success) throw new BotError("protocol/args-invalid", "Gmail 写入参数不完整或超出允许范围");
@@ -658,8 +667,11 @@ export function createGoogleGmailWriteTool(params: {
       },
     };
     const entry = { argsDigest, request, snapshot, approval };
-    if (toolCallId) preparedByCallId.set(toolCallId, entry);
-    preparedByDigest.set(argsDigest, entry);
+    if (stage && toolCallId) stage(() => preparedByCallId.set(toolCallId, entry));
+    else {
+      if (toolCallId) preparedByCallId.set(toolCallId, entry);
+      preparedByDigest.set(argsDigest, entry);
+    }
     return approval;
   }
 
@@ -741,7 +753,7 @@ export function createGoogleDriveWriteTool(params: {
   const preparedByCallId = new Map<string, { argsDigest: string; request: BotGoogleToolRequest; snapshot: ConnectorExecutionSnapshot; resourceId?: string; approval: ConnectorPreparedApproval }>();
   const preparedByDigest = new Map<string, { argsDigest: string; request: BotGoogleToolRequest; snapshot: ConnectorExecutionSnapshot; resourceId?: string; approval: ConnectorPreparedApproval }>();
 
-  async function prepareApproval(rawArgs: unknown, toolCallId?: string): Promise<ConnectorPreparedApproval> {
+  async function prepareApproval(rawArgs: unknown, toolCallId?: string, stage?: StageApproval): Promise<ConnectorPreparedApproval> {
     signal.throwIfAborted();
     const parsed = inputSchema.safeParse(rawArgs);
     if (!parsed.success) throw new BotError("protocol/args-invalid", "Google Drive 写入参数不完整或无效（当前仅支持新建文件 create_file）");
@@ -785,8 +797,11 @@ export function createGoogleDriveWriteTool(params: {
       },
     };
     const entry = { argsDigest, request, snapshot, resourceId: args.parentId, approval };
-    if (toolCallId) preparedByCallId.set(toolCallId, entry);
-    preparedByDigest.set(argsDigest, entry);
+    if (stage && toolCallId) stage(() => preparedByCallId.set(toolCallId, entry));
+    else {
+      if (toolCallId) preparedByCallId.set(toolCallId, entry);
+      preparedByDigest.set(argsDigest, entry);
+    }
     return approval;
   }
 

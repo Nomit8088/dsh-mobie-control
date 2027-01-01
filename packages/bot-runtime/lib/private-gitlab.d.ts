@@ -28,6 +28,14 @@ export declare class PrivateGitlab {
         connectorRevision: number;
         targetRevision: string;
     } | undefined>;
+    revise(ctx: GitLabApprovalContext, sealed: string, body: string): {
+        argsDigest: string;
+        sealed: string;
+        details: {
+            label: string;
+            value: string;
+        }[];
+    };
     details(ctx: GitLabApprovalContext, sealed: string): {
         label: string;
         value: string;

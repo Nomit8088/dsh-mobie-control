@@ -11,6 +11,7 @@ import { text } from "./Primitives.tsx";
 import { Step } from "./PrivateSteps.tsx";
 import { CodexSheet, SheetRow } from "./Sheet.tsx";
 import { useCodexColors, useCodexFonts } from "./tokens.ts";
+import { ClockIcon, CodeBracketsIcon, CopyIcon, FileIcon, QuoteIcon } from "./icons.tsx";
 
 const eventKinds = { add: "加载", remove: "释放", read: "读取", write: "写入" };
 const statuses = { ok: "成功", failed: "失败", cancelled: "已取消", unknown: "待核实" };
@@ -38,6 +39,7 @@ function TraceDetails({ trace }: { trace: BotToolTraceResult | "loading" }) {
 }
 
 function ReplyTools({ message, store }: { message: BotChatMessage; store: BotStore }) {
+  const colors = useCodexColors();
   const turn = store.replyRecordTurn(message) ?? "";
   const steps = store.privateSteps;
   const group = useSyncExternalStore(useCallback(fn => steps.subscribe(turn, fn), [steps, turn]), () => steps.get(turn));
@@ -62,12 +64,12 @@ function ReplyTools({ message, store }: { message: BotChatMessage; store: BotSto
   };
   const canTrace = store.canViewToolTrace(message);
   return <>
-    {!!group?.steps.length && <SheetRow title={records ? "收起操作记录" : "操作记录"} onPress={() => setRecords(!records)} />}
+    {!!group?.steps.length && <SheetRow icon={<ClockIcon color={colors.textSecondary} />} title={records ? "收起操作记录" : "操作记录"} onPress={() => setRecords(!records)} />}
     {records && group && <View style={{ paddingHorizontal: 16, gap: 6 }}>
       {group.steps.map(step => <Step key={step.toolCallId} store={store} turnId={turn} step={step} />)}
       {group.total > group.steps.length && <Text>仅显示部分记录</Text>}
     </View>}
-    {canTrace && <SheetRow title={trace ? "收起技术详情" : "技术详情"} onPress={toggleTrace} />}
+    {canTrace && <SheetRow icon={<CodeBracketsIcon color={colors.textSecondary} />} title={trace ? "收起技术详情" : "技术详情"} onPress={toggleTrace} />}
     {canTrace && trace && <View style={{ padding: 16, gap: 8 }}><TraceDetails trace={trace} /></View>}
   </>;
 }
@@ -103,10 +105,10 @@ export function PrivateReplyMenu({ message, scope, store, onClose, onQuote, clip
           onQuote={quote && ((content, start = 0) => quote(content, part.start + start))}>
           <MarkdownBlock nodes={part.nodes} linksEnabled={linksEnabled} selectable={false} onCopyCode={copy} />
         </ParagraphActions>)}</View>} /> : <>
-      <SheetRow title="单独阅读" onPress={() => setReading(true)} />
-      {copy ? <SheetRow title="复制回复" onPress={() => { void copy(value); onClose(); }} />
+      <SheetRow title="单独阅读" icon={<FileIcon color={colors.textSecondary} />} onPress={() => setReading(true)} />
+      {copy ? <SheetRow title="复制回复" icon={<CopyIcon color={colors.textSecondary} />} onPress={() => { void copy(value); onClose(); }} />
         : <SheetRow title="分享回复" onPress={() => { void Share.share({ message: value }).catch(() => notify("无法分享回复", "warn")); }} />}
-      {quote && <SheetRow title="引用回复" onPress={() => quote(value, 0)} />}
+      {quote && <SheetRow title="引用回复" icon={<QuoteIcon color={colors.textSecondary} />} onPress={() => quote(value, 0)} />}
       {store && <ReplyTools store={store} message={message} />}
     </>}
   </CodexSheet>;

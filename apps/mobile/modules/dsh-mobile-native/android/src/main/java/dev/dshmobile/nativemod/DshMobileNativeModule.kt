@@ -281,6 +281,14 @@ class DshMobileNativeModule : Module() {
       val manager = activity.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
       manager.setPrimaryClip(android.content.ClipData.newPlainText("插件文字", value))
     }.runOnQueue(Queues.MAIN)
+    AsyncFunction("shareOutcome") { token: String, name: String, mime: String, tapExpiresAt: Double ->
+      val activity = appContext.currentActivity ?: error("no foreground activity")
+      val keyguard = activity.getSystemService(android.app.KeyguardManager::class.java)
+      val now = System.currentTimeMillis().toDouble()
+      require(pluginEffectsForeground && !activity.isFinishing && !activity.isDestroyed && keyguard?.isDeviceLocked == false &&
+        tapExpiresAt.isFinite() && tapExpiresAt >= now && tapExpiresAt <= now + 3000 && activity.window.decorView.isShown)
+      OutcomeShare.open(activity, token, name, mime)
+    }.runOnQueue(Queues.MAIN)
     AsyncFunction("speechCapabilities") { speechRecognizer.capabilities() }.runOnQueue(Queues.MAIN)
     // Retained for older JS bundles; current JS uses the request-owned lifecycle gate.
     AsyncFunction("speechRequestPermission") { promise: Promise -> requestSpeechPermission { promise.resolve(it) } }.runOnQueue(Queues.MAIN)

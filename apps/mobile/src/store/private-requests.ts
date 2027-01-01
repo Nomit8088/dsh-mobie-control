@@ -8,6 +8,7 @@ export const ACTION_REQUESTS_KEY = "dsh-mobile.bot.action-requests.v1";
 export const KNOWLEDGE_REQUESTS_KEY = "dsh-mobile.bot.knowledge-requests.v1";
 // CET-055 dispatch-config operations live in their own AtomicFile key so older builds stay unaffected.
 export const DISPATCH_REQUESTS_KEY = "dsh-mobile.bot.dispatch-requests.v1";
+export const OUTCOME_HISTORY_KEY = "dsh-mobile.bot.outcome-history.v1";
 export type DispatchRequestNamespace = "origin" | "prepare" | "revise" | "confirm" | "dismiss";
 export interface DispatchJournalEntry {
   readonly scope: string;
@@ -18,6 +19,8 @@ export interface DispatchJournalEntry {
   readonly namespace: DispatchRequestNamespace;
   readonly operationId: string;
   readonly previewId?: string;
+  /** Plan controls use the same non-evictable confirm journal, with an exact read-back coordinate. */
+  readonly planTurnId?: string;
   readonly originRef?: string;
   readonly createdAt: number;
 }
@@ -27,6 +30,8 @@ function validDispatchEntry(row: DispatchJournalEntry): boolean {
     && ["origin", "prepare", "revise", "confirm", "dismiss"].includes(row.namespace)
     && typeof row.threadId === "string" && row.threadId.length > 0 && row.threadId.length <= 512
     && typeof row.operationId === "string" && row.operationId.length > 0 && row.operationId.length <= 512
+    && (row.planTurnId === undefined || (row.namespace === "confirm" && typeof row.planTurnId === "string"
+      && row.planTurnId.length > 0 && row.planTurnId.length <= 128))
     && (row.previewId === undefined || (typeof row.previewId === "string" && row.previewId.length > 0 && row.previewId.length <= 128))
     && (row.originRef === undefined || (typeof row.originRef === "string" && row.originRef.length > 0 && row.originRef.length <= 128));
 }
@@ -47,6 +52,13 @@ type Coordinates = { threadId: string; spaceId?: string; contextId?: string; cre
 );
 export type PrivateRequest = RequestOwner & Coordinates;
 export type KnowledgeRequest = Extract<PrivateRequest, { namespace: "knowledge" }>;
+
+// Reuse the owner and topic retirement rules. Only digests identify a file, its version and the accepted turn.
+type OutcomeLink = { origin: PrivateRequest; versionKey: string; nextTurnKey: string };
+function validOutcome(row: OutcomeLink): boolean {
+  return !!row && Object.keys(row).length === 3 && valid(row.origin) && row.origin.namespace === "turn" &&
+    [row.origin.requestId, row.versionKey, row.nextTurnKey].every(id => typeof id === "string" && /^[a-f0-9]{64}$/u.test(id));
+}
 
 function requestKey(row: PrivateRequest) {
   return row.namespace === "knowledge" ? KNOWLEDGE_REQUESTS_KEY : row.namespace === "action" ? ACTION_REQUESTS_KEY : PRIVATE_REQUESTS_KEY;
@@ -101,6 +113,7 @@ export class PrivateRequests {
   // Queue at the clear acknowledgement, before a fresh source can reserve a new action.
   clearActions(scope: string, threadId: string): Promise<string[]> {
     return this.serial(async () => {
+      await this.retireOutcomes(row => row.scope === scope && row.threadId === threadId);
       const rows = await this.rows(ACTION_REQUESTS_KEY);
       const retired: string[] = [];
       const keep = rows.filter(row => {
@@ -149,6 +162,7 @@ export class PrivateRequests {
 
   retire(matches: (row: PrivateRequest) => boolean): Promise<void> {
     return this.serial(async () => {
+      await this.retireOutcomes(matches);
       for (const key of [PRIVATE_REQUESTS_KEY, ACTION_REQUESTS_KEY, KNOWLEDGE_REQUESTS_KEY]) {
         const rows = await this.rows(key);
         const keep = rows.filter(row => !matches(row));
@@ -166,7 +180,44 @@ export class PrivateRequests {
         this.storage.delete(ACTION_REQUESTS_KEY),
         this.storage.delete(KNOWLEDGE_REQUESTS_KEY),
         this.storage.delete(DISPATCH_REQUESTS_KEY),
+        this.storage.delete(OUTCOME_HISTORY_KEY),
       ]);
+    });
+  }
+
+  private async outcomeRows(): Promise<OutcomeLink[]> {
+    const raw = await this.storage.get(OUTCOME_HISTORY_KEY);
+    if (raw === null) return [];
+    try {
+      const rows = utf8(raw).length <= 65536 && JSON.parse(raw);
+      if (Array.isArray(rows) && rows.length <= 64 && rows.every(validOutcome)) return rows;
+    } catch { /* This optional index cannot block the request journal. */ }
+    await this.storage.delete(OUTCOME_HISTORY_KEY);
+    return [];
+  }
+
+  private async retireOutcomes(matches: (row: PrivateRequest) => boolean): Promise<void> {
+    try {
+      const rows = await this.outcomeRows();
+      const keep = rows.filter(row => !matches(row.origin));
+      if (keep.length === rows.length) return;
+      if (keep.length) await this.storage.set(OUTCOME_HISTORY_KEY, JSON.stringify(keep));
+      else await this.storage.delete(OUTCOME_HISTORY_KEY);
+    } catch { await this.storage.delete(OUTCOME_HISTORY_KEY).catch(() => {}); }
+  }
+
+  readOutcomes(scope: string, threadId: string) {
+    return this.serial(async () => (await this.outcomeRows()).filter(row => row.origin.scope === scope && row.origin.threadId === threadId));
+  }
+
+  recordOutcome(owner: RequestOwner, threadId: string, digest: string, versionKey: string, nextTurnKey: string) {
+    return this.serial(async () => {
+      const link: OutcomeLink = { origin: { ...owner, namespace: "turn", threadId, requestId: digest, createdAt: Date.now() }, versionKey, nextTurnKey };
+      if (!validOutcome(link)) return;
+      const rows = (await this.outcomeRows()).filter(row => row.origin.scope !== owner.scope || row.origin.requestId !== digest).slice(-63);
+      rows.push(link);
+      while (utf8(JSON.stringify(rows)).length > 65536) rows.shift();
+      await this.storage.set(OUTCOME_HISTORY_KEY, JSON.stringify(rows));
     });
   }
 
@@ -183,7 +234,9 @@ export class PrivateRequests {
     return this.serial(async () => {
       if (!validDispatchEntry(entry)) return false;
       const rows = await this.dispatchRows();
-      if (rows.some(r => r.scope === entry.scope && r.namespace === entry.namespace && r.operationId === entry.operationId)) {
+      if (rows.some(r => r.scope === entry.scope && r.namespace === entry.namespace && (r.operationId === entry.operationId
+        || (entry.planTurnId && entry.planTurnId === r.planTurnId && r.login === entry.login && r.threadId === entry.threadId
+          && r.spaceId === entry.spaceId && r.contextId === entry.contextId)))) {
         return false;
       }
       // Never silently evict unresolved `confirm` records. Prune oldest non-confirm rows first; fail closed if still full.

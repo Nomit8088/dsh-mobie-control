@@ -71,6 +71,10 @@ Windows 上 Ninja 在编译器探测时停滞，可将 `--link` 换为 `--assemb
 
 ## 新版私聊开关
 
+新版普通私聊使用 V3 交互，保留原有构建开关。新增可选能力和回退条件见[私聊委托扩展](../shared/protocol.md#私聊委托扩展)。[原回复锚点](../../apps/mobile/src/chat/bot-task-anchors.ts)与[计划投影](../../apps/mobile/src/chat/dispatch-plan.ts)按来源和回合定位，同组缺权限时禁止将剩余成员重新编号。[查询顺序](../../apps/mobile/src/chat/work-order.ts)只由实际显示的快照建立，点选草稿随来源失效。[成果引用](../../apps/mobile/src/chat/dispatch-outcome.ts)在提交前重新检查文件版本。Android 系统目录选择返回后重新取得前台授权，原生分享与应用内预览分别核验。
+
+从仓库根目录编译共享包和运行时后，执行 `node --test apps/mobile/test/v3-*.test.mjs apps/mobile/test/work-official.test.mjs apps/mobile/test/cet029-viewers.test.mjs`。需要真实 React 渲染器的可选项使用与 App 相同版本的 React 和 `react-test-renderer`，由本机 `NODE_PATH` 提供。原生控件和现场检查另见[联合验证](../shared/feature-matrix.md#私聊与多机委托联合验证)。
+
 [聊天投影](../../apps/mobile/src/chat/bot-reply-records.ts)按话题、空间、上下文、回合和请求聚合审批，按卡号保留最新修订，分开已知的不同电脑。卡片、流式记录和历史步骤共用一个入口。顶栏定位仍以真实卡号为准。
 
 [电脑操作审批](usage.md#在私聊中处理连续审批)沿用[浏览器审批协商](../shared/protocol.md#浏览器审批与任务信任)。[连接层](../../apps/mobile/src/transport/bot-connection.ts)在原审批能力上同时核对 `bot/v1/review-routing` 和 `context.reviewRouting`。协商成功后，电脑设置回执必须含 `localReviewState`，新写入的智能偏好必须指定方式。仅回显能力时保持 CET-057 请求形状。修改电脑开关或命令策略时不带审核偏好。

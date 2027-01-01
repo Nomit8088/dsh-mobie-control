@@ -199,7 +199,7 @@ const stubs = {
   "./connector-ui.tsx": "export const ConnectorPage = 'ConnectorPage';",
   "./AppConnectionsScreen.tsx": "export const AppConnectionsModal = 'AppConnectionsModal', BotConnectorSettingsRows = 'BotConnectorSettingsRows';",
   "./BotSpacePolicyPanel.tsx": "export const BotSpacePolicyPanel = 'BotSpacePolicyPanel';",
-  react: "export const useEffect = () => {}, useRef = current => ({current}), useState = value => globalThis.__settingsUi.useState(value), useSyncExternalStore = (listen, read) => read();",
+  react: "export const useMemo = fn => fn(), useEffect = () => {}, useRef = current => ({current}), useState = value => globalThis.__settingsUi.useState(value), useSyncExternalStore = (listen, read) => read();",
   "react/jsx-runtime": "export const Fragment = 'Fragment'; export const jsx = (type, props) => ({ type, props }); export const jsxs = jsx;",
   "react-native": `export const Keyboard = { dismiss() {} }, View = "View", Text = "Text", Pressable = "Pressable", TextInput = "TextInput",
     ScrollView = "ScrollView", ActivityIndicator = "ActivityIndicator";
@@ -208,6 +208,7 @@ const stubs = {
   "./Primitives.tsx": `export const text = (fontSize, style) => ({ fontSize, ...style });
     export const ActionButton = "ActionButton", Badge = "Badge", Card = "Card", Hint = "Hint", Pill = "Pill";`,
   "./Sheet.tsx": 'export const CodexSheet = "CodexSheet";',
+  "./icons.tsx": 'export const BellIcon = "Bell", CheckIcon = "Check", ChevronRightIcon = "Chevron", ClockIcon = "Clock", WaveIcon = "Wave";',
   "./tokens.ts": "export const { metrics, colors } = globalThis.__settingsPalette; export const useCodexColors = () => colors, useCodexFonts = () => metrics.font;",
 };
 stubs["../ui/codex/tokens.ts"] = stubs["./tokens.ts"];

@@ -113,8 +113,11 @@ async function configured(t, create = false) {
       async configInspect(_, host, route, args) {
         state.reads.push({ host, route, ...args });
         if (state.offline) throw new BotError('dsh/host-offline');
-        return { sessionId: state.sessionId ?? args.sessionId, delivery: 'accepted', verification: 'pending',
-          sessionBusy: true, revision: 3, observedAt: state.now };
+        const choice = state.sends[0].bound.choice;
+        return { sessionId: state.sessionId ?? args.sessionId, delivery: 'accepted', sessionBusy: true, observedAt: state.now,
+          ...(state.proved ? { revision: 4, verification: 'matched', runId: 'run_one', executionEnded: false, applied: choice,
+            actual: [{ step: 1, attempt: 1, headerSeq: 5, eventSeq: 6, eventKind: 'assistant/message', choice }] }
+          : { revision: 3, verification: 'pending' }) };
       },
     },
   });
@@ -230,7 +233,8 @@ test('H13 原配置卡改参后旧修订、旧预览、错号均不生效，双�
   } finally { gate.resolve(); }
   const result = await winning;
   assert.equal(result.task.delivery, 'accepted');
-  assert.equal(result.task.result, 'running');
+  assert.equal(result.task.result, 'pending', '受理回执不能证明本轮已经开始');
+  assert.equal(result.task.evidenceRef, undefined);
   assert.deepEqual(await rpc(a, 'confirm', current), result);
   assert.equal(state.sends.length, 1);
   const [{ device, bound, text }] = state.sends;
@@ -280,10 +284,11 @@ test('H14 原配置派发丢回执，换设备核实错号、受理、离线和�
   state.sessionId = 'other';
   await retry(/仍需核实.*未重新提交/);
   state.sessionId = 's';
-  await retry(/已受理.*执行中.*未重新提交/);
+  await retry(/已受理，执行结果待核实，未重新提交/);
   state.offline = true;
   await retry(/仍需核实.*未重新提交/);
   state.offline = false;
+  state.proved = true;
   await retry(/已受理.*执行中.*未重新提交/);
 });
 

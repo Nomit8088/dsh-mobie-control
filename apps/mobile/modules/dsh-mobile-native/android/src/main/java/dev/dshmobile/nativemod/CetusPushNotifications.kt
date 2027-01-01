@@ -249,13 +249,14 @@ internal class CetusPushNotifications private constructor(private val context: C
     return commit(current.copy(preferences = current.preferences + (hostId to next)))
   }
 
-  @Synchronized fun setDisplayPreferences(scopeKey: String, privacyMode: String, targetLabels: Map<String, String>): Boolean {
+  @Synchronized fun setDisplayPreferences(scopeKey: String, privacyMode: String, targetLabels: Map<String, String>,
+    rules: CetusPushPolicy.DeliveryRules? = null): Boolean {
     val current = state ?: return false
     if (currentScope(current)?.scopeKey != scopeKey) return false
     val cleanMode = if (privacyMode == "hidden" || privacyMode == "source") privacyMode else return false
     val cleanLabels = CetusPushPolicy.sanitizeTargetLabels(targetLabels)
-    if (current.privacyMode == cleanMode && current.targetLabels == cleanLabels) return true
-    return commit(current.copy(privacyMode = cleanMode, targetLabels = cleanLabels), signal = false)
+    val next = current.copy(privacyMode = cleanMode, targetLabels = cleanLabels, deliveryRules = rules ?: current.deliveryRules)
+    return next == current || commit(next, signal = false)
   }
 
   @Synchronized fun setGroupPreferenceIntent(scopeKey: String, nodeId: String, groupId: String, shared: Boolean, revision: Long, kinds: Set<String>): Boolean {
@@ -324,6 +325,13 @@ internal class CetusPushNotifications private constructor(private val context: C
           "expiresAt" to expiresAt,
         ),
       )
+      return
+    }
+    val local = java.util.Calendar.getInstance().apply { timeInMillis = now }
+    val minute = local.get(java.util.Calendar.HOUR_OF_DAY) * 60 + local.get(java.util.Calendar.MINUTE)
+    if (current.deliveryRules?.suppress(hostId, kind, minute) == true) {
+      // Claim before returning so late provider retries cannot ring after quiet hours end.
+      commit(current.copy(seen = seen), signal = false)
       return
     }
     if (notificationStatus(channel) != "enabled") return

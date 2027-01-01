@@ -377,7 +377,7 @@ test("Round 4 Issue 2 safety: offline inspect keeps occupancy locked & retries a
     await fx.tick(); // pops item 1, saves outbox, inspect fails -> freshness=offline, occupancy locked!
     const mid = fx.ledger.dispatchConfig.getIntentByDispatch(fx.session, first.dispatchId);
     assert.equal(mid.freshness, "offline");
-    assert.equal(mid.result, "running");
+    assert.equal(mid.result, "pending");
     // Host is offline: attempting second item must still be blocked or never fake succeeded!
     fx.restart();
     fx.setInspectFail(false);

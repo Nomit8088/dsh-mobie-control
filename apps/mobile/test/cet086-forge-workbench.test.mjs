@@ -16,7 +16,7 @@ import {
   isForgeUrlQuery,
   pickPrimaryForgeBinding,
 } from "../src/store/forge-review.ts";
-import { homeTaskSnapshot, taskPercent } from "../src/store/home-tasks.ts";
+import { homeTaskSnapshot, runningPreview, taskPercent, taskSourceLabel } from "../src/store/home-tasks.ts";
 import { codexColors, metrics } from "../src/ui/codex/palette.ts";
 import { forgeSemanticTokens, forgeTheme } from "../src/ui/codex/forge-theme.ts";
 
@@ -356,7 +356,7 @@ function createUiHarness(scheme = "light") {
   const useSyncExternalStore = (_, getSnap) => getSnap();
 
   const state = { resolvedScheme: scheme, motionPaused: false, width: 390, height: 844 };
-  const reactMod = { useRef, useState, useMemo, useEffect, useCallback, useSyncExternalStore, Fragment: "Fragment" };
+  const reactMod = { useRef, useState, useMemo, useEffect, useLayoutEffect: useEffect, useCallback, useSyncExternalStore, Fragment: "Fragment" };
   const rnMod = {
     View: "View",
     Text: "Text",
@@ -365,10 +365,12 @@ function createUiHarness(scheme = "light") {
     FlatList: "FlatList",
     Pressable: "Pressable",
     RefreshControl: "RefreshControl",
+    Keyboard: { dismiss: noop },
+    BackHandler: { addEventListener: (_, callback) => { state.back = callback; return { remove() { state.back = undefined; } }; } },
     Modal: "Modal",
     Linking: { openURL: async () => {} },
     StyleSheet: { create: (s) => s, hairlineWidth: 1, absoluteFill: { position: "absolute" } },
-    useWindowDimensions: () => ({ width: state.width, height: state.height }),
+    useWindowDimensions: () => ({ width: state.width, height: state.height, fontScale: state.fontScale ?? 1 }),
     Easing: { linear: noop, inOut: () => noop, ease: noop },
     Animated: {
       View: "AnimatedView",
@@ -395,7 +397,7 @@ function createUiHarness(scheme = "light") {
     "tokens.ts": { metrics, useCodexColors: () => codexColors(state.resolvedScheme), useCodexFonts: () => metrics.font },
     "Primitives.tsx": { ActionButton: "ActionButton", text: (fontSize, opts) => ({ ...opts, fontSize }) },
     "forge-theme.ts": { forgeTheme, forgeSemanticTokens },
-    "home-tasks.ts": { taskPercent },
+    "home-tasks.ts": { taskPercent, runningPreview, taskSourceLabel },
     "forge-review.ts": {
       classifyForgeStatus,
       filterForgeItems,
@@ -428,6 +430,7 @@ function createUiHarness(scheme = "light") {
   };
   return {
     resetCursor() { cursor = 0; },
+    state,
     modules: baseModules,
   };
 }
@@ -592,6 +595,53 @@ test("CET-086 UI: HomeDualDashboard hides Forge slide & dots when ineligible, an
   findPressable(treeError, /重新加载/).onPress();
   assert.equal(calls.length, retryCallsBefore + 1);
   assert.deepEqual(calls.at(-1), ["forgeRefresh"]);
+});
+
+test("V3 工作台三类任务入口共享原行，返回保留筛选，深浅色窄屏与横屏均可打开", () => {
+  for (const [width, height, fontScale, scheme] of [[320, 640, 1.6, "dark"], [360, 800, 1, "light"],
+    [390, 820, 1, "dark"], [430, 912, 1.5, "light"], [820, 390, 1, "dark"]]) {
+    const h = createUiHarness(scheme);
+    Object.assign(h.state, { width, height, fontScale });
+    const { HomeDualDashboard } = compileTsx("../src/ui/codex/HomeDualDashboard.tsx", h.modules);
+    const [host] = makeTaskSnapshot().sources;
+    const task = host.items[1];
+    const origin = { kind: "bot", nodeId: "n", botId: "b", threadId: "t" };
+    const dispatch = { ...task, title: "导航适配", source: "小鲸", sourceKey: "bot:b", key: "run_2", origin,
+      planKey: "plan", targetHost: { hostId: "windows", label: "Windows" }, updatedAt: 100 };
+    const reply = { ...task, title: "明日会议", source: "小鲸", sourceKey: "bot:b", key: "run_3", origin, reply: true,
+      state: "回复中", step: "日程", progressBps: undefined, updatedAt: 90 };
+    host.items.push({ ...task, key: "other", title: "次要执行", updatedAt: 170 }, { ...task, key: "third", title: "较早执行", updatedAt: 160 });
+    const snapshot = homeTaskSnapshot([host, { key: "bot:b", status: "complete", items: [dispatch, reply] }], 1);
+    const calls = [];
+    const onOpenItem = (...args) => calls.push(args);
+    const board = HomeDualDashboard({ snapshot, onOpenItem, forge: { eligible: false } });
+    assert.match(extractText(board), /重构工作台.*导航适配.*小鲸 → Windows.*明日会议.*回复中/);
+    assert.doesNotMatch(extractText(board), /次要执行|较早执行/);
+    findPressable(board, /导航适配/).onPress();
+    findPressable(board, /明日会议/).onPress();
+    assert.equal(calls[0][0], dispatch);
+    assert.equal(calls[0][1], "full");
+    assert.equal(calls[1][0], reply);
+
+    const listHarness = createUiHarness(scheme);
+    Object.assign(listHarness.state, { width, height, fontScale });
+    const inboxHooks = compileTsx("../src/ui/codex/GlobalInboxSheet.tsx", listHarness.modules);
+    const { TaskListScreen: List } = compileTsx("../src/screens/TaskListScreen.tsx", { ...listHarness.modules, "GlobalInboxSheet.tsx": inboxHooks });
+    const render = () => { listHarness.resetCursor(); return List({ snapshot, onOpenItem, onBack: () => assert.fail("跳过列表") }); };
+    const list = () => collectNodes(render()).find(node => node.type === "FlatList").props;
+    const search = () => collectNodes(render()).find(node => node.type === "TextInput").props;
+    findPressable(render(), /^搜索任务$/).onPress();
+    search().onChangeText("windows");
+    assert.deepEqual(list().data, [dispatch]);
+    findPressable(list().renderItem({ item: dispatch }), /导航适配/).onPress();
+    assert.deepEqual(calls.at(-1), [dispatch, "full"]);
+    search().onChangeText("重构");
+    findPressable(list().renderItem({ item: task }), /重构工作台/).onPress();
+    assert.match(extractText(render()), /任务详情/);
+    assert.equal(listHarness.state.back(), true);
+    assert.equal(search().value, "重构");
+    assert.deepEqual(list().data, [task]);
+  }
 });
 
 test("CET-086 UI: SessionForgeTopBarButton & SessionForgeSheet sync PR/MR status color, priority, detail jump & unlink", async () => {

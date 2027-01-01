@@ -138,7 +138,7 @@ export function BotThreadsSheet({
           {/* One tap: the node names the thread from its first message. */}
           <ActionButton
             label="新话题"
-            variant="primary"
+            variant="brand"
             size="sm"
             disabled={!canMutate || busy}
             onPress={() => {
@@ -184,9 +184,9 @@ export function BotThreadsSheet({
               setCreating(true);
             }}
             hitSlop={6}
-            style={{ alignSelf: "flex-start" }}
+            style={{ alignSelf: "center", minHeight: 32, justifyContent: "center" }}
           >
-            <Text style={text(fonts.tiny, { color: colors.textSecondary, weight: "600" })}>命名后新建…</Text>
+            <Text style={text(fonts.small, { color: colors.textSecondary })}>命名后新建…</Text>
           </Pressable>
         ) : null}
 
@@ -221,7 +221,7 @@ export function BotThreadsSheet({
             />
             <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: metrics.space.sm }}>
               <ActionButton label="取消" size="sm" disabled={busy} onPress={() => setCreating(false)} />
-              <ActionButton label={busy ? "创建中…" : "创建并切换"} variant="primary" size="sm" disabled={busy} onPress={() => handleCreate(newTitle.trim() || undefined)} />
+              <ActionButton label={busy ? "创建中…" : "创建并切换"} variant="brand" size="sm" disabled={busy} onPress={() => handleCreate(newTitle.trim() || undefined)} />
             </View>
           </Card>
         ) : null}
@@ -233,8 +233,8 @@ export function BotThreadsSheet({
         ) : null}
 
         <View style={styles.listToolbar}>
-          <Text style={text(fonts.tiny, { color: colors.textSecondary, weight: "600" })}>
-            共 {threads.length} 个话题
+          <Text style={text(fonts.tiny, { color: colors.textSecondary })}>
+            {threads.length ? "话题列表" : "共 0 个话题"}
           </Text>
           <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.space.sm }}>
             <Pressable
@@ -269,18 +269,19 @@ export function BotThreadsSheet({
           <ScrollView
             nestedScrollEnabled
             style={{ maxHeight: 360 }}
-            contentContainerStyle={{ gap: metrics.space.sm, paddingBottom: metrics.space.sm }}
+            contentContainerStyle={{ paddingBottom: metrics.space.sm }}
           >
             {threads.map(thread => {
               const task = isBotCoordTopicId(thread.threadId);
               const isActive = thread.threadId === activeThreadId;
               const isRenaming = renamingId === thread.threadId;
               const isConfirmDelete = confirmDeleteId === thread.threadId;
+              const summary = !task && (thread.summary || (thread.lastMessageAt ? `最近 ${formatLocalDateTime(thread.lastMessageAt)}`
+                : thread.messageCount === 0 ? "暂无消息" : ""));
               return (
-                <Card
+                <View
                   key={thread.threadId}
-                  accent={isActive}
-                  style={{ padding: metrics.space.md, gap: metrics.space.sm }}
+                  style={{ paddingTop: 12, paddingBottom: 6, gap: 2, borderBottomWidth: 1, borderBottomColor: colors.hairline }}
                 >
                   <Pressable
                     accessibilityRole="button"
@@ -308,14 +309,14 @@ export function BotThreadsSheet({
                         {thread.title}
                       </Text>
                       {isActive ? <Badge label="当前" tone="online" /> : null}
-                      {thread.isMain ? <Badge label="主话题" tone="idle" /> : null}
+                      {thread.isMain ? <Badge label="主话题" tone="online" /> : null}
                       {thread.pinned ? <Badge label="置顶" tone="warn" /> : null}
                       {thread.archived ? <Badge label="已归档" tone="muted" /> : null}
                     </View>
-                    <Text style={text(fonts.micro, { color: colors.textTertiary })}>
-                      {task ? "任务话题 · 只读" : `${thread.messageCount} 条消息${thread.lastMessageAt ? ` · 最近 ${formatLocalDateTime(thread.lastMessageAt)}` : ""}`}
+                    <Text numberOfLines={1} style={text(fonts.tiny, { color: colors.textSecondary })}>
+                      {task ? "任务话题 · 只读" : `${thread.messageCount} 条记录${summary ? ` · ${summary}` : ""}`}
                     </Text>
-                    {thread.summary ? (
+                    {task && thread.summary ? (
                       <Text numberOfLines={2} style={text(fonts.tiny, { color: colors.textSecondary })}>
                         {thread.summary}
                       </Text>
@@ -346,7 +347,7 @@ export function BotThreadsSheet({
                         <ActionButton label="取消" size="sm" disabled={busy} onPress={() => setRenamingId(null)} />
                         <ActionButton
                           label="保存"
-                          variant="primary"
+                          variant="brand"
                           size="sm"
                           disabled={busy}
                           onPress={() => handleRenameSubmit(thread.threadId)}
@@ -383,7 +384,7 @@ export function BotThreadsSheet({
                           {thread.pinned ? "取消置顶" : "置顶"}
                         </Text>
                       </Pressable>}
-                      {!thread.isMain && (!task || thread.archived) ? (
+                      {!thread.isMain && (task ? thread.archived : !isActive) ? (
                         <Pressable
                           accessibilityRole="button"
                           style={task ? styles.topicAction : undefined}
@@ -401,7 +402,7 @@ export function BotThreadsSheet({
                           </Text>
                         </Pressable>
                       ) : null}
-                      {!thread.isMain ? (
+                      {!thread.isMain && (task || !isActive) ? (
                         <Pressable
                           accessibilityRole="button"
                           style={task ? styles.topicAction : undefined}
@@ -428,7 +429,7 @@ export function BotThreadsSheet({
                     </View>
                   ) : null}
                   {task && isConfirmDelete ? <Hint>删除后无法恢复此入口。发起话题的记录和待办会保留，删除不会停止电脑上的任务。</Hint> : null}
-                </Card>
+                </View>
               );
             })}
           </ScrollView>
@@ -440,8 +441,8 @@ export function BotThreadsSheet({
 
 const styles = StyleSheet.create({
   container: {
-    paddingHorizontal: metrics.space.xl,
-    gap: metrics.space.md,
+    paddingHorizontal: metrics.space.lg,
+    gap: metrics.space.sm,
   },
   topActions: {
     flexDirection: "row",
@@ -450,6 +451,8 @@ const styles = StyleSheet.create({
   },
   listToolbar: {
     flexDirection: "row",
+    flexWrap: "wrap",
+    minHeight: 32,
     alignItems: "center",
     justifyContent: "space-between",
   },

@@ -7,7 +7,8 @@ import * as selectors from "../src/chat/private-approval.ts";
 import { createNotificationCenter } from "../src/store/notification-center.ts";
 import * as navigation from "../src/store/notification-navigation.ts";
 import { metrics } from "../src/ui/codex/palette.ts";
-import { formatRemainingTtl } from "../src/ui/codex/bot-ui-helpers.ts";
+import * as helpers from "../src/ui/codex/bot-ui-helpers.ts";
+const { formatRemainingTtl } = helpers;
 
 const noop = () => {};
 const target = { nodeId: "n", botId: "bot" };
@@ -63,6 +64,9 @@ test("只有完整详情、当前题当前修订可批准，本回合授权还�
   assert.equal(options({ complete: false }).canReject, true);
   assert.equal(options({ details: [] }).canApprove, false);
   assert.equal(options({ card: { ...current, revision: 2 } }).canReject, false);
+  for (const patch of [{ target: "另一项目" }, { risk: "另一风险" }, { needsSecondCheck: false }, { mode: "live" }, { argsDigest: "stale" }]) {
+    assert.equal(options({ card: { ...current, ...patch } }).canApprove, false);
+  }
   Object.assign(current, { allowTurnGrant: true, needsSecondCheck: false });
   active.pendingConfirmations = [{ confirmation: { ...current, toolName: "bot_computer_exec" } }];
   assert.equal(options().canGrantTurn, false);
@@ -94,8 +98,10 @@ function mount(t, file, name, modules = {}, onStoreChange) {
   let cursor = 0;
   function useState(value) {
     const i = cursor++;
-    if (!(i in hooks)) hooks[i] = typeof value === "function" ? value() : value;
-    return [hooks[i], next => { hooks[i] = typeof next === "function" ? next(hooks[i]) : next; }];
+    // An async preview may resolve after a child rendered. Keep its setter on the original component.
+    const owner = hooks;
+    if (!(i in owner)) owner[i] = typeof value === "function" ? value() : value;
+    return [owner[i], next => { owner[i] = typeof next === "function" ? next(owner[i]) : next; }];
   }
   function useMemo(factory, deps) {
     const [slot] = useState({});
@@ -137,7 +143,7 @@ function mount(t, file, name, modules = {}, onStoreChange) {
   };
 }
 
-test("待办列表可选非首项，只有详情真实打开才确认可见，二次确认与连点共用锁", async t => {
+test("待办列表可选非首项，只有详情真实打开才确认可见，单击决定与连点共用锁", async t => {
   const active = snapshot(), events = [], writes = [];
   const store = { getSnapshot: () => ({ active }), loadPrivateCard: async id => ({ card: selectors.currentApproval(active, id),
     details: [{ label: "全文", value: "内容" }], complete: true }),
@@ -159,15 +165,73 @@ test("待办列表可选非首项，只有详情真实打开才确认可见，�
   const control = render(props).find(row => row.type?.name === "DecisionControls");
   assert.deepEqual(events, ["third", "shown"]);
   const buttons = () => render(control.props, control.type);
-  assert.equal(buttons().find(row => row.type === "Input").props.maxLength, 512);
-  buttons().find(row => row.props.label === "允许一次").props.onPress();
+  assert.equal(buttons().find(row => row.type === "Input"), undefined);
   assert.equal(writes.length, 0);
-  const submit = buttons().find(row => row.props.label === "再次确认 · 允许一次").props.onPress;
+  const submit = buttons().find(row => row.props.label === "允许").props.onPress;
   await Promise.all([submit(), submit()]);
   assert.deepEqual(writes, [["third", { approved: true, grantScope: "once" }]]);
 });
 
-test("现场预览不完整时禁止同意，要求重新生成只填写拒因，确认拒绝才提交", async t => {
+test("V3 兼容审批复杂项先展开核对，允许无二次确认，不完整或未知时不能提交", t => {
+  const submitted = [];
+  const render = mount(t, "ui/codex/BotConfirmationCard", "BotConfirmationCard", {
+    "Motion.tsx": { useHaptics: () => noop }, "bot-ui-helpers.ts": helpers,
+  });
+  const confirmation = { ...card("old", 1), toolName: "bot_google_gmail_write", argsPreview: { 收件人: "a@example.org", 主题: "变更", 正文全文: "验收" } };
+  const draw = patch => render({ privateChat: true, confirmation, answerable: true, busy: false, onRespond: d => submitted.push(d), ...patch });
+  const button = (label, patch) => draw(patch).find(row => row.props.label === label)?.props;
+  assert.equal(button("允许"), undefined);
+  button("核对操作").onPress();
+  assert.deepEqual(submitted, []);
+  assert.equal(button("允许").disabled, false);
+  button("允许").onPress();
+  assert.deepEqual(submitted, [{ approved: true }]);
+  assert.equal(button("允许", { error: "未知" }), undefined);
+  assert.equal(button("允许", { confirmation: { ...confirmation, argsDigest: "new" } }), undefined);
+  assert.equal(button("允许", { confirmation: { ...confirmation, argsPreview: { 正文全文: "节选…" } } }).disabled, true);
+});
+
+test("V3 简单卡完整加载后单击允许，快速连点即使落到邻项也只提交一次", async t => {
+  const active = snapshot(), submitted = [];
+  for (const card of active.privateCards) card.needsSecondCheck = false;
+  const store = { getSnapshot: () => ({ active }), loadPrivateCard: async id => ({ card: selectors.currentApproval(active, id),
+    details: [{ label: "操作", value: "查看" }], complete: true }),
+    decidePrivateCard: async (item, choice) => { submitted.push([item.confirmId, choice]); return true; } };
+  const draw = mount(t, "ui/codex/PrivateApproval", "PrivateApprovalCard");
+  const controls = id => draw({ store, confirmId: id }).find(row => row.type?.name === "DecisionControls");
+  const buttons = node => draw(node.props, node.type).filter(row => row.type === "Button").map(row => row.props);
+  const first = controls("first");
+  assert.equal(buttons(first).find(b => b.label === "允许").disabled, true);
+  await Promise.resolve();
+  const approve = buttons(controls("first")).find(b => b.label === "允许");
+  assert.equal(approve.disabled, false);
+  await Promise.all([approve.onPress(), approve.onPress()]);
+  const reject = buttons(controls("second")).find(b => b.label === "拒绝");
+  await reject.onPress();
+  assert.deepEqual(submitted, [["first", { approved: true, grantScope: "once" }]]);
+});
+
+for (const mode of ["edit", "ask"]) test(`V3 详情改稿 ${mode} 只更新预览，连点不重复提交`, async t => {
+  const active = snapshot(), edits = [], current = active.privateCards[0];
+  const detail = { card: current, details: [{ label: "评论全文", value: "原文" }], editable: [{ key: "body", value: "原文" }], complete: true };
+  const store = { getSnapshot: () => ({ active }), loadPrivateCard: async () => detail,
+    revisePrivateCard: async (card, changes) => { edits.push([card.confirmId, changes]); return null; },
+    decidePrivateCard: () => assert.fail("改稿不得代为审批") };
+  const draw = mount(t, "ui/codex/PrivateApproval", "PrivateApprovalDetails");
+  const props = { store, confirmId: "first", initialEdit: { mode, revision: current.revision }, onClose: noop };
+  draw(props);
+  await Promise.resolve();
+  const editor = draw(props).find(row => row.type?.name === "EditPreview");
+  const form = () => draw(editor.props, editor.type);
+  assert.equal(form().find(row => row.type === "Button").props.disabled, true);
+  form().find(row => row.type === "Input").props.onChangeText("修改内容");
+  const save = form().find(row => row.type === "Button").props;
+  assert.equal(save.disabled, false);
+  await Promise.all([save.onPress(), save.onPress()]);
+  assert.deepEqual(edits, [["first", mode === "ask" ? { prompt: "修改内容" } : { changes: [{ key: "body", value: "修改内容" }] }]]);
+});
+
+test("现场预览不完整时禁止同意，要求重新生成只填写拒因，单击拒绝才提交", async t => {
   const active = snapshot(), decisions = [];
   const item = { ...active.privateCards[1], mode: "live" };
   active.privateCards = [item];
@@ -180,7 +244,7 @@ test("现场预览不完整时禁止同意，要求重新生成只填写拒因�
   const control = render(props).find(row => row.type?.name === "DecisionControls");
   const buttons = () => render(control.props, control.type);
   const button = label => buttons().find(row => row.props.label === label)?.props;
-  assert.equal(button("允许一次").disabled, true);
+  assert.equal(button("允许").disabled, true);
   assert.equal(button("再次确认 · 允许一次"), undefined);
   assert.ok(button("填写重新生成请求"));
   button("填写重新生成请求").onPress();
@@ -212,15 +276,15 @@ test("用户接管后跳过的现场操作在历史行和详情同时显示已�
 test("回包丢失时只能查证原卡，不能点按批准或拒绝", async t => {
   const active = snapshot();
   active.privateChecking = ["third"];
-  let refreshed = 0;
-  const store = { getSnapshot: () => ({ active }), refreshPrivateRecords: async () => { refreshed++; } };
+  const refreshed = [];
+  const store = { getSnapshot: () => ({ active }), verifyPrivateDecision: async id => { refreshed.push(id); } };
   const render = mount(t, "ui/codex/PrivateApproval", "PrivateApprovalCard");
   const cardView = render({ store, confirmId: "third" });
   const checking = cardView.find(row => row.type?.name === "CheckDecision");
   assert.ok(checking);
-  assert.ok(!cardView.some(row => row.props.label === "允许一次" || row.props.label === "拒绝"));
+  assert.ok(!cardView.some(row => row.type?.name === "DecisionControls" || row.props.label === "允许" || row.props.label === "拒绝"));
   render(checking.props, checking.type).find(row => row.props.label === "核实原请求").props.onPress();
-  assert.equal(refreshed, 1);
+  assert.deepEqual(refreshed, ["third"]);
 });
 
 test("仅历史列表可选已拒绝记录，详情晚到时撤权不露出正文或报告可见", async t => {

@@ -2,15 +2,15 @@ import {
   BOT_CAP_COORD_TOPICS, BOT_CAP_COORD_VIEW, BOT_CAP_DSH_DISPATCH, BOT_CAP_PENDING_DISPATCH,
   BOT_CAP_TASK_BIND_REFUSAL, BOT_CAP_TASK_REFUSAL, BOT_CAP_THREADS, BOT_COORD_MAX_LIMIT,
   BOT_PRIVATE_MAX_LIMIT, BOT_SHARED_GROUP_ANCHOR, BotError, isBotCoordTopicId, isOwnedBotThreadId,
-  parseBotCoordResult, parseBotPrivateResult, parseBotSpaceListResponse, parseBotTaskListResponse,
-  parseDispatchRecordsTasks, type AppBotDirectoryItem, type BotContextV1, type BotDispatchPending,
-  type BotPendingConfirmation, type BotPrivateCard, type BotTaskView, type DispatchWireTask,
+  parseBotCoordResult, parseBotPrivateResult, parseBotSpaceListResponse, parseBotTaskListResponse, parseBotThreadListResponse,
+  parseBotDispatchConfigResult, parseDispatchRecordsTasks, type AppBotDirectoryItem, type BotContextV1, type BotDispatchPending,
+  type BotPendingConfirmation, type BotPrivateCard, type BotTaskView, type DispatchPlan, type DispatchWireTask,
 } from "@dsh-mobile/protocol";
 import { usesLiveConfirmation } from "../chat/private-approval.ts";
 import type { PlatformSessionRecord } from "../contracts/platform-session.ts";
 import { platformGenerationMatches } from "../contracts/platform-transport.ts";
 import {
-  connectBotSession, supportsBotDispatchConfig, supportsBotPrivateApproval, supportsBotSpaces,
+  connectBotSession, supportsBotDispatchConfig, supportsBotDispatchPlan, supportsBotPrivateApproval, supportsBotSpaces,
   supportsBotTasksExecute, supportsBotTasksView, type BotConnectionHandle, type BotConnectSessionOptions,
 } from "../transport/bot-connection.ts";
 import { botCacheScopeKey, type BotCacheRegistration } from "./bot-cache.ts";
@@ -18,19 +18,24 @@ import { botDshApprovalTarget, isBotDshTool } from "./bot-dsh-view.ts";
 import type { BotStoreOptions } from "./bot-store.ts";
 import { hasTaskBindRefusal, hasTaskRefusal } from "./bot-tasks.ts";
 import type { HomeTask, HomeTaskSource } from "./home-tasks.ts";
-import { dispatchTaskStatus } from "./private-dispatch.ts";
+import { dispatchProgressBps, dispatchTaskStatus } from "./private-dispatch.ts";
 
 type BotOrigin = Extract<HomeTask["origin"], { kind: "bot" }>;
 type Approval = Pick<BotPendingConfirmation, "turnId" | "toolCallId" | "argsDigest" | "confirmId">;
 type Link =
   | { kind: "card" | "live" | "pending"; confirmation: string; hostId?: string; contextId?: string; checking?: boolean }
   | { kind: "dispatch"; dispatchId: string; attemptId: string; binding: string; hostId: string; revision: number }
+  | { kind: "preview"; previewId: string; turnId: string; state: "pending" | "waiting"; hostId: string;
+      originRef: string; originRevision: number; revision: number; planRevision?: number }
   | { kind: "managed"; taskId: string; commandId?: string; hostId: string; bindingRevision: number; contextId: string }
   | { kind: "goal"; goalId: string; revision: number }
   | { kind: "turn"; turnId: string };
 
 /** Memory-only coordinates. Neither a HomeTask nor its link is an authorization to answer. */
 export interface BotHomeTarget {
+  readonly presentation?: "sheet" | "full";
+  readonly group?: boolean;
+  readonly returnToInbox?: boolean;
   readonly origin: BotOrigin;
   readonly link: Link;
   readonly authEpoch: BotContextV1["authEpoch"];
@@ -77,6 +82,7 @@ function managedPhase(task: BotTaskView): Phase | undefined {
 function dispatchPhase(task: DispatchWireTask): Phase {
   if (task.freshness !== "current" || task.delivery === "unknown") return check("状态待核实");
   switch (task.result) {
+    case "succeeded": return task.goalVerified ? { bucket: "done", state: "清单已完成" } : check(dispatchTaskStatus(task).liveLabel);
     case "running": return task.delivery === "accepted" ? { bucket: "running", state: "执行中" } : check("执行待核实");
     case "paused": return { bucket: "paused", state: "已暂停" };
     case "pending": return task.delivery === "denied" ? check("派发被拒绝") : { bucket: "waiting", state: dispatchTaskStatus(task).liveLabel };
@@ -110,10 +116,11 @@ interface ReadScope {
   current: () => boolean;
   now: () => number;
   checking: ReadonlySet<string>;
+  expandUntil?: number;
 }
 
 /** Only node-authorized read projections. `bot/dsh/connection` would probe computers even for Bot-only users. */
-export async function readBotHomeSource({ entry, conn, signal, current, now, checking }: ReadScope) {
+export async function readBotHomeSource({ entry, conn, signal, current, now, checking, expandUntil = Infinity }: ReadScope) {
   const ctx = conn.context;
   const { nodeId, botId, accountId, negotiatedCaps: caps, activeTurn } = ctx;
   const sourceKey = botHomeKey(entry), source = entry.bot.displayName;
@@ -168,8 +175,6 @@ export async function readBotHomeSource({ entry, conn, signal, current, now, che
   }
   if (activeTurn && threads.has(activeTurn.threadId)) {
     const { threadId, turnId } = activeTurn;
-    if (activeTurn.status === "running") add({ threadId, itemId: turnId }, { kind: "turn", turnId },
-      { title: "对话回复", state: "执行中", bucket: "running", updatedAt: activeTurn.startedAt });
     for (const row of ctx.pendingConfirmations) {
       if (row.turnId !== turnId || !usesLiveConfirmation(ctx, row)) continue;
       const hostId = botDshApprovalTarget(row)?.hostId;
@@ -180,8 +185,26 @@ export async function readBotHomeSource({ entry, conn, signal, current, now, che
     }
   }
 
+  const topicTitles = new Map<string, string>();
+  const primary = new Set(threads);
+  if (ctx.threadsSummary && caps.includes(BOT_CAP_THREADS) && (activeTurn?.status === "running"
+    || (ctx.threadsSummary.totalCount > 1 && isOwnedBotThreadId(ctx.threadId, botId, accountId)))) {
+    try {
+      const topics = parseBotThreadListResponse(await conn.rpc("bot/thread/list", {}, { signal }));
+      if (!topics) return bad();
+      for (const row of topics.threads) {
+        if (!owns(row.threadId) || row.archived) continue;
+        topicTitles.set(row.threadId, row.title);
+        threads.add(row.threadId);
+      }
+    } catch (error) { unavailable(error); }
+  }
+  let replyInDispatch = false;
   for (const threadId of threads) {
     if (!current()) denied();
+    // Extra topics are best effort. Reserve time to publish the primary topics before lease timeout.
+    if (!primary.has(threadId) && now() >= expandUntil) break;
+    const planKey = (turnId: string) => JSON.stringify([sourceKey, ctx.bindingId, threadId, turnId]);
     if (supportsBotPrivateApproval(ctx)) {
       let revision: number | undefined;
       const dispatch = new Map<string, DispatchWireTask>();
@@ -222,15 +245,68 @@ export async function readBotHomeSource({ entry, conn, signal, current, now, che
       }
       for (const task of dispatch.values()) {
         const phase = dispatchPhase(task);
-        const progress = phase.bucket === "running" && task.taskId && task.runId && task.verification === "matched"
-          && task.progress?.treeId && task.progress.sourceRevision > 0 && task.progress.observedAt <= task.updatedAt
+        const matched = task.delivery === "accepted" && task.verification === "matched" && task.freshness === "current"
+          && task.runId && (task.result === "running" || task.result === "paused" || task.result === "needs_user");
+        if (activeTurn?.threadId === threadId && activeTurn.turnId === task.source.turnId) replyInDispatch = true;
+        const progress = (phase.bucket === "running" || phase.bucket === "paused") && task.taskId && matched
+          && task.progress?.treeId && task.progress.sourceRevision > 0 && task.progress.observedAt > 0 && task.progress.observedAt <= task.updatedAt
           ? task.progress : undefined;
         add({ threadId, taskId: task.dispatchId, attemptId: task.attemptId },
           { kind: "dispatch", dispatchId: task.dispatchId, attemptId: task.attemptId, binding: dispatchBinding(task),
             hostId: task.target.hostId, revision: task.revision },
           { ...phase, title: task.title, updatedAt: task.updatedAt, step: progress?.stage,
-            ...(progress?.leaves && { completed: progress.leaves.done, total: progress.leaves.total,
-              progressBps: progress.weightedProgress === undefined ? undefined : Math.min(9999, progress.weightedProgress) }) });
+            targetHost: { hostId: task.target.hostId, label: task.hostName, workspace: task.workspaceName },
+            topicTitle: topicTitles.get(threadId),
+            planKey: planKey(task.source.turnId),
+            ...(matched && task.boundSessionId && { execution: { sessionId: task.boundSessionId,
+              workspaceId: task.target.workspaceId, treeId: progress?.treeId } }),
+            ...(progress?.leaves && { completed: progress.leaves.done, total: progress.leaves.total }),
+            ...(progress && { progressBps: dispatchProgressBps(task) }) });
+      }
+    }
+    if (supportsBotDispatchPlan(ctx)) {
+      const entries = await pages(async cursor => {
+        const page = parseBotDispatchConfigResult("bot/dispatch/plans", await conn.rpc("bot/dispatch/plans",
+          { schemaVersion: 1, threadId, ...(cursor && { cursor }) }, { signal }));
+        if (!page) return bad();
+        return { rows: page.entries, nextCursor: page.nextCursor };
+      }, current).catch(unavailable);
+      // Keep only the source coordinates. Instructions and model choices belong to the authorized preview.
+      const seen = new Set<string>();
+      const plans = new Map<string, DispatchPlan>();
+      for (const row of entries ?? []) {
+        if (!current()) denied();
+        if (seen.has(row.previewId)) bad();
+        seen.add(row.previewId);
+        const { turnId, previewId, state } = row;
+        let plan = plans.get(turnId);
+        if (!plan) {
+          const read = parseBotDispatchConfigResult("bot/dispatch/plan", await conn.rpc("bot/dispatch/plan",
+            { schemaVersion: 1, threadId, turnId }, { signal }));
+          if (!read || read.turnId !== turnId) return bad();
+          if (!current()) denied();
+          plan = read;
+          plans.set(turnId, plan);
+        }
+        const item = plan.items.find(i => i.previewId === previewId);
+        // Single configuration cards have no graph. A waiting item always has an active plan grant.
+        if ((plan.items.length || state === "waiting") && item?.state !== state) continue;
+        const result = parseBotDispatchConfigResult("bot/dispatch/preview", await conn.rpc("bot/dispatch/preview",
+          { schemaVersion: 1, threadId, previewId }, { signal }));
+        if (!result || result.preview.previewId !== previewId || result.preview.source.threadId !== threadId
+          || result.preview.source.turnId !== turnId || result.preview.source.spaceId || result.preview.source.contextId) return bad();
+        const { preview } = result;
+        if (state === "pending" && (result.expired || preview.expiresAt <= now())) continue;
+        const hostId = preview.target.hostId;
+        if (activeTurn?.threadId === threadId && activeTurn.turnId === turnId) replyInDispatch = true;
+        const paused = state === "waiting" && plan.paused;
+        add({ threadId, itemId: previewId }, { kind: "preview", ...row, hostId, originRef: preview.originRef,
+          revision: preview.revision, ...(item && { planRevision: plan.revision }) },
+          { bucket: state === "pending" ? "todo" : "waiting",
+            state: state === "pending" ? "待核对配置" : paused ? "后续派发已暂停" : "已授权 · 等待派发",
+            ...(state === "pending" && { todoKind: "approval", expiresAt: preview.expiresAt }), title: item?.title || preview.sessionName || preview.workspaceName,
+            targetHost: { hostId, label: preview.hostName, workspace: preview.workspaceName },
+            topicTitle: topicTitles.get(threadId), planKey: planKey(turnId), updatedAt: 0 });
       }
     }
     if (dsh && ctx.pendingDispatch && caps.includes(BOT_CAP_PENDING_DISPATCH)) {
@@ -261,9 +337,19 @@ export async function readBotHomeSource({ entry, conn, signal, current, now, che
         add({ threadId, taskId: task.taskId, attemptId: commandId, spaceId: task.spaceId },
           { kind: "managed", taskId: task.taskId, commandId, hostId: task.target.hostId,
             bindingRevision: task.bindingRevision, contextId: task.contextId },
-          { ...phase, title: task.title, updatedAt: task.updatedAt, step: task.summary ?? task.target.hostName });
+          { ...phase, title: task.title, updatedAt: task.updatedAt, step: task.summary,
+            targetHost: { hostId: task.target.hostId, label: task.target.hostName },
+            ...(phase.bucket === "running" && task.target.sessionId && task.latestCommand?.sessionId === task.target.sessionId
+              && { execution: { sessionId: task.target.sessionId, workspaceId: task.target.workspaceId } }) });
       }
     }
+  }
+  if (!replyInDispatch && activeTurn?.status === "running" && threads.has(activeTurn.threadId) && current()) {
+    const { threadId, turnId } = activeTurn;
+    const topic = topicTitles.get(threadId);
+    add({ threadId, itemId: turnId }, { kind: "turn", turnId },
+      { title: topic || "对话回复", state: "回复中", bucket: "running", reply: true,
+        step: topic, updatedAt: activeTurn.startedAt });
   }
   // The coordination ledger also contains managed and ordinary dispatches without a common attempt id.
   // Only use it for topics not covered by those projections, never add their overlapping totals.
@@ -321,6 +407,7 @@ export async function queryBotHome(options: BotStoreOptions, session: PlatformSe
   const { registrationId, epoch } = registration;
   const controller = new AbortController();
   const cancel = () => controller.abort();
+  const expandUntil = account.sampleTrustedTime().now + 11_000;
   const timer = setTimeout(cancel, 15_000);
   signal.addEventListener("abort", cancel, { once: true });
   let conn: BotConnectionHandle | undefined;
@@ -342,7 +429,7 @@ export async function queryBotHome(options: BotStoreOptions, session: PlatformSe
     const requests = await options.cache.requests.list(scope);
     const checking = new Set(requests.flatMap(row => row.namespace === "decide" ? [row.confirmId] : []));
     return await readBotHomeSource({ entry, conn, current: authorized, signal: controller.signal,
-      now: () => account.sampleTrustedTime().now, checking });
+      now: () => account.sampleTrustedTime().now, checking, expandUntil });
   } finally {
     clearTimeout(timer);
     signal.removeEventListener("abort", cancel);

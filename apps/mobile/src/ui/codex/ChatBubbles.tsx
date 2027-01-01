@@ -94,10 +94,11 @@ function MessageMeta({ align, time, showTime, revealed, actions }: {
 }
 
 /** Plain text with `@Name` tokens highlighted. `self` is the user's own filled bubble. */
-function MentionText({ content, mentions, self }: { content: string; mentions: readonly MentionCandidate[] | undefined; self: boolean }) {
+function MentionText({ content, mentions, self, compact }: { content: string; mentions: readonly MentionCandidate[] | undefined; self: boolean; compact?: boolean }) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
-  const style = text(fonts.title, { color: self ? colors.bubbleSelfInk : colors.text, lineHeight: Math.round(fonts.title * 1.65) });
+  const style = text(compact ? fonts.body : fonts.title, { color: self ? colors.bubbleSelfInk : colors.text,
+    lineHeight: Math.round(compact ? fonts.body * 1.58 : fonts.title * 1.65) });
   const mention = text(fonts.title, { color: self ? colors.bubbleSelfMention : colors.mentionInk, weight: "600" });
   if (!mentions?.length) return <Text style={style}>{content}</Text>;
   return <Text style={style}>
@@ -111,7 +112,7 @@ export function ChatBubbleRow({ role, content, time, truncated, avatar, name, ru
   role: "user" | "assistant";
   privateChat?: boolean;
   onQuote?: ((value: string, start?: number) => void) | undefined;
-  privateWidth?: "87%" | "82%" | undefined;
+  privateWidth?: "85%" | undefined;
   files?: ReactNode;
   attachments?: readonly MessageAttachmentItem[] | undefined;
   attachmentThumbnailReader?: ThumbnailSourceReader | undefined;
@@ -184,20 +185,20 @@ export function ChatBubbleRow({ role, content, time, truncated, avatar, name, ru
   const showTextBubble = Boolean(lead || sent?.quotes.length || hasBodyText || truncated || files);
   const bubble = showTextBubble ? <View style={{ ...SELF_BUBBLE, backgroundColor: colors.bubbleSelf,
     ...(sent?.quotes.length && { alignSelf: "stretch" as const }),
-    ...(!runEdges.first && { borderBottomRightRadius: SELF_BUBBLE.borderRadius }) }}>
+    ...(privateWidth ? { borderRadius: 17, borderBottomRightRadius: 6 } : !runEdges.first && { borderBottomRightRadius: SELF_BUBBLE.borderRadius }) }}>
     {lead ? <Text style={text(fonts.small, { color: colors.bubbleSelfInk, weight: "600", opacity: 0.72 })}>{lead}</Text> : null}
-    {sent?.quotes.length ? <QuoteCards quotes={sent.quotes} /> : null}
+    {sent?.quotes.length ? <QuoteCards compact={!!privateWidth} quotes={sent.quotes} /> : null}
     {files}
     {sent ? (cleanUserText ? <ParagraphActions plain sourceOffsets={!!privateWidth} text={cleanUserText} onCopy={onCopyText} onQuote={onQuote}
       onSelectionChange={onSelectionChange}>
-      <MentionText content={cleanUserText} mentions={mentions} self />
+      <MentionText content={cleanUserText} mentions={mentions} self compact={!!privateWidth} />
     </ParagraphActions> : null) : hasText ? <MentionText content={content} mentions={mentions} self /> : null}
     {truncated ? <Text style={text(fonts.tiny, { color: colors.bubbleSelfInk, opacity: 0.72 })}>内容过长 · 已截断</Text> : null}
   </View> : null;
   const width = privateWidth ?? "86%";
   const column = <View style={{ alignSelf: "flex-end", alignItems: "flex-end", maxWidth: selfAvatar ? "100%" : width, flexShrink: 1,
     ...(sent?.quotes.length && { width }),
-    gap: metrics.space.xs, marginTop: runEdges.first || selfAvatar ? 0 : -metrics.space.sm }}>
+    gap: metrics.space.xs, marginTop: privateWidth ? 16 - metrics.space.md : runEdges.first || selfAvatar ? 0 : -metrics.space.sm }}>
     {resolvedAttachments.length > 0 ? (
       <MessageAttachmentGroup
         items={resolvedAttachments}
@@ -212,7 +213,7 @@ export function ChatBubbleRow({ role, content, time, truncated, avatar, name, ru
       style={({ pressed }) => ({ maxWidth: "100%", opacity: pressed ? 0.82 : 1 })}>
       {bubble}
     </Pressable> : bubble) : null}
-    {meta}
+    {!privateWidth && meta}
   </View>;
   if (!selfAvatar) return column;
   return <View style={{ flexDirection: "row", justifyContent: "flex-end", alignItems: "flex-start", gap: metrics.space.sm,

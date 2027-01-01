@@ -1,5 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
-import { type BotAuthEpoch, type BotDispatchReceiptMeta, type BotDispatchReceiptMilestone, type BotPrivateSource, type BotPrivateTopic, type DispatchActualCall, type DispatchDelivery, type DispatchHumanSource, type DispatchModelChoice, type DispatchOptionPage, type DispatchPreview, type DispatchTarget, type DispatchTaskResult, type DispatchWireProgress, type DispatchWireTask } from "@dsh-mobile/protocol";
+import { type BotAuthEpoch, type BotDispatchReceiptMeta, type BotDispatchReceiptMilestone, type BotPrivateSource, type BotPrivateTopic, type DispatchActualCall, type DispatchDelivery, type DispatchHumanSource, type DispatchModelChoice, type DispatchOptionPage, type DispatchPendingPage, type DispatchPlan, type DispatchPlanAuthorization, type DispatchPlanControl, type DispatchPreview, type DispatchTarget, type DispatchTaskResult, type DispatchWireProgress, type DispatchWireTask } from "@dsh-mobile/protocol";
 import type { CoordBinding } from "./coord-ledger.ts";
 declare const randomSendReqId: () => string;
 declare const randomId: (prefix: string) => string;
@@ -25,6 +25,7 @@ export interface StoredOrigin {
     };
     source: BotPrivateSource;
     humanSource?: DispatchHumanSource;
+    edited?: true;
     instruction: string;
     instructionDigest: string;
     pendingConfirmId?: string;
@@ -47,6 +48,18 @@ export interface StoredOrigin {
 }
 export interface StoredPreview {
     preview: DispatchPreview;
+    /** Planned previews are never consumable by a legacy, individual confirm. */
+    plan?: {
+        title: string;
+        dependsOn: string[];
+        version: number;
+        paused?: boolean;
+        grant?: DispatchPlanAuthorization & {
+            operationId: string;
+            actor: string;
+            executeBy: number;
+        };
+    };
     /** A restricted original-operation card cannot be converted to an adjustable dispatch. */
     originalWork?: true;
     /** Local integrity check for presentation fields outside the protocol binding. */
@@ -57,7 +70,7 @@ export interface StoredPreview {
     grantEpoch: number;
     policyRevision: number;
     switchRevision: number;
-    state: "pending" | "claimed" | "cancelled" | "expired";
+    state: "pending" | "planned" | "claimed" | "cancelled" | "expired";
     createdAt: number;
     updatedAt: number;
 }
@@ -102,6 +115,8 @@ export interface StoredIntent {
     taskId?: string;
     runId?: string;
     evidenceRef?: string;
+    /** Run whose own Timeline explicitly attested completion. A normal turn end alone is insufficient. */
+    completedGoalRunId?: string;
     reasonCode?: string;
     bindingDigest: string;
     catalogRevision: string;
@@ -142,6 +157,7 @@ export type StoredLookupRef = {
     previewId?: string;
 };
 export declare function currentDispatchFiles(intent: StoredIntent): StoredFileCoord[];
+export declare function dispatchDependencyMet(intent: StoredIntent | undefined): intent is StoredIntent;
 export declare class DispatchConfigLedger {
     private readonly db;
     private readonly runInTx?;
@@ -178,7 +194,25 @@ export declare class DispatchConfigLedger {
     savePreview(owner: DispatchOwner, operationId: string | undefined, argsDigest: string | undefined, entry: StoredPreview, now: number): StoredPreview;
     getPreview(owner: DispatchOwner, previewId: string): StoredPreview | null;
     getPreviewByConfirmId(owner: DispatchOwner, confirmId: string): StoredPreview | null;
-    getLatestPendingPreview(owner: DispatchOwner, topic: BotPrivateTopic, now: number): StoredPreview | null;
+    getLatestPendingPreview(owner: DispatchOwner, topic: BotPrivateTopic, now: number, includePlans?: boolean): StoredPreview | null;
+    pendingPage(owner: DispatchOwner, topic: BotPrivateTopic, cursor: string | undefined, now: number, visible: (entry: StoredPreview) => boolean): DispatchPendingPage;
+    savePlan(owner: DispatchOwner, rows: readonly {
+        origin: StoredOrigin;
+        entry: StoredPreview;
+    }[], now: number): void;
+    planRows(owner: DispatchOwner, topic: BotPrivateTopic, turnId: string): {
+        entry: StoredPreview & {
+            plan: NonNullable<StoredPreview["plan"]>;
+        };
+        intent: StoredIntent | undefined;
+    }[];
+    waitingPlans(owner: DispatchOwner, actor: string, now: number): {
+        threadId: string;
+        turnId: string;
+    }[];
+    planView(owner: DispatchOwner, topic: BotPrivateTopic, turnId: string, now: number, visible: (entry: StoredPreview) => boolean, operationId?: string): DispatchPlan;
+    /** Record the entire user selection before scheduling any work, including independent roots. */
+    controlPlan(owner: DispatchOwner, args: DispatchPlanControl, actor: string, executeBy: number, now: number, visible: (entry: StoredPreview) => boolean, verify: (entry: StoredPreview, approval: DispatchPlanAuthorization) => void): boolean;
     pendingWorkPreviews(owner: DispatchOwner, threadId: string, now: number, previewId?: string): StoredPreview[];
     cancelPendingPreviewsForTopic(owner: DispatchOwner, topic: BotPrivateTopic, now: number, canReplace: (entry: StoredPreview) => boolean): number;
     revisePreview(owner: DispatchOwner, topic: BotPrivateTopic, previewId: string, operationId: string, argsDigest: string, expectedRevision: number, now: number, updater: (current: StoredPreview) => StoredPreview): StoredPreview;
@@ -196,6 +230,7 @@ export declare class DispatchConfigLedger {
         bindingDigest: string;
         choice: DispatchModelChoice;
         secondCheckConfirmed?: boolean;
+        planActor?: string;
         now: number;
         title: string;
         extraCheck?: (origin: StoredOrigin, preview: StoredPreview) => void;
@@ -221,7 +256,7 @@ export declare class DispatchConfigLedger {
         attemptId?: string;
     };
     bindSessionAtomic(owner: DispatchOwner, dispatchId: string, sessionId: string, boundConfigRevision: string, now: number): StoredIntent;
-    updateIntentPhase(owner: DispatchOwner, dispatchId: string, patch: Partial<Pick<StoredIntent, "delivery" | "result" | "applied" | "actual" | "actualTruncated" | "verification" | "runId" | "taskId" | "evidenceRef" | "reasonCode" | "freshness" | "inspectRevision" | "verifiedAt" | "progress" | "filesReported" | "files" | "queueItemId" | "queueRevision" | "boundSessionId" | "boundConfigRevision">>, now: number): StoredIntent;
+    updateIntentPhase(owner: DispatchOwner, dispatchId: string, patch: Partial<Pick<StoredIntent, "delivery" | "result" | "applied" | "actual" | "actualTruncated" | "verification" | "runId" | "taskId" | "evidenceRef" | "completedGoalRunId" | "reasonCode" | "freshness" | "inspectRevision" | "verifiedAt" | "progress" | "filesReported" | "files" | "queueItemId" | "queueRevision" | "boundSessionId" | "boundConfigRevision">>, now: number): StoredIntent;
     getIntentByDispatch(owner: DispatchOwner, dispatchId: string): StoredIntent | null;
     getIntentByIds(owner: DispatchOwner, dispatchId: string, attemptId: string): StoredIntent | null;
     listTasksForTopic(owner: DispatchOwner, topic: BotPrivateTopic, limit?: number): StoredIntent[];

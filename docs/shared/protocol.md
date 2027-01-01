@@ -65,6 +65,20 @@ Bot 在 `/bot/v1` 分别建立各自的授权读取，按能力使用私聊记�
 
 独立 Bot 每个在内存中的回合最多保留最近 256 帧。`bot/turn/subscribe` 返回 `gap=true` 时回读历史。若 `active=true` 且 `replayed=0`，后续同连接、同话题、同回合和同请求号且序号超过 `lastSeq` 的终帧仅触发原号查证。丢弃残段，不能直接采纳该终帧的正文或完成状态。`active=false` 同样不能证明成功。切换话题或断开后不保留旧订阅的查证触发条件。
 
+## 私聊委托扩展
+
+保留 `/bot/v1` 帧版本。以下扩展均要求客户端实际提议、节点协商和对应的 `context` 标志同时成立。旧节点仅回显陌生能力时继续握手，不启用对应方法。群聊和共享群锚点不继承这些私聊权限。
+
+| 能力及节点标志 | 入口与约束 |
+| --- | --- |
+| `bot/v1/private-revise` · `privateRevise` | 依赖私聊审批。`bot/private/revise` 按原卡、工具调用、参数摘要、操作号和预期修订修改允许编辑的字段。只接受同来源下一版的完整预览。改稿与决定分别提交。 |
+| `bot/v1/dispatch-plan` · `dispatchPlan` | 依赖派发配置和当前 Bot 的电脑派发授权。`bot/dispatch/plans` 分页读取待派发和等待项，`bot/dispatch/plan` 按原回合或预览号读取同一计划。单项普通预览可对应空计划。`bot/dispatch/revise` 可修订普通指令。 |
+| `bot/v1/chat-follow` · `chatFollow` | `bot/coord/follow` 按当前 Bot 和话题返回偏好及修订，变更核对原修订。控制聊天附加汇报，手机任务通知另按现有订阅能力协商。 |
+
+[派发计划](../../packages/mobile-protocol/src/bot-dispatch-config.ts)最多 16 项，依赖只能引用同一计划内的前序预览。`bot/dispatch/control` 的 `authorize` 携带所选项的原预览、确认号、预期修订、绑定摘要与执行配置。`withdraw` 撤回尚未消耗的授权，`cancel` 取消未提交项，`pause` 和 `resume` 控制后续派发。操作号用于防重及查询原回执。旧计划不自动改绑新登录。
+
+`delivery=accepted` 与 `result=pending` 表示已受理。会话忙或存在其他交互不足以判断当前轮。仅在检查到对应运行与实际调用后投影执行状态。`planMember` 标记组内回执，授权不全时不重排成独立成果。协商 `dispatchPlan` 后，独立委托和计划成员均可返回 `goalVerified`，要求本轮完成、调用吻合、证据仍有效及[同一请求的任务树证据](../../packages/mobile-protocol/src/bot-dsh-timeline.ts)。加权进度以万分比传递，已完成步骤数单列。文件坐标另行核实，成功回执不授予读取权限。
+
 ## 私聊记录与审批
 
 `/bot/v1` 保持现有协议版本。[契约与边界校验](../../packages/mobile-protocol/src/bot-private.ts)要求 `schemaVersion: 1`。`bot/v1/private-records` 依赖线程协商、`threadsSummary` 和 `privateRecords: true`。`bot/v1/private-approval` 还需要前者与 `privateApproval: true`。按当前连接实际发出的 offer、accepted、节点 `privateChat.accountIds` 限制和权限交集判断。群聊、共享群锚点、任务话题及未协商端不使用这些方法。
@@ -2671,7 +2685,7 @@ P8 [共享类型、配方目录和严格校验](../../packages/mobile-protocol/s
 
 ## CET-055 派发前模型与思考强度（`bot/v1/dispatch-config` & `dispatch/config-v1`）
 
-节点按原目标电脑的当前授权生成派发回执。不可见时 `files` 为空，`canOpenWorkbench` 为 `false` 且省略 `workbenchRef`，目标和模型字段只返回受限占位值。授权变化可以不改变任务修订号。普通待办改选后仍核原待办授权。查看文件和重试均经 `bot/private/resolve` 校验，具体边界见[安全模型](security.md#cet-055-派发前配置安全与隔离边界)。
+节点按原目标电脑的当前授权生成派发回执。不可见时 `files` 为空，`canOpenWorkbench` 为 `false` 且省略 `workbenchRef`，目标和模型字段只返回受限占位值。授权变化可以不改变任务修订号。普通待办改选后仍核原待办授权。`bot/private/resolve` 打开工作台须使用回执中的 `workbenchRef`。导航或打开工作台时，随引用传入的 `dispatchId` 和 `attemptId` 必须指向同一次执行，即使两项属于同一计划也不能混用。文件定位还需同时提供两个编号和文件引用，重试时再次核权。具体边界见[安全模型](security.md#cet-055-派发前配置安全与隔离边界)。
 
 `succeeded` 只说明该轮执行成功。Runtime 从本次匹配的实际调用记录生成 `evidenceRef`，运行号变化后清除旧证据。`files` 中的名称和引用表示本次声明，不能证明文件内容、版本、可读性或整项交付。空数组也可能是缺少清单、状态过期或失权。节点提示中的 `fileList` 和原授权校验信息均为内部数据，不扩展线协议。旧端无回执元数据时，[受控历史正文](../bot/architecture.md#工作查证的证据边界)仍按原里程碑展示。
 

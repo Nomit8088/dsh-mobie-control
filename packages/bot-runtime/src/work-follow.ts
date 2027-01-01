@@ -1,12 +1,17 @@
 import { createHash } from "node:crypto";
 import { BOT_CAP_COORD_VIEW, BOT_CAP_DSH_DISPATCH, BOT_CAP_TASK_PUSH, BOT_PUSH_EVENT_LIFETIME_MS, acceptsBotWork,
-  makeBotPushEventId, type BotTaskPushKind } from "@dsh-mobile/protocol";
+  makeBotPushEventId, type BotDispatchReceiptMilestone, type BotTaskPushKind } from "@dsh-mobile/protocol";
 import type { BotAuthenticatedSession } from "./admission.ts";
 import type { CoordLedger, CoordRow } from "./coord-ledger.ts";
 import { instructionOf, permitsDelegation } from "./engine/turn-intent.ts";
 import type { BotNotificationPublisher } from "./notifications.ts";
 import type { WorkRecord } from "./work-evidence.ts";
 import { decideWorkNotice, type WorkNoticeHint, type WorkNoticePreference } from "./work-notice.ts";
+
+/** A dispatch receipt proves a single run. Only a verified goal may use task-result. */
+export function dispatchNotificationKind(milestone: BotDispatchReceiptMilestone): BotTaskPushKind {
+  return milestone === "succeeded" || milestone === "turn_end" ? "bot/task-milestone" : "bot/task-attention";
+}
 
 export function acceptsFollow(s: BotAuthenticatedSession) {
   return !s.groupScope && !s.context.managedSkillSpaceId && s.context.taskPush === true && s.context.coordView === true

@@ -216,14 +216,19 @@ function eventSelectionMarker(
 }
 
 export function configOwnerKey(scope: BotDshRequestScope, lease: PlatformSigned<"bot-dsh-config-lease">): string {
-  return sha256Hex(platformCanonicalJson([
+  return dispatchOwnerDigest(
     scope.accountId,
     scope.nodeId,
     lease.payload.botId,
     scope.hostId ?? lease.payload.hostId,
     lease.payload.route,
     scope.grantEpoch ?? lease.payload.botHostGrantEpoch,
-  ]));
+  );
+}
+
+export function dispatchOwnerDigest(accountId: string, nodeId: string, botId: string, hostId: string,
+  route: "ordinary" | "personal", grantEpoch: number): string {
+  return sha256Hex(platformCanonicalJson([accountId, nodeId, botId, hostId, route, grantEpoch]));
 }
 
 export function personalConfigOwnerKey(
@@ -233,12 +238,16 @@ export function personalConfigOwnerKey(
   hostId: string,
   grantEpoch: number,
 ): string {
-  return sha256Hex(platformCanonicalJson([accountId, nodeId, botId, hostId, "personal", grantEpoch]));
+  return dispatchOwnerDigest(accountId, nodeId, botId, hostId, "personal", grantEpoch);
 }
 
 export function configRpcId(owner: string, route: "ordinary" | "personal", sendRequestId: string): string {
   const hash = sha256Hex(platformCanonicalJson([owner, route, sendRequestId]));
   return route === "personal" ? `personal_${hash}` : `bot_dsh_${hash}`;
+}
+
+export function configRunId(rpcId: string, messageId: string, insertSeq: number): string {
+  return sha256Hex(platformCanonicalJson([rpcId, messageId, insertSeq]));
 }
 
 function verifyChoiceMatchesHeader(
@@ -337,7 +346,7 @@ export function collectActualCallsEvidence(
   if (trace.insertSeq === undefined || trace.insertSeq < firstSeq) {
     return { trace, actual: [], verification: "unknown", executionEnded: false, files: [], reasonCode: "seq_mismatch" };
   }
-  const runId = trace.messageId ? sha256Hex(platformCanonicalJson([rpcId, trace.messageId, trace.insertSeq])) : undefined;
+  const runId = trace.messageId ? configRunId(rpcId, trace.messageId, trace.insertSeq) : undefined;
   const executionEnded = trace.status === "completed" || trace.status === "failed" || trace.status === "cancelled";
   const turnOutcome: "completed" | "failed" | "cancelled" | "interrupted" | "unknown" | undefined =
     trace.status === "completed" ? "completed"

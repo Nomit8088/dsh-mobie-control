@@ -12,7 +12,7 @@ function known(ok: unknown): asserts ok {
   if (!ok) throw new BridgeError('operation/unknown');
 }
 
-export function dispatchRpcId(scope: BotDshRequestScope, requestId: string) {
+export function dispatchRpcId(scope: Pick<BotDshRequestScope, 'accountId' | 'nodeId'>, requestId: string) {
   return 'bot_dsh_' + sha256Hex(JSON.stringify([scope.accountId, scope.nodeId, requestId]));
 }
 

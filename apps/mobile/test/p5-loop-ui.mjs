@@ -5,6 +5,7 @@ import { compileFunction } from 'node:vm';
 import ts from 'typescript';
 import { metrics } from '../src/ui/codex/palette.ts';
 import { DEFAULT_BOT_HOME_PREFS } from '../src/store/bot-home-prefs.ts';
+import { chatFollowProjection } from '../src/chat/chat-follow.ts';
 
 const compiled = new Map();
 const jsx = (type, props, key) => ({ type, props, key });
@@ -30,6 +31,9 @@ export function mount({ store, active, account, variant, renderer }) {
     'AppStoreProvider.tsx': { useAppStore: select => select({ showToast, deps: { botStore: store, platformAccount: account } }) },
     'ChatEffects.tsx': { useLiveEdge: () => ({}) }, 'Motion.tsx': { useHaptics: () => () => {}, BusyIndicator: 'ActivityIndicator' },
     'BotReading.tsx': { useBotReading: () => reading },
+    'DispatchOutcome.tsx': { useOutcomeDraft() {} },
+    'BotTaskPushSettings.tsx': { BotTaskPushSettings: 'BotTaskPushSettings', useChatFollow: (a, tasks, goals, plans) =>
+      chatFollowProjection(a?.activeThreadId ?? a?.context?.threadId, undefined, tasks, goals, plans) },
     'PrivateComposer.tsx': { PrivateComposer: 'PrivateComposer', usePrivateDrafts: () => ({ subscribe() {}, hasContent: () => false, cancel() {} }) },
     'PrivateApproval.tsx': { usePendingApprovalIds: () => [] },
     'PrivateApprovalLocation.tsx': { usePrivateApprovalLocation: () => ({ focus: {} }) },

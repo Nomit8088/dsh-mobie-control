@@ -31,6 +31,7 @@ import type {
   NativePushState,
 } from "../../modules/dsh-mobile-native/push.ts";
 import type { PlatformHostPreferences, PlatformReminderKind } from "./platform-host-preferences.ts";
+import type { NotificationPrefsState } from "./notification-prefs.ts";
 
 const providerKinds: Record<PlatformReminderKind, PushKind> = {
   approval: "approval/request", question: "question/request", "turn-result": "session/turn-ended",
@@ -225,12 +226,22 @@ export class PlatformPush {
     return cleared;
   }
 
-  syncDisplayPreferences(privacyMode: "hidden" | "source", targetLabels: Record<string, string>): boolean {
-    const scopeKey = this.options.admission()?.scope.scopeKey;
-    if (!scopeKey || scopeKey !== this.appliedScope || !this.options.native.setDisplayPreferences) return false;
-    const digest = JSON.stringify([scopeKey, privacyMode, Object.entries(targetLabels).sort(([a], [b]) => a.localeCompare(b))]);
+  syncDisplayPreferences(privacyMode: "hidden" | "source", targetLabels: Record<string, string>, prefs?: NotificationPrefsState): boolean {
+    const scope = this.options.admission()?.scope;
+    const native = this.options.native;
+    if (!scope || scope.scopeKey !== this.appliedScope) return false;
+    if (prefs && (!prefs.loaded || prefs.scope?.accountId !== scope.accountId || prefs.scope.platformOrigin !== scope.platformOrigin)) return false;
+    const { scopeKey } = scope;
+    // Native host subscriptions use the bare ID. Group and Bot subscriptions already include their prefix.
+    const nativeId = (key: string) => key.replace(/^host:/u, "");
+    const labels = Object.fromEntries(Object.entries(targetLabels).map(([key, value]) => [nativeId(key), value]));
+    const rules = prefs && JSON.stringify({ ...prefs.dnd, muted: Object.fromEntries(Object.entries(prefs.mutedTargets)
+      .filter(([, rule]) => rule.muted).map(([key, rule]) => [nativeId(key), rule.allowMention === true])) });
+    const digest = JSON.stringify([scopeKey, privacyMode, rules, Object.entries(labels).sort(([a], [b]) => a.localeCompare(b))]);
     if (digest === this.lastDisplayDigest) return true;
-    const ok = this.options.native.setDisplayPreferences(scopeKey, privacyMode, targetLabels);
+    const ok = rules && native.setDeliveryPreferences
+      ? native.setDeliveryPreferences(scopeKey, privacyMode, labels, rules)
+      : native.setDisplayPreferences?.(scopeKey, privacyMode, labels) ?? false;
     if (ok) this.lastDisplayDigest = digest;
     return ok;
   }

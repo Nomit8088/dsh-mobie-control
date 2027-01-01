@@ -389,14 +389,14 @@ export interface BotDeliverableReadArgs {
 }
 
 import { BOT_CAP_ROUTE_OPTIONS, BOT_ROUTE_RPC_METHODS, isBotRouteRpcMethod, parseBotRouteRpcArgs, type BotRouteRpcArgsMap } from "./bot-route.ts";
-import { BOT_CAP_PRIVATE_RECORDS, BOT_CAP_PRIVATE_APPROVAL, BOT_CAP_PRIVATE_LEGACY_LIVE, BOT_PRIVATE_RPC_METHODS, isBotPrivateChanged,
+import { BOT_CAP_PRIVATE_RECORDS, BOT_CAP_PRIVATE_APPROVAL, BOT_CAP_PRIVATE_REVISE, BOT_CAP_PRIVATE_LEGACY_LIVE, BOT_PRIVATE_RPC_METHODS, isBotPrivateChanged,
   BOT_CAP_REPLY_ACTIONS, isBotPrivateMethod, parseBotPrivateRpcArgs, type BotPrivateChanged, type BotPrivateLookupArgs, type BotPrivateRpcArgsMap } from "./bot-private.ts";
 import {
-  BOT_CAP_DISPATCH_CONFIG, BOT_DISPATCH_CONFIG_RPC_METHODS, isBotDispatchConfigMethod, isBotDispatchLookupArgs,
+  BOT_CAP_DISPATCH_CONFIG, BOT_CAP_DISPATCH_PLAN, BOT_DISPATCH_CONFIG_RPC_METHODS, isBotDispatchConfigMethod, isBotDispatchLookupArgs,
   isBotDispatchPreviewChanged, isBotDispatchTaskChanged, parseBotDispatchConfigRpcArgs, parseBotDispatchLookupArgs,
   type BotDispatchConfigRpcArgsMap, type BotDispatchLookupArgs, type BotDispatchPreviewChanged, type BotDispatchTaskChanged,
 } from "./bot-dispatch-config.ts";
-import { BOT_CAP_COORD_PLAN, BOT_CAP_COORD_TOPICS, BOT_CAP_COORD_VIEW, BOT_CAP_PENDING_DISPATCH, BOT_CAP_TASK_PUSH, BOT_COORD_RPC_METHODS, isBotCoordChanged,
+import { BOT_CAP_CHAT_FOLLOW, BOT_CAP_COORD_PLAN, BOT_CAP_COORD_TOPICS, BOT_CAP_COORD_VIEW, BOT_CAP_PENDING_DISPATCH, BOT_CAP_TASK_PUSH, BOT_COORD_RPC_METHODS, isBotCoordChanged,
   isBotCoordMethod, parseBotCoordRpcArgs, type BotCoordChanged, type BotCoordRpcArgsMap } from "./bot-coord.ts";
 import { ID_TOKEN_RE } from "./bot-fields.ts";
 import { acceptsBotToolTrace, parseBotToolTraceArgs, type BotToolTraceArgs } from "./bot-tool-trace.ts";
@@ -1014,7 +1014,7 @@ const checkBotContextV1: Check = v => {
     gitlabConnection,
     cteamConnection,
     obsidianConnection,
-    pendingDispatch, coordView, coordTopics, coordPlan, taskPush, workLookup,
+    pendingDispatch, coordView, coordTopics, coordPlan, chatFollow, taskPush, workLookup,
     dshDispatch, routeOptions, personal, tasks, tasksView, taskInteractions, taskFiles, taskFileRefs, taskQueue, tasksExecute, taskAnchors, taskCommandRead,
     spaces, knowledge, knowledgeHub,
     computer,
@@ -1024,7 +1024,7 @@ const checkBotContextV1: Check = v => {
     turnSources,
     memory,
     threadsSummary,
-    privateRecords, toolTrace, privateApproval, autoReview, reviewRouting, replyActions, dispatchConfig,
+    privateRecords, toolTrace, privateApproval, privateRevise, autoReview, reviewRouting, replyActions, dispatchConfig, dispatchPlan,
     agentProfile,
     skills,
     managedSkillSpaceId,
@@ -1071,6 +1071,8 @@ const checkBotContextV1: Check = v => {
     || ![context.threadId, threadsSummary.activeThreadId].every(id => isBotWorkThread(id) && isOwnedBotThreadId(id, context.botId, context.accountId)))) return false;
   if (Object.hasOwn(v, "coordPlan") && (coordPlan !== true || coordView !== true || !dshDispatch
     || !context.negotiatedCaps.includes(BOT_CAP_COORD_PLAN))) return false;
+  if (Object.hasOwn(v, "chatFollow") && (chatFollow !== true || coordView !== true || !threadsSummary
+    || context.threadId.startsWith("group:") || !context.negotiatedCaps.includes(BOT_CAP_CHAT_FOLLOW))) return false;
   if (Object.hasOwn(v, "routeOptions") && (routeOptions !== true || dshDispatch !== true
     || context.botId === BOT_SHARED_GROUP_ANCHOR || !context.negotiatedCaps.includes(BOT_CAP_ROUTE_OPTIONS))) return false;
   if (Object.hasOwn(v, "spaces") && (spaces !== true || !context.negotiatedCaps.includes(BOT_CAP_SPACES))) return false;
@@ -1088,6 +1090,9 @@ const checkBotContextV1: Check = v => {
   if (Object.hasOwn(v, "toolTrace") && (toolTrace !== true || !acceptsBotToolTrace(context.negotiatedCaps, v as unknown as BotContextV1))) return false;
   if (Object.hasOwn(v, "privateApproval") && (privateApproval !== true || privateRecords !== true
     || !context.negotiatedCaps.includes(BOT_CAP_PRIVATE_APPROVAL))) return false;
+  // Older nodes echo unrecognised offers. Only an explicit marker advertises support.
+  if (Object.hasOwn(v, "privateRevise") && (privateRevise !== true || privateApproval !== true || isBotCoordTopicId(context.threadId)
+    || !context.negotiatedCaps.includes(BOT_CAP_PRIVATE_REVISE))) return false;
   if (Object.hasOwn(v, "autoReview") && ((autoReview !== "shadow" && autoReview !== "enforce")
     || privateApproval !== true || !computer || isBotCoordTopicId(context.threadId)
     || !context.negotiatedCaps.includes(BOT_CAP_AUTO_REVIEW))) return false;
@@ -1098,6 +1103,8 @@ const checkBotContextV1: Check = v => {
   if (Object.hasOwn(v, "dispatchConfig") && (dispatchConfig !== true || privateApproval !== true || privateRecords !== true
     || dshDispatch !== true || context.botId === BOT_SHARED_GROUP_ANCHOR || context.threadId.startsWith("group:")
     || isBotCoordTopicId(context.threadId) || !context.negotiatedCaps.includes(BOT_CAP_DISPATCH_CONFIG))) return false;
+  if (Object.hasOwn(v, "dispatchPlan") && (dispatchPlan !== true || dispatchConfig !== true
+    || !context.negotiatedCaps.includes(BOT_CAP_DISPATCH_PLAN))) return false;
   if (context.negotiatedCaps.includes(BOT_CAP_PRIVATE_LEGACY_LIVE) ? privateApproval !== true
     : context.pendingConfirmations.some(item => item.legacyLive)) return false;
   if (Object.hasOwn(v, "agentProfile") && (agentProfile !== true || !context.negotiatedCaps.includes(BOT_CAP_AGENT_PROFILE))) return false;

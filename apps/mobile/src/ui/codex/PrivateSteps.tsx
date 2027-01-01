@@ -21,7 +21,7 @@ function stepStatus(step: BotPrivateStep) {
   return status[step.state];
 }
 
-type StepProps = { step: BotPrivateStep; turnId: string; store: BotStore };
+type StepProps = { step: BotPrivateStep; turnId: string; store: BotStore; compact?: boolean };
 
 function StepStateIcon({ state }: { state: BotPrivateStep["state"] }) {
   const colors = useCodexColors();
@@ -50,13 +50,21 @@ function RetryRead({ step, turnId, store }: StepProps) {
   </Pressable>;
 }
 
-export const Step = memo(function Step({ step, turnId, store }: StepProps) {
+export const Step = memo(function Step({ step, turnId, store, compact }: StepProps) {
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   const tone = step.state === "failed" ? colors.danger
     : step.state === "waiting" || step.state === "unknown" ? (colors.v2Amber ?? colors.warn)
     : step.state === "running" ? (colors.replyActionInk ?? colors.text)
     : colors.textSecondary;
+  if (compact && (step.state === "succeeded" || step.state === "waiting") && step.label !== STOP_REQUEST_STEP) {
+    const Icon = step.state === "succeeded" ? SuccessIcon : ClockIcon;
+    return <View accessible accessibilityLabel={`${step.label}，${stepStatus(step)}`}
+      style={{ flexDirection: "row", alignItems: "center", gap: 8, minHeight: 28 }}>
+      <Icon size={14} color={colors.textSecondary} />
+      <Text style={text(fonts.small, { flex: 1, color: colors.textSecondary })}>{step.label}{step.state === "waiting" && !step.label.startsWith("等待") ? " · 等待确认" : ""}</Text>
+    </View>;
+  }
   return <View style={{ flexDirection: "row", alignItems: "center", gap: 8, minHeight: 32, flexWrap: "wrap" }}>
     <StepStateIcon state={step.state} />
     <Text style={text(fonts.small, { color: step.state === "running" ? tone : colors.text, weight: step.state === "running" ? "600" : "400", flex: 1 })}>
@@ -67,8 +75,8 @@ export const Step = memo(function Step({ step, turnId, store }: StepProps) {
   </View>;
 });
 
-export const PrivateSteps = memo(function PrivateSteps({ store, turnId, messageId, inline }: {
-  store: BotStore; turnId?: string; messageId?: string; inline?: boolean;
+export const PrivateSteps = memo(function PrivateSteps({ store, turnId, messageId, inline, computer, host }: {
+  store: BotStore; turnId?: string; messageId?: string; inline?: boolean; computer?: boolean; host?: string;
 }) {
   const id = turnId ?? store.getSnapshot().active?.privateOperations?.find(op => op.source.sourceMessageId === messageId)?.source.turnId ?? "";
   const source = store.privateSteps;
@@ -79,11 +87,32 @@ export const PrivateSteps = memo(function PrivateSteps({ store, turnId, messageI
   const { steps, total, expanded } = group;
   const issue = steps.find(s => s.state === "waiting") ?? steps.findLast(s => s.state === "failed" || s.state === "unknown"
     || s.state === "stopped" || s.label === STOP_REQUEST_STEP || s.label === DISPATCH_PREVIEW_STEP);
-  if (inline && !issue) return null;
+  const desktop = computer || steps.some(s => /^(操作电脑|查看电脑|执行电脑命令|核对浏览器操作)/.test(s.label));
+  if (inline && !issue && !desktop && !expanded) return null;
   const current = issue ?? steps.findLast(s => s.state !== "succeeded") ?? steps[steps.length - 1]!;
   const count = steps.filter(s => s.state === "succeeded").length;
   const allDone = count === total && current.state === "succeeded";
   const partial = total > steps.length;
+  if (desktop) {
+    const recent = steps.slice(-3);
+    if (issue && !recent.includes(issue)) recent[0] = issue;
+    return <View style={{ paddingHorizontal: 4 }}>
+      <Pressable accessibilityRole="button" accessibilityLabel="电脑操作" accessibilityState={{ expanded: !group.folded }}
+        onPress={() => source.fold(id)} style={{ flexDirection: "row", alignItems: "center", minHeight: 42 }}>
+        <Text numberOfLines={1} style={text(fonts.small, { weight: "600", color: colors.text, flex: 1 })}>{host ? `电脑操作 · ${host}` : "电脑操作"}</Text>
+        <View style={{ transform: [{ rotate: group.folded ? "0deg" : "180deg" }] }}><ChevronDownIcon size={13} color={colors.text} /></View>
+      </Pressable>
+      {!group.folded && <>
+        {(expanded ? steps : recent).map(step => <Step compact key={step.toolCallId} step={step} store={store} turnId={id} />)}
+        {total > 3 && <Pressable accessibilityRole="button" accessibilityState={{ expanded: !!expanded }} onPress={() => source.toggle(id)}
+          style={{ minHeight: 38, justifyContent: "center", paddingLeft: 22 }}>
+          <Text style={text(fonts.small, { weight: "600", color: colors.replyActionInk })}>
+            {expanded ? "收起" : partial ? `查看已载入的 ${steps.length} 步（共 ${total} 步）` : `全部 ${total} 步`}
+          </Text>
+        </Pressable>}
+      </>}
+    </View>;
+  }
   // Legacy ledgers used the same generic label for discovery and real calls.
   const ambiguous = steps.some(s => s.label === "调用工具");
   const summary = current.label === STOP_REQUEST_STEP && current.state === "succeeded" ? stepStatus(current)

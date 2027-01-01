@@ -57,7 +57,8 @@ export interface DispatchCatalog {
 export declare class ExecutionTargets {
     #private;
     readonly expiresAt: number;
-    constructor(context: Context);
+    readonly planItem?: number;
+    constructor(context: Context, planItem?: number);
     private scope;
     assertCurrent(): void;
     options(): {
@@ -71,6 +72,8 @@ export declare class ExecutionTargets {
         version?: string;
         epoch?: string;
     }[];
+    /** A model may point into the current request, never supply new routing instructions. */
+    forPlan(intents: readonly string[]): ExecutionTargets[];
     resolve(raw: unknown): Promise<ExecutionTargetResult>;
     private discover;
     verify(targetRef: string, selected?: boolean): Promise<ExecutionOption>;

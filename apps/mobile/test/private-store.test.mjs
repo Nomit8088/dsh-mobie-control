@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { BOT_CAP_CORE, BOT_CAP_THREADS, BOT_CAP_PRIVATE_RECORDS, BOT_CAP_PRIVATE_APPROVAL, BOT_CAP_TURN_STATUS, makeBotPushEventId } from "@dsh-mobile/protocol";
+import { BOT_CAP_CORE, BOT_CAP_THREADS, BOT_CAP_PRIVATE_RECORDS, BOT_CAP_PRIVATE_APPROVAL, BOT_CAP_PRIVATE_REVISE, BOT_CAP_TURN_STATUS, makeBotPushEventId } from "@dsh-mobile/protocol";
 
 process.env.EXPO_PUBLIC_CETUS_PRIVATE_CHAT_V2 = "1";
 const { createTaskHarness, waitFor, sha256Hex } = await import("./support/bot-task-harness.mjs");
@@ -15,11 +15,11 @@ const pending = () => ({ confirmId: "cf1", toolCallId: "call1", turnId, argsDige
 const op = { operationId: "op_AAECAwQFBgcICQoLDA0ODw", source, revision: 2, at: Date.now(), label: "工具步骤", total: 1, truncated: false,
   steps: [{ toolCallId: "call1", label: "查询", order: 1, revision: 1, state: "failed", retryable: true }] };
 
-async function fixture(t, { cards = [], operations = [], handler, storeOptions } = {}) {
+async function fixture(t, { cards = [], operations = [], handler, storeOptions, revise = false } = {}) {
   const h = await createTaskHarness(t, {
     storeOptions,
-    caps: [BOT_CAP_CORE, BOT_CAP_THREADS, BOT_CAP_TURN_STATUS, BOT_CAP_PRIVATE_RECORDS, BOT_CAP_PRIVATE_APPROVAL],
-    markers: { threadsSummary: { activeThreadId: threadId, totalCount: 2 }, turnStatus: true, privateRecords: true, privateApproval: true },
+    caps: [BOT_CAP_CORE, BOT_CAP_THREADS, BOT_CAP_TURN_STATUS, BOT_CAP_PRIVATE_RECORDS, BOT_CAP_PRIVATE_APPROVAL, ...(revise ? [BOT_CAP_PRIVATE_REVISE] : [])],
+    markers: { threadsSummary: { activeThreadId: threadId, totalCount: 2 }, turnStatus: true, privateRecords: true, privateApproval: true, ...(revise && { privateRevise: true }) },
   });
   h.setHandler(({ method, args }, reply, fail, ws) => {
     if (handler?.(method, args, reply, fail, ws)) return true;
@@ -174,6 +174,73 @@ test("A13 retry binds a new request to a failed read and never sends a text prom
   assert.equal(h.calls("bot/turn/send").length, 0);
 });
 
+for (const mode of ["live", "detached"]) test(`V3 signed connection edits the same ${mode} request twice, then sends only the reviewed revision`, async t => {
+  const cards = [{ ...pending(), mode }];
+  let body = "原文";
+  const detail = () => ({ schemaVersion: 1, card: cards[0], complete: true, details: [{ label: "评论全文", value: body }], editable: [{ key: "body", value: body }] });
+  const h = await fixture(t, { cards, revise: true, handler(method, args, reply) {
+    if (method === "bot/private/card") reply(detail());
+    else if (method === "bot/private/revise") {
+      body = args.changes?.[0]?.value ?? "模型改写";
+      cards[0] = { ...cards[0], revision: args.expectedRevision + 1, argsDigest: String(args.expectedRevision).repeat(64) };
+      reply(detail());
+    } else if (method === "bot/private/decide") {
+      cards[0] = { ...cards[0], revision: 4, decision: "approved", execution: "waiting" };
+      reply({ schemaVersion: 1, operationId: args.operationId, card: cards[0] });
+    } else return false;
+    return true;
+  } });
+  const first = (await h.store.loadPrivateCard("cf1")).card;
+  assert.strictEqual(first, h.active().privateCards[0]);
+  const changes = [{ key: "body", value: "本人修改" }];
+  assert.equal(await h.store.revisePrivateCard(first, { changes, confirmId: "another" }), null);
+  if (mode === "live") {
+    assert.equal(await h.store.revisePrivateCard(first, { changes }), null);
+    const { confirmId, toolCallId, turnId, argsDigest, title, expiresAt } = first;
+    const confirmation = { confirmId, toolCallId, turnId, argsDigest, title, expiresAt, createdAt: Date.now(),
+      summary: "新增评论", toolName: "bot_gitlab_write", argsPreview: { request: { body } } };
+    [...h.activeSockets][0].send(JSON.stringify({ t: "bot/confirm/request", turnId, threadId, seq: 1, confirmation }));
+    await waitFor(() => h.active()?.pendingConfirmations.length === 1);
+  }
+  const approve = card => h.store.decidePrivateCard(card, { approved: true });
+  const [second, overlap, raced] = await Promise.all([h.store.revisePrivateCard(first, { changes }), h.store.revisePrivateCard(first, { changes }), approve(first)]);
+  assert.equal(overlap, null);
+  assert.equal(raced, false);
+  assert.equal(second.editable[0].value, "本人修改");
+  assert.strictEqual(second.card, h.active().privateCards[0]);
+  const third = await h.store.revisePrivateCard(second.card, { prompt: "改成简短的回复" });
+  assert.equal(third.editable[0].value, "模型改写");
+  await h.store.refreshPrivateRecords();
+  assert.strictEqual(third.card, h.active().privateCards[0]);
+  assert.equal(await approve(first), false);
+  assert.equal(await approve(second.card), false);
+  assert.deepEqual(h.calls("bot/private/revise").map(({ confirmId, argsDigest, expectedRevision }) => [confirmId, argsDigest, expectedRevision]),
+    [["cf1", first.argsDigest, 1], ["cf1", second.card.argsDigest, 2]]);
+  assert.deepEqual(h.calls("bot/private/decide"), []);
+  assert.equal(await approve(third.card), true);
+  assert.deepEqual(h.calls("bot/private/decide").map(a => [a.argsDigest, a.expectedRevision, a.decision]), [[third.card.argsDigest, 3, { approved: true, grantScope: "once" }]]);
+  await h.store.selectThread("thr_second");
+  assert.equal(await h.store.revisePrivateCard(third.card, { changes }), null);
+  assert.equal(h.calls("bot/private/revise").length, 2);
+});
+
+test("V3 an explicit stale decision cannot lock a verified replacement revision", async t => {
+  const cards = [pending()];
+  const h = await fixture(t, { cards, handler(method, args, reply, fail) {
+    if (method !== "bot/private/decide") return false;
+    cards[0] = { ...cards[0], revision: 2, argsDigest: "e".repeat(64) };
+    fail("confirm/mismatch", "changed");
+    return true;
+  } });
+  const before = (await h.store.loadPrivateCard("cf1")).card;
+  assert.equal(await h.store.decidePrivateCard(before, { approved: true }), false);
+  assert.equal(h.active().privateCards[0].revision, 2);
+  assert.equal(h.storage.map.has(PRIVATE_REQUESTS_KEY), false);
+  assert.deepEqual(h.active().privateChecking, []);
+  assert.equal(await h.store.decidePrivateCard(before, { approved: true }), false);
+  assert.equal(h.calls("bot/private/decide").length, 1);
+});
+
 test("A14 incomplete proof, failed storage and double clicks cannot dispatch, lost reply is looked up once per refresh", async t => {
   const cards = [pending()];
   const h = await fixture(t, { cards, handler(method, args, reply, fail) {
@@ -195,6 +262,13 @@ test("A14 incomplete proof, failed storage and double clicks cannot dispatch, lo
   await waitFor(() => h.calls("bot/private/lookup").length);
   const [decide] = h.calls("bot/private/decide");
   assert.equal(h.calls("bot/private/lookup")[0].operationId, decide.operationId);
+  await waitFor(() => h.calls("bot/private/card").length >= 2);
+  const start = h.rpcCalls.length;
+  await h.store.verifyPrivateDecision("another");
+  await h.store.verifyPrivateDecision(card.confirmId);
+  assert.deepEqual(h.rpcCalls.slice(start).map(c => c.method), ["bot/private/lookup", "bot/private/card"]);
+  assert.equal(h.calls("bot/private/lookup").at(-1).operationId, decide.operationId);
+  assert.equal(h.calls("bot/private/card").at(-1).confirmId, card.confirmId);
   assert.equal(await approve(), false);
   assert.equal(h.calls("bot/private/decide").length, 1);
   const raw = h.storage.map.get(PRIVATE_REQUESTS_KEY);

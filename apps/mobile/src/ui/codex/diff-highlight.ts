@@ -89,6 +89,13 @@ export function diffLanguageForPath(path: string): string | null {
   return language && Prism.languages[language] ? language : null;
 }
 
+/** Accept language names as well as file extensions, limited to the bundled grammars. */
+export function fencedCodeLanguage(label: string): string | null {
+  const name = label.trim().toLowerCase();
+  if (Object.values(EXTENSION_LANGUAGES).includes(name)) return name;
+  return Object.hasOwn(EXTENSION_LANGUAGES, name) ? EXTENSION_LANGUAGES[name]! : null;
+}
+
 function mapPrismType(type: string, alias?: string | readonly string[]): SyntaxTokenKind {
   const names = [type, ...(typeof alias === "string" ? [alias] : alias ?? [])];
   for (const name of names) {

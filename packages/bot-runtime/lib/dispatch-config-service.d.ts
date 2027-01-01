@@ -103,12 +103,26 @@ type StoredTargetChoice = {
     workspaceName: string;
     sessionName?: string;
 };
+type VerifiedDispatchItem = StoredTargetChoice & {
+    instruction: string;
+    title?: string;
+    recommendedPick?: {
+        provider?: string;
+        model: string;
+        reasoningEffort?: string;
+    };
+};
+export type VerifiedDispatchChoice = VerifiedDispatchItem & {
+    additionalItems?: readonly (VerifiedDispatchItem & {
+        dependsOn: readonly number[];
+    })[];
+};
 export declare class DispatchConfigService {
     #private;
     private readonly deps;
     constructor(deps: DispatchConfigServiceDeps);
     get hasActiveWork(): boolean;
-    close(): void;
+    close(): Promise<void>;
     private createPersonalConsumer;
     private assertAccess;
     /** Lookup helper for `bot/private/lookup` dispatch namespaces. */
@@ -118,6 +132,7 @@ export declare class DispatchConfigService {
     private currentPending;
     private canReadPreview;
     private requirePreview;
+    private visibleCard;
     private canReadIntent;
     workSource(session: BotAuthenticatedSession): import("./work-read.ts").WorkSource & {
         check(): void;
@@ -133,7 +148,25 @@ export declare class DispatchConfigService {
     private wireTask;
     /** Tasks projection embedded in `bot/private/records` when `dispatchConfig` is negotiated. */
     tasksForRecords(session: BotAuthenticatedSession, topic: BotPrivateTopic, limit?: number): DispatchWireTask[];
+    /** A whole-work preference also covers visible previews still waiting for a dependency. */
+    tasksForFollow(session: BotAuthenticatedSession, threadId: string): {
+        turn: string;
+        previews: Set<string>;
+        attempts: {
+            hostId: string;
+            attemptId: string;
+        }[];
+    } | undefined;
     rpc(session: BotAuthenticatedSession, method: BotDispatchConfigMethod, raw: unknown, signal: AbortSignal): Promise<unknown>;
+    private readPlan;
+    private controlPlan;
+    private trackPlan;
+    private advancePlan;
+    /** A restart loses watch sockets. Rebind only to the same authenticated device, never replay a claimed write. */
+    tick(peers: Iterable<{
+        closed: boolean;
+        session?: BotAuthenticatedSession | null;
+    }>): void;
     /** Public helper used by `reply-action-service.ts` to issue a real `kind: "dispatch"` origin. */
     createDispatchOriginFromMessage(session: BotAuthenticatedSession, topic: BotPrivateTopic, operationId: string, turnId: string, userMessageId: string): {
         originRef: string;
@@ -156,15 +189,7 @@ export declare class DispatchConfigService {
     } | null;
     verifyDelivery(session: BotAuthenticatedSession, topic: BotPrivateTopic, dispatchId: string, attemptId: string, signal: AbortSignal): Promise<string | undefined>;
     /** Open the adjustable confirmation sheet for a target the turn already verified. Does not create a session. */
-    presentVerified(session: BotAuthenticatedSession, topic: BotPrivateTopic, turnId: string, userMessageId: string, choice: StoredTargetChoice & {
-        instruction?: string;
-        title?: string;
-        recommendedPick?: {
-            provider?: string;
-            model: string;
-            reasoningEffort?: string;
-        };
-    }, signal: AbortSignal): Promise<{
+    presentVerified(session: BotAuthenticatedSession, topic: BotPrivateTopic, turnId: string, userMessageId: string, choice: VerifiedDispatchChoice, signal: AbortSignal): Promise<{
         status: "opened";
         originRef: string;
         originRevision: number;
@@ -189,6 +214,7 @@ export declare class DispatchConfigService {
     private resolveTargetRef;
     private handlePrepare;
     private materializePreview;
+    private buildPreview;
     private handlePreview;
     private handleModels;
     private handleRevise;
@@ -196,6 +222,7 @@ export declare class DispatchConfigService {
     private executeConfirmedOrdinary;
     private executeConfirmedPersonal;
     private handleDismiss;
+    private readProgress;
     private handleInspect;
     private handleCalls;
     private handlePersonalInspect;

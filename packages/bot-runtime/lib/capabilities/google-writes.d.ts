@@ -26,6 +26,7 @@ export interface ConnectorPreparedApproval {
     readonly binding: Record<string, unknown>;
     readonly connectorBinding: ConnectorWriteCardBinding;
 }
+export type StageApproval = (commit: () => void) => void;
 export interface ConnectorWriteCardBinding {
     readonly kind: "google_calendar" | "google_gmail" | "google_drive" | "qq_mail" | "github" | "feishu" | "mcp";
     readonly app: string;
@@ -61,7 +62,7 @@ export declare function createGoogleCalendarWriteTool(params: {
     readonly now: () => number;
     readonly calendarWrite: GoogleCalendarWriteAdapter;
 }): (import("@mastra/core/tools").Tool<Record<string, unknown>, unknown, unknown, unknown, import("@mastra/core/tools").ToolExecutionContext<unknown, unknown, unknown>, "bot_google_calendar_write", unknown> & {
-    prepareConnectorApproval: (rawArgs: unknown, toolCallId?: string) => Promise<ConnectorPreparedApproval>;
+    prepareConnectorApproval: (rawArgs: unknown, toolCallId?: string, stage?: StageApproval) => Promise<ConnectorPreparedApproval>;
 }) | null;
 export interface GoogleGmailWriteAdapter {
     readonly allowedActions: readonly ("create_draft" | "send")[];
@@ -84,7 +85,7 @@ export declare function createGoogleGmailWriteTool(params: {
     readonly now: () => number;
     readonly gmailWrite: GoogleGmailWriteAdapter;
 }): (import("@mastra/core/tools").Tool<Record<string, unknown>, unknown, unknown, unknown, import("@mastra/core/tools").ToolExecutionContext<unknown, unknown, unknown>, "bot_google_gmail_write", unknown> & {
-    prepareConnectorApproval: (rawArgs: unknown, toolCallId?: string) => Promise<ConnectorPreparedApproval>;
+    prepareConnectorApproval: (rawArgs: unknown, toolCallId?: string, stage?: StageApproval) => Promise<ConnectorPreparedApproval>;
 }) | null;
 export interface GoogleDriveWriteAdapter {
     readonly allowedActions: readonly "create_file"[];
@@ -115,5 +116,5 @@ export declare function createGoogleDriveWriteTool(params: {
     mimeType: "text/plain" | "text/markdown" | "text/csv" | "application/vnd.google-apps.document";
     parentId?: string | undefined;
 }, unknown, unknown, unknown, import("@mastra/core/tools").ToolExecutionContext<unknown, unknown, unknown>, "bot_google_drive_write", unknown> & {
-    prepareConnectorApproval: (rawArgs: unknown, toolCallId?: string) => Promise<ConnectorPreparedApproval>;
+    prepareConnectorApproval: (rawArgs: unknown, toolCallId?: string, stage?: StageApproval) => Promise<ConnectorPreparedApproval>;
 }) | null;

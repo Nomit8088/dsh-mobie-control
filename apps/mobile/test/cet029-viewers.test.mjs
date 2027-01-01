@@ -131,10 +131,10 @@ test("only confirmed live Bot operation pulses, takeover and yielding stop the s
   }
 });
 
-async function modal() {
+async function modal(pendingConfirmations = []) {
   const calls = [], notices = [], scripts = [];
   const props = {
-    currentBotId: "test", pendingConfirmations: [], streaming: { tools: [], text: "" }, stateMode: "bot_active",
+    currentBotId: "test", pendingConfirmations, streaming: { tools: [], text: "" }, stateMode: "bot_active",
     computer: { enabled: true, botEnabled: true, tccReady: true, daemonOnline: true, screenLocked: false, controlMode: "bot_active" },
     onToast: message => notices.push(message),
     botStore: {
@@ -162,8 +162,35 @@ async function modal() {
   assert.equal(button("接管电脑").disabled, true);
   frame({ t: "viewer/painted", source: "desktop" });
   assert.equal(button("接管电脑").disabled, false);
-  return { props, calls, notices, scripts, frame, button };
+  return { props, calls, notices, scripts, frame, button, render };
 }
+
+test("fullscreen decisions stay on the original card and disappear on lock, takeover and disconnection", async () => {
+  const card = id => ({ confirmation: { confirmId: id, turnId: 't', toolCallId: id, argsDigest: 'hash' } });
+  const { render, props } = await modal([card('a'), card('b')]);
+  const original = () => render().find(n => n.type === 'BotConfirmationCard');
+  assert.equal(original().props.privateChat, true);
+  props.pendingConfirmations.shift();
+  assert.equal(original(), undefined);
+  props.approval = jsx('Decision', {});
+  const shown = () => render().some(n => n.type === 'Decision');
+  assert.equal(shown(), true);
+  props.computer.screenLocked = true;
+  assert.equal(shown(), false);
+  // Locking destroys the viewer. Each transition starts with a new live screen.
+  for (const action of ['offline', 'takeover']) {
+    const m = await modal();
+    m.props.approval = jsx('Decision', {});
+    assert.ok(m.render().some(n => n.type === 'Decision'));
+    if (action === 'offline') m.props.computer.daemonOnline = false;
+    else {
+      m.button('接管电脑').onPress();
+      assert.ok(!m.render().some(n => n.type === 'Decision'));
+      m.frame({ t: 'viewer/state', mode: 'human_takeover' });
+    }
+    assert.ok(!m.render().some(n => n.type === 'Decision'));
+  }
+});
 
 test("emergency stop supersedes takeover without accepting a late RPC or activating input", async () => {
   const { props, button, calls, scripts, notices, frame } = await modal();

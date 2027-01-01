@@ -130,18 +130,25 @@ function fixture(cards) {
   return { active, store, props: { cards, store, turnId } };
 }
 
-test('CET-057 生产组件切换多项待办、打开指定详情、过期与失联时不再提交', () => {
+test('V3 每笔人工请求在最后一项处理后仍保留原来位置和顺序', () => {
+  const { draw, PrivateApprovalCard } = renderers();
+  const before = [card(1, true), card(2, true)].map(({ review, ...rest }) => rest);
+  const after = before.map((item, i) => ({ ...item, decision: 'declined', execution: 'not_executed', revision: 2, updatedAt: now + 10 - i }));
+  const op = operation(before);
+  assert.deepEqual(project(before, [op]).map(row => row.key), project(after, [op]).map(row => row.key));
+  const { props } = fixture(after);
+  assert.deepEqual(draw(props).filter(n => n.type === PrivateApprovalCard).map(n => n.props.confirmId), ['c1', 'c2']);
+});
+
+test('CET-057 生产组件逐笔展示多项待办、保留已核实位置、过期与失联时不再提交', () => {
   const { draw, PrivateApprovalCard, PrivateApprovalDetails, render } = renderers();
   const { active, props } = fixture([card(1, true), card(2, true), card(3)]);
-  const current = () => draw(props).find(n => n.type === PrivateApprovalCard);
-  assert.equal(current().props.confirmId, 'c1');
-  draw(props).find(n => n.props.accessibilityLabel?.startsWith('切换待确认')).props.onPress();
-  assert.equal(current().props.confirmId, 'c2');
-  const buttons = () => nodes(render(PrivateApprovalCard, current().props));
-  buttons().find(n => n.props.label === '拒绝').props.onPress();
-  assert.equal(buttons().find(n => n.type === PrivateApprovalDetails).props.rejecting, true);
+  const current = () => draw(props).filter(n => n.type === PrivateApprovalCard).map(n => n.props.confirmId);
+  assert.deepEqual(current(), ['c1', 'c2']);
+  const fold = () => draw(props).find(n => n.props.accessibilityLabel?.startsWith('相关操作')).props.onPress();
+  fold(); assert.deepEqual(current(), []); fold();
   active.privateChecking = ['c2'];
-  assert.equal(current().props.confirmId, 'c1');
+  assert.deepEqual(current(), ['c1', 'c2']);
   active.privateServerOffset = 200000;
   assert.deepEqual(pendingApprovalIds(active, []), []);
   assert.equal(approvalOptions(active, { card: props.cards[0], complete: true, details: [{}] }).canApprove, false);
@@ -149,7 +156,7 @@ test('CET-057 生产组件切换多项待办、打开指定详情、过期与失
   assert.deepEqual(draw(props), []);
 });
 
-test('CET-057 逐项拒绝只提交选中请求与原因，审核范围变化后旧的二次确认失效', async () => {
+test('CET-057 逐项拒绝只提交选中请求，审核范围变化后旧预览立即失效', async () => {
   for (const reject of [true, false]) {
     const { draw, PrivateApprovalCard, PrivateApprovalDetails, render } = renderers();
     const { active, props, store } = fixture([card(1, true), card(2, true)]);
@@ -157,39 +164,42 @@ test('CET-057 逐项拒绝只提交选中请求与原因，审核范围变化后
     store.loadPrivateCard = async id => ({ card: active.privateCards.find(c => c.confirmId === id),
       details: [{ label: '原操作', value: '筛选议题' }], complete: true });
     store.decidePrivateCard = async (card, decision) => { writes.push([card.confirmId, decision]); return false; };
-    draw(props).find(n => n.props.accessibilityLabel?.startsWith('切换待确认')).props.onPress();
-    const chosen = draw(props).find(n => n.type === PrivateApprovalCard);
+    const chosen = draw(props).find(n => n.type === PrivateApprovalCard && n.props.confirmId === 'c2');
     const buttons = () => nodes(render(PrivateApprovalCard, chosen.props));
-    buttons().find(n => n.props.label === (reject ? '拒绝' : '核对并允许')).props.onPress();
+    const inline = buttons().find(n => n.type?.name === 'DecisionControls');
+    const choices = () => nodes(render(inline.type, inline.props));
+    assert.equal(choices().some(n => n.props.label === '允许'), false);
+    if (reject) {
+      const deny = choices().find(n => n.props.label === '拒绝').props.onPress;
+      await Promise.all([deny(), deny()]);
+      assert.deepEqual(writes, [['c2', { approved: false }]]);
+      assert.ok(!buttons().some(n => n.type === PrivateApprovalDetails));
+      continue;
+    }
+    choices().find(n => n.props.label === '核对操作').props.onPress();
     const detail = buttons().find(n => n.type === PrivateApprovalDetails);
     render(detail.type, detail.props);
     await Promise.resolve();
     const controls = nodes(render(detail.type, detail.props)).find(n => n.type?.name === 'DecisionControls');
     const actions = () => nodes(render(controls.type, controls.props));
     assert.deepEqual(writes, []);
-    if (reject) {
-      actions().find(n => n.props.onChangeText).props.onChangeText('  暂不筛选  ');
-      assert.ok(!actions().some(n => n.props.label === '允许一次'));
-      await actions().find(n => n.props.label === '确认拒绝').props.onPress();
-      assert.deepEqual(writes, [['c2', { approved: false, reason: '暂不筛选' }]]);
-    } else {
-      const send = actions().find(n => n.props.label === '再次确认 · 允许一次').props.onPress;
-      const item = active.privateCards[1];
-      active.privateCards = [active.privateCards[0], { ...item, review: { ...item.review, hostId: 'Mac2' } }];
-      await send();
-      assert.deepEqual(writes, []);
-    }
+    const send = actions().find(n => n.props.label === '允许').props.onPress;
+    const item = active.privateCards[1];
+    active.privateCards = [active.privateCards[0], { ...item, review: { ...item.review, hostId: 'Mac2' } }];
+    await send();
+    assert.deepEqual(writes, []);
   }
 });
 
 test('CET-057 双待办拒绝一项后，异常标明原目标，剩余请求仍可处理', () => {
-  const { draw, PrivateApprovalCard, PrivateApprovalDetails } = renderers();
+  const { draw, PrivateApprovalCard, PrivateApprovalDetails, render } = renderers();
   const { props } = fixture([card(19, true), { ...card(20, true), decision: 'declined', execution: 'not_executed' }]);
   const tree = draw(props);
   assert.equal(tree.find(n => n.type === PrivateApprovalCard).props.confirmId, 'c19');
-  assert.doesNotMatch(tree.find(n => n.props.accessibilityLabel?.startsWith('操作记录')).props.accessibilityLabel, /已拒绝/);
-  tree.find(n => n.props.accessibilityLabel === '查看另一项，议题 #20，已拒绝').props.onPress();
-  assert.equal(draw(props).find(n => n.type === PrivateApprovalDetails).props.confirmId, 'c20');
+  const done = tree.find(n => n.type === PrivateApprovalCard && n.props.confirmId === 'c20');
+  const receipt = () => nodes(render(done.type, done.props));
+  receipt().find(n => n.props.accessibilityLabel?.includes('议题 #20，已拒绝')).props.onPress();
+  assert.equal(receipt().find(n => n.type === PrivateApprovalDetails).props.confirmId, 'c20');
 });
 
 test('CET-057 同卡非首项通知只在指定详情真正可见后确认，不测量邻项', t => {

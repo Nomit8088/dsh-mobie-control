@@ -149,6 +149,19 @@ const topicThreadId = `t:bot:account:ct_${"a".repeat(32)}`;
 const topic = { threadId: topicThreadId, title: "任务甲", archived: true, pinned: false, isMain: false, messageCount: 0 };
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
+test("V3 话题列表优先摘要，保留当前和主话题，其他话题可归档和删除", () => {
+  const sheet = mount("BotThreadsSheet");
+  const item = { threadId: "t:bot:account:manual123", title: "官网改版", messageCount: 5, summary: "窄屏导航的三个断点", lastMessageAt: 50 };
+  const main = { threadId: "main", title: "主话题", isMain: true, messageCount: 0 };
+  const render = (activeThreadId, canMutate = true) => sheet({ visible: true, canMutate, activeThreadId, threads: [item, main] });
+  const current = render(item.threadId);
+  assert.equal(button(current, "新话题").variant, "brand");
+  assert.match(text(current), /话题列表.*官网改版5 条记录 · 窄屏导航的三个断点.*主话题0 条记录 · 暂无消息/);
+  assert.doesNotMatch(text(current), /删除|最近|置顶归档/);
+  assert.match(text(render(main.threadId)), /重命名置顶归档删除/);
+  assert.doesNotMatch(text(render(main.threadId, false)), /重命名|删除|置顶/);
+});
+
 test("T09/T10 任务话题不会当作普通聊天，隐藏时不泄露标题或计数，继续、置顶、确认删除各做一次", async () => {
   const sheet = mount("BotThreadsSheet");
   const calls = [];

@@ -4,6 +4,21 @@ export declare const BOT_CAP_COORD_VIEW = "bot/v1/coord-view";
 export declare const BOT_CAP_COORD_TOPICS = "bot/v1/coord-topics";
 /** Optional P6 plan projection and per-item cancellation. */
 export declare const BOT_CAP_COORD_PLAN = "bot/v1/coord-plan";
+export declare const BOT_CAP_CHAT_FOLLOW = "bot/v1/chat-follow";
+export declare const BOT_CHAT_FOLLOW_CHANGED = "chat_follow";
+export declare const BOT_CHAT_FOLLOW_LIMIT = 128;
+export type BotFollowMode = "off" | "quiet" | "key" | "detail" | "inherit";
+/** Opaque presentation keys. Neither a dispatch address nor an authorization. */
+export interface BotFollowChange {
+    target: string;
+    mode: BotFollowMode;
+    at: number;
+}
+export interface BotFollowSnapshot {
+    threadId: string;
+    revision: number;
+    changes: BotFollowChange[];
+}
 /** With zero revision and sequence, invalidate only the cross-topic projection. */
 export declare const BOT_COORD_TOPICS_RESET = "topics";
 export declare const BOT_COORD_TOPICS_CHANGED = "topics_changed";
@@ -11,7 +26,7 @@ export declare const BOT_CAP_TASK_PUSH = "bot/v1/task-push";
 export declare const BOT_COORD_DEFAULT_LIMIT = 20;
 export declare const BOT_COORD_MAX_LIMIT = 50;
 export declare const BOT_COORD_PAGE_BYTES: number;
-export declare const BOT_COORD_RPC_METHODS: readonly ["bot/dispatch/pending", "bot/dispatch/decide", "bot/coord/list", "bot/coord/get", "bot/coord/events", "bot/coord/watch", "bot/coord/topic", "bot/coord/plan", "bot/coord/hold", "bot/coord/cancel"];
+export declare const BOT_COORD_RPC_METHODS: readonly ["bot/dispatch/pending", "bot/dispatch/decide", "bot/coord/list", "bot/coord/get", "bot/coord/events", "bot/coord/watch", "bot/coord/topic", "bot/coord/plan", "bot/coord/hold", "bot/coord/cancel", "bot/coord/follow"];
 export type BotCoordMethod = typeof BOT_COORD_RPC_METHODS[number];
 export declare function isBotCoordMethod(method: unknown): method is BotCoordMethod;
 interface Thread {
@@ -71,6 +86,14 @@ export interface BotCoordRpcArgsMap {
     "bot/coord/watch": Thread & {
         enabled: boolean;
     };
+    "bot/coord/follow": Thread & ({
+        action: "get";
+    } | {
+        action: "set";
+        expectedRevision: number;
+        target: string;
+        mode: BotFollowMode;
+    });
     "bot/coord/plan": Thread & {
         goalId: string;
     };
@@ -178,6 +201,7 @@ export interface BotCoordResults {
     "bot/coord/watch": {
         enabled: boolean;
     };
+    "bot/coord/follow": BotFollowSnapshot;
     "bot/coord/plan": {
         goalId: string;
         revision: number;

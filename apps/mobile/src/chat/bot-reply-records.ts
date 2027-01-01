@@ -77,7 +77,11 @@ export function privateRecordRows(rows: BotTranscriptRow[], messages: ReadonlyMa
       buckets.set(host, bucket);
     }
     for (const [host, approvals] of buckets) {
-      approvals.sort((a, b) => a.updatedAt - b.updatedAt || a.confirmId.localeCompare(b.confirmId));
+      // Decision/preview updates move updatedAt. A request must retain its original slot.
+      const steps = operations.find(op => turnKey(op.source) === identity)?.steps;
+      const order = new Map(steps?.map(step => [step.toolCallId, step.order]));
+      approvals.sort((a, b) => (order.get(a.toolCallId) ?? Infinity) - (order.get(b.toolCallId) ?? Infinity)
+        || a.expiresAt - b.expiresAt || a.confirmId.localeCompare(b.confirmId));
       const pending = approvals.find(c => c.decision === "pending");
       const { turnId, confirmId } = pending ?? approvals.at(-1)!;
       const key = approvals.length === 1 && !approvals[0]!.review ? `confirm:${confirmId}` : `approvals:${identity}:${host}`;
@@ -90,7 +94,7 @@ export function privateRecordRows(rows: BotTranscriptRow[], messages: ReadonlyMa
   const emit = (row: BotTranscriptRow) => {
     const attached = extra.get(row.key);
     const summary = row.kind === "message" && messages.get(row.key)?.role === "assistant"
-      && attached?.some(child => child.approvals && !child.pending && (child.approvals.length > 1 || child.approvals[0]?.review));
+      && attached?.some(child => !child.pending && child.approvals?.some(card => card.review));
     const content = grouped.has(row.key) ? { ...row, groupedSteps: true } : row;
     if (summary) result.push(content);
     if (attached) for (const child of attached) {
@@ -102,22 +106,26 @@ export function privateRecordRows(rows: BotTranscriptRow[], messages: ReadonlyMa
     }
     if (!summary) result.push(content);
   };
-  let next = 0, previous = "";
-  function dateBreak(label: string) {
-    if (previous && label !== previous) result.push({ key: `date:${previous}:${result.at(-1)?.key}`, kind: "date", date: previous });
+  let next = 0, previous = "", firstTime = "";
+  const today = new Date().toLocaleDateString();
+  function dateBreak(date?: Date) {
+    const label = date?.toLocaleDateString() ?? "";
+    if (previous && label !== previous) result.push({ key: `date:${previous}:${result.at(-1)?.key}`, kind: "date",
+      date: `${previous === today ? "今天" : previous} ${firstTime}` });
     previous = label;
+    if (date) firstTime = `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
   }
   for (const row of rows) {
     if (row.confirmId && cardRows.has(row.confirmId)) continue;
     const message = row.messageId && messages.get(row.messageId);
     if (message) {
-      dateBreak(new Date(message.createdAt).toLocaleDateString());
+      dateBreak(new Date(message.createdAt));
       while (next < standalone.length && standalone[next]!.at >= message.createdAt) emit(standalone[next++]!.row);
     }
     const turnId = turns.get(row.key);
     emit(turnId ? { ...row, turnId } : row);
   }
   while (next < standalone.length) emit(standalone[next++]!.row);
-  dateBreak("");
+  dateBreak();
   return result;
 }

@@ -3,7 +3,7 @@ import type { BotDshRequestScope } from './bot-dsh-transport.ts';
 import type { CordisEventTrace, CordisSessionEventLike, TaskAgentLike, TaskSessionLike } from './task-cordis-host.ts';
 import { type WorkTimeline } from './work-observation.ts';
 import type { LocalEnvironment } from './workspace-environment.ts';
-export declare function dispatchRpcId(scope: BotDshRequestScope, requestId: string): string;
+export declare function dispatchRpcId(scope: Pick<BotDshRequestScope, 'accountId' | 'nodeId'>, requestId: string): string;
 interface Host {
     resolve(id: string): Promise<unknown>;
     agent(id: string): TaskAgentLike | undefined;

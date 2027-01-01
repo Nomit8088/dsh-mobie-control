@@ -123,6 +123,8 @@ knowledgeRepositories:
 
 ## 普通派发只读观察
 
+带原请求号的 Timeline 读取由[协作适配器](../../packages/dsh-mobile-bridge/src/collaboration.ts)核对绑定、派发原号、执行轮次和成功写入任务树的事件。活跃树属于其他回合时不能借用其进度。阶段只取可关联的活跃叶任务标题。运行证据供节点内部核对，模型查询沿用原摘要。只读观察不唤醒冷会话，不提交操作。用[跨轮专项](../../packages/dsh-mobile-bridge/test/v3-timeline.test.mjs)检查旧树残留、清单达成及证据缺失。
+
 [观察适配器](../../packages/dsh-mobile-bridge/src/dispatch-observation.ts)在发送前将原 RPC、授权范围摘要、会话、内容摘要和起始位置登记到 `dispatch-observation.sqlite`。查证需稳定事件快照，核对原消息与轮次，结束时确认保存成功。无法证明时退回静态回执。用 `node --test packages/dsh-mobile-bridge/test/p4-observe.test.mjs` 验证跨主体和迟到请求。
 
 ## 会话模型目录

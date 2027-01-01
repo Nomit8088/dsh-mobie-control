@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { BotError, BOT_COORD_DEFAULT_LIMIT, BOT_COORD_PAGE_BYTES, BOT_PUSH_EVENT_LIFETIME_MS, botValueCanonicalJson, isBotThreadTitle, makeBotPushEventId, parseBotCoordResult } from "@dsh-mobile/protocol";
+import { BotError, BOT_COORD_DEFAULT_LIMIT, BOT_COORD_PAGE_BYTES, BOT_PUSH_EVENT_LIFETIME_MS, botValueCanonicalJson, isBotThreadTitle, BOT_CHAT_FOLLOW_LIMIT, makeBotPushEventId, parseBotCoordResult } from "@dsh-mobile/protocol";
 import { CoordTopics, coordOwner as owner } from "./coord-topics.js";
 const uid = (prefix) => prefix + randomBytes(16).toString("hex");
 const sha = (data) => createHash("sha256").update(data).digest("hex");
@@ -40,6 +40,8 @@ export class CoordLedger {
         CREATE INDEX IF NOT EXISTS coord_expiry ON pending_dispatch(state,expiresAt);
         CREATE TABLE IF NOT EXISTS coord_operation(scope TEXT NOT NULL,operationId TEXT NOT NULL,argsDigest TEXT NOT NULL,result TEXT NOT NULL,
           expiresAt INTEGER NOT NULL,PRIMARY KEY(scope,operationId)) STRICT;
+        CREATE TABLE IF NOT EXISTS chat_follow(scope TEXT NOT NULL,threadId TEXT NOT NULL,target TEXT NOT NULL,
+          revision INTEGER NOT NULL,changes TEXT NOT NULL,PRIMARY KEY(scope,threadId,target)) STRICT;
         CREATE TABLE IF NOT EXISTS report_outbox(eventId TEXT PRIMARY KEY,itemId TEXT NOT NULL REFERENCES coord_item ON DELETE CASCADE,
           kind TEXT NOT NULL,occurredAt INTEGER NOT NULL,expiresAt INTEGER NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,
           nextAt INTEGER NOT NULL,status TEXT NOT NULL) STRICT;
@@ -144,6 +146,10 @@ export class CoordLedger {
           AND (? IS NULL OR json_extract(scope,'$[2]')=?)`).run(account, bot, bot);
             }
             this.db.prepare(`DELETE FROM coord_goal WHERE goalId IN (${goals})`).run(...args);
+            const filter = `json_extract(scope,'$[1]')=? AND (? IS NULL OR json_extract(scope,'$[2]')=?)`;
+            if (thread)
+                this.db.prepare(`UPDATE chat_follow SET revision=revision+1 WHERE ${filter} AND target='bot'`).run(account, bot, bot);
+            this.db.prepare(`DELETE FROM chat_follow WHERE ${filter} AND (? IS NULL OR threadId=?)`).run(...args);
             if (bot && thread)
                 this.cancelErase(bot, account, thread);
         });
@@ -151,6 +157,50 @@ export class CoordLedger {
     row(itemId) {
         const row = this.db.prepare("SELECT record FROM coord_item WHERE itemId=?").get(itemId);
         return row && JSON.parse(String(row.record));
+    }
+    /** One CAS revision per Bot, shared by its devices. Preferences never mutate execution or push authority. */
+    chatFollow(view, request, now, overrides = []) {
+        const scope = owner(view), thread = view.threadId;
+        if (request.threadId !== thread || !thread || this.erasing(view.botId, view.accountId, thread))
+            throw denied();
+        return this.atomic(() => {
+            const rows = this.db.prepare("SELECT * FROM chat_follow WHERE scope=? AND threadId IN ('',?)").all(scope, thread);
+            const bot = rows.find(row => row.target === "bot");
+            let revision = Number(bot?.revision ?? 0);
+            const rules = new Map(rows.map(row => [String(row.target), JSON.parse(String(row.changes))]));
+            if (request.action === "set") {
+                if (request.expectedRevision !== revision)
+                    throw conflict();
+                const { target, mode } = request;
+                // Commit the group and its existing per-item overrides together, even on a repeated stop.
+                const changed = [target, ...overrides.filter(key => rules.has(key))].filter(key => rules.get(key)?.at(-1)?.mode !== mode);
+                if (changed.length) {
+                    if (target !== "bot" && !rules.has(target) && rows.length - Number(!!bot) >= BOT_CHAT_FOLLOW_LIMIT) {
+                        const retired = rows.filter(r => rules.get(String(r.target))?.at(-1)?.mode === "inherit")
+                            .sort((a, b) => Number(a.revision) - Number(b.revision))[0];
+                        if (!retired)
+                            throw new BotError("turn/busy");
+                        this.db.prepare("DELETE FROM chat_follow WHERE scope=? AND threadId=? AND target=?").run(scope, thread, retired.target);
+                        rules.delete(String(retired.target));
+                    }
+                    revision++;
+                    const save = this.db.prepare("INSERT OR REPLACE INTO chat_follow VALUES(?,?,?,?,?)");
+                    for (const key of changed) {
+                        if (key !== target && !rules.has(key))
+                            continue;
+                        const history = rules.get(key) ?? [];
+                        rules.set(key, [...history.slice(-7), { target: key, mode, at: Math.max(now, history.at(-1)?.at ?? 0) }]);
+                        if (key !== "bot")
+                            save.run(scope, thread, key, revision, JSON.stringify(rules.get(key)));
+                    }
+                    save.run(scope, "", "bot", revision, JSON.stringify(rules.get("bot") ?? []));
+                }
+            }
+            const snapshot = { threadId: thread, revision, changes: Array.from(rules.values()).flat() };
+            if (!parseBotCoordResult("bot/coord/follow", snapshot))
+                throw new BotError("internal/error");
+            return snapshot;
+        });
     }
     // Contact state must not create progress, advance the event cursor or reissue an alert.
     contact(itemId, revision, freshness, observation) {

@@ -319,7 +319,7 @@ export function createMailWriteTool(params: {
   const preparedByCallId = new Map<string, { argsDigest: string; request: BotMailToolRequest; snapshot: ConnectorExecutionSnapshot; approval: ConnectorPreparedApproval }>();
   const preparedByDigest = new Map<string, { argsDigest: string; request: BotMailToolRequest; snapshot: ConnectorExecutionSnapshot; approval: ConnectorPreparedApproval }>();
 
-  async function prepareApproval(rawArgs: unknown, toolCallId?: string): Promise<ConnectorPreparedApproval> {
+  async function prepareApproval(rawArgs: unknown, toolCallId?: string, stage?: import("./google-writes.ts").StageApproval): Promise<ConnectorPreparedApproval> {
     signal.throwIfAborted();
     const parsed = inputSchema.safeParse(rawArgs);
     if (!parsed.success) throw new BotError("protocol/args-invalid", "QQ 邮箱写入参数不完整或不支持此动作（单封删除已禁用）");
@@ -372,8 +372,11 @@ export function createMailWriteTool(params: {
         },
       };
       const entry = { argsDigest, request, snapshot, approval };
-      if (toolCallId) preparedByCallId.set(toolCallId, entry);
-      preparedByDigest.set(argsDigest, entry);
+      if (stage && toolCallId) stage(() => preparedByCallId.set(toolCallId, entry));
+      else {
+        if (toolCallId) preparedByCallId.set(toolCallId, entry);
+        preparedByDigest.set(argsDigest, entry);
+      }
       return approval;
     }
 

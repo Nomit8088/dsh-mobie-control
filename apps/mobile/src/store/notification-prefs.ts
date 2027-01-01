@@ -123,7 +123,7 @@ export const DEFAULT_NOTIFICATION_DND: NotificationDndSettings = Object.freeze({
   enabled: false,
   quietHoursEnabled: false,
   startMinute: 23 * 60,
-  endMinute: 7 * 60,
+  endMinute: 8 * 60,
   allowUrgentBypass: true,
 });
 

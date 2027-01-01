@@ -3,7 +3,7 @@
  * strictly matching the finalized CET-086 prototype.
  */
 import { useEffect, useRef, type ReactNode } from "react";
-import { Animated, Easing, StyleSheet, View } from "react-native";
+import { Animated, Easing, StyleSheet, useWindowDimensions, View } from "react-native";
 import Svg, { Circle, Defs, LinearGradient, Path, Rect, Stop } from "react-native-svg";
 import type { ForgeCiMicroState, ForgeSemanticKind } from "../../store/forge-review.ts";
 import { useTheme } from "../../theme/ThemeProvider.tsx";
@@ -148,7 +148,7 @@ export function TaskProgressRing24({
   const t = forgeTheme(resolvedScheme);
   const spin = useRef(new Animated.Value(0)).current;
   const breathe = useRef(new Animated.Value(1)).current;
-  const r = 9.5;
+  const r = 10;
   const circ = 2 * Math.PI * r;
   const indeterminate = percent === undefined;
 
@@ -223,14 +223,13 @@ export function TaskProgressRing24({
             transform="rotate(-90 12 12)"
           />
         )}
-        <Circle cx={12} cy={12} r={2.2} fill={color} />
       </Svg>
     </View>
   );
 }
 
 /**
- * 1A-2 Micro-Glow Floating Card: strictly fixed 174px height, 16px border radius,
+ * 1A-2 Micro-Glow Floating Card: 174dp at normal font scale, 16dp border radius,
  * subtle top blue micro-glow gradient, crisp 1px border (+ 1px top glass highlight in dark mode),
  * soft diffuse elevation shadow.
  */
@@ -243,11 +242,13 @@ export function MicroGlowCard({
 }) {
   const { resolvedScheme } = useTheme();
   const t = forgeTheme(resolvedScheme);
+  const { fontScale } = useWindowDimensions();
 
   return (
     <View
       style={[
         styles.floatingOuter,
+        fontScale > 1.2 && { height: Math.ceil(3 * (14 + 37 * fontScale)) },
         {
           shadowColor: t.cardShadowColor,
           shadowOpacity: t.cardShadowOpacity,
@@ -266,8 +267,9 @@ export function MicroGlowCard({
         <Svg pointerEvents="none" width="100%" height="100%" style={StyleSheet.absoluteFill} preserveAspectRatio="none">
           <Defs>
             <LinearGradient id="cet086Glow" x1="0" y1="0" x2="0" y2="1">
-              <Stop offset="0" stopColor={t.cardGlowTop} stopOpacity="1" />
-              <Stop offset="0.45" stopColor={t.cardGlowBottom} stopOpacity="0" />
+              {/* Android SVG gradients use stopOpacity in place of the color's alpha channel. */}
+              <Stop offset="0" stopColor={t.cardGlowTop} stopOpacity={t.cardGlowOpacity} />
+              <Stop offset="0.45" stopColor={t.cardGlowTop} stopOpacity={0} />
             </LinearGradient>
           </Defs>
           <Rect x="0" y="0" width="100%" height="100%" fill="url(#cet086Glow)" />

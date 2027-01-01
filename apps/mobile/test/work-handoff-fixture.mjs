@@ -26,25 +26,26 @@ const operationId = () => `op_${randomBytes(16).toString('base64url')}`;
 const choice = { provider: 'local', model: 'plain', effortMode: 'unsupported' };
 const boundConfigRevision = 'c'.repeat(64);
 
-export async function handoffPhone(t, { ordinary = false } = {}) {
+export async function handoffPhone(t, { ordinary = false, secondHost = false } = {}) {
   const planOnly = ({ config }) => {
     config.dshDispatch.coordPlan = true;
     config.privateChat = { ...config.privateChat, dispatchConfig: false };
   };
-  const f = await phone(t, false, undefined, undefined, undefined, ordinary ? planOnly : installDispatch);
+  const f = await phone(t, false, undefined, undefined, undefined, ordinary ? planOnly : installDispatch, { secondHost });
   assert.equal(f.active().context.dispatchConfig, ordinary ? undefined : true);
   const db = new DatabaseSync(join(f.config.dataDir, 'ledger.sqlite'), { readOnly: true });
   f.cleanup.defer(() => db.close());
   const lastPreview = () => JSON.parse(db.prepare('SELECT data FROM dispatch_preview ORDER BY rowid DESC LIMIT 1').get()?.data ?? '{}').preview;
-  const files = [], bridge = [], sessions = new Map();
+  const files = [], bridge = [], sessions = new Map(), timelineBySession = new Map();
   let source;
   const withHost = f.dshDispatch.withHost;
   // Only the remote host is isolated. Keep the signed connection, grants, service, ledger and work adapters intact.
   t.mock.method(f.dshDispatch, 'withHost', (session, target, revision, signal, run) =>
     withHost(session, target, revision, signal, client => run({ ...client, config: !ordinary, configPolicyRevision: 1,
       configRoute: 'ordinary', workObserve: true, workDetail: true,
+      ...(f.host.timelineHost && { timeline: true, timelinePolicyRevision: 1 }),
       async request(method, args) {
-        const call = { method, args };
+        const call = { method, args, ...(secondHost && { hostId: target.hostId }) };
         bridge.push(call);
         if (method === 'coord/observe' && args.work?.detail && f.host.interactions) {
           const reply = await client.request(method, args);
@@ -52,15 +53,34 @@ export async function handoffPhone(t, { ordinary = false } = {}) {
           return reply;
         }
         switch (method) {
+          case 'session/timeline/locate':
+          case 'session/timeline/summary': {
+            const original = timelineBySession.get(args.binding.sessionId);
+            assert.equal(target.hostId, original.hostId);
+            assert.equal(args.binding.requestId, original.requestId);
+            return original.timeline.rpc(method, args);
+          }
           case 'dispatch/catalog': return { catalogRevision: 'a'.repeat(64), configRevision: f.host.configRevision ?? boundConfigRevision,
             origin: args.target.mode === 'continue' ? 'session' : 'host_default', partial: false, busy: false,
             expiresAt: f.now + 600000, selected: choice, models: [{ provider: choice.provider, model: choice.model,
               name: 'Plain', effortSupport: 'unsupported', efforts: [] }] };
           case 'dispatch/open': return { dispatchId: args.bound.dispatchId, workspaceId: args.bound.target.workspaceId,
-            sessionId: f.session.sessionId, boundConfigRevision, revision: 1 };
+            sessionId: secondHost ? `s_${args.bound.attemptId}` : f.session.sessionId, boundConfigRevision, revision: 1 };
           case 'dispatch/send': {
             if (f.host.loseReceipt) throw new BotError('dsh/result-unknown');
             const { dispatchId, attemptId, sendRequestId } = args.bound;
+            if (f.host.timelineHost) {
+              const { accountId, botId, nodeId, scope } = session;
+              const binding = { accountId, botId, nodeId, threadId: scope.threadId, hostId: target.hostId,
+                spaceId: f.dshDispatch.resolveTimelineSpaceId(session), grantEpoch: target.grantEpoch, policyRevision: 1,
+                workspaceId: args.bound.target.workspaceId, sessionId: args.sessionId, requestId: sendRequestId };
+              const timeline = f.host.timelineHost(binding, f.now);
+              const runId = timeline.start(1, sendRequestId, false, args.text);
+              timeline.change(1, 6, args.text);
+              const original = { ...binding, timeline, runId, busy: true };
+              sessions.set(dispatchId, original);
+              timelineBySession.set(args.sessionId, original);
+            }
             if (files.length && !source) {
               const { originalFileFixture } = await import('../../../packages/dsh-mobile-bridge/test/support/work-original-files.mjs');
               source = await originalFileFixture(t, { ...f.scope, hostId: f.hostId, grantEpoch: target.grantEpoch }, args.text,
@@ -82,11 +102,14 @@ export async function handoffPhone(t, { ordinary = false } = {}) {
             if (f.host.loseReceipt) return { ...base, delivery: 'unknown', verification: 'unknown' };
             const current = sessions.get(args.dispatchId);
             if (current) assert.equal(args.sessionId, current.sessionId);
-            if (current?.busy ?? f.host.sessionBusy) return { ...base, delivery: 'accepted', runId: current?.runId ?? 'run_one', verification: 'pending',
+            if (current?.unverified) return { ...base, delivery: 'accepted', runId: current.runId, verification: 'pending',
               executionEnded: false, sessionBusy: true, boundConfigRevision, applied: choice };
+            const actual = [{ step: 1, attempt: 1, headerSeq: 5, eventSeq: 6, eventKind: 'assistant/message', choice }];
+            if (current?.busy ?? f.host.sessionBusy) return { ...base, delivery: 'accepted', runId: current?.runId ?? 'run_one', verification: 'matched',
+              executionEnded: false, sessionBusy: true, boundConfigRevision, applied: choice, actual };
             return { ...base, delivery: 'accepted', runId: source?.runId ?? current?.runId ?? 'run_one', verification: 'matched',
               executionEnded: true, turnOutcome: 'completed', sessionBusy: false, boundConfigRevision, applied: choice,
-              actual: [{ step: 1, attempt: 1, headerSeq: 5, eventSeq: 6, eventKind: 'assistant/message', choice }], files: source?.files ?? [] };
+              actual, files: current?.files ?? source?.files ?? [] };
           }
           default: return client.request(method, args);
         }

@@ -177,7 +177,9 @@ export function dispatchWorkSource(session: BotAuthenticatedSession, deps: Dispa
             || intent.catalogRevision !== entry.preview.catalog.catalogRevision || intent.configRevision !== entry.preview.catalog.configRevision) return;
           if (continuation) {
             if (row.freshness !== 'current' || entry.policyRevision !== session.context.policyRevision) return;
-            if (intent.result === 'running' && origin.kind === 'direct' && intent.verification === 'pending') {
+            if (intent.result === 'running' && origin.kind === 'direct' && intent.verification === 'matched'
+              && !intent.actualTruncated && matched(intent, intent.actual)
+              && intent.evidenceRef === dispatchEvidenceRef(intent.attemptId, intent.runId, intent.actual[0]!.headerSeq)) {
               runningPeers.push(intent);
               continue;
             }
@@ -274,7 +276,7 @@ export function dispatchWorkSource(session: BotAuthenticatedSession, deps: Dispa
         ? dispatchEvidenceRef(attemptId, first.runId, actual[0]!.headerSeq) : undefined;
       const state = first.executionEnded ? first.turnOutcome === 'failed' || first.turnOutcome === 'cancelled'
         || first.turnOutcome === 'interrupted' ? first.turnOutcome : 'ended'
-        : first.sessionBusy && actual.length ? 'running' : 'accepted';
+        : first.sessionBusy && first.verification === 'matched' && matched(intent, actual) ? 'running' : 'accepted';
       return facts(observed, last.observedAt, state, evidence, first.files);
     },
   };

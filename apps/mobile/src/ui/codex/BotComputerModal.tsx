@@ -13,7 +13,7 @@
  *    unlocks trackpad/direct input, quick shortcuts, and whole-sentence text input.
  *  - Every `<Text>` declares an explicit palette color via the codex text style helper.
  */
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import {
   AppState,
   BackHandler,
@@ -93,6 +93,7 @@ export interface BotComputerModalProps {
   stateReason: string | null;
   streaming: BotStreamingTurn | null;
   pendingConfirmations: readonly BotConfirmationEntry[];
+  approval?: ReactNode;
   botStore: BotStore;
   platformAccount?: PlatformAccountClient;
   platformOverlay?: PlatformOverlay;
@@ -119,6 +120,7 @@ export function BotComputerModal({
   stateReason,
   streaming,
   pendingConfirmations,
+  approval,
   botStore,
   platformAccount,
   platformOverlay,
@@ -186,7 +188,8 @@ export function BotComputerModal({
   const statusView = describeBotComputerModalStatus(computer, effectiveMode, currentBotId);
   const latestTool = streaming?.tools.length ? streaming.tools[streaming.tools.length - 1] : null;
   const latestToolView = latestTool ? humanizeBotTool(latestTool) : null;
-  const firstConfirmation = pendingConfirmations[0] ?? null;
+  // Do not put the next decision under the user's finger after an acknowledgement.
+  const [original] = useState(() => pendingConfirmations[0]?.confirmation);
 
   const canDialStream =
     canControl &&
@@ -194,6 +197,12 @@ export function BotComputerModal({
     !computer.screenLocked &&
     computer.tccReady &&
     (platformOverlay === undefined || overlayState === "ready");
+  const canDecide = canDialStream && viewerReady && paintedSource === source && !switching && !streamError
+    && !closeNotice && !needsCheck && !stoppedHere && !controlBusy && effectiveMode === "bot_active" && !otherOwnerNotice;
+  const firstConfirmation = canDecide && original && pendingConfirmations.find(({ confirmation }) =>
+    confirmation.confirmId === original.confirmId && confirmation.turnId === original.turnId
+      && confirmation.toolCallId === original.toolCallId && confirmation.argsDigest === original.argsDigest);
+  const showApproval = canDecide && !!approval;
 
   const dispatchToViewer = useCallback((cmd: ViewerOutboundCommand) => {
     const script = buildViewerCommandScript(cmd);
@@ -688,7 +697,7 @@ export function BotComputerModal({
   const TransferIcon = controlBusy ? ClockIcon : needsCheck ? RefreshIcon : transferAction === "release" ? ControlIcon : HandIcon;
   const transferLabel = waiting && controlBusy !== "estop" ? waiting : needsCheck ? "核实控制权"
     : transferAction === "release" ? "交还 Bot" : effectiveMode === "estop" && !stoppedHere ? "重新接管" : "接管电脑";
-  const showProgress = !isTakeover && !needsCheck && !controlBusy && effectiveMode === "bot_active" && !!(latestToolView || streaming?.text.trim());
+  const showProgress = !showApproval && !isTakeover && !needsCheck && !controlBusy && effectiveMode === "bot_active" && !!(latestToolView || streaming?.text.trim());
   const controlButtons = (
     <View style={[styles.controlBar, compact && { paddingHorizontal: metrics.space.md, paddingVertical: 6,
       paddingBottom: bottomControls ? insets.bottom + 6 : 6, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: colors.border }]}>
@@ -950,6 +959,7 @@ export function BotComputerModal({
                     key={firstConfirmation.confirmation.confirmId}
                     confirmation={firstConfirmation.confirmation}
                     routeChanged={firstConfirmation.routeChanged}
+                    privateChat
                     answerable
                     busy={firstConfirmation.submitting}
                     error={firstConfirmation.error}
@@ -976,6 +986,10 @@ export function BotComputerModal({
         ) : null}
       </View>
 
+      {showApproval && <ScrollView style={{ flexGrow: 0, maxHeight: height * 0.42 }} nestedScrollEnabled
+        contentContainerStyle={{ paddingHorizontal: metrics.space.md, paddingVertical: metrics.space.sm }}>
+        {approval}
+      </ScrollView>}
       {/* Watch-mode collapsible Bot progress strip */}
       {showProgress ? (
         <Pressable
@@ -1165,7 +1179,7 @@ export function BotComputerModal({
       ) : null}
 
       {/* Minimal watch-only footer when no streaming progress is active */}
-      {!isTakeover && !showProgress ? (
+      {!isTakeover && !showProgress && !showApproval ? (
         <View
           style={[
             styles.watchFooter,

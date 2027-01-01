@@ -158,7 +158,7 @@ export function ActionButton({
   label: string;
   icon?: ReactNode;
   onPress: () => void;
-  variant?: "primary" | "secondary" | "danger";
+  variant?: "primary" | "secondary" | "danger" | "brand";
   disabled?: boolean;
   size?: "sm" | "md";
   accessibilityLabel?: string;
@@ -167,8 +167,8 @@ export function ActionButton({
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   const fontScale = useCodexFontScale();
-  const background = variant === "primary" ? colors.text : variant === "danger" ? colors.dangerSoft : colors.bgPill;
-  const ink = variant === "primary" ? colors.invert : variant === "danger" ? colors.danger : colors.text;
+  const background = variant === "brand" ? colors.v2Action : variant === "primary" ? colors.text : variant === "danger" ? colors.dangerSoft : colors.bgPill;
+  const ink = variant === "brand" ? colors.v2ActionInk : variant === "primary" ? colors.invert : variant === "danger" ? colors.danger : colors.text;
   const flatStyle = style ? StyleSheet.flatten(style) : undefined;
   const containerStyle: ViewStyle | undefined = flatStyle
     ? {

@@ -5,10 +5,11 @@ import { useHaptics } from "../codex/Motion.tsx";
 import { useTheme } from "../../theme/ThemeProvider.tsx";
 import { chatAvatarAction, requestAvatarMotion, type AvatarMotionProps, type AvatarMotionRequest, type ChatAvatarSignals } from "./avatar-motion.ts";
 
-export function ChatAvatar({ signals, children, onOpenSettings }: {
+export function ChatAvatar({ signals, children, onOpenSettings, openOnTap }: {
   signals: ChatAvatarSignals;
   children: (motion: AvatarMotionProps) => ReactNode;
   onOpenSettings?: (() => void) | undefined;
+  openOnTap?: boolean;
 }) {
   const haptic = useHaptics();
   const { reduceMotion } = useTheme();
@@ -27,13 +28,13 @@ export function ChatAvatar({ signals, children, onOpenSettings }: {
   }, [reduceMotion, signals]);
 
   return (
-    <Pressable accessibilityRole="button" accessibilityLabel={reduceMotion && onOpenSettings ? "Bot 头像" : "让助手头像点头问好"}
-      accessibilityHint={onOpenSettings ? "长按打开 Bot 设置" : undefined}
+    <Pressable accessibilityRole="button" accessibilityLabel={openOnTap && onOpenSettings ? "Bot 设置" : reduceMotion && onOpenSettings ? "Bot 头像" : "让助手头像点头问好"}
+      accessibilityHint={onOpenSettings && !openOnTap ? "长按打开 Bot 设置" : undefined}
       accessibilityActions={onOpenSettings ? [{ name: "longpress", label: "打开 Bot 设置" }] : undefined}
       onAccessibilityAction={event => { if (event.nativeEvent.actionName === "longpress") onOpenSettings?.(); }}
       accessible={!reduceMotion || !!onOpenSettings} disabled={reduceMotion && !onOpenSettings} hitSlop={8}
       onLongPress={onOpenSettings} delayLongPress={320}
-      onPress={reduceMotion ? undefined : () => { haptic("light"); setRequest(requestAvatarMotion("greet")); }}>
+      onPress={openOnTap && onOpenSettings ? onOpenSettings : reduceMotion ? undefined : () => { haptic("light"); setRequest(requestAvatarMotion("greet")); }}>
       {children({ idle: signals.idle && !signals.composing, request })}
     </Pressable>
   );

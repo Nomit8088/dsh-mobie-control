@@ -18,6 +18,16 @@ export interface DshTimelineBinding {
     readonly grantEpoch: number;
     readonly policyRevision: number;
     readonly bindingRevision: number;
+    /** When present, require a successful timeline_tasks write in the original dispatch turn. */
+    readonly requestId?: Id;
+}
+export interface DshTimelineEvidence {
+    readonly requestId: Id;
+    readonly runId: string;
+    readonly revision: number;
+    readonly stage?: string;
+    /** This turn completed the checklist. A finished turn alone is insufficient. */
+    readonly completed: boolean;
 }
 export interface DshTimelineSummary {
     readonly schemaVersion: 1;
@@ -37,6 +47,7 @@ export interface DshTimelineSummary {
     readonly blockedItems: readonly Id[];
     readonly recentResults: readonly string[];
     readonly observedAt: number;
+    readonly evidence?: DshTimelineEvidence;
     readonly snapshotDigest?: string;
     readonly freshness: "fresh" | "stale" | "unknown" | "revoked";
     readonly truncated: boolean;
@@ -97,7 +108,9 @@ export interface DshTimelineLocateReply {
     readonly sessionId: Id;
     readonly activeTreeId: Id | null;
     readonly treeIds: readonly Id[];
+    readonly evidence?: DshTimelineEvidence;
 }
+export declare const isDshTimelineStage: (v: unknown) => v is string;
 /** Digest advertised by the Timeline capability offer. */
 export declare function botDshTimelineScopeDigest(input: {
     readonly leaseId: string;

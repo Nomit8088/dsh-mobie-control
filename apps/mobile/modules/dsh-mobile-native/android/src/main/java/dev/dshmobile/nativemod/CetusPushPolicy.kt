@@ -13,6 +13,26 @@ internal object CetusPushPolicy {
   const val LOCKSCREEN_TEXT = "Cetus 有新提醒"
   const val MAX_TARGET_LABELS = 256
   const val MAX_TARGET_LABEL_LENGTH = 64
+  data class DeliveryRules(
+    val enabled: Boolean,
+    val quietHoursEnabled: Boolean,
+    val startMinute: Int,
+    val endMinute: Int,
+    val allowUrgentBypass: Boolean,
+    val muted: Map<String, Boolean>, // target -> permit explicit shared-group mention
+  ) {
+    init {
+      require(startMinute in 0..1439 && endMinute in 0..1439 && muted.size <= 256 && muted.keys.all(::isValidTarget))
+    }
+
+    fun suppress(target: String, kind: String, minute: Int): Boolean {
+      if (target in muted && !(target.startsWith("shared:") && kind == "bot/group-mention" && muted[target] == true)) return true
+      // A generic task attention event can also mean a failed run. Only proven requests bypass DND.
+      if (allowUrgentBypass && kind in setOf("approval/request", "question/request", "bot/confirm-request", "bot/group-confirm-request")) return false
+      val inWindow = if (startMinute <= endMinute) minute in startMinute until endMinute else minute >= startMinute || minute < endMinute
+      return enabled || quietHoursEnabled && inWindow
+    }
+  }
   val taskKinds = setOf(MILESTONE, "bot/task-attention", "bot/task-result")
   val botKinds = setOf("bot/turn-ended", "bot/confirm-request", "bot/schedule-fired") + taskKinds
   val sharedGroupKinds = setOf("bot/group-message", "bot/group-mention")

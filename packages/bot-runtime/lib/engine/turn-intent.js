@@ -402,6 +402,13 @@ function delegation(text) {
     const clauses = text.split(/[，,。；;：\n]/u);
     const qualifier = /^(?:请|麻烦|这回|这次)?\s*(?:(?:版本(?:号)?\s*(?:为|是|[:：=])?\s*(?:v?\d+\.\d+(?:\.\d+)?)?)|(?:改派|转派|交由|改由|交给|指派|换到|请|让)(?:给|到|至)?\s*[\w.+ -]{0,96}\s*(?:执行|处理|负责|来改|来做)?)\s*$/iu;
     const head = (clauses.length > 1 && qualifier.test(clauses[0]) ? clauses[1] : clauses[0]).trim();
+    // A named computer can be the explicit assignee without the word “派发”. Keep ordinary
+    // questions about its status and GUI control requests out of DSH dispatch.
+    if (/^(?:请|麻烦)?\s*(?:让|委托|安排)\s*(?:Mac(?:\s+(?:mini|studio|pro))?|Windows|Linux|电脑|DSH)\s*(?:负责|来|帮我)?\s*(?:在[\p{L}\d_. -]{0,48}工作区[里中]?\s*)?(?:调整|检查|验证|修改|优化|修复|开发|实现)/iu.test(head)
+        && !/(?:进度|进展|状态|情况|记录)$/u.test(head)
+        && (development.test(head) || /网站|官网|网页导航|移动端|客户端/iu.test(head))
+        && affirmative(head) && !withheld(text) && !negated.test(text) && !desktopSurface.test(head.replace(/Windows/iu, "")))
+        return "dispatch";
     if (!development.test(head) && !/worktree|工作树|派发|任务|需求/iu.test(head))
         return;
     const command = head.replace(/^(?:那|那么)?(?:你)?(?:再)?(?:请|麻烦)?\s*(?:帮我|替我|给我)?\s*(?:用(?:普通|个人)(?:派发|通道|调度|队列))?\s*(?:现在|立即|直接|马上)?\s*/u, "")

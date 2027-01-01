@@ -15,12 +15,13 @@ import { projectDispatchReceiptText } from "./dispatch-receipt-text.ts";
 import {
   BOT_CAP_DISPATCH_CONFIG, BOT_CAP_BROWSER, BOT_CAP_WORK_ENTRY, BOT_CAP_GITLAB_PROJECT_READ, parseBotCoordResult, parseBotWorkEntryResult,
   BOT_CAP_TOOL_TRACE, acceptsBotToolTrace, isOwnedBotThreadId, isBotInternalTool,
-  BOT_DISPATCH_LOOKUP_NAMESPACES,
-  isBotDispatchConfigMethod,
+  BOT_CAP_PRIVATE_REVISE, BOT_CAP_DISPATCH_PLAN, BOT_DISPATCH_LOOKUP_NAMESPACES,
+  isBotDispatchConfigMethod, isBotDispatchPlanMethod,
   parseBotDispatchLookupArgs,
   parseDispatchRecordsTasks,
   BOT_CAP_PRIVATE_LEGACY_LIVE, type BotPendingConfirmation,
   BOT_CAP_ROUTE_OPTIONS, isBotRouteRpcMethod, parseBotRouteRpcArgs,
+  BOT_CAP_CHAT_FOLLOW, BOT_CHAT_FOLLOW_CHANGED,
   BOT_CAP_COORD_PLAN, BOT_COORD_TOPICS_CHANGED, BOT_COORD_TOPICS_RESET, BOT_THREAD_MAX_PER_BOT, isBotCoordMethod, isBotCoordTopicId, parseBotCoordRpcArgs,
   BOT_CAP_TASKS,
   BOT_CAP_TASKS_VIEW,
@@ -479,6 +480,20 @@ export class BotWssServer {
       this.#coord.onArchived = (owner, id) => {
         for (const peer of this.topicReaders(undefined, owner, id)) this.resetTopics(peer);
       };
+      this.#coord.followTasks = (session,threadId) => this.#dispatchConfig?.tasksForFollow(session,threadId);
+      this.#coord.onFollowChanged = (session,revision,threadId,sender) => {
+        for (const peer of this.#connections) {
+          const other = peer.session;
+          if (peer === sender || peer.closed || !peer.coordWatch || !other?.context.chatFollow || other.groupScope
+            || !other.context.negotiatedCaps.includes(BOT_CAP_CHAT_FOLLOW) || other.nodeId !== session.nodeId
+            || other.accountId !== session.accountId || other.botId !== session.botId || threadId && peer.coordWatch !== threadId) continue;
+          try {
+            if (!this.#coord || !this.#admission.checkRuntimeAccess(other).allowed) continue;
+            this.#coord.view(other,peer.coordWatch);
+            this.sendFrame(peer,{ t:"bot/coord/changed", goalId:BOT_CHAT_FOLLOW_CHANGED, revision, lastSeq:0 });
+          } catch { /* A revoked viewer receives no preference metadata. */ }
+        }
+      };
       this.#ledger.coord.onChange = (row,lastSeq) => {
         this.#privateService.invalidate(row, true);
         for (const conn of this.#connections) {
@@ -647,6 +662,7 @@ export class BotWssServer {
       const accepting = this.#options.canStartWork?.() !== false;
       if (accepting || this.#connections.size) void this.track(this.sweepConnections());
       if (accepting) this.#coord?.tick(this.#connections);
+      if (accepting) this.#dispatchConfig?.tick(this.#connections);
       this.#privateService.tick();
     }, this.#accessCheckIntervalMs);
     this.#sweepTimer.unref?.();
@@ -2396,10 +2412,13 @@ export class BotWssServer {
       }
       if (isBotDispatchConfigMethod(frame.method)) {
         if (!this.#dispatchConfig || !dispatchConfigEnabled(session)) throw new BotError("capability/unavailable");
+        if ((isBotDispatchPlanMethod(frame.method) || (frame.method === "bot/dispatch/revise" && "instruction" in frame.args))
+          && (!session.context.dispatchPlan || !session.context.negotiatedCaps.includes(BOT_CAP_DISPATCH_PLAN))) throw new BotError("capability/unavailable");
         if (!("threadId" in frame.args)) throw new BotError("protocol/args-invalid");
         const threadId = this.resolveSessionThreadId(session, String(frame.args.threadId));
         if (threadId !== frame.args.threadId || !this.turnVisible(session, { ...session.scope, threadId })) throw scopeDenied();
-        const actor = session.context.workLookup && session.context.threadsSummary && session.scope.threadId !== threadId
+        const actor = (session.context.workLookup || session.context.dispatchPlan)
+          && session.context.threadsSummary && session.scope.threadId !== threadId
           ? { ...session, scope: { ...session.scope, threadId }, context: { ...session.context,
             threadsSummary: { ...session.context.threadsSummary, activeThreadId: threadId } } } : session;
         const value = await this.#dispatchConfig.rpc(actor, frame.method, frame.args, conn.closedSignal.signal);
@@ -2423,6 +2442,8 @@ export class BotWssServer {
       }
       if (isBotPrivateMethod(frame.method)) {
         if (!privateRecordsEnabled(session)) throw new BotError("capability/unavailable");
+        if (frame.method === "bot/private/revise" && (!privateApprovalEnabled(session)
+          || !session.context.privateRevise || !session.context.negotiatedCaps.includes(BOT_CAP_PRIVATE_REVISE))) throw new BotError("capability/unavailable");
         if (!("threadId" in frame.args)) throw new BotError("protocol/args-invalid");
         const threadId = this.resolveSessionThreadId(session, frame.args.threadId);
         if (threadId !== frame.args.threadId || !this.turnVisible(session, { ...session.scope, threadId })) throw scopeDenied();
@@ -3876,9 +3897,17 @@ export class BotWssServer {
       && !spaceTarget && this.#ledger.spaces.threadScope(session.botId, session.accountId, threadId) === null) {
       this.#ledger.rememberTaskInput(this.taskScope(session,threadId),`user:${turnId}`,args.text);
     }
+    const selectedRoutes: RouteOptions[] = [];
+    let lastPlanItem = 0;
     const routeChoice: BotSendTurnInput["routeChoice"] = async (targets, signal, checkTurn) => {
       const active = this.#turnsById.get(turnId);
-      if (!active || active.done || conn.closed || conn.route || !targets.options().length) return;
+      if (!active || active.done || conn.closed || !targets.options().length) return;
+      if (conn.route) {
+        if (!session.context.dispatchPlan || !lastPlanItem || !targets.planItem || targets.planItem <= lastPlanItem
+          || (conn.route.current(`user:${turnId}`).revision ?? 0) <= 1) return;
+        // Earlier selections must remain valid until the complete plan has been checked.
+        selectedRoutes.push(conn.route);
+      }
       const check = () => {
         checkTurn();
         if (conn.closed || conn.session !== session || active.done || !this.turnVisible(session, active)) {
@@ -3889,6 +3918,7 @@ export class BotWssServer {
       const route = new RouteOptions(threadId, `user:${turnId}`, targets, check,
         AbortSignal.any([signal, conn.closedSignal.signal, controller.signal]));
       conn.route = route;
+      lastPlanItem = targets.planItem ?? 0;
       active.routeConnectionId = conn.id;
       this.emitTurnEvent(active, { type: "tool_progress", turnId, threadId, toolCallId: route.intentId,
         toolName: "bot_resolve_execution_target", phase: "progress", at: this.#now() });
@@ -4016,6 +4046,7 @@ export class BotWssServer {
     // Pump first event and remaining stream in background (detached from WS disconnect)
     const pump = () => this.pumpTurnStream(liveBuf, firstEvent, iterator, session);
     void (this.#coord ? this.#coord.withSource(conn, session, pump, turnId, personalText) : pump()).finally(() => {
+      for (const route of selectedRoutes) route.close();
       if (conn.route?.sourceMessageId === `user:${turnId}`) {
         conn.route.close();
         delete conn.route;

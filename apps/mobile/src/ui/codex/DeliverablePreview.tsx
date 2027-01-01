@@ -36,9 +36,10 @@ function initialViewerState(file: PreviewFile, allowResources: boolean) {
   };
 }
 
-export function DeliverablePreview({ file, loadResources, fill = false }: {
+export function DeliverablePreview({ file, loadResources, fill = false, onSelect }: {
   file: PreviewFile;
   loadResources?: ((paths: string[]) => Promise<Record<string, ViewerResource>>) | undefined;
+  onSelect?: ((text: string) => void) | undefined;
   fill?: boolean | undefined;
 }) {
   const colors = useCodexColors();
@@ -53,7 +54,8 @@ export function DeliverablePreview({ file, loadResources, fill = false }: {
     setViewer(initialViewerState(file, allowResources));
   }
   const { resources, interactive } = viewer;
-  const nonce = useMemo(() => randomUUID(), [viewer.file, resources, interactive, resolvedScheme]);
+  const [textOnly, setTextOnly] = useState(false);
+  const nonce = useMemo(() => randomUUID(), [viewer.file, resources, interactive, resolvedScheme, textOnly]);
   const discovery = useRef<{ nonce: string; handled: boolean } | null>(null);
   useLayoutEffect(() => {
     // Scope native messages and async results to the currently mounted WebView.
@@ -67,19 +69,23 @@ export function DeliverablePreview({ file, loadResources, fill = false }: {
       const input = {
         mode: file.mode, name: file.name, nonce, dark: resolvedScheme === "dark",
         ...(textual ? { content: new TextDecoder("utf-8", { fatal: true }).decode(file.bytes) } : { base64: encodeBase64(file.bytes) }),
-        ...(resources !== undefined ? { resources } : {}),
-        ...(file.mode === "html" ? { interactive } : {}),
+        ...(resources !== undefined && (file.mode !== "html" || !textOnly) ? { resources } : {}),
+        ...(file.mode === "html" ? { interactive: interactive && !textOnly, textOnly } : {}),
       };
       return { html: buildViewerDocument(input), discovering: viewerNeedsResourceDiscovery(input), error: null };
     } catch (error) {
       return { html: "", discovering: false, error: error instanceof Error ? error.message : "无法渲染此文件" };
     }
-  }, [file.bytes, file.mode, file.name, nonce, interactive, resources, resolvedScheme]);
+  }, [file.bytes, file.mode, file.name, nonce, interactive, resources, resolvedScheme, textOnly]);
   const source = useMemo(() => ({ html: document.html, baseUrl: "https://preview.invalid/" }), [document]);
   function updateResources(loaded: Record<string, ViewerResource>, keepInteractive: boolean) {
     setViewer(current => current === viewer ? { ...current, resources: loaded, interactive: keepInteractive } : current);
   }
   return <View style={{ ...(fill ? { flex: 1 } : { height: Math.min(480, height * 0.64) }), gap: metrics.space.xs }}>
+    {onSelect && file.mode === "html" && <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+      <ActionButton size="sm" label={textOnly ? "返回网页" : "文字选段"} onPress={() => setTextOnly(!textOnly)} />
+      {textOnly && <Text style={text(fonts.tiny, { flex: 1, color: colors.textSecondary })}>长按静态正文选择内容</Text>}
+    </View>}
     {Boolean(file.missingFonts?.length) && <Text style={text(fonts.small, { color: colors.warn })}>
       缺少字体，排版可能不同 · {file.missingFonts?.join("、")}
     </Text>}
@@ -89,6 +95,14 @@ export function DeliverablePreview({ file, loadResources, fill = false }: {
       allowFileAccessFromFileURLs={false} allowUniversalAccessFromFileURLs={false} sharedCookiesEnabled={false}
       thirdPartyCookiesEnabled={false} mixedContentMode="never" setSupportMultipleWindows={false}
       onShouldStartLoadWithRequest={shouldStartPreviewNavigation}
+      {...(onSelect && !document.discovering && (file.mode !== "html" || textOnly) ? {
+        menuItems: [{ key: "ask", label: "选段提问" }],
+        onCustomMenuSelection: (event: { nativeEvent: { key: string; selectedText: string } }) => {
+          if (discovery.current?.nonce === nonce && event.nativeEvent.key === "ask" && typeof event.nativeEvent.selectedText === "string") {
+            onSelect(event.nativeEvent.selectedText);
+          }
+        },
+      } : {})}
       {...(document.discovering && loadResources ? { onMessage: (event: { nativeEvent: { data: string } }) => {
         const request = discovery.current;
         if (request === null || request.nonce !== nonce || request.handled) return;

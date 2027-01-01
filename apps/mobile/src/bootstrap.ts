@@ -770,7 +770,7 @@ export async function createAppDependencies(selection?: ManagedSelection): Promi
           for (const g of grpSnap.sharedGroups) {
             if (g.title) labels[groupTargetKey(g.nodeId, g.groupId, true)] = g.title;
           }
-          push.syncDisplayPreferences(prefsSnap.privacyMode, labels);
+          push.syncDisplayPreferences(prefsSnap.privacyMode, labels, prefsSnap);
         };
         push.observeForegroundEvents((evt) => {
           if (paused) return;
@@ -809,7 +809,7 @@ export async function createAppDependencies(selection?: ManagedSelection): Promi
               kind,
               targetKey: evt.targetId,
               sourceLabel: resolveBotTitle(nodeId, botId),
-              urgent: kind === "bot/confirm-request" || kind === "bot/task-attention",
+              urgent: kind === "bot/confirm-request",
               occurredAt: nowMs,
               expiresAt: evt.expiresAt,
               source: "fcm",

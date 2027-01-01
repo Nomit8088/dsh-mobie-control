@@ -1,5 +1,10 @@
 import { createHash } from "node:crypto";
 import { BridgeError, DEFAULT_LIMITS, ERROR_DEFINITIONS, FATAL_CODES, isSessionActivitySendArgs, isSessionTeamUpdateArgs, isSessionTimelineUpdateArgs, CAP_SESSION_TIMELINE_OVERVIEW, isSessionTimelineOverviewArgs, isSessionTimelineOverviewValue, isSessionTimelineValue, parseDshTimelineLocateReply, platformCanonicalJson, } from "@dsh-mobile/protocol";
+import { configRpcId, configRunId, dispatchOwnerDigest } from "./dispatch-config.js";
+import { dispatchRpcId } from "./dispatch-observation.js";
+import { sha256Hex } from "./platform-http.js";
+import { snapshotTaskSession, traceTaskInput } from "./task-host-trace.js";
+import { verifiedTimelineChange } from "./work-observation.js";
 export const collaborationMethods = ["session/timeline/get", CAP_SESSION_TIMELINE_OVERVIEW, "session/timeline/update", "session/team/get", "session/team/update", "session/activity/send"];
 const SAFE_UPSTREAM_CODE = /^[A-Za-z][A-Za-z0-9._-]{0,63}(?:\/[A-Za-z0-9._-]{1,63}){0,2}$/;
 function safeUpstreamCode(error) {
@@ -154,7 +159,41 @@ function measureTimeline(sessionId, view, treeId) {
                 : leaves.length > 0 && leaves.every(task => task.status === "done") ? "done" : "pending";
     return { tree, leaves, weightedProgress, status };
 }
-function timelineSummary(sessionId, view, taskId, attemptId, treeId) {
+function dispatchChange(agent, binding, state) {
+    const { accountId, nodeId, botId, hostId, grantEpoch, requestId, sessionId } = binding;
+    if (!requestId)
+        return;
+    const events = snapshotTaskSession(agent.session, sessionId);
+    if (!events)
+        return;
+    // Both ordinary send paths persist the original request as a scoped RPC in the host inbox.
+    const owner = dispatchOwnerDigest(accountId, nodeId, botId, hostId, "ordinary", grantEpoch);
+    const configured = configRpcId(owner, "ordinary", requestId);
+    const ordinary = dispatchRpcId(binding, requestId);
+    const messages = events.filter(e => {
+        if (e.type !== "user/message")
+            return false;
+        const rpc = e.data.source?.rpcId;
+        return rpc === configured || rpc === ordinary;
+    });
+    if (messages.length !== 1)
+        return;
+    const { source, content } = messages[0].data;
+    const rpcId = source.rpcId;
+    if (!Array.isArray(content) || typeof content[0]?.text !== "string")
+        return;
+    const trace = traceTaskInput(events, rpcId, sha256Hex(content[0].text), agent.session.inheritedEventCount);
+    if (!trace.messageId || trace.insertSeq === undefined || (trace.status === "running" && agent.status !== "running"))
+        return;
+    const change = verifiedTimelineChange(agent.session, events, trace, state);
+    if (!change || agent.session.seq !== events.length)
+        return;
+    const { treeId, observedAt, revision, completed, stage } = change;
+    const evidence = { requestId, runId: configRunId(rpcId, trace.messageId, trace.insertSeq),
+        revision, completed, ...(stage && { stage }) };
+    return { treeId, observedAt, evidence };
+}
+function timelineSummary(sessionId, view, taskId, attemptId, treeId, change) {
     const { tree, leaves, weightedProgress, status } = measureTimeline(sessionId, view, treeId);
     const completedUnits = leaves.reduce((sum, task) => sum + Math.min(task.done[0], task.done[1]), 0);
     const totalUnits = leaves.reduce((sum, task) => sum + task.done[1], 0);
@@ -169,7 +208,8 @@ function timelineSummary(sessionId, view, taskId, attemptId, treeId) {
         pendingItems: leaves.filter(task => task.status === "pending").map(task => task.id),
         pausedItems: leaves.filter(task => task.status === "paused").map(task => task.id),
         blockedItems: leaves.filter(task => task.status === "blocked").map(task => task.id),
-        recentResults: results, observedAt: Date.now(), snapshotDigest: createHash("sha256").update(platformCanonicalJson(snapshot)).digest("hex"), freshness: "fresh", truncated: false };
+        recentResults: results, observedAt: change?.observedAt ?? Date.now(), ...(change && { evidence: change.evidence }),
+        snapshotDigest: createHash("sha256").update(platformCanonicalJson(snapshot)).digest("hex"), freshness: "fresh", truncated: false };
 }
 function promptText(target, note) {
     const action = note.control?.action;
@@ -240,20 +280,25 @@ export class CollaborationService {
         const timeline = this.get("timeline");
         if (!timeline?.available?.(agent.session))
             throw new BridgeError("capability/unavailable");
-        const { view } = timeline.stateOf(agent.session);
+        const state = timeline.stateOf(agent.session);
+        const change = input?.requestId && dispatchChange(agent, input, state);
         authorize();
-        return view;
+        if (input?.requestId !== undefined && (!change || (treeId !== undefined && change.treeId !== treeId)))
+            throw new BridgeError("timeline/not-found");
+        return { view: state.view, change: change || undefined };
     }
     async readTimelineSummary(args, scope) {
         const { sessionId, taskId, attemptId, treeId } = args;
-        const view = await this.timelineView(sessionId, scope, args.binding, treeId);
-        const result = timelineSummary(sessionId, view, taskId, attemptId, treeId);
+        const { view, change } = await this.timelineView(sessionId, scope, args.binding, treeId);
+        const result = timelineSummary(sessionId, view, taskId, attemptId, treeId, change);
         scope.authorize();
         return result;
     }
     async locateTimeline(args, scope) {
         const { sessionId, binding } = args;
-        const view = await this.timelineView(sessionId, scope, binding);
+        const { view, change } = await this.timelineView(sessionId, scope, binding);
+        if (change)
+            return { schemaVersion: 1, sessionId, activeTreeId: change.treeId, treeIds: [change.treeId], evidence: change.evidence };
         const seen = new Set();
         const treeIds = [];
         for (const tree of Array.isArray(view.trees) ? view.trees : []) {

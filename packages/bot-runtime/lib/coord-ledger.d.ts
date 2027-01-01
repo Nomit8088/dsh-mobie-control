@@ -1,5 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
-import { type BotCoordEvent, type BotCoordGoal, type BotCoordItem, type BotCoordPlanItem, type BotCoordRpcArgsMap, type BotDispatchDecision, type BotDispatchPending, type BotTaskPushKind } from "@dsh-mobile/protocol";
+import { type BotFollowSnapshot, type BotCoordEvent, type BotCoordGoal, type BotCoordItem, type BotCoordPlanItem, type BotCoordRpcArgsMap, type BotDispatchDecision, type BotDispatchPending, type BotTaskPushKind } from "@dsh-mobile/protocol";
 import type { PendingAction } from "./pending-action.ts";
 import type { WorkNoticePreference } from "./work-notice.ts";
 import { CoordTopics, type TopicIntent } from "./coord-topics.ts";
@@ -119,6 +119,8 @@ export declare class CoordLedger {
     erasing(bot: string, account: string, thread: string): boolean;
     purge(bot: string | null, account: string, thread?: string): void;
     row(itemId: string): CoordRow | undefined;
+    /** One CAS revision per Bot, shared by its devices. Preferences never mutate execution or push authority. */
+    chatFollow(view: CoordScope, request: BotCoordRpcArgsMap["bot/coord/follow"], now: number, overrides?: readonly string[]): BotFollowSnapshot;
     contact(itemId: string, revision: number, freshness: BotCoordItem['freshness'], observation?: CoordRow['observation']): void;
     claimed(confirmId: string, requestId: string): boolean;
     detached(turnId: string): boolean;

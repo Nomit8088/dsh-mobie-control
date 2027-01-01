@@ -7,12 +7,13 @@ import type { MarkdownInline, MarkdownNode } from "./markdown.ts";
 import { metrics, type CodexColors } from "./tokens.ts";
 
 const pageSize = 50;
-const padding = metrics.space.md;
+const privatePadding = 7;
 function label(cell: MarkdownInline[]): string {
   return cell.map(item => "content" in item ? item.content : label(item.children)).join("");
 }
 
 function columns(available: number, em: number, names: string[], values: string[], samples: number[]) {
+  const padding = privatePadding;
   const preferred = names.map(name => /名称|描述|说明|路径|\b(name|description|path)\b/i.test(name));
   const compact = names.map((name, i) => !preferred[i] && (/^[+-]?[\d,.]+%?$/.test(values[i]!) || /序号|状态|^#$/i.test(name)));
   const desired = names.map((_, i) => Math.ceil(Math.max(samples[i]!, samples[i + names.length]!)));
@@ -58,7 +59,8 @@ export function ReplyTable({ node, colors, size, selectable, renderCell, adaptiv
   const maxHeight = Math.max(144, Math.min(320, Math.floor(window.height * 0.4)));
   const clipped = height > maxHeight;
   const scroll = useMarkdownScroll(clipped);
-  const available = Math.max(0, width - 2);
+  const available = Math.max(0, width - (adaptive ? 0 : 2));
+  const padding = adaptive ? privatePadding : metrics.space.md;
   const first = node.partialRow && node.rows.length === 1 ? undefined : node.rows[0];
   const names = node.header.map(label);
   const key = JSON.stringify([available, window.width, window.fontScale, size, node.header, first]);
@@ -74,18 +76,22 @@ export function ReplyTable({ node, colors, size, selectable, renderCell, adaptiv
   const widths = !adaptive ? names.map(() => 168) : locked ? lock.widths : names.map(() => Math.max(2 * em + 2 * padding, Math.floor(available / names.length)));
   const gridWidth = widths.reduce((sum, w) => sum + w, 0);
   const horizontal = gridWidth > available;
+  const toolbar = !adaptive || clipped || horizontal || node.rows.length > pageSize;
   const cellStyle = (header: boolean, column: number, font = size) => text(font, { color: colors.text, weight: header ? "600" : "400",
-    lineHeight: Math.round(font * 1.5), textAlign: node.alignments[column] ?? "left" });
+    lineHeight: Math.round(font * (adaptive ? 1.75 : 1.5)), textAlign: node.alignments[column] ?? "left" });
   const rows = [node.header, ...node.rows.slice(0, limit)];
   const grid = (scale = 1, full = false) => <View style={{ width: gridWidth * scale, flexShrink: 0 }} onLayout={full ? undefined : event => {
     const { width, height } = event.nativeEvent.layout;
     scroll.content(width, height);
     setHeight(height);
   }}>{rows.map((row, r) => (
-    <View key={r} style={{ flexDirection: "row", backgroundColor: r ? colors.bgElevated : colors.bgRow }}>
+    <View key={r} style={{ flexDirection: "row", backgroundColor: r ? adaptive ? colors.bg : colors.bgElevated : colors.bgRow }}>
       {row.map((cell, c) => <View key={c} style={{ width: widths[c]! * scale, minWidth: 0,
-        paddingHorizontal: padding * scale, paddingVertical: metrics.space.sm * scale, borderTopWidth: r ? 1 : 0, borderColor: colors.border }}>
+        paddingHorizontal: padding * scale, paddingVertical: (adaptive ? privatePadding : metrics.space.sm) * scale,
+        ...(adaptive ? { borderBottomWidth: 1, borderColor: colors.hairline } : { borderTopWidth: r ? 1 : 0, borderColor: colors.border }) }}>
         <Text selectable={selectable} accessibilityRole={r ? undefined : "header"}
+          onPress={r || toolbar || full ? undefined : () => setExpanded(true)}
+          accessibilityHint={r || toolbar || full ? undefined : "全屏查看表格"}
           accessibilityLabel={r ? `第${r}行，${names[c] || `第${c + 1}列`}，${label(cell)}` : names[c]}
           style={cellStyle(!r, c, size * scale)}>{renderCell(cell, size * scale)}</Text>
       </View>)}
@@ -98,7 +104,7 @@ export function ReplyTable({ node, colors, size, selectable, renderCell, adaptiv
     <Text style={text(size, { color: colors.accent })}>展开后 {more} 行（共 {node.rows.length} 行）</Text>
   </Pressable>;
   return <View onLayout={event => setWidth(Math.floor(event.nativeEvent.layout.width))}
-    style={{ alignSelf: "stretch", minWidth: 0, borderWidth: 1, borderColor: colors.border, borderRadius: metrics.radius.card / 2, overflow: "hidden" }}>
+    style={{ alignSelf: "stretch", minWidth: 0, borderWidth: adaptive ? 0 : 1, borderColor: colors.border, borderRadius: adaptive ? 0 : metrics.radius.card / 2, overflow: "hidden" }}>
     {adaptive && available > 0 && first && !locked && <View key={key} pointerEvents="none" importantForAccessibility="no-hide-descendants"
       accessibilityElementsHidden style={{ position: "absolute", width: "100%", height: 1, opacity: 0 }}>
       {/* 横向内容区不限制文字宽度，测量与可见单元格共用字重、行内样式和系统缩放。 */}
@@ -114,7 +120,7 @@ export function ReplyTable({ node, colors, size, selectable, renderCell, adaptiv
           }}>{cell.length ? renderCell(cell) : " "}</Text>)}
       </ScrollView>
     </View>}
-    <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingHorizontal: metrics.space.sm }}>
+    {toolbar && <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingHorizontal: metrics.space.sm }}>
       {next || <Text style={text(size, { color: colors.textSecondary })}>表格 · {node.rows.length} 行</Text>}
       <Pressable accessibilityRole="button" accessibilityLabel="全屏查看表格" onPress={() => setExpanded(true)}
         style={{ width: 44, height: 44, alignItems: "center", justifyContent: "center" }}>
@@ -123,7 +129,7 @@ export function ReplyTable({ node, colors, size, selectable, renderCell, adaptiv
             borderTopWidth: i % 2 ? 0 : 2, borderBottomWidth: i % 2 ? 2 : 0, borderLeftWidth: i < 2 ? 2 : 0, borderRightWidth: i < 2 ? 0 : 2 }} />)}
         </View>
       </Pressable>
-    </View>
+    </View>}
     <View {...(clipped || horizontal ? scroll.handlers : {})} collapsable={false} onLayout={({ nativeEvent: { layout } }) => scroll.viewport(layout.width, layout.height)}>
       {clipped ? <ScrollView ref={scroll.vertical} scrollEnabled={false} style={{ height: maxHeight }}>{body}</ScrollView> : body}
     </View>

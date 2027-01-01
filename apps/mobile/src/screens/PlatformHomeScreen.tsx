@@ -57,9 +57,11 @@ import { screenEdges, useScreenInsets } from "../ui/hooks/useScreenInsets.ts";
 import { useLayoutFrame } from "../ui/hooks/useLayoutFrame.ts";
 import { KeyboardViewport } from "../ui/hooks/KeyboardViewport.tsx";
 import { AppConnectionsModal } from "./AppConnectionsScreen.tsx";
+import { TaskListScreen } from "./TaskListScreen.tsx";
 
 interface HomeStateProps {
   visible: boolean;
+  taskList?: { visible: boolean; initialTab?: TaskBucket; initialItemKey?: string; onBack(): void };
   maintainConnection: boolean;
   recoveryHostId: string | null;
   retryRecovery: number;
@@ -122,7 +124,7 @@ const emptyForgeSnapshot: ForgeReviewState = {
 const noForgeSnapshot = () => emptyForgeSnapshot;
 
 
-function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onConnectionStatus, onOpenCachedSession,
+function Home({ visible, taskList, maintainConnection, recoveryHostId, retryRecovery, onConnectionStatus, onOpenCachedSession,
   client, accountId, platformOrigin, settingsStore, loginSessionId, business, overlay, recent, directory, botStore, accountLibrary,
   notificationPrefs, hasWorkbench, onNewSession }: HomeStateProps & {
   client: PlatformAccountClient;
@@ -355,7 +357,8 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
 
   const registrationId = ready && hasWorkbench ? overlay?.getReadyRegistrationId() : null;
   const registrationEpoch = directory?.getRegistration()?.epoch;
-  const tasks = useHomeTasks({ enabled: visible && foreground && !phoneOffline, hasWorkbench, registrationId,
+  const showingTasks = visible || !!taskList?.visible;
+  const tasks = useHomeTasks({ enabled: showingTasks && foreground && !phoneOffline, hasWorkbench, registrationId,
     epoch: registrationEpoch, directory: instances, business, botStore, accountId, client, unread: notifPrefs.unread });
   const latestTasks = useRef(tasks.snapshot);
   latestTasks.current = tasks.snapshot;
@@ -382,7 +385,7 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
     opening.current = null;
     setInboxOpening(null);
   };
-  const openFromInbox = (item: HomeTask) => {
+  const openFromInbox = (item: HomeTask, presentation?: "sheet" | "full", group?: boolean) => {
     if (!isCurrentHome() || opening.current !== null) return;
     const latest = latestTasks.current.items.find(row => row.key === item.key);
     if (!latest || latest.updatedAt !== item.updatedAt || JSON.stringify(latest.origin) !== JSON.stringify(item.origin)
@@ -392,7 +395,7 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
     }
     const { key, origin: target } = item;
     if (target.kind === "bot") {
-      if (!botStore?.prepareHomeTask(latest)) { showToast("原话题或授权已变化，请刷新后核实", "warn"); return; }
+      if (!botStore?.prepareHomeTask(latest, presentation, group)) { showToast("原话题或授权已变化，请刷新后核实", "warn"); return; }
       opening.current = key;
       openBot(target.nodeId, target.botId);
       return;
@@ -445,7 +448,7 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
       });
   };
   useEffect(() => {
-    if (!visible || !foreground || inboxOpening !== null) return;
+    if (!showingTasks || !foreground || inboxOpening !== null) return;
     opening.current = null;
     const saved = returnTo.current;
     if (!saved) return;
@@ -466,7 +469,7 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
     if (scope?.bindingId !== saved.bindingId) return;
     recent?.setPreferredWorkspace(scope, saved.workspaceId, false);
     chooseComputer(saved.hostId);
-  }, [visible, foreground, inboxOpening, registrationId, recent, active, tasks.available, business, showToast]);
+  }, [showingTasks, foreground, inboxOpening, registrationId, recent, active, tasks.available, business, showToast]);
   const computers = new Map<string, Computer>();
   for (const instance of instances.rows ?? []) {
     computers.set(instance.hostId, { hostId: instance.hostId, ...computerPresentation(instances, instance.hostId), instance });
@@ -748,7 +751,7 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
     onSearchAvailable={frame.landscape ? onSearchAvailable : undefined}
     renderTopSection={workbenchBotsTopSection}
     onPickComputer={tasks.available.length > 1 ? openComputerPicker : undefined}
-    taskItems={tasks.snapshot.items}
+    taskItems={tasks.snapshot.sources.flatMap(source => source.key === `host:${active?.hostId}` ? source.items : [])}
     forgeBindingsBySession={forgeState.bindingsBySession}
     forgeEligible={forgeState.eligible}
     onOpenForgeDetail={openForgeDetail}
@@ -789,8 +792,8 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
   </ScrollView>;
   const refreshingBots = botState?.refreshingDirectory === true || personal?.refreshing === true || groups.refreshing || groups.refreshingShared;
   return <View style={{ flex: 1, backgroundColor: colors.bg, ...screenEdges(insets) }}>
-    <View style={{ flex: 1 }} pointerEvents={center ? "none" : "auto"} accessibilityElementsHidden={!!center}
-      importantForAccessibility={center ? "no-hide-descendants" : "auto"}>
+    <View style={{ flex: 1 }} pointerEvents={center || taskList ? "none" : "auto"} accessibilityElementsHidden={!!center || !!taskList}
+      importantForAccessibility={center || taskList ? "no-hide-descendants" : "auto"}>
     <HomeSurface bots={showBotHome} visible={visible}>
     {botStore && (showBotHome || canSwitchMode) && <HomePane active={showBotHome}>
       <View style={[styles.header, frame.landscape && styles.compactHeader, { borderBottomColor: colors.hairline, borderBottomWidth: StyleSheet.hairlineWidth }]}>
@@ -904,7 +907,7 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
       {business && ready && !instances.failure && Boolean(available?.length) && (
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.sm, marginHorizontal: metrics.space.xl }}>
           <ActionButton label="全部任务" variant="primary" size="sm" disabled={connectingId !== null}
-            onPress={() => openGlobalInbox()} />
+            onPress={() => { closeComputerPicker(); openWorkbenchTaskList("running"); }} />
           <ActionButton label={tasks.busy ? "正在读取任务概览…" : "刷新任务概览"}
             size="sm" disabled={tasks.busy || connectingId !== null} onPress={tasks.requestRefresh} />
         </View>
@@ -971,6 +974,11 @@ function Home({ visible, maintainConnection, recoveryHostId, retryRecovery, onCo
       {openConnections && <SheetRow title="连接与设备" icon={<SyncIcon />} onPress={() => { setDrawer(false); openConnections(); }} />}
       <SheetRow title="设置" icon={<GearIcon />} onPress={() => { setDrawer(false); navigate({ name: "settings" }); }} />
     </Drawer>
+    {taskList && <View style={StyleSheet.absoluteFill}>
+      <TaskListScreen {...taskList} snapshot={tasks.snapshot} offline={phoneOffline} busy={tasks.busy}
+        openingKey={inboxOpening} onDetailChange={tasks.onDetailChange} onRefresh={tasks.requestRefresh}
+        onOpenItem={openFromInbox} />
+    </View>}
     <ToastHost bottomOffset={insets.bottom + 24} />
   </View>;
 }

@@ -13,6 +13,7 @@ export const BOT_REPLY_ACTION_TTL_MS = 300_000;
 export const BOT_ACTION_KINDS = ["query", "brief", "plan", "save", "dispatch", "locateApproval", "locateTask",
   "refreshTask", "retryRead", "viewFile", "openWorkbench"] as const;
 export const BOT_CAP_PRIVATE_APPROVAL = "bot/v1/private-approval";
+export const BOT_CAP_PRIVATE_REVISE = "bot/v1/private-revise";
 export const BOT_CAP_PRIVATE_LEGACY_LIVE = "bot/v1/private-legacy-live";
 export const BOT_PRIVATE_DEFAULT_LIMIT = 20;
 export const BOT_PRIVATE_MAX_LIMIT = 50;
@@ -20,7 +21,7 @@ export const BOT_PRIVATE_PAGE_BYTES = 224 * 1024;
 export const BOT_PRIVATE_MAX_STEPS = 32;
 export const BOT_PRIVATE_RPC_METHODS = [
   "bot/private/records", "bot/private/card", "bot/private/decide", "bot/private/lookup", "bot/private/retryRead",
-  "bot/private/trust", "bot/action/list", "bot/action/invoke",
+  "bot/private/trust", "bot/private/revise", "bot/action/list", "bot/action/invoke",
 ] as const;
 export type BotPrivateMethod = typeof BOT_PRIVATE_RPC_METHODS[number];
 export function isBotPrivateMethod(method: unknown): method is BotPrivateMethod {
@@ -32,6 +33,19 @@ export interface BotPrivateTopic { threadId: string; spaceId?: string; contextId
 export interface BotPrivateSource extends BotPrivateTopic {
   requestId: string; turnId: string; sourceMessageId: string;
   sourceKind: "assistant" | "operation" | "user"; sourceRevision: number;
+}
+/** Shared, argument-free names for live steps and their ledger projections. */
+export function botComputerStepLabel(name: string) {
+  switch (name) {
+    case "bot_computer_profile": return "查看电脑信息";
+    case "bot_computer_observe": return "查看电脑画面";
+    case "bot_computer_mouse": return "操作电脑鼠标";
+    case "bot_computer_keyboard": return "操作电脑键盘";
+    case "bot_computer_app": return "操作电脑应用";
+    case "bot_computer_exec": return "执行电脑命令";
+    case "bot_computer_browser_confirm": return "核对浏览器操作";
+    default: return "操作电脑";
+  }
 }
 export interface BotPrivateStep {
   toolCallId: string; order: number; label: string; revision: number;
@@ -67,8 +81,13 @@ export interface BotPrivateRecordsResult extends Version {
   snapshotRevision: number; serverTime: number; nextCursor?: string;
 }
 export interface BotPrivateCardArgs extends Version, BotPrivateTopic { confirmId: string }
+export const BOT_PRIVATE_EDIT_FIELDS = ["to", "cc", "bcc", "subject", "body", "summary", "start", "end", "attendees", "description", "location", "name", "content", "title"] as const;
+export interface BotPrivateEdit { key: typeof BOT_PRIVATE_EDIT_FIELDS[number]; value: string }
+export type BotPrivateRevision = { changes: BotPrivateEdit[] } | { prompt: string };
+export type BotPrivateReviseArgs = Version & BotPrivateTopic & CardKey & { expectedRevision: number } & BotPrivateRevision;
 export interface BotPrivateCardResult extends Version {
   card: BotPrivateCard; details: { label: string; value: string }[]; complete: boolean;
+  editable?: BotPrivateEdit[];
 }
 export interface BotPrivateDecideArgs extends Version, BotPrivateTopic, CardKey {
   operationId: string; expectedRevision: number;
@@ -110,6 +129,7 @@ export interface BotPrivateRpcArgsMap {
   "bot/action/invoke": BotActionInvokeArgs;
   "bot/private/records": BotPrivateRecordsArgs;
   "bot/private/card": BotPrivateCardArgs;
+  "bot/private/revise": BotPrivateReviseArgs;
   "bot/private/decide": BotPrivateDecideArgs;
   "bot/private/lookup": BotPrivateLookupArgs;
   "bot/private/retryRead": BotPrivateRetryReadArgs;
@@ -120,6 +140,7 @@ export interface BotPrivateResults {
   "bot/action/invoke": BotActionResult;
   "bot/private/records": BotPrivateRecordsResult;
   "bot/private/card": BotPrivateCardResult;
+  "bot/private/revise": BotPrivateCardResult;
   "bot/private/decide": BotPrivateDecideResult;
   "bot/private/lookup": BotPrivateLookupResult;
   "bot/private/retryRead": BotPrivateRetryReadResult;
@@ -158,6 +179,8 @@ export function parseBotPrivateRpcArgs<M extends BotPrivateMethod>(method: M, ra
         ...optional(x, "limit", v => positive(v) && Number(v) <= BOT_PRIVATE_MAX_LIMIT),
       });
       case "bot/private/card": return platformExact(x, { ...fields, confirmId: id });
+      case "bot/private/revise": return platformExact(x, { ...fields, ...cardKey, expectedRevision: positive,
+        ...(Object.hasOwn(x, "prompt") ? { prompt: text(240) } : { changes: edits(2_000) }) });
       case "bot/private/trust": return platformExact(x, {
         ...fields, turnId: id, action: choice("get", "grant", "revoke"), ...(x.action === "get" ? {} : { scopeId: id }),
       });
@@ -187,6 +210,8 @@ const step = (x: unknown) => record(x) && platformExact(x, {
 });
 const rows = (field: string, check: Check, max = BOT_PRIVATE_MAX_LIMIT) => (x: unknown) => Array.isArray(x)
   && x.length <= max && x.every(check) && new Set(x.map(row => row[field])).size === x.length;
+const edits = (limit: number) => (x: unknown) => Array.isArray(x) && x.length > 0 && rows("key", item =>
+  platformExact(item, { key: choice(...BOT_PRIVATE_EDIT_FIELDS), value: v => v === "" || text(limit)(v) }), BOT_PRIVATE_EDIT_FIELDS.length)(x);
 const operation = (x: unknown) => record(x) && platformExact(x, {
   source, operationId, revision: platformInteger, at: platformInteger, label: text(120),
   steps: rows("toolCallId", step, BOT_PRIVATE_MAX_STEPS), total: platformInteger, truncated: bool,
@@ -260,10 +285,13 @@ export function parseBotPrivateResult<M extends BotPrivateMethod>(method: M, raw
         tasks: v => Array.isArray(v) && !v.length, snapshotRevision: platformInteger, serverTime: platformInteger,
         ...optional(x, "nextCursor", id),
       });
+      case "bot/private/revise":
       case "bot/private/card": return platformExact(x, {
         ...version, card, complete: bool, details: v => Array.isArray(v) && v.length <= 32
           && v.every(d => platformExact(d, { label: text(120), value: text(64_000) })),
-      });
+        ...optional(x, "editable", edits(64_000)),
+      }) && (method === "bot/private/card" && !x.editable || (x.complete === true && card(x.card)
+        && x.card.decision === "pending" && x.card.mode !== "dispatch" && !x.card.allowTurnGrant && !x.card.review));
       case "bot/private/decide": return platformExact(x, { ...version, operationId, card: v => card(v) && v.decision !== "pending" });
       case "bot/private/trust": return platformExact(x, { ...version, turnId: id, ...optional(x, "trust", isBotReviewTrust) });
       case "bot/private/lookup": return x.state === "recorded"
@@ -286,6 +314,18 @@ export function isBotPrivateChanged(value: unknown): value is BotPrivateChanged 
     ...base, kind: choice("card"), id,
     ...(Object.hasOwn(value, "pushEventId") ? { pushEventId: isBotPushEventId, ...optional(value, "expiresAt", positive) } : {}),
   });
+}
+
+/** Both command representations must be complete before a host action can be approved. */
+export function isCompleteComputerExecPreview(input: unknown): boolean {
+  if (!record(input)) return false;
+  const visible = (max: number) => (value: unknown) => text(max)(value)
+    && !/\[REDACTED\]|\[URL\]|\p{Cf}|(?:…|\.\.\.)\s*$/iu.test(String(value));
+  const common = { ...optional(input, "cwd", visible(512)), ...optional(input, "timeoutMs", value =>
+    typeof value === "number" && positive(value) && value >= 1_000 && value <= 120_000) };
+  return Object.hasOwn(input, "command") ? platformExact(input, { ...common, command: visible(4096) })
+    : platformExact(input, { ...common, bin: visible(256), ...optional(input, "args", values => Array.isArray(values)
+        && values.length <= 64 && values.every(visible(4096))) });
 }
 
 /** Old and new confirmation paths must show the same identifiable target and change. */

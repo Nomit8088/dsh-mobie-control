@@ -187,6 +187,8 @@ group(1, ['刚才那个做完没？','我最后交代的那件呢？','那个好
   const home = add(f,'首页 DEVICE_ONLY',{ topic: thread(f), at: f.now - 1000000, state: 'accepted' });
   add(f,'安卓包 测试在等 DEVICE_ONLY',{ topic: thread(f), at: f.now - 400000, pending: 'approval', summary: '等待签名' });
   await chat(f,'咱们接着聊报表。',null);
+  // The terminal starts a separate coord/get. Settle its original-host verification before the next snapshot.
+  await waitFor(() => !f.store.coord.getSnapshot()?.busy);
   observe(f,home,'ended',f.now);
   return { f, follow: ['现在呢？'], check: turns => {
     if (!i) assert.ok(turns.every(x => /报表.*核对金额/s.test(x.answer)));

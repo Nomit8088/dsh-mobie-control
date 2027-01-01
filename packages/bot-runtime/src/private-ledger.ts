@@ -1,8 +1,8 @@
 import { createHmac, randomBytes } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import {
-  BOT_PRIVATE_DEFAULT_LIMIT, BOT_PRIVATE_MAX_STEPS, BOT_PRIVATE_PAGE_BYTES, BotError, isBotInternalTool, parseBotPrivateResult,
-  type BotPrivateCard, type BotPrivateDecideArgs, type BotPrivateDecision, type BotPrivateExecution,
+  BOT_PRIVATE_DEFAULT_LIMIT, BOT_PRIVATE_MAX_STEPS, BOT_PRIVATE_PAGE_BYTES, BotError, botComputerStepLabel, isBotInternalTool, parseBotPrivateResult,
+  type BotPrivateCard, type BotPrivateDecideArgs, type BotPrivateDecision, type BotPrivateExecution, type BotPrivateReviseArgs,
   type BotPrivateLookupArgs, type BotPrivateLookupResult, type BotPrivateOperation, type BotPrivateRecordsArgs,
   type BotPrivateRecordsResult, type BotPrivateRetryReadArgs, type BotPrivateSource, type BotPrivateStep,
   type BotAuthEpoch, type BotDeliverableSummary, type BotPrivateTopic, type BotTurnSpaceRoute, type BotTurnTerminalStatus, type BotTurnUsage,
@@ -83,7 +83,7 @@ function stepLabel(tool: string) {
   if (tool === "bot_dsh_stop") return "提交会话停止请求";
   if (tool === "bot_dsh_personal") return "查询个人队列";
   if (tool.startsWith("bot_dsh_")) return "处理电脑任务";
-  if (tool.startsWith("bot_computer_")) return "操作电脑";
+  if (tool.startsWith("bot_computer_")) return botComputerStepLabel(tool);
   if (tool.startsWith("bot_obsidian_")) return "处理笔记";
   if (tool.startsWith("bot_memory_")) return "处理记忆";
   if (tool.startsWith("bot_history_")) return "查找历史消息";
@@ -335,7 +335,7 @@ export class PrivateLedger {
     return this.#db.prepare(`SELECT turn_id,confirm_id FROM private_cards WHERE phase=-1 AND json_extract(body,'$.card.decision')='pending'
       AND json_extract(body,'$.card.mode')='detached'`).all().map(r => ({ turnId: String(r.turn_id), confirmId: String(r.confirm_id) }));
   }
-  private publish(record: Stored, at: number, opening = false) {
+  private publish(record: Stored, at: number, opening = false, closing = false) {
     const { card } = record;
     const { turnId, confirmId, mode, decision, execution, expiresAt } = card;
     if (!opening) card.revision++;
@@ -345,7 +345,7 @@ export class PrivateLedger {
     this.#db.prepare("UPDATE private_cards SET body=? WHERE confirm_id=?").run(JSON.stringify(record), confirmId);
     const state = decision === "pending" ? "waiting" : execution === "not_executed" ? "stopped" : execution === "not_started" ? "preparing" : execution;
     this.step(turnId, card.toolCallId, record.toolName, state, at);
-    const kind = mode === "detached" && opening ? "request" : mode === "detached" && card.revision === 2 ? "closed" : "card";
+    const kind = mode === "detached" && opening ? "request" : mode === "detached" && closing ? "closed" : "card";
     this.notice(turnId, { kind, at, confirmId, revision: card.revision, expiresAt });
   }
   register(record: Stored, transfer?: ApprovalTransfer) {
@@ -398,6 +398,41 @@ export class PrivateLedger {
     stored.card.execution = decision === "approved" ? "waiting" : "not_executed";
     this.publish(stored, now);
   }
+  editable(scope: BotActorScope, args: BotPrivateReviseArgs, now: number) {
+    const record = this.material(scope, args.confirmId);
+    const { card } = record;
+    if (card.turnId !== args.turnId || card.toolCallId !== args.toolCallId || !sameTopic(card.source, args)
+      || card.argsDigest !== args.argsDigest || card.revision !== args.expectedRevision || card.decision !== "pending"
+      || card.allowTurnGrant || card.review || card.mode === "dispatch") throw new BotError("private/stale");
+    if (card.expiresAt <= now) throw new BotError("confirm/expired");
+    return record;
+  }
+  revise(scope: BotActorScope, args: BotPrivateReviseArgs, now: number, update: {
+    argsDigest: string; sealed?: string; live?: { title: string; summary: string; argsPreview: Record<string, unknown>;
+      target: string; impact: string; risk: string; connectorBinding?: string };
+  }) {
+    return this.#atomic(() => {
+      const record = this.editable(scope, args, now);
+      const { card } = record;
+      if (update.argsDigest === card.argsDigest) throw new BotError("private/stale");
+      if (card.mode === "live" && update.live) {
+        const { title, summary, argsPreview, target, impact, risk, connectorBinding } = update.live;
+        const row = this.#db.prepare(`UPDATE confirmations SET args_digest=?, title=?, summary=?, args_preview_json=?
+          WHERE confirm_id=? AND status='pending' AND turn_id=? AND tool_call_id=? AND args_digest=? AND tool_name=?
+            AND account_id=? AND bot_id=? AND node_id=? AND expires_at=? AND allow_turn_grant=0`)
+          .run(update.argsDigest, title, summary, JSON.stringify(argsPreview), card.confirmId, card.turnId, card.toolCallId,
+            card.argsDigest, record.toolName, scope.accountId, scope.botId, scope.nodeId, card.expiresAt);
+        if (!row.changes) throw new BotError("private/stale");
+        Object.assign(card, { target, impact, risk });
+        if (connectorBinding) record.connectorBinding = connectorBinding;
+      } else if (card.mode === "detached" && record.toolName === "bot_gitlab_write" && record.sealed && update.sealed) {
+        record.sealed = update.sealed;
+      } else throw new BotError("private/stale");
+      card.argsDigest = update.argsDigest;
+      this.publish(record, now);
+      return card;
+    });
+  }
   decide(scope: BotActorScope, args: BotPrivateDecideArgs, now: number, live: () => void) {
     return this.#atomic(() => {
       const { confirmId, operationId, decision } = args;
@@ -420,7 +455,7 @@ export class PrivateLedger {
       else {
         card.decision = decision.approved ? "approved" : "declined";
         card.execution = decision.approved ? "waiting" : "not_executed";
-        this.publish(data, now);
+        this.publish(data, now, false, true);
       }
       return { execute: card.mode === "detached" && decision.approved, card: this.card(scope, confirmId)! };
     });
@@ -564,7 +599,7 @@ export class PrivateLedger {
     if (data?.card.decision !== "pending") return;
     data.card.decision = decision;
     data.card.execution = "not_executed";
-    this.publish(data, now);
+    this.publish(data, now, false, true);
   }
   revoke(confirmId: string, now: number) { this.#atomic(() => this.retire(confirmId, "revoked", now)); }
   sweep(now: number) {

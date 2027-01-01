@@ -8,7 +8,7 @@ import ts from "typescript";
 import * as p from "@dsh-mobile/protocol";
 import { DISPATCH_CONFIG } from "../src/chat/private-chat-variant.ts";
 import { readBotHomeSource } from "../src/store/bot-home-tasks.ts";
-import { homeTaskSnapshot, taskPercent } from "../src/store/home-tasks.ts";
+import { homeTaskSnapshot, taskPercent, taskSourceLabel } from "../src/store/home-tasks.ts";
 import { codexColors, metrics } from "../src/ui/codex/palette.ts";
 import * as gesture from "../src/ui/codex/sheet-gesture.ts";
 
@@ -54,7 +54,7 @@ function harness() {
     react: { useMemo, useRef, useEffect: effect, useLayoutEffect: effect, Fragment: "Fragment",
       useState(value) { const ref = useRef(value); return [ref.current, next => { ref.current = typeof next === "function" ? next(ref.current) : next; }]; } },
     "jsx-runtime": jsx,
-    "home-tasks.ts": { taskPercent },
+    "home-tasks.ts": { taskPercent, taskSourceLabel },
     "react-native": { AppState, View: "View", Text: "Text", FlatList: "FlatList", ScrollView: "ScrollView", Pressable: "Pressable", Modal: "Modal",
       StyleSheet: { create: styles => styles, hairlineWidth: 1, absoluteFill: { position: "absolute" } }, useWindowDimensions: () => f,
       AccessibilityInfo: { sendAccessibilityEvent: target => f.focus.push(target) }, PanResponder: { create: config => ({ panHandlers: { config } }) },
@@ -152,14 +152,23 @@ test("CET-031 首屏两笔独立审批、三项并行与真实权重，点整卡
   assert.deepEqual(f.calls, [["open", f.props.snapshot.items[0]], ["center", undefined, "running1"], ["center", undefined]]);
   f.props.visible = false;
   assert.equal(nodes(f.home()).find(n => n.type === "PulseView").props.active, false);
-  f.props.compact = true;
-  assert.match(text(f.home()), /待处理 2.*全部任务/);
-  assert.doesNotMatch(text(f.home()), /todo0|running/);
-  button(f.home(), /待处理 2/).onPress();
-  assert.deepEqual(f.calls.at(-1), ["center", "todo"]);
   assert.equal(taskPercent({ bucket: "running", progressBps: 9999 }), 99);
   assert.equal(taskPercent({ bucket: "running", progressBps: 10000 }), 99);
   for (const progressBps of [undefined, null, NaN, -1, 1.3, 10001]) assert.equal(taskPercent({ progressBps }), undefined);
+});
+
+test("V3 Bots 首页只显示待处理 N 或离线提示，无待办不占行", () => {
+  const f = harness();
+  f.props.compact = true;
+  assert.equal(text(f.home()), "待处理 2");
+  f.props.snapshot.sources[0].status = "partial";
+  assert.equal(text(f.home()), "待处理 2");
+  button(f.home(), /待处理 2/).onPress();
+  assert.deepEqual(f.calls, [["center", "todo"]]);
+  f.props.snapshot = sample(0, 4);
+  assert.deepEqual(nodes(f.home()), []);
+  f.props.offline = true;
+  assert.equal(text(f.home()), "离线 · 仅读本机记录");
 });
 
 test("B04 首页和抽屉只汇总有依据的完成项，普通派发本轮成功在待核实区展示和朗读", { skip: !DISPATCH_CONFIG }, async () => {
@@ -256,6 +265,33 @@ test("CET-031 弱网按电脑计数，手机离线仅标示本机目录时间，
   assert.equal(d.list.onRefresh, undefined);
   assert.match(text(d.visible), /等待 —.*暂时无法核实任务/);
   assert.doesNotMatch(text(d.visible), /todo0|64%|刷新任务/);
+});
+
+test("V3 同委托跨电脑折叠为一行，保留独立待办、其他话题和原行定位，按电脑筛选展开", () => {
+  const f = harness();
+  const [mac, win, bot] = sample(0, 0).sources.map(source => ({ ...source, items: [] }));
+  const row = (key, hostId, extra = {}) => ({ key, title: key, source: bot.label, sourceKey: bot.key, bucket: "running", state: "执行中",
+    targetHost: { hostId, label: hostId }, origin: { kind: "bot", threadId: "t", taskId: key }, planKey: "t:1", topicTitle: "官网改版",
+    updatedAt: 3, ...extra });
+  const first = row("1", "Mac"), pending = row("配置", "Windows", { bucket: "todo", state: "待核对配置", todoKind: "approval" });
+  bot.items.push(first, row("2", "Windows"), row("3", "Mac", { bucket: "waiting" }), pending,
+    row("其他话题", "Windows", { planKey: "other:1", origin: { kind: "bot", threadId: "other" } }));
+  f.props.snapshot = homeTaskSnapshot([mac, win, bot], 0);
+  f.props.onOpenItem = (...args) => f.calls.push(args);
+  const d = f.drawer();
+  assert.equal(d.list.data.filter(row => row.kind === "plan").length, 1);
+  assert.match(text(d.visible), /待我处理\s+1.*配置.*正在执行\s+3.*官网改版.*2 项正在执行.*Bot · 2 台电脑 · 4 项工作.*其他话题/);
+  button(d.visible, /Bot，官网改版/).onPress();
+  assert.equal(f.calls[0][0], first);
+  assert.deepEqual(f.calls[0].slice(1), ["sheet", true]);
+  button(d.visible, /Bot，配置/).onPress();
+  assert.deepEqual(f.calls[1], [pending, "sheet", false]);
+  button(d.visible, /筛选来源/).onPress();
+  button(f.drawer().visible, /Mac，已核实/).onPress();
+  const filtered = f.drawer();
+  assert.deepEqual(filtered.list.data.map(row => row.kind), ["heading", "task"]);
+  assert.equal(filtered.list.data[1].item, first);
+  assert.doesNotMatch(text(filtered.visible), /Windows|其他话题|官网改版|配置/);
 });
 
 test("CET-031 同一抽屉筛选、固定底栏、原卡与返回，隐藏后保留分组和高度", () => {

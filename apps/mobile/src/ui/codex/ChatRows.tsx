@@ -1,7 +1,7 @@
 import { measurePreviewSource } from "./preview-origin.ts";
 import { ChatReveal } from "./ChatEffects.tsx";
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { Animated, Easing, Pressable, Text, View } from "react-native";
+import { Animated, Easing, Pressable, Text, View, type PressableProps } from "react-native";
 import { isDurableAttachmentId } from "@dsh-mobile/protocol";
 
 import { decodeQuotes } from "../../chat/quote-cards.ts";
@@ -39,19 +39,20 @@ export function MessageTime({ time }: { time: number }) {
   return <Text style={text(fonts.micro, { color: colors.textTertiary, paddingHorizontal: 4 })}>{clock}</Text>;
 }
 
-export function BubbleAction({ kind, accessibilityLabel, onPress }: {
+export function BubbleAction({ kind, accessibilityLabel, onPress, compact, ...accessibility }: {
   kind: "copy" | "quote" | "fork";
   accessibilityLabel: string;
   onPress: () => void;
-}) {
+  compact?: boolean;
+} & Pick<PressableProps, "accessibilityActions" | "onAccessibilityAction">) {
   const colors = useCodexColors();
-  return <Pressable accessibilityRole="button" accessibilityLabel={accessibilityLabel} onPress={onPress}
-    style={({ pressed }) => ({ width: 44, minHeight: 44, alignItems: "center", justifyContent: "center", borderRadius: 8,
+  return <Pressable {...accessibility} accessibilityRole="button" accessibilityLabel={accessibilityLabel} onPress={onPress} hitSlop={compact ? 5 : 0}
+    style={({ pressed }) => ({ width: compact ? 34 : 44, minHeight: compact ? 34 : 44, alignItems: "center", justifyContent: "center", borderRadius: 8,
       backgroundColor: pressed ? colors.bgRow : "transparent" })}>
     <View importantForAccessibility="no-hide-descendants">
-      {kind === "copy" && <CopyIcon size={17} />}
+      {kind === "copy" && <CopyIcon size={compact ? 15 : 17} color={compact ? colors.textSecondary : colors.text} />}
       {kind === "fork" && <ForkIcon size={17} />}
-      {kind === "quote" && <QuoteIcon size={19} />}
+      {kind === "quote" && <QuoteIcon size={compact ? 15 : 19} color={compact ? colors.textSecondary : colors.text} />}
     </View>
   </Pressable>;
 }

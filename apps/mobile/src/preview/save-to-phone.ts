@@ -12,10 +12,14 @@ function sanitizeSaveName(rawName: string): string {
 export async function saveBytesToPhone(rawName: string, bytes: Uint8Array, mimeType: string, guard: () => boolean): Promise<boolean> {
   const directory = await Directory.pickDirectoryAsync();
   if (!guard()) return false;
+  writePickedFile(directory, rawName, bytes, mimeType);
+  return true;
+}
+
+export function writePickedFile(directory: Directory, rawName: string, bytes: Uint8Array, mimeType: string) {
   const file = directory.createFile(sanitizeSaveName(rawName), mimeType);
   try { file.write(bytes); }
   catch (error) { if (file.exists) file.delete(); throw error; }
-  return true;
 }
 
 /** Stream chunks into an isolated cache file to keep large downloads off JS heap. */
@@ -74,24 +78,31 @@ export async function saveTempFileToPhone(
 ): Promise<boolean> {
   const directory = await Directory.pickDirectoryAsync();
   if (!guard()) return false;
+  return writePickedTempFile(directory, rawName, tempUri, mimeType, guard);
+}
+
+export async function writePickedTempFile(directory: Directory, rawName: string, tempUri: string, mimeType: string, guard: () => boolean) {
+  if (!guard()) throw new Error("访问权限已变化");
   const destination = directory.createFile(sanitizeSaveName(rawName), mimeType);
-  const source = new File(tempUri);
-  const srcHandle = source.open(FileMode.ReadOnly);
-  const dstHandle = destination.open(FileMode.WriteOnly);
+  let srcHandle: ReturnType<File["open"]> | undefined;
+  let dstHandle: ReturnType<File["open"]> | undefined;
   try {
+    srcHandle = new File(tempUri).open(FileMode.ReadOnly);
+    dstHandle = destination.open(FileMode.WriteOnly);
     for (;;) {
       const chunk = await srcHandle.readBytes(SAF_COPY_CHUNK_BYTES);
+      if (!guard()) throw new Error("访问权限已变化");
       if (chunk.length === 0) break;
       await dstHandle.writeBytes(chunk);
     }
     return true;
   } catch (error) {
-    try { dstHandle.close(); } catch { /* ignore */ }
+    try { dstHandle?.close(); } catch { /* ignore */ }
     if (destination.exists) destination.delete();
     throw error;
   } finally {
-    try { srcHandle.close(); } catch { /* ignore */ }
-    try { dstHandle.close(); } catch { /* ignore */ }
+    try { srcHandle?.close(); } catch { /* ignore */ }
+    try { dstHandle?.close(); } catch { /* ignore */ }
   }
 }
 

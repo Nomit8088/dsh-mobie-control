@@ -127,6 +127,10 @@ export function pendingApprovalIds(active: Session, legacy: readonly BotConfirma
 export function sameApproval(card: BotPrivateCard, other: BotPrivateCard | undefined) {
   return !!other && card.confirmId === other.confirmId && card.revision === other.revision && card.turnId === other.turnId
     && card.toolCallId === other.toolCallId && card.argsDigest === other.argsDigest && card.source.threadId === other.source.threadId
+    && card.mode === other.mode && card.execution === other.execution && card.expiresAt === other.expiresAt
+    && card.title === other.title && card.target === other.target && card.impact === other.impact && card.risk === other.risk
+    && card.allowTurnGrant === other.allowTurnGrant && card.needsSecondCheck === other.needsSecondCheck
+    && card.source.sourceKind === other.source.sourceKind && card.source.turnId === other.source.turnId
     && card.source.spaceId === other.source.spaceId && card.source.contextId === other.source.contextId
     && card.review?.route === other.review?.route && card.review?.reviewModelId === other.review?.reviewModelId
     && card.review?.reason === other.review?.reason && card.review?.source === other.review?.source
@@ -138,27 +142,41 @@ export function sameApproval(card: BotPrivateCard, other: BotPrivateCard | undef
     && card.source.sourceRevision === other.source.sourceRevision && card.decision === other.decision;
 }
 
-export function approveActionLabel(card: BotPrivateCard, secondStep = false): { readonly label: string; readonly dangerous: boolean } {
-  if (card.title.includes("删除")) {
-    return { label: secondStep ? "再次确认 · 删除一次" : "确认删除", dangerous: true };
-  }
-  if (card.title.includes("发送")) {
-    return { label: secondStep ? "再次确认 · 发送一次" : "确认发送", dangerous: false };
-  }
-  if (card.title.includes("修改")) {
-    return { label: secondStep ? "再次确认 · 修改一次" : "确认修改一次", dangerous: false };
-  }
-  if (card.title.includes("创建")) {
-    return { label: secondStep ? "再次确认 · 创建一次" : "确认创建一次", dangerous: false };
-  }
-  return { label: secondStep ? "再次确认 · 允许一次" : "允许一次", dangerous: false };
+export function approvalService(card: BotPrivateCard, tool?: string) {
+  if (tool === "bot_google_gmail_write" || card.title.includes("Gmail")) return { name: "Gmail", icon: "gmail" } as const;
+  if (tool === "bot_mail_write" || card.title.includes("QQ 邮箱")) return { name: "QQ 邮箱", icon: "qq-mail" } as const;
+  if (tool === "bot_google_calendar_write" || card.title.includes("主日历")) return { name: "Google 日历", icon: "google-calendar" } as const;
+  if (tool === "bot_google_drive_write" || card.title.includes("Google Drive")) return { name: "Google Drive", icon: "google-drive" } as const;
+  if (tool === "bot_gitlab_write" || card.title.includes("GitLab")) return { name: "GitLab", icon: "gitlab" } as const;
+  if (tool?.startsWith("bot_computer_") || card.review?.hostId) return { name: card.review?.hostId ?? card.target, computer: true } as const;
+  return { name: "" } as const;
+}
+
+export function approvalFields(detail: BotPrivateCardResult, compact: boolean, tool?: string) {
+  const { card, details } = detail;
+  const labels: Record<string, string> = { 正文全文: "正文", 评论全文: "评论", 修改前时间: "原时间", 修改后时间: "新时间",
+    修改后说明: "说明", 参会人: "受邀人", 父目录ID: "位置", body: "评论", projectId: "项目", instanceId: "实例", title: "标题", action: "操作",
+    description: "说明", cwd: "工作区", command: "命令", args: "参数", bin: "程序", sourceBranch: "源分支", targetBranch: "目标分支" };
+  const merge = details.some(d => d.label === "action" && d.value.includes("merge_request"));
+  labels.iid = merge ? "合并请求" : "议题";
+  const rows = details.filter(d => !(d.label === "对象" && d.value === card.target || d.label === "风险" && d.value === card.risk
+    || d.label === "影响" && d.value === card.impact));
+  const service = approvalService(card, tool);
+  const showTarget = !rows.some(row => row.value === card.target && ["收件人", "工作区", "cwd", "项目", "位置"].includes(row.label))
+    && (!compact || !(service.icon || service.computer && service.name === card.target) || card.mode === "detached" || !rows.length);
+  if (showTarget) rows.unshift({ label: "对象", value: card.target });
+  return rows.map(({ label, value }) => ({ label: Object.hasOwn(labels, label) ? labels[label]! : label, value,
+    collapsible: card.needsSecondCheck && ["正文全文", "修改后说明", "说明", "内容", "变更文件", "command", "args", "description",
+      "版本标记", "预分配日程ID", "日程ID", "目标日历", "动作"].includes(label) }));
 }
 
 export function approvalOptions(active: Session, detail: Pick<BotPrivateCardResult, "card" | "complete" | "details">, now = Date.now()) {
   const { card } = detail;
   const live = active?.pendingConfirmations.find(entry => entry.confirmation.confirmId === card.confirmId);
+  const controlled = (live?.confirmation.toolName?.startsWith("bot_computer_") || !!card.review?.hostId)
+    && ["human_takeover", "yielding", "estop"].includes(active?.computerStateMode ?? "");
   const canReject = card.decision === "pending" && card.expiresAt > now + (active?.privateServerOffset ?? 0)
-    && !active?.privateChecking?.includes(card.confirmId) && !live?.submitting && sameApproval(card, currentApproval(active, card.confirmId));
+    && !controlled && !active?.privateChecking?.includes(card.confirmId) && !live?.submitting && sameApproval(card, currentApproval(active, card.confirmId));
   const canApprove = canReject && card.mode !== "dispatch" && !live?.routeChanged && detail.complete
     && [card.target, card.impact, card.risk].every(value => value.trim().length > 0)
     && detail.details.length > 0;

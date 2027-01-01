@@ -71,23 +71,26 @@ test('开关默认开启，明确的 0 或无效参数回到原屏，输入、�
   assert.doesNotMatch(JSON.stringify(list.renderItem({ item: list.data[0], index: 0 })), /不能显示在此话题/);
 });
 
-test('顶栏仅在有权时显示电脑，待确认、回复、任务、待核实依次显示，隐藏查询过程', () => {
-  const Header = render('PrivateChatHeader', { useCallback: fn => fn, useSyncExternalStore: (_, read) => read() }, {});
+test('V3 顶栏固定 Bot 和话题，唯一任务胶囊优先定位待处理，读屏保留动态状态', () => {
+  const Header = render('PrivateChatHeader', { useCallback: fn => fn, useSyncExternalStore: (_, read) => read() }, {useWindowDimensions: () => ({ width:320,height:720 })});
   const steps = new PrivateStepStore();
   const clicks = [];
-  const props = { steps, online: true, name: '较长的名称'.repeat(40), status: '回复中', turnId: 'turn',
+  const props = { steps, online: true, name: '较长的名称'.repeat(40), topic: '原话题', status: '回复中', turnId: 'turn',
     onPending: () => clicks.push('pending'), onThreads: () => clicks.push('threads') };
   const draw = changes => nodes(Header({ ...props, ...changes }));
   const title = options => draw(options).find(n => n.type === 'Pressable').props;
-  assert.equal(draw({}).filter(n => n.type === 'Pressable').length, 2);
-  assert.equal(title({}).accessibilityLabel, `${props.name}，在线，切换话题`);
+  assert.equal(draw({}).filter(n => n.type === 'Pressable').length, 3);
+  assert.equal(draw({}).find(n => n.props.accessibilityLabel === '任务').props.disabled, true);
+  assert.equal(title({}).accessibilityLabel, `${props.name}，原话题，在线，切换话题`);
   title({}).onPress();
   const busy = { pending: 3, busy: true, tasks: '电脑运行中', uncertain: true, onTasks() {} };
-  assert.equal(draw(busy).filter(n => n.type === 'Pressable').length, 4);
+  assert.equal(draw(busy).filter(n => n.type === 'Pressable').length, 3);
+  assert.deepEqual(draw(busy).filter(n => n.type === 'Text').map(n => n.props.children), [props.name, props.topic, '待处理 3']);
+  assert.ok(draw({...busy, pending:0, taskCount:4}).some(n => n.props.accessibilityLabel === '任务 4'));
   assert.match(title(busy).accessibilityLabel, /3 项待确认，切换话题/);
   title(busy).onPress();
-  draw(busy).find(n => n.props.accessibilityLabel === '3 项待确认，查看待确认事项').props.onPress();
-  draw({ ...busy, pending: 1 }).find(n => n.props.accessibilityLabel === '1 项待确认，定位到待确认事项').props.onPress();
+  draw(busy).find(n => n.props.accessibilityLabel === '待处理 3').props.onPress();
+  draw({ ...busy, pending: 1 }).find(n => n.props.accessibilityLabel === '待处理 1').props.onPress();
   assert.deepEqual(clicks, ['threads', 'threads', 'pending', 'pending']);
   assert.equal(draw({ ...busy, online: false }).some(n => n.props.onPress === props.onPending), false);
   assert.match(title({ ...busy, pending: 0 }).accessibilityLabel, /回复中/);
