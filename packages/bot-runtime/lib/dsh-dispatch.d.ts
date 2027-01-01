@@ -1,4 +1,4 @@
-import { type BotDispatchRoute, type BotDshConfigLeasePair, type BotDshConfigLeaseRequest, type DshConfigCatalogArgs, type DshConfigInspectArgs, type DshConfigInspectReply, type DshConfigOpenArgs, type DshConfigOpenReply, type DshConfigSendArgs, type DshConfigSendReply, type DshDispatchChangedEvent, type DshDispatchUnwatchArgs, type DshDispatchWatchArgs, type DshObserveRecord, type PersonalHostRequest, type PersonalHostReply, type KnowledgeHostRequest, type KnowledgeHostReply, type BotDshConnectionRequest, type BotDshConnectionView, type BotDshDispatchReceipt, type BotDshHostSummary, type BotDshLeaseRequest, type BotTaskMethod, type PlatformSigned, type DshTimelineBinding, type DshTimelineObservation, type DispatchCatalog } from "@dsh-mobile/protocol";
+import { type DshWorkObserveRecord, type DshOriginalFilesArgs, type BotDispatchRoute, type BotDshConfigLeasePair, type BotDshConfigLeaseRequest, type DshConfigCatalogArgs, type DshConfigInspectArgs, type DshConfigInspectReply, type DshConfigOpenArgs, type DshConfigOpenReply, type DshConfigSendArgs, type DshConfigSendReply, type DshDispatchChangedEvent, type DshDispatchUnwatchArgs, type DshDispatchWatchArgs, type DshObserveRecord, type PersonalHostRequest, type PersonalHostReply, type KnowledgeHostRequest, type KnowledgeHostReply, type BotDshConnectionRequest, type BotDshConnectionView, type BotDshDispatchReceipt, type BotDshHostSummary, type BotDshLeaseRequest, type BotTaskMethod, type PlatformSigned, type DshTimelineBinding, type DshTimelineObservation, type DispatchCatalog } from "@dsh-mobile/protocol";
 import { type BotAdmissionController, type BotSessionActor, type Ed25519KeyPair } from "./admission.ts";
 import type { DshDialer } from "./dsh-transport.ts";
 import type { BotDshDispatchAttemptRecord, BotLedger } from "./ledger.ts";
@@ -205,6 +205,7 @@ export declare class BotDshDispatch {
     configOpen(session: BotSessionActor, args: DshConfigOpenArgs, signal: AbortSignal, expectedGrantEpoch?: number, expectedSwitchRevision?: number): Promise<DshConfigOpenReply>;
     /** Configure + single `prompt(mode:'queue')` over `dispatch/config-v1`. */
     configSend(session: BotSessionActor, args: DshConfigSendArgs, signal: AbortSignal, expectedGrantEpoch?: number, expectedSwitchRevision?: number, queue?: boolean): Promise<DshConfigSendReply>;
+    originalFiles(session: BotSessionActor, hostId: string, args: DshOriginalFilesArgs, signal: AbortSignal): Promise<import("@dsh-mobile/protocol").DshOriginalFilesReply>;
     /** Pure read-only inspection & evidence pagination over `dispatch/config-v1`. */
     configInspect(session: BotSessionActor, hostId: string, route: BotDispatchRoute, args: DshConfigInspectArgs, signal: AbortSignal, queue?: boolean): Promise<DshConfigInspectReply>;
     private withHost;
@@ -220,6 +221,16 @@ export declare class BotDshDispatch {
         sessionId: string;
         requestId: string;
     }, signal: AbortSignal, allowed?: ReadonlySet<string>): Promise<DshObserveRecord | null>;
+    /** Upgrade only a read of an existing ordinary dispatch. Never retry after a denial. */
+    observeWork(session: BotSessionActor, target: {
+        hostId: string;
+        grantEpoch: number;
+        switchRevision: number;
+        sessionId: string;
+        requestId: string;
+        workspaceId?: string;
+    }, signal: AbortSignal, allowed?: ReadonlySet<string>): Promise<DshWorkObserveRecord | null>;
+    private observeRequest;
     readTimelineSummary(session: BotSessionActor, request: DshTimelineReadRequest, signal: AbortSignal): Promise<DshTimelineObservation>;
     /**
      * Persist a real, independent `taskId` + `attemptId` for an accepted Bot DSH dispatch.
@@ -252,9 +263,9 @@ export declare class BotDshDispatch {
     private session;
     private sessionSummary;
     private resolveTarget;
-    prepare(session: BotSessionActor, request: DshWriteRequest, signal: AbortSignal, allowed?: ReadonlySet<string>): Promise<DshPreparedTarget>;
+    prepare(session: BotSessionActor, request: DshWriteRequest, signal: AbortSignal, allowed?: ReadonlySet<string>, stopText?: string): Promise<DshPreparedTarget>;
     execute(session: BotSessionActor, request: DshWriteRequest, target: DshPreparedTarget, signal: AbortSignal, consumeApproval: () => void, allowed?: ReadonlySet<string>, onCreated?: (receipt: BotDshDispatchReceipt) => void, sendRequestId?: string): Promise<BotDshDispatchReceipt | {
-        stopped: true;
+        accepted: true;
         sessionId: string;
     }>;
 }

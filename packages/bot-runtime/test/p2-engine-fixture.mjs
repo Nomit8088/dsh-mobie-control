@@ -20,7 +20,8 @@ export function scriptedModel() {
     async doStream(options) {
       const afterTool = options.prompt.at(-1)?.role === "tool";
       model.calls.push({ label: model.label, prompt: options.prompt, afterTool, maxOutputTokens: options.maxOutputTokens, definitions: structuredClone(options.tools), tools: options.tools?.map(tool => tool.name) ?? [] });
-      const planned = model.steps?.shift() ?? (afterTool ? [] : model.plan.splice(0));
+      const step = model.steps?.shift() ?? (afterTool ? [] : model.plan.splice(0));
+      const planned = typeof step === 'function' ? step(options.tools, toolOutputs(options.prompt)) : step;
       const chunks = planned.length
         ? planned.map(([toolName, args], index) => ({
           type: "tool-call", toolCallId: `call_${model.calls.length}_${index}`, toolName, input: JSON.stringify(args), providerExecuted: false,
@@ -30,7 +31,10 @@ export function scriptedModel() {
         stream: new ReadableStream({
           start(controller) {
             controller.enqueue({ type: "stream-start", warnings: [] });
-            for (const chunk of chunks) controller.enqueue(chunk);
+            for (const chunk of chunks) {
+              if (chunk.type === "tool-call") model.onToolCall?.(chunk);
+              controller.enqueue(chunk);
+            }
             controller.enqueue({ type: "finish", finishReason: planned.length ? "tool-calls" : "stop", usage });
             controller.close();
           },
@@ -46,20 +50,21 @@ export function toolOutputs(prompt) {
     .filter(part => part.type === "tool-result").map(part => part.output?.value ?? part.output);
 }
 
-export async function setup(t, { spaces = true, memory, p2, engineOptions, turnOptions, scopeOptions, adapter = "chat", modelId = MODEL } = {}) {
+export async function setup(t, { spaces = true, memory, p2, readToolTrial, engineOptions, turnOptions, scopeOptions, adapter = "chat", modelId = MODEL, accountId = IDS.accountId } = {}) {
   const f = createTwoSpaceFixture();
   // Policy and actors on the engine's node so the default schedule actor matches too.
   f.policyState.value = createPolicy({ nodeId: NODE });
   const config = validateBotRuntimeConfig({
     nodeId: NODE, platformId: IDS.platformId, platformOrigin: "https://platform.example.com", dataDir: f.dir,
     systemPrompt: "P7 test node", models: [{ id: modelId }],
+    ...(readToolTrial !== undefined && { readToolTrial }),
     ...(adapter === null ? {} : { providers: { mock: { providerId: "mock", ...(adapter && { api: adapter }) } } }),
     memory: { autoExtract: true, hotWindowTokens: 256, hotMaxMessages: 8, ...memory },
   });
   const { ledger } = f;
   const now = Date.now();
   ledger.beginPersonalOperation({
-    schemaVersion: 1, platformId: IDS.platformId, nodeId: NODE, botId: IDS.botId, ownerAccountId: IDS.accountId,
+    schemaVersion: 1, platformId: IDS.platformId, nodeId: NODE, botId: IDS.botId, ownerAccountId: accountId,
     operationId: "op_p7_engine", revision: 1, issuedAt: now, expiresAt: now + 60_000,
     change: { type: "upsert", displayName: "P7 Bot", avatar: null },
   }, "op_p7_engine");
@@ -68,9 +73,9 @@ export async function setup(t, { spaces = true, memory, p2, engineOptions, turnO
     descriptor: { botId: IDS.botId, displayName: "P7 Bot", description: "", avatar: null, status: "enabled",
       definitionRevision: 1, allowedModels: [], capabilityPacks: ["core"] },
   });
-  ledger.setGrantStatus(IDS.botId, IDS.accountId, "enabled", 1);
-  ledger.setPersonalSettingsProfile(IDS.botId, IDS.accountId, {
-    expectedRevision: ledger.getPersonalSettingsProfile(IDS.botId, IDS.accountId).revision,
+  ledger.setGrantStatus(IDS.botId, accountId, "enabled", 1);
+  ledger.setPersonalSettingsProfile(IDS.botId, accountId, {
+    expectedRevision: ledger.getPersonalSettingsProfile(IDS.botId, accountId).revision,
     memoryEnabled: true, inheritAccountMemory: true,
   });
   const actors = new Map([
@@ -89,7 +94,7 @@ export async function setup(t, { spaces = true, memory, p2, engineOptions, turnO
   t.after(() => closeEngineFixture(engine, ledger, f.dir));
   await engine.start();
   const scope = threadId => ({
-    nodeId: NODE, botId: IDS.botId, accountId: IDS.accountId, threadId, botGrantEpoch: 1, personalDefinitionRevision: 1,
+    nodeId: NODE, botId: IDS.botId, accountId, threadId, botGrantEpoch: 1, personalDefinitionRevision: 1,
     allowedModels: [modelId], defaultModel: modelId, quotas: DEFAULT_BOT_ACCOUNT_QUOTAS, capabilityPacks: ["core"],
     permissions: { search: false, browser: false, schedules: true, connectors: false }, ...scopeOptions,
   });

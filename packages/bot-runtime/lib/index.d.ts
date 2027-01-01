@@ -9,7 +9,7 @@ import { ComputerBridgeServer } from "./computer-bridge.ts";
 import { type DshTimelineReadRequest } from "./dsh-dispatch.ts";
 import { DshTailnetRelayServer, type DshDialer } from "./dsh-transport.ts";
 import { BotConnectorStatusRegistry, type BotConnectorStatusProvider } from "./connector-status.ts";
-import { MastraEngine, type BotModelResolver } from "./engine/mastra-engine.ts";
+import { MastraEngine, type BotModelResolver, type BotTurnDiagnostics } from "./engine/mastra-engine.ts";
 import { type BotGoogleOptions } from "./google-connections.ts";
 import { type BotCliOptions } from "./cli-connections.ts";
 import { type BotMailOptions } from "./mail-connections.ts";
@@ -144,6 +144,7 @@ export interface BotRuntimeServerOptions {
     readonly idleTimeoutMs?: number;
     readonly accessCheckIntervalMs?: number;
     readonly platformSync?: BotRuntimePlatformSyncOptions;
+    readonly onTurnDiagnostics?: (event: BotTurnDiagnostics) => void;
     readonly onSchedulePrepareDecision?: (event: SchedulePrepareDecisionEvent) => void;
     readonly onScheduleFinish?: (event: {
         scheduleId: string;

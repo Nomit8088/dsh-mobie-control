@@ -32,7 +32,7 @@ type Dependencies = {
 };
 export declare function dependencyMounted(id: string, tools: BotToolMap, input: Dependencies, servers: readonly UserMcpServerSummary[]): boolean;
 /** The index is local. Only the next step can load the chosen service. */
-export declare function discovery(actions: ActionTools, candidates: BotToolMap, input: BotSendTurnInput, scope: string, servers: readonly UserMcpServerSummary[], check: () => void, hosts: ReadonlySet<string>): {
+export declare function discovery(actions: ActionTools, candidates: BotToolMap, input: BotSendTurnInput, scope: string, servers: readonly UserMcpServerSummary[], check: () => void, hosts: ReadonlySet<string>, onDiscover?: () => void): {
     tool: import("@mastra/core/tools").Tool<{
         query: string;
     }, unknown, unknown, unknown, import("@mastra/core/tools").ToolExecutionContext<unknown, unknown, unknown>, "bot_discover_capabilities", unknown>;
@@ -43,5 +43,5 @@ export declare function discovery(actions: ActionTools, candidates: BotToolMap, 
 };
 export declare function stableTools(tools: BotToolMap): BotToolMap;
 /** Wrap beforeApproval as well as execute: resolving a target may itself contact a host. */
-export declare function guardTools(tools: BotToolMap, check: () => void): BotToolMap;
+export declare function guardTools(tools: BotToolMap, check: () => void, allow?: (id: string, args?: unknown) => boolean, onExecuted?: (name: string, result: unknown) => void): BotToolMap;
 export {};

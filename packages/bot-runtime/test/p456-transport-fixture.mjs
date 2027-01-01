@@ -19,6 +19,7 @@ import {
   BotAdmissionController,
   BotAppHandshakeClient,
   BotLedger,
+  BotSandboxFs,
   BotWssServer,
   generateBotEd25519KeyPair,
   nodeSha256Hex,
@@ -88,27 +89,29 @@ export function connectWs(url) {
   };
 }
 
-export async function createTaskServerFixture(t, { taskWrites = false, taskBindRefusalEnabled = false, taskQueue = false, personalQueue, callHandler, lookupHandler, discoveredItems, executionTargets = false } = {}) {
+export async function createTaskServerFixture(t, { taskWrites = false, taskBindRefusalEnabled = false, taskQueue = false, personalQueue, callHandler, lookupHandler, discoveredItems, executionTargets = false, coordPublisher, browser = false, installDispatch, identity = {}, secondHost = false } = {}) {
   // Node runs after hooks in registration order. Release SQLite handles before removing their directory.
   const cleanup = new AsyncDisposableStack();
   t.after(() => cleanup.disposeAsync());
   const dir = mkdtempSync(join(tmpdir(), "bot-p456-rpc-"));
   cleanup.defer(() => removeEngineFixtureDir(dir));
-  const now = Date.now();
-  const gatewayKey = generateBotEd25519KeyPair();
+  let now = Date.now();
+  // Separate nodes may share one synthetic Gateway and phone. Bind each lease to its own node and Bot.
+  const gatewayKey = identity.gatewayKey ?? generateBotEd25519KeyPair();
   const nodeKey = generateBotEd25519KeyPair();
-  const deviceKey = generateBotEd25519KeyPair();
+  const deviceKey = identity.deviceKey ?? generateBotEd25519KeyPair();
 
   const platformId = "plat_u5";
   const platformOrigin = "https://platform.example.com";
-  const nodeId = "bn_0123456789abcdef0123456789abcdef";
-  const botId = "bot_u5";
-  const accountId = `acc_${b64urlEncode(randomBytes(16))}`;
-  const registrationId = `reg_${b64urlEncode(randomBytes(16))}`;
+  const nodeId = identity.nodeId ?? "bn_0123456789abcdef0123456789abcdef";
+  const botId = identity.botId ?? "bot_u5";
+  const accountId = identity.accountId ?? `acc_${b64urlEncode(randomBytes(16))}`;
+  const registrationId = identity.registrationId ?? `reg_${b64urlEncode(randomBytes(16))}`;
   const deviceId = "d_0123456789abcdef0123456789abcdef";
-  const loginSessionId = `ls_${b64urlEncode(randomBytes(16))}`;
+  const loginSessionId = identity.loginSessionId ?? `ls_${b64urlEncode(randomBytes(16))}`;
   const leaseId = `lease_${b64urlEncode(randomBytes(16))}`;
   const hostId = "h_0123456789abcdef0123456789abcdef";
+  const secondHostId = `h_${'b'.repeat(32)}`;
   const spaceId = `space_${randomBytes(16).toString("hex")}`;
   const threadId = botMainThreadId(botId, accountId);
 
@@ -136,6 +139,8 @@ export async function createTaskServerFixture(t, { taskWrites = false, taskBindR
   }, gatewayKey.privateKey);
 
   let dshEnabled = true;
+  let browserAllowed = browser;
+  const capabilityPacks = browser ? ['core', 'browser'] : ['core'];
   let grantEpoch = 5;
   let policyRev = 1;
   const buildPolicy = () => signBotEnvelope({
@@ -144,16 +149,17 @@ export async function createTaskServerFixture(t, { taskWrites = false, taskBindR
     payload: {
       schemaVersion: 1, nodeId, policyRevision: policyRev++, nodeEpoch: 1, nodeStatus: "enabled", nodeApproval: "approved",
       issuedAt: now - 1_000, expiresAt: now + 3_600_000,
-      bots: [{ botId, status: "enabled", definitionRevision: 1, allowedModels: ["mock/a"], capabilityPacks: ["core"] }],
+      bots: [{ botId, status: "enabled", definitionRevision: 1, allowedModels: ["mock/a"], capabilityPacks }],
       accountPolicies: [{
         accountId, status: "enabled",
-        permissions: { search: false, browser: false, schedules: false, connectors: false, dshDispatch: dshEnabled },
+        permissions: { search: false, browser: browserAllowed, schedules: false, connectors: false, dshDispatch: dshEnabled },
         allowedModels: ["mock/a"], defaultModel: "mock/a", quotas: DEFAULT_BOT_ACCOUNT_QUOTAS, policyRevision: 1,
         ...(dshEnabled ? {
           dshHosts: [{
             hostId, displayName: "Dev Mac", displayAlias: null, tailnetEndpoint: "wss://dev.ts.net:3780/mobile/bot-v1",
             tlsSpkiSha256B64: "A".repeat(43), grantEpoch,
-          }],
+          }, ...(secondHost ? [{ hostId: secondHostId, displayName: "Windows", displayAlias: null,
+            tailnetEndpoint: "wss://windows.ts.net:3780/mobile/bot-v1", tlsSpkiSha256B64: Buffer.alloc(32, 1).toString('base64url'), grantEpoch }] : [])],
         } : {}),
       }],
       grants: [{ botId, accountId, role: "user", status: "enabled", grantEpoch: 1 }],
@@ -171,6 +177,7 @@ export async function createTaskServerFixture(t, { taskWrites = false, taskBindR
     nodeId, platformId, platformOrigin, dataDir: dir, listenPort: 0,
     models: [{ id: "mock/a", inputModalities: ["text"] }],
     bots: [{ botId, displayName: "U5 Bot", ownerAccountId: accountId }],
+    ...(browser && { browser: { enabled: true }, privateChat: { accountIds: [accountId], records: true, approval: true } }),
     dshDispatch: { enabled: true, taskWrites, ...(personalQueue !== undefined ? { personalQueue } : {}), ...(taskQueue ? { taskQueue: true } : {}), ...(executionTargets ? { executionTargets } : {}) },
     skills: { managedSpaces: [{ spaceId, accountId, botId, resources: [] }] },
   });
@@ -186,13 +193,14 @@ export async function createTaskServerFixture(t, { taskWrites = false, taskBindR
   const botDef = ledger.beginPersonalOperation(seedCmd, "fixture");
   ledger.finishPersonalOperation({
     operationId: seedCmd.operationId, botId, revision: 1, status: "applied",
-    descriptor: projectUserBotDescriptor(botDef, ["mock/a"], ["core"]), error: null,
+    descriptor: projectUserBotDescriptor(botDef, ["mock/a"], capabilityPacks), error: null,
   });
   ledger.setDshDispatchEnabled(botId, accountId, true);
+  if (browser) ledger.setGrantStatus(botId, accountId, 'enabled', authEpoch.botGrant);
 
   const admission = new BotAdmissionController({
     config, nodeKeyPair: nodeKey, ledger,
-    getNodeCapabilities: () => ({ webSearch: false, webRead: false, browser: false, schedules: false, googleConnector: false, dshDispatch: true }),
+    getNodeCapabilities: () => ({ webSearch: false, webRead: false, browser, schedules: false, googleConnector: false, dshDispatch: true }),
     getTime: () => ({ now, trusted: true, lastTrustedNow: now }),
     getKeyset: () => keyset,
     getSignedPolicy: () => currentPolicy,
@@ -230,8 +238,12 @@ export async function createTaskServerFixture(t, { taskWrites = false, taskBindR
       .map(c => ({ ...c, grantEpoch, switchRevision: rev }));
   };
 
+  const sandbox = browser ? new BotSandboxFs(dir) : undefined;
+  const dispatchConfig = installDispatch?.({ config, admission, ledger, dshDispatch, engine, cleanup, now, accountId, getServer: () => server });
   const server = new BotWssServer({
-    admission, engine, ledger, sandbox: {}, host: "127.0.0.1", port: 0, now: () => now,
+    admission, engine, ledger, sandbox: sandbox ?? {}, host: "127.0.0.1", port: 0, now: () => now,
+    ...(dispatchConfig && { dispatchConfig, privateChat: config.privateChat }),
+    coordPublisher,
     dshDispatch,
     dshTaskWrites: taskWrites,
     dshTaskQueue: taskQueue,
@@ -261,7 +273,19 @@ export async function createTaskServerFixture(t, { taskWrites = false, taskBindR
   };
   return {
     url, now, binding, signedLease, deviceKey, threadId, spaceId, scope, hostId, ledger, dshDispatch, server,
-    rememberMessage, engine, config, cleanup,
+    identity: { gatewayKey, deviceKey, accountId, registrationId, loginSessionId }, secondHostId,
+    advanceServerTime(ms) { now += ms; },
+    async revokeSecondHost() {
+      secondHost = false;
+      currentPolicy = buildPolicy();
+      await server.enforcePolicyNow();
+    },
+    rememberMessage, engine, config, cleanup, sandbox, capabilityPacks, dispatchConfig,
+    async revokeBrowser() {
+      browserAllowed = false;
+      currentPolicy = buildPolicy();
+      await server.enforcePolicyNow();
+    },
     setCandidates(next) { candidates = next; },
     revokeDsh() {
       dshEnabled = false;

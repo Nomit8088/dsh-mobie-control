@@ -14,6 +14,17 @@ const item = { itemId: "item", route: "ordinary", revision: 3, updatedAt: 100,
 const event = { eventId: "event", itemId: "item", seq: 1, kind: "progress", occurredAt: 2, revision: 3 };
 const question = "刚刚让你安排的表格适配做完了吗？";
 
+test("H01/H02 S001 新题口语与问候未命中 App 快查，明确任务可快查", async t => {
+  const { store, rpcCalls } = await fixture(t);
+  const n = rpcCalls.length;
+  for (const text of ["刚才那个做完没？", "你好。今晚吃什么比较好？", "把“刚才那个任务怎么样了？”翻成英文。"]) {
+    assert.equal(store.tryCoordQuery(text), false);
+  }
+  assert.equal(rpcCalls.length, n);
+  assert.equal(store.tryCoordQuery("刚才那个任务怎么样了？"), true);
+  await waitFor(() => rpcCalls.slice(n).some(c => c.method === "bot/coord/list"));
+});
+
 async function fixture(t, { old = false, spaces = false, waitForAccess = true } = {}) {
   const data = { topics: [], hosts: [{ hostId: HOST_1, displayName: "甲", displayAlias: null, online: true }] };
   const h = await createTaskHarness(t, {

@@ -31,7 +31,11 @@ const fact = {revision:0,kind:'progress',at:100,delivery:'accepted',summary:'已
 if (process.argv[2] === 'p4-crash-child') {
   const [, , , path, phase] = process.argv;
   const ledger = new BotLedger(path);
-  if (phase === 'sync') ledger.coord.start(source('sync'),{...fact,delivery:'sending'});
+  if (phase === 'inline') {
+    ledger.coord.trackInline(scope,{...auth,sessionId:undefined,workspaceId:'ws'},'original','sending');
+    ledger.coord.trackInline(scope,auth,'original','created','s');
+    writeFileSync(path+'.sent','original',{flag:'wx'});
+  } else if (phase === 'sync') ledger.coord.start(source('sync'),{...fact,delivery:'sending'});
   else {
     save(ledger);
     if (phase !== 'pending') {
@@ -123,6 +127,26 @@ if (process.argv[2] === 'p4-crash-child') {
     assert.equal(c.report(c.due(4000)[0],'suppressed',0),true);
     assert.deepEqual(c.due(4100),[]);
   });
+  test('S128 旧同步新建后中途崩溃，重启只保留原号，切换独立卡仍挡同一会话', t => {
+    const {ledger,path}=crashLedger(t,'inline');
+    ledger.reconcileCrashedTurns(105);
+    const c=ledger.coord;
+    const original=c.unsettled(scope);
+    assert.equal(original.delivery,'unknown');
+    assert.equal(original.requestId,readFileSync(path+'.sent','utf8'));
+    assert.equal(original.auth.sessionId,'s');
+    assert.deepEqual(c.list(view,{},106).goals,[]);
+    for (const foreign of [{nodeId:'other'},{accountId:'other'},{botId:'other'},{threadId:'other'}]) {
+      assert.equal(c.unsettled({...scope,...foreign}),undefined);
+    }
+    assert.equal(c.unsettled(scope,{hostId:'h',sessionId:'elsewhere'}),undefined);
+    save(ledger);
+    assert.throws(()=>c.decide(view,decide,107,()=>true),{code:'turn/busy'});
+    assert.equal(c.list(view,{},107,true).items.length,1);
+    assert.equal(c.append(original.itemId,{...fact,revision:10,snapshot:true,runId:'run',ended:true}),true);
+    assert.equal(c.unsettled(scope),undefined);
+    assert.equal(c.decide(view,decide,108,()=>true).value.state,'claimed');
+  });
   for (const phase of ['pending','claimed','sent','sync']) test(`T30 SQLite WAL SIGKILL ${phase}`, t => {
     const { ledger, path } = crashLedger(t, phase);
     ledger.reconcileCrashedTurns(105);
@@ -202,6 +226,23 @@ if (process.argv[2] === 'p4-crash-child') {
     assert.equal(c.events(view,{goalId,afterSeq:0},300).resetRequired,true);
     db.close();
   });
+  test('W0 S004/S017/S020/S098 结轮、缺证和冲突不得由读取补成目标终态', t => {
+    const db = new DatabaseSync(':memory:');
+    t.after(() => db.close());
+    const c = new CoordLedger(db), id = c.start(source('B'), fact);
+    const goalId = c.row(id).goalId;
+    const final = { kind: 'final', revision: 2, at: 220, runId: 'B', execution: 'succeeded', evidenceRef: 'synthetic', summary: '仅供负例' };
+    assert.equal(c.append(id, { ...fact, revision: 1, kind: 'closed', ended: true, runId: 'B', summary: '本轮结束' }), true);
+    const before = c.row(id);
+    for (const patch of [{ runId: 'A' }, { runId: undefined }, { evidenceRef: undefined }, { pending: 'approval' }, { delivery: 'queued' }]) {
+      assert.equal(c.append(id, { ...final, ...patch }), false);
+    }
+    assert.equal(c.get(view, goalId, 230).goal.completedAt, undefined);
+    assert.deepEqual(c.list(view, { filter: 'completed' }, 240).goals, []);
+    assert.equal(c.events(view, { goalId, afterSeq: 0 }, 250).events.some(e => e.kind === 'final'), false);
+    assert.deepEqual(c.row(id), before);
+  });
+
   test('T07 多事项必须全部核实，拒绝重复终态和伪成功', () => {
     const db = new DatabaseSync(':memory:');
     const c = new CoordLedger(db);
@@ -272,6 +313,9 @@ if (process.argv[2] === 'p4-crash-child') {
     const cmd = {...auth,scope,taskId:'task',commandId:'cmd',requestId:'managed',sourceMessageId:'other'};
     ledger.personal.onObservation({...e,revision:1,phase:'waiting'});
     ledger.tasks.onObservation({...cmd,phase:'recorded'});
+    const queued = ledger.coord.list(view,{},300).goals.flatMap(g=>ledger.coord.items(view,g.goalId)).find(r=>r.route==='personal');
+    assert.equal(queued.delivery,'queued');
+    assert.equal(queued.execution,'unknown');
     ledger.personal.onObservation({...e,revision:2,phase:'running'});
     ledger.tasks.onObservation({...cmd,phase:'completed',turnId:'managed-run',sourceSeq:7});
     const items = () => ledger.coord.list(view,{},400).goals.flatMap(g=>ledger.coord.items(view,g.goalId));
@@ -280,6 +324,7 @@ if (process.argv[2] === 'p4-crash-child') {
     ledger.personal.onObservation({...e,revision:3,phase:'turn_end'});
     assert.equal(items().find(r=>r.route==='personal').ended,true);
     assert.ok(items().every(r=>r.execution==='unknown'));
+    assert.deepEqual(ledger.coord.list(view,{filter:'completed'},400).goals,[]);
     assert.equal(ledger.coord.list(view,{},400,true).items.length,1);
     ledger.close();
   });

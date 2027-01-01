@@ -1,11 +1,11 @@
-import { type BotCTeamConnectionRequest, type BotCTeamConnectionResponse, type BotGitLabConnectionRequest, type BotGitLabConnectionResponse, type BotObsidianConnection, type BotObsidianConnectionRequest, type BotObsidianConnectionResponse } from "@dsh-mobile/protocol";
+import { type BotCTeamConnectionRequest, type BotCTeamConnectionResponse, type BotGitLabConnectionRequest, type BotGitLabConnectionResponse, type BotGitLabProjectScope, type BotObsidianConnection, type BotObsidianConnectionRequest, type BotObsidianConnectionResponse } from "@dsh-mobile/protocol";
 import type { AppConnectorAccess } from "./app-connector-access.ts";
 import type { BotAppConnector, BotAppConnectionStore, ConnectorCleanupTarget } from "./app-connection-store.ts";
 import { type BotRuntimeConfig } from "./config.ts";
 import { type ConnectorNetworkOptions } from "./connector-http.ts";
 import type { BotConnectorStatusItem } from "./connector-status.ts";
 import { type BotCTeamAction } from "./cteam-api.ts";
-import { type BotGitLabAction, type GitLabIssueComment, type GitLabIssueTarget } from "./gitlab-api.ts";
+import { type BotGitLabAction, type GitLabIssueComment, type GitLabIssueTarget, type GitLabSession } from "./gitlab-api.ts";
 import { ObsidianVault } from "./obsidian-vault.ts";
 import type { BotSkillStore } from "./skill-store.ts";
 interface StoredConnection {
@@ -69,6 +69,12 @@ export declare class BotAppConnections {
             host: string;
         }[];
     };
+    /** Local disambiguation only. A named but unavailable instance must not route to another one. */
+    gitlabNamesForSelection(actor: AppConnectorAccess): {
+        instanceId: string;
+        alias: string | null;
+    }[];
+    gitlabReadScope(actor: AppConnectorAccess, instanceId: string, revision: number): BotGitLabProjectScope | undefined;
     /** Resolve a pasted issue link locally against a unique authorized base, including its port and subpath. */
     resolveGitlabIssueLink(actor: AppConnectorAccess, projectUrl: string): {
         instanceId: string;
@@ -78,6 +84,8 @@ export declare class BotAppConnections {
     /** Scope evidence reads and writes to one authorized instance. No credential or raw response escapes. */
     private gitlabSession;
     verifyGitlabProject(actor: AppConnectorAccess, instanceId: string, revision: number, signal: AbortSignal, assertAccess: () => void, id: number, path: string): Promise<boolean>;
+    /** Internal readers may only fetch this immutable project ID or its approved open defect list. */
+    readScopedGitlab<T>(actor: AppConnectorAccess, instanceId: string, revision: number, signal: AbortSignal, assertAccess: () => void, work: (session: GitLabSession, scope: BotGitLabProjectScope) => Promise<T>): Promise<T>;
     gitlabComments(actor: AppConnectorAccess, instanceId: string, revision: number, signal: AbortSignal, assertAccess: () => void): {
         snapshot: (action: GitLabIssueComment, requireCommentAccess?: boolean) => Promise<{
             projectId: number;
@@ -98,7 +106,7 @@ export declare class BotAppConnections {
     }): Promise<{
         action: string;
         items: {
-            kind: "project" | "file" | "commit" | "branch" | "issue" | "tree_entry" | "merge_request" | "pipeline" | "job" | "note" | "blob";
+            kind: "project" | "file" | "commit" | "branch" | "merge_request" | "issue" | "tree_entry" | "pipeline" | "job" | "note" | "blob";
             id?: string | number | undefined;
             iid?: number | undefined;
             projectId?: number | undefined;

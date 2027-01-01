@@ -1,10 +1,12 @@
 import { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
-import { BridgeError, parseDshObserveRequest, type DshObserveReply, type DshObserveRequest } from '@dsh-mobile/protocol';
+import { BridgeError, parseDshObserveRequest, type DshObserveReply, type DshObserveRequest, type DshWorkObserveRecord } from '@dsh-mobile/protocol';
 import type { BotDshRequestScope } from './bot-dsh-transport.ts';
 import { sha256Hex } from './platform-http.ts';
-import type { TaskAgentLike, TaskSessionLike } from './task-cordis-host.ts';
+import type { CordisEventTrace, CordisSessionEventLike, TaskAgentLike, TaskSessionLike } from './task-cordis-host.ts';
 import { snapshotTaskSession, traceTaskInput } from './task-host-trace.ts';
+import { checkedTextCreation, completedChecklist, type WorkTimeline } from './work-observation.ts';
+import type { LocalEnvironment } from './workspace-environment.ts';
 
 function known(ok: unknown): asserts ok {
   if (!ok) throw new BridgeError('operation/unknown');
@@ -34,11 +36,14 @@ export class DispatchObservation {
     this.db.exec(`PRAGMA synchronous=FULL;
       CREATE TABLE IF NOT EXISTS dispatch_intents (
         rpc TEXT PRIMARY KEY, owner TEXT NOT NULL, session_id TEXT NOT NULL, digest TEXT NOT NULL, first_seq INTEGER NOT NULL
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS dispatch_work_scopes (
+        rpc TEXT PRIMARY KEY, workspace TEXT NOT NULL, environment TEXT NOT NULL
       ) STRICT`);
   }
   close() { this.db.close(); }
 
-  async reserve(scope: BotDshRequestScope, request: DshObserveRequest, text: string, host: Host) {
+  async reserve(scope: BotDshRequestScope, request: DshObserveRequest, text: string, host: Host, environment?: LocalEnvironment) {
     const identity = owner(scope);
     const args = parseDshObserveRequest(request);
     if (!args) throw new BridgeError('protocol/args-invalid');
@@ -62,9 +67,14 @@ export class DispatchObservation {
     known(!duplicate);
     known(this.db.prepare('INSERT OR IGNORE INTO dispatch_intents VALUES(?,?,?,?,?)')
       .run(rpc, identity, args.sessionId, digest, firstSeq).changes === 1);
+    if (environment?.workspaceId && firstSeq >= 0) this.db.prepare('INSERT INTO dispatch_work_scopes VALUES(?,?,?)')
+      .run(rpc, environment.workspaceId, environment.identity);
   }
 
-  async read(scope: BotDshRequestScope, request: unknown, host: Host): Promise<DshObserveReply> {
+  async read(scope: BotDshRequestScope, request: unknown, host: Host,
+    work?: { workspaceId: string; detail?: true; verifyVisible(): Promise<void>; authorize(session: TaskSessionLike, identity: string): WorkTimeline;
+      pending?(session: TaskSessionLike, events: readonly CordisSessionEventLike[], trace: CordisEventTrace): DshWorkObserveRecord['pending'];
+      settlementRoot?(session: TaskSessionLike): string | undefined }): Promise<DshObserveReply> {
     const identity = owner(scope);
     const args = parseDshObserveRequest(request);
     if (!args) throw new BridgeError('protocol/args-invalid');
@@ -73,6 +83,11 @@ export class DispatchObservation {
     const row = this.db.prepare('SELECT digest,first_seq FROM dispatch_intents WHERE rpc=? AND owner=? AND session_id=?')
       .get(rpc, identity, sessionId);
     known(row && typeof row.digest === 'string' && typeof row.first_seq === 'number' && row.first_seq >= 0);
+    const saved = work && this.db.prepare('SELECT workspace,environment FROM dispatch_work_scopes WHERE rpc=?').get(rpc);
+    if (work) {
+      if (saved && saved.workspace !== work.workspaceId) throw new BridgeError('permission/denied');
+      await work.verifyVisible();
+    }
     const agent = await host.resolve(sessionId) as TaskAgentLike;
     scope.authorize();
     known(agent && host.agent(sessionId) === agent);
@@ -95,7 +110,29 @@ export class DispatchObservation {
     known(host.agent(sessionId) === agent && agent.session === session && session.id === sessionId && session.seq === events.length);
     const sourceId = sha256Hex(JSON.stringify([identity, sessionId, rpc]));
     const runId = sha256Hex(JSON.stringify([sourceId, trace.messageId, trace.insertSeq]));
-    return {records:[{sourceId, requestId, runId, revision:trace.sourceSeq + 1, at,
-      kind:trace.status === 'completed' ? 'turn_end' : trace.status === 'queued' ? 'bound' : trace.status}], resetRequired:false};
+    const record: DshWorkObserveRecord = { sourceId, requestId, runId, revision: trace.sourceSeq + 1, at,
+      kind: trace.status === 'completed' ? 'turn_end' : trace.status === 'queued' ? 'bound' : trace.status };
+    // Earlier versions recorded no workspace. Their original read stays available without a checklist.
+    if (work && saved && (trace.status === 'completed' || work.detail && trace.status === 'running')) {
+      if (typeof saved.environment !== 'string') throw new BridgeError('permission/denied');
+      const timeline = work.authorize(session, saved.environment);
+      if (trace.status === 'completed') {
+        const checklist = completedChecklist(session, events, trace, timeline);
+        if (checklist) record.checklist = checklist;
+        if (work.detail && !checklist && trace.insertSeq === row.first_seq && agent.status === 'idle'
+          && agent.inbox.nextTurn.length === 0 && agent.inbox.nextStep.length === 0
+          && !this.db.prepare('SELECT 1 FROM dispatch_intents WHERE session_id=? AND rowid>(SELECT rowid FROM dispatch_intents WHERE rpc=?) LIMIT 1').get(sessionId, rpc)) {
+          const root = work.settlementRoot?.(session);
+          const settlement = root && checkedTextCreation(events, trace, record, root, row.digest);
+          if (settlement) record.settlement = settlement;
+        }
+      } else {
+        const pending = work.pending?.(session, events, trace);
+        if (pending) record.pending = pending;
+      }
+      known(host.agent(sessionId) === agent && agent.session === session && session.seq === events.length);
+      work.authorize(session, saved.environment);
+    }
+    return { records: [record], resetRequired: false };
   }
 }

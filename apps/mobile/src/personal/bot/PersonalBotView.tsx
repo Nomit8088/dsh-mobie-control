@@ -18,6 +18,7 @@ const status: Record<PersonalStatus, string> = {
   running: "正在回复", completed: "已完成", cancelled: "已取消", failed: "失败", incomplete: "未完成", unknown: "结果待核实",
 };
 const actions = { "bot/turn/send": "消息", "bot/thread/create": "新建话题", "bot/model/set": "切换模型" };
+const workbenchNotice = '当前连接是独立个人 Bot，没有查询电脑任务的权限。请返回连接列表，选择已配对的个人工作台，重新核对授权后打开原会话查看进度或结果。';
 
 export function PersonalBotView({ bot, onBack, onRemoved, onConnectRoute }: {
   bot: PersonalBot; onBack(): void; onRemoved?: OnRemoved; onConnectRoute?: (route: RouteSelection) => void;
@@ -71,6 +72,7 @@ export function PersonalBotView({ bot, onBack, onRemoved, onConnectRoute }: {
     setNotice("");
     try { await action(); }
     catch (error) {
+      if (error instanceof Error && error.message === 'work/independent') return setNotice(workbenchNotice);
       if (error instanceof Error && error.message === "turn/model-not-allowed" && bot.getSnapshot().issue) return;
       setNotice(error instanceof Error && error.message === "storage/unavailable"
         ? "无法保存或核实操作记录。请检查手机存储空间并核对原操作。"
@@ -112,6 +114,7 @@ export function PersonalBotView({ bot, onBack, onRemoved, onConnectRoute }: {
     </TopBar>
     {(!!notice || !!issue || !!latest || pending > 0) && <View style={{ paddingHorizontal: 16, paddingVertical: 8, gap: 6 }}>
       {!!(notice || issue) && <Text accessibilityRole="alert" style={text(fonts.small, { color: colors.danger })}>{notice || issue}</Text>}
+      {notice === workbenchNotice && <ActionButton label="返回连接列表" size="sm" onPress={onBack} />}
       {latest && <Text accessibilityLiveRegion="polite" style={hint}>{actions[latest.method]} · {status[latest.status]}
         {latest.method === "bot/turn/send" && latest.status === "completed" ? usage ? ` · ${usage.totalTokens} tokens` : " · 用量未提供" : ""}</Text>}
       {pending > 0 && <ActionButton label={`核对 ${pending} 项原操作`} size="sm" disabled={busy} onPress={() => void run(() => bot.recover())} />}

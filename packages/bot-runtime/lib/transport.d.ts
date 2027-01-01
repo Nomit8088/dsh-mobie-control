@@ -285,7 +285,11 @@ export declare class BotWssServer {
     private checkTopicGrant;
     private resetTopics;
     private topicReaders;
+    /** Read only local grant revisions. Never open a connector, resolve a target or query a business source. */
+    private traceGrant;
+    private clearTraces;
     private notifyThreadReset;
+    private workConnection;
     private handleRpc;
     private resolveTurnTools;
     private rpcTurnSend;

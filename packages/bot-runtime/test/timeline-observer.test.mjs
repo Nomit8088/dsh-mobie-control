@@ -18,6 +18,22 @@ test('Timeline observer persists task and attempt coordinates and recovers witho
   assert.equal(recovered.observation.snapshotDigest, 'a'.repeat(64)); assert.equal(reads, 1);
 });
 
+test('W0 S098 a complete fresh checklist is observable, with no goal or file verification', async t => {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  const observer = new TimelineObserver(db, { read: async () => observation }, () => 100, authority);
+  observer.register({ taskId: summary.taskId, attemptId: summary.attemptId, sourceRef: observation.sourceRef, binding });
+  const row = await observer.observe(summary.taskId, summary.attemptId, new AbortController().signal);
+  const timeline = row.observation.summary;
+  assert.equal(timeline.status, 'done');
+  assert.equal(timeline.completedUnits, timeline.totalUnits);
+  assert.equal(timeline.truncated, false);
+  assert.equal(timeline.freshness, 'fresh');
+  assert.equal(finalizeTask({ taskId: summary.taskId, attemptId: summary.attemptId, evidence: [], timeline,
+    deliveryVerified: true, executionVerified: true, artifactsVerified: false }, 101).status, 'review-required');
+  assert.deepEqual(observer.recover(summary.taskId, summary.attemptId).observation, row.observation);
+});
+
 test('Unknown observation stays unknown and finalization requires all evidence', async () => {
   const db = new DatabaseSync(':memory:');
   const observer = new TimelineObserver(db, { read: async () => { throw new Error('offline'); } }, () => 200, authority);

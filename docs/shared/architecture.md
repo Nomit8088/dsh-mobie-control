@@ -66,6 +66,8 @@ Google 浏览器 → Bot 域名 HTTPS 回调 → Bot Runtime → Google OAuth / 
 
 ## 会话与手机端
 
+托管普通私聊默认协商[只读调度](../bot/architecture.md#只读调度与离线基线)。App 在发送前选择工作来源，跨 Bot 使用目标自己的租约和结构化工作查询。节点在原主模型回合内分别核对连接器和电脑权限，只查已授权的日历、邮件或项目时无需电脑授权。Gateway 不转发业务正文。项目范围附着在该节点本账号的加密实例记录上。
+
 [Bridge 2.1.0](../releases.md#bridge-原生市场发行) 只支持 DSH `0.4.0-rc.1`。[插件入口](../../packages/dsh-mobile-bridge/src/index.ts)按启动器的安装锚点核对宿主。[平台 provider](../../packages/dsh-mobile-bridge/src/platform-provider.ts)另核对同一安装中的 Cordis `4.3.0`、JSONL `0.4.0-rc.1` 和实际会话目录。能打开 Web 页面、平台授权有效和某项业务能力可用须分别确认。见[平台准入](platform.md#生产准入与验收)。
 
 - [会话适配器](../../packages/dsh-mobile-bridge/src/sessions.ts)通过 `ctx.sessionController` 发送和取消。`events` 按会话地址和固定截点分页，`follow` 先返回快照，再跟进持久事件与临时 assistant 流。App 的[聊天 reducer](../../apps/mobile/src/chat/reducer.ts)在断线后以新订阅恢复。协商 `session/subscribe-resume/v1` 后，只有新快照前缀与手机保留记录的摘要一致时才省去对应记录。

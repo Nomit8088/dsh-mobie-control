@@ -164,7 +164,7 @@ export class BotCoordCenter {
         if (topicThreadId && goals.length !== 1) throw new Error("Missing topic");
         if (lookup.kind === "center") return this.publish({ busy: false, goals });
         if (lookup.kind === "pending") return this.publish({ busy: false, goals,
-          answer: goals.length ? "这些任务有待处理事项，请回原入口核实和处理。" : "目前没有可核实的待处理任务。" });
+          answer: goals.length ? "这些任务有待处理事项，请回原入口核实和处理。" : "协调任务列表未查到待办，其他来源的审批请回原入口核实。" });
         if (lookup.kind === "yesterday") {
           const completed = goals.filter(g => g.completedAt !== undefined).length;
           this.publish({ busy: false, goals, answer: goals.length

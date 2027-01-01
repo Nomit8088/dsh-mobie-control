@@ -5,7 +5,7 @@ import {
   BOT_CAP_DISPATCH_CONFIG, BOT_CAP_PENDING_DISPATCH, BOT_CAP_SPACES, BOT_CAP_COORD_TOPICS, BOT_CAP_COORD_VIEW,
   BOT_CAP_PRIVATE_LEGACY_LIVE, BOT_CAP_TASKS, BOT_CAP_TASKS_VIEW, BotError,
 } from "@dsh-mobile/protocol";
-import { createTaskHarness, HOST_1, SPACE_1, SPACE_2, makeTaskView, makeEvent, waitFor } from "./support/bot-task-harness.mjs";
+import { createTaskHarness, HOST_1, HOST_2, SPACE_1, SPACE_2, makeTaskView, makeEvent, waitFor } from "./support/bot-task-harness.mjs";
 import { readBotHomeSource } from "../src/store/bot-home-tasks.ts";
 import { homeTaskSnapshot } from "../src/store/home-tasks.ts";
 import { PRIVATE_CHAT_V2, DISPATCH_CONFIG } from "../src/chat/private-chat-variant.ts";
@@ -264,15 +264,88 @@ test("CET-031 dispatch inspection binds the original session and workspace befor
   assert.ok(!h.rpcCalls.some(call => /send|respond|decide|confirm|prepare/.test(call.method)));
 });
 
-test("CET-031 dispatch attempts, weighted progress, uncertain turn end, verified result and explicit pause", { skip: !DISPATCH_CONFIG }, async () => {
+test("B04 同连接撤权只退役指定电脑入口，切题、断线、换登录清除旧任务和文件", { skip: !DISPATCH_CONFIG }, async t => {
+  const task = { ...attempt, workbenchRef: "wb_a1", files: [{ ref: "file", name: "report.md" }] };
+  const tasks = [task, { ...task, attemptId: "a2", target: { ...task.target, hostId: HOST_2 } }];
+  let hosts = [HOST_1, HOST_2], retry, current, denied = false;
+  const h = await createTaskHarness(t, { caps: [...privateCaps, BOT_CAP_DSH_DISPATCH, BOT_CAP_DISPATCH_CONFIG],
+    markers: { ...privateMarkers, dshDispatch: true, dispatchConfig: true }, handle({ method, args }, reply, reject) {
+      if (method === "bot/private/records") reply(records([], { tasks: args.threadId === source.threadId ? tasks : [] }));
+      else if (method === "bot/dsh/connection" && denied) reject("permission/denied", "当前账号无权访问");
+      else if (method === "bot/dsh/connection") reply({ botEnabled: true, hosts: hosts.map(hostId => ({ hostId, displayName: "Mac", displayAlias: null, online: true })) });
+      else if (method === "bot/private/resolve") reply({ schemaVersion: 1, kind: "file", hostId: HOST_1, sessionId: "s", name: "report.md", seq: 10, index: 0 });
+      else return false;
+      return true;
+    } });
+  const { store } = h, active = () => store.getSnapshot().active, rows = () => store.privateDispatch.getSnapshot().tasks;
+  const readHosts = () => store.dshConnection(active().context, { action: "list" });
+  await store.openBot(h.nodeId, h.botId);
+  await waitFor(() => rows().a1 && active().threads.length === 2);
+  await readHosts();
+  store.setPrivateDispatchHandlers({ onOpenFile: (_, again, valid) => { retry = again; current = valid; } });
+  await store.privateDispatch.resolveFile(task.dispatchId, task.attemptId, "file");
+  assert.equal(current(), true);
+  hosts = [HOST_2];
+  await readHosts();
+  await store.refreshPrivateRecords();
+  assert.equal(rows().a1.canOpenWorkbench, false);
+  assert.deepEqual(rows().a1.files, []);
+  assert.deepEqual(rows().a2.files, task.files);
+  hosts = [HOST_1, HOST_2];
+  await readHosts();
+  assert.deepEqual(rows().a1.files, []);
+  await store.refreshPrivateRecords();
+  assert.deepEqual(rows().a1.files, task.files);
+  assert.equal(current(), false);
+  await retry();
+  assert.equal(h.rpcCalls.filter(c => c.method === "bot/private/resolve").length, 1);
+  denied = true;
+  await assert.rejects(readHosts(), { code: "permission/denied" });
+  assert.deepEqual(rows().a1.files, []);
+  assert.deepEqual(rows().a2.files, []);
+  denied = false;
+  await readHosts();
+  assert.deepEqual(rows().a1.files, []);
+  await store.selectThread("thr_second");
+  assert.deepEqual(rows(), {});
+  await store.selectThread(source.threadId);
+  await store.refreshPrivateRecords();
+  assert.ok(rows().a1);
+  h.dropSockets();
+  await waitFor(() => active().connectionState === "offline");
+  assert.deepEqual(rows(), {});
+  await store.reconnectActive();
+  await store.refreshPrivateRecords();
+  assert.ok(rows().a1);
+  h.replaceLogin();
+  store.syncSession();
+  assert.deepEqual(rows(), {});
+  assert.ok(h.rpcCalls.every(c => !/send|decide|confirm/.test(c.method)));
+});
+
+test("CET-031 / B04 普通派发只认本轮成功，等待核对，保留权重和明确暂停", { skip: !DISPATCH_CONFIG }, async () => {
   const tasks = [attempt, { ...attempt, attemptId: "a2", result: "turn_end" },
     { ...attempt, attemptId: "a3", result: "paused" }, { ...attempt, attemptId: "a4", result: "succeeded", evidenceRef: "evidence" },
     { ...attempt, attemptId: "a5", verification: "pending" }, { ...attempt, attemptId: "hidden", canOpenWorkbench: false }];
   const { result } = await projection({ negotiatedCaps: [...privateCaps, BOT_CAP_DSH_DISPATCH, BOT_CAP_DISPATCH_CONFIG],
-    dshDispatch: true, dispatchConfig: true }, () => records([], { tasks }));
+    dshDispatch: true, dispatchConfig: true }, () => records([], { tasks: tasks.map(task => ({ ...task, statusText: "已完成（证据已核实）" })) }));
   assert.equal(new Set(result.items.map(item => item.key)).size, 5);
-  assert.deepEqual(result.items.map(item => item.bucket), ["running", "todo", "paused", "done", "running"]);
+  assert.deepEqual(result.items.map(item => item.bucket), ["running", "todo", "paused", "todo", "running"]);
+  assert.equal(result.items[3].todoKind, "check");
+  assert.match(result.items[3].state, /本轮执行成功.*整项任务待核实/);
+  assert.doesNotMatch(JSON.stringify(result), /已完成|证据已核实/);
   assert.deepEqual(result.items.map(item => item.progressBps), [6400, undefined, undefined, undefined, undefined]);
+});
+
+test("B04 旧节点跨页的取消、受理、断线和失败不采用旧状态文字或已结束步骤", { skip: !DISPATCH_CONFIG }, async () => {
+  const context = { negotiatedCaps: [...privateCaps, BOT_CAP_DSH_DISPATCH, BOT_CAP_DISPATCH_CONFIG], dshDispatch: true, dispatchConfig: true };
+  const tasks = [{ result: "cancelled", statusText: "已取消，未投递" }, { result: "cancelled", delivery: "queued", statusText: "已入队，等待电脑受理" },
+    { result: "pending" }, { result: "succeeded", freshness: "offline", evidenceRef: "e" }, { result: "failed" }, { result: "unknown" }]
+    .map((fields, i) => ({ ...attempt, attemptId: `att_${i}`, statusText: "已完成", progress: { ...attempt.progress, stage: "旧步骤" }, ...fields }));
+  const { result } = await projection(context, (_, args) => records([], args.cursor ? { tasks: tasks.slice(2) } : { tasks: tasks.slice(0, 2), nextCursor: "page2" }));
+  assert.deepEqual(result.items.map(item => item.bucket), ["todo", "todo", "waiting", "todo", "todo", "todo"]);
+  assert.deepEqual(result.items.map(item => item.state), ["电脑已受理 · 本轮已取消", "等待项已取消", "电脑已受理，等待执行", "状态待核实", "执行失败", "结果待核实"]);
+  assert.doesNotMatch(JSON.stringify(result), /已完成|旧步骤|未投递|已入队/);
 });
 
 test("CET-031 across is scoped to an authorized Bot, ignores unrelated and unverified results", async () => {
@@ -285,6 +358,7 @@ test("CET-031 across is scoped to an authorized Bot, ignores unrelated and unver
     return { goals: [goal, { ...goal, goalId: "h", originThreadId: "t:other:acc:12345678" }], syncedAt: 1000 };
   });
   assert.deepEqual(result.items.map(item => item.origin.itemId), ["g"]);
+  assert.equal(result.items[0].bucket, "done");
   assert.equal(result.status, "partial");
   const noCaps = await projection({ negotiatedCaps: context.negotiatedCaps, coordTopics: undefined }, method => assert.fail(method));
   assert.deepEqual(noCaps.result.items, []);

@@ -45,6 +45,7 @@ function makeSession(overrides = {}) {
     accountId: "acc_1x29g0LUVdokhBee3LukMw",
     botId: "personal_test",
     leaseExpiresAt: 10_000_000,
+    authEpoch: { account: 1, node: 1, botGrant: 1, registration: 1 },
     groupScope: undefined,
     context: {
       dshDispatch: true,
@@ -380,10 +381,10 @@ test("T02, T03, T04, T05, T20: 5-turn incident replay & multi-turn natural-langu
   assert.ok(t1.projected.tools.bot_dsh_dispatch);
   assert.equal(t1.projected.tools.bot_computer_exec, undefined);
 
-  // Turn 2 of incident: user sends screenshot attachment -> DSH read + dispatch still available
+  // A screenshot and a question about approval cannot authorize a new dispatch.
   const t2 = h.buildTurnTools("t_inc_2", "这不是批准了吗", { hasAttachments: true });
   assert.ok(t2.projected.tools.bot_dsh_read);
-  assert.ok(t2.projected.tools.bot_dsh_dispatch);
+  assert.equal(t2.projected.tools.bot_dsh_dispatch, undefined);
 
   // Turn 3 of incident: "那为什么刚才不行？在mac上派发" -> MUST recognize dispatch, mount DSH tools, and NEVER mount bot_computer_exec!
   assert.equal(turnIntent("那为什么刚才不行？在mac上派发"), "dispatch");

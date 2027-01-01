@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { createRequire } from "node:module";
-import { BOT_CAP_DSH_TIMELINE_READ, BOT_DSH_CONFIG, BOT_DSH_CONFIG_HEADER, BOT_DSH_CONFIG_ROUTE_HEADER, BOT_DSH_DISPATCH_WATCH, BOT_DSH_DISPATCH_WATCH_HEADER, BOT_DSH_KNOWLEDGE, BOT_DSH_KNOWLEDGE_HEADER, BOT_DSH_OBSERVE, BOT_DSH_OBSERVE_HEADER, BOT_DSH_TIMELINE_HEADER, botDshConfigConnectionScopeDigest, botDshConfigScopeDigest, botDshTimelineConnectionScopeDigest, BOT_DSH_PATH, botTaskProofSigningBytes, parseBotTaskOffer, parseBotTaskHello, BridgeError, CLOSE_CODES, DEFAULT_LIMITS, MAX_INBOUND_FRAME_BYTES, OUTBOUND_BUFFER_MAX_BYTES, botDshProofSigningBytes, isTailnetHost, makeResError, parseBotDshEndpoint, parseBotDshHello, parseBotDshOffer, parsePlatformCanonicalWire, platformCanonicalJson, platformExact, } from "@dsh-mobile/protocol";
+import { BOT_CAP_DSH_TIMELINE_READ, BOT_DSH_CONFIG, BOT_DSH_CONFIG_HEADER, BOT_DSH_CONFIG_ROUTE_HEADER, BOT_DSH_DISPATCH_WATCH, BOT_DSH_DISPATCH_WATCH_HEADER, BOT_DSH_KNOWLEDGE, BOT_DSH_KNOWLEDGE_HEADER, BOT_DSH_OBSERVE, BOT_DSH_OBSERVE_HEADER, BOT_DSH_TIMELINE_HEADER, BOT_DSH_WORK_OBSERVE, BOT_DSH_WORK_OBSERVE_HEADER, BOT_DSH_WORK_DETAIL, BOT_DSH_WORK_DETAIL_HEADER, botDshConfigConnectionScopeDigest, botDshConfigScopeDigest, botDshTimelineConnectionScopeDigest, BOT_DSH_PATH, botTaskProofSigningBytes, parseBotTaskOffer, parseBotTaskHello, BridgeError, CLOSE_CODES, DEFAULT_LIMITS, MAX_INBOUND_FRAME_BYTES, OUTBOUND_BUFFER_MAX_BYTES, botDshProofSigningBytes, isTailnetHost, makeResError, parseBotDshEndpoint, parseBotDshHello, parseBotDshOffer, parsePlatformCanonicalWire, platformCanonicalJson, platformExact, } from "@dsh-mobile/protocol";
 import { sha256Hex, verifyEd25519 } from "./platform-http.js";
 import { agreeBindRefusal, bindRefusalProofSigningBytes, parseBindRefusalHello, parseBindRefusalOffer, BIND_REFUSAL_VERSION, } from "@dsh-mobile/protocol/task-journal";
 const require = createRequire(import.meta.url);
@@ -180,10 +180,13 @@ export class BotDshTransport {
         this.options = options;
         if (options.allowObserve || options.allowConfig) {
             this.wss.on('headers', headers => {
+                headers.push(`${BOT_DSH_WORK_DETAIL_HEADER}: ${BOT_DSH_WORK_DETAIL}`);
                 if (options.allowObserve) {
                     headers.push(`${BOT_DSH_OBSERVE_HEADER}: ${BOT_DSH_OBSERVE}`);
-                    if (options.timelineAvailable?.())
+                    if (options.timelineAvailable?.()) {
                         headers.push(`${BOT_DSH_TIMELINE_HEADER}: ${BOT_CAP_DSH_TIMELINE_READ}`);
+                        headers.push(`${BOT_DSH_WORK_OBSERVE_HEADER}: ${BOT_DSH_WORK_OBSERVE}`);
+                    }
                 }
                 if (options.allowConfig) {
                     headers.push(`${BOT_DSH_CONFIG_HEADER}: ${BOT_DSH_CONFIG}`);
@@ -210,7 +213,9 @@ export class BotDshTransport {
             const dispatchWatchClient = this.options.allowConfig === true
                 && this.options.allowDispatchWatch === true
                 && request.headers[BOT_DSH_DISPATCH_WATCH_HEADER] === BOT_DSH_DISPATCH_WATCH;
-            this.connections.add(new BotDshConnection(this, ws, dispatchWatchClient));
+            const workObserveClient = request.headers[BOT_DSH_WORK_OBSERVE_HEADER] === BOT_DSH_WORK_OBSERVE;
+            const detail = request.headers[BOT_DSH_WORK_DETAIL_HEADER] === BOT_DSH_WORK_DETAIL;
+            this.connections.add(new BotDshConnection(this, ws, dispatchWatchClient, workObserveClient, detail));
         });
     }
     hasReadyCapacity() {
@@ -276,10 +281,14 @@ class BotDshConnection {
     transport;
     socket;
     dispatchWatchClient;
-    constructor(transport, socket, dispatchWatchClient = false) {
+    workObserveClient;
+    workDetailClient;
+    constructor(transport, socket, dispatchWatchClient = false, workObserveClient = false, workDetailClient = false) {
         this.transport = transport;
         this.socket = socket;
         this.dispatchWatchClient = dispatchWatchClient;
+        this.workObserveClient = workObserveClient;
+        this.workDetailClient = workDetailClient;
         this.handshake = transport.options.createHandshake();
         socket.on("message", (data, binary) => void this.handleMessage(data, binary));
         socket.on("error", () => this.close(1002, "socket error"));
@@ -456,7 +465,9 @@ class BotDshConnection {
         this.inFlight.add(frame.id);
         const scope = {
             taskWrites: this.handshake.taskWrites,
+            ...(this.workDetailClient && { workDetailClient: true }),
             ...(this.handshake.observeScope ? { observeScope: this.handshake.observeScope } : {}),
+            ...(this.workObserveClient && this.handshake.observeScope && this.handshake.timelineScope ? { workObserveClient: true } : {}),
             ...(this.handshake.timelineScope ? { timelineScope: this.handshake.timelineScope } : {}),
             ...(this.handshake.knowledgeScope ? { knowledgeScope: this.handshake.knowledgeScope } : {}),
             ...(this.handshake.configScope && this.handshake.configLease ? {

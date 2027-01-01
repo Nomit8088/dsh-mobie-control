@@ -94,7 +94,10 @@ export declare class BotMailConnections {
     private isConnected;
     request(session: BotSessionActor, request: BotMailConnectionRequest): Promise<BotMailConnectionResponse>;
     execute(session: BotSessionActor, request: BotMailToolRequest, signal?: AbortSignal): Promise<BotMailToolResult>;
-    executeForActor(actor: BotConnectorActor, input: BotMailToolRequest, assertAccess: () => void, options?: BotConnectorExecutionOptions): Promise<BotMailToolResult>;
+    executeForActor(actor: BotConnectorActor, input: BotMailToolRequest, assertAccess: () => void, options?: BotConnectorExecutionOptions & {
+        requireComplete?: boolean;
+        expectedUidValidity?: number;
+    }): Promise<BotMailToolResult>;
     private connect;
     private test;
     private markReauthorize;

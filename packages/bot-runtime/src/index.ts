@@ -52,7 +52,7 @@ import {
   type BotConnectorStatusProvider,
 } from "./connector-status.ts";
 import { ConnectorAccessService } from "./connector-access.ts";
-import { MastraEngine, type BotModelResolver } from "./engine/mastra-engine.ts";
+import { MastraEngine, type BotModelResolver, type BotTurnDiagnostics } from "./engine/mastra-engine.ts";
 import { BotGoogleConnections, type BotGoogleOptions } from "./google-connections.ts";
 import { BotCliConnections, type BotCliOptions } from "./cli-connections.ts";
 import { BotMailConnections, type BotMailOptions } from "./mail-connections.ts";
@@ -205,6 +205,7 @@ export interface BotRuntimeServerOptions {
   readonly idleTimeoutMs?: number;
   readonly accessCheckIntervalMs?: number;
   readonly platformSync?: BotRuntimePlatformSyncOptions;
+  readonly onTurnDiagnostics?: (event: BotTurnDiagnostics) => void;
   readonly onSchedulePrepareDecision?: (event: SchedulePrepareDecisionEvent) => void;
   readonly onScheduleFinish?: (event: {
     scheduleId: string;
@@ -733,6 +734,7 @@ export function createBotRuntimeServer(options: BotRuntimeServerOptions): Runnin
     schedulerTickIntervalMs: options.schedulerTickIntervalMs,
     confirmationTtlMs: options.confirmationTtlMs,
     now: () => getTime().now,
+    onTurnDiagnostics: options.onTurnDiagnostics,
     onSchedulePrepareDecision: options.onSchedulePrepareDecision,
     onScheduleFinish: evt => {
       if (evt.botId && evt.accountId && evt.threadId && evt.outcome !== "skipped") {

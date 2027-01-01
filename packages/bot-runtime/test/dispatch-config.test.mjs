@@ -440,19 +440,72 @@ test("C08/C10: lost send response marks unknown, survives restart, and keeps res
     const wss2 = await service2.rpc(env.session, "bot/dispatch/options", { schemaVersion: 1, threadId: THREAD, originRef: orig2.originRef, parentOptionId: HOST_1 }, signal);
     const tgts2 = await service2.rpc(env.session, "bot/dispatch/options", { schemaVersion: 1, threadId: THREAD, originRef: orig2.originRef, parentOptionId: wss2.items[0].optionId }, signal);
     const cont2 = tgts2.items.find(i => i.kind === "target" && i.mode === "continue" && i.route === "ordinary");
-    const prep2 = await service2.rpc(env.session, "bot/dispatch/prepare", {
+    await assert.rejects(() => service2.rpc(env.session, "bot/dispatch/prepare", {
       schemaVersion: 1, threadId: THREAD, operationId: opId("crash_p2"), originRef: orig2.originRef, originRevision: orig2.originRevision,
       targetRef: cont2.targetRef, optionsRevision: tgts2.revision,
-    }, signal);
-    await assert.rejects(() => service2.rpc(env.session, "bot/dispatch/confirm", {
-      schemaVersion: 1, threadId: THREAD, previewId: prep2.preview.previewId, confirmId: prep2.preview.confirmId,
-      operationId: opId("crash_c2"), expectedRevision: prep2.preview.revision, bindingDigest: prep2.preview.bindingDigest,
-      choice: prep2.preview.choice, scope: "session",
-    }, signal), /turn\/busy|target resource/);
+    }, signal), { code: "turn/busy" });
     assert.equal(env.dsh.calls.send, 1); // Never auto-resent!
   } finally {
     env.cleanup();
   }
+});
+
+test("S128 independent confirmations and the 51st unresolved create stay fenced after binding and restart", async t => {
+  const clock = { now: 10000 }, env = setup(clock), { session, dsh } = env;
+  t.after(env.cleanup);
+  const signal = AbortSignal.timeout(10000);
+  const topic = { threadId: THREAD };
+  const rpc = (name, args) => env.service.rpc(session, `bot/dispatch/${name}`, { schemaVersion: 1, ...topic, ...args }, signal);
+  const build = async (hostId, k) => {
+    const o = await rpc("origin", { operationId: opId(`o_${k}`), kind: "message", turnId: `turn_${k}`, userMessageId: "msg_plain" });
+    const options = await rpc("options", { originRef: o.originRef, parentOptionId: `${hostId}::ws_1` });
+    const target = options.items.find(i => i.kind === "target" && i.mode === "create" && i.route === "ordinary");
+    const { preview: p } = await rpc("prepare", { operationId: opId(`p_${k}`), originRef: o.originRef,
+      originRevision: o.originRevision, targetRef: target.targetRef, optionsRevision: options.revision });
+    return { previewId: p.previewId, confirmId: p.confirmId, operationId: opId(`c_${k}`), expectedRevision: p.revision,
+      bindingDigest: p.bindingDigest, choice: p.choice, scope: "session" };
+  };
+  const a = await build(HOST_1, "one"), b = await build(HOST_1, "two");
+  assert.notEqual(a.confirmId,b.confirmId);
+  const gate = Promise.withResolvers(), sending = Promise.withResolvers();
+  dsh.onSend(async args => { sending.resolve(args); await gate.promise; throw new BotError("dsh/result-unknown"); });
+  const first = rpc("confirm", a);
+  const sent = await sending.promise;
+  try {
+    await assert.rejects(rpc("confirm", b), { code: "turn/busy" });
+    assert.deepEqual([dsh.calls.open,dsh.calls.send], [1,1]);
+  } finally { gate.resolve(); }
+  const lost = await first;
+  assert.equal(lost.task.delivery,"unknown");
+  assert.equal(lost.task.boundSessionId,sent.sessionId);
+  dsh.onSend(undefined);
+  for (let i=0;i<50;i++) {
+    clock.now++;
+    const other = await rpc("confirm", await build(HOST_2, i));
+    env.getLedger().dispatchConfig.updateIntentPhase(session,other.dispatchId,{result:"turn_end"},clock.now);
+  }
+  assert.equal(env.getLedger().dispatchConfig.listTasksForTopic(session,topic,50).some(r=>r.attemptId===lost.attemptId),false);
+  env.service = env.reopen();
+  const before = { ...dsh.calls };
+  const choice = { target: { hostId: HOST_1, workspaceId:"ws_1", route:"ordinary", mode:"create" },
+    hostName:"Linux Box", workspaceName:"Cetus", instruction:"重试" };
+  const found = await env.service.presentVerified(session,topic,"retry","user:retry",choice,signal);
+  assert.equal(found.status,"existing_task");
+  assert.equal(found.attemptId,lost.attemptId);
+  assert.equal(env.service.latestPendingPreview(session,topic)?.previewId, b.previewId);
+  await assert.rejects(rpc("confirm", b), { code: "turn/busy" });
+  assert.deepEqual(dsh.calls,before);
+  const inspected = [];
+  dsh.setInspectReply(args => { inspected.push(args.sendRequestId); return { delivery:"accepted", verification:"pending", sessionId: sent.sessionId, revision:4, observedAt:clock.now, executionEnded:true }; });
+  const verify = () => env.service.verifyDelivery(session,topic,lost.dispatchId,lost.attemptId,signal);
+  dsh.setHost1Revoked(true);
+  await verify();
+  assert.deepEqual(inspected,[]);
+  dsh.setHost1Revoked(false);
+  await verify();
+  assert.deepEqual(inspected,[sent.bound.sendRequestId]);
+  assert.deepEqual([dsh.calls.open,dsh.calls.send],[before.open,before.send]);
+  assert.ok((await build(HOST_1,"new")).previewId);
 });
 
 test("C11-C12: personal queue pure inspect has zero side effects, legacy unbound pauses, recheck does not duplicate session/item", async () => {
@@ -671,10 +724,10 @@ test("Round 2 regressions: terminal outcomes, monotonic guard, no changed->inspe
     assert.equal(insCan.task.result, "cancelled");
 
     // 4. Missing turnOutcome on executionEnded stays turn_end (never succeeded)
-    env.dsh.setInspectReply(() => ({
-      delivery: "accepted", sessionId: cCan.task.boundSessionId, revision: 9,
-      verification: "matched", executionEnded: true, runId: "run_c", observedAt: 43_000,
-      actual: [{ step: 1, attempt: 1, headerSeq: 2, eventSeq: 4, eventKind: "assistant/message", choice: prepCan.preview.choice }],
+    env.dsh.setInspectReply(args => ({
+      delivery: "accepted", sessionId: args.sessionId, revision: 9,
+      verification: "matched", executionEnded: true, runId: "run_unknown", observedAt: 43_000,
+      actual: [{ step: 1, attempt: 1, headerSeq: 2, eventSeq: 4, eventKind: "assistant/message", choice: prepUnk.preview.choice }],
     }));
     const origUnk = await env.service.rpc(env.session, "bot/dispatch/origin", {
       schemaVersion: 1, threadId: THREAD, operationId: opId("r2_unk_o"), kind: "direct", text: "缺终态核对",
@@ -833,6 +886,7 @@ test("Round 2 Issue 4 & 5: CoordLedger pending dispatch wired into confirm/dismi
     ledger.coord.detach(coordScope, auth, pendingAction, () => {});
     const pendingInfo = ledger.coord.getPendingDispatchForConfig({ nodeId: NODE_A, botId: BOT_A, accountId: ACC_A, threadId: THREAD }, "cfm_det_001", 10_000);
     assert.ok(pendingInfo);
+    assert.deepEqual(pendingInfo.auth, { ...auth, workspaceId: "ws_1" });
     assert.equal(pendingInfo.instruction, "  执行待办\n保留换行  ");
 
     const userMsgState = new Map([
@@ -853,9 +907,38 @@ test("Round 2 Issue 4 & 5: CoordLedger pending dispatch wired into confirm/dismi
     const session = makeSession();
 
     // Pending dispatch flows through origin(pending) -> prepare -> confirm and settles pending_dispatch!
+    const rpc = (name,args) => service.rpc(session,`bot/dispatch/${name}`,{schemaVersion:1,threadId:THREAD,...args},signal);
+    const denied = (name, args) => assert.rejects(rpc(name, args), { code: "permission/denied" });
     const pOrig = await service.rpc(session, "bot/dispatch/origin", {
       schemaVersion: 1, threadId: THREAD, operationId: opId("pend_o"), kind: "pending", confirmId: "cfm_det_001",
     }, signal);
+    // An origin and even a previously issued target on another host cannot renew the original grant.
+    const chooseOther = async key => {
+      const options = await rpc("options", { ...key, parentOptionId: `${HOST_2}::ws_1` });
+      const target = options.items.find(item => item.route === "ordinary" && item.mode === "create");
+      return { targetRef: target.targetRef, optionsRevision: options.revision };
+    };
+    const origin = { originRef: pOrig.originRef, originRevision: pOrig.originRevision };
+    const other = await chooseOther({ originRef: pOrig.originRef });
+    const host = dsh.authorizedHosts()[0];
+    const unchanged = { ...dsh.calls };
+    for (const field of ["account", "node", "botGrant", "grant", "switch", "visibility"]) {
+      if (field === "grant") host.grantEpoch++;
+      else if (field === "switch") dsh.setSwitchRev(2);
+      else if (field === "visibility") dsh.setHost1Revoked(true);
+      else session.authEpoch[field]++;
+      await denied("origin", { operationId: opId(`denied_o_${field}`), kind: "pending", confirmId: pendingInfo.confirmId });
+      await denied("prepare", { ...origin, operationId: opId(`denied_p_${field}`) });
+      await denied("prepare", { ...origin, ...other, operationId: opId(`denied_new_${field}`) });
+      assert.equal(ledger.dispatchConfig.getLatestPendingPreview(session, { threadId: THREAD }, clock.now), null);
+      assert.deepEqual(ledger.dispatchConfig.listTasksForTopic(session, { threadId: THREAD }, 5), []);
+      assert.deepEqual(ledger.coord.getPendingDispatchForConfig(coordScope, pendingInfo.confirmId, clock.now), pendingInfo);
+      assert.deepEqual(dsh.calls, unchanged);
+      if (field === "grant") host.grantEpoch--;
+      else if (field === "switch") dsh.setSwitchRev(1);
+      else if (field === "visibility") dsh.setHost1Revoked(false);
+      else session.authEpoch[field]--;
+    }
     const pPrep = await service.rpc(session, "bot/dispatch/prepare", {
       schemaVersion: 1, threadId: THREAD, operationId: opId("pend_p"), originRef: pOrig.originRef, originRevision: pOrig.originRevision,
     }, signal);
@@ -863,14 +946,61 @@ test("Round 2 Issue 4 & 5: CoordLedger pending dispatch wired into confirm/dismi
     assert.ok(pPrep.preview.confirmId.startsWith("cfm_"));
     assert.notEqual(pPrep.preview.confirmId, "cfm_det_001");
     assert.equal(pPrep.preview.instruction, "  执行待办\n保留换行  ");
+    assert.doesNotMatch(JSON.stringify([pOrig, pPrep]), /accountEpoch|nodeEpoch|botGrantEpoch|grantEpoch|loginSessionId/);
+    const route = await chooseOther({ previewId: pPrep.preview.previewId });
+    const revised = await rpc("revise", { previewId: pPrep.preview.previewId, expectedRevision: pPrep.preview.revision,
+      operationId: opId("pend_other"), ...route });
+    assert.equal(revised.preview.target.hostId, HOST_2);
+    const { previewId, revision: expectedRevision, pick, confirmId, bindingDigest, choice } = revised.preview;
+    const sameCalls = { ...dsh.calls };
+    dsh.setHost1Revoked(true);
+    await denied("preview", { previewId });
+    await denied("revise", { previewId, expectedRevision, pick, operationId: opId("pend_changed") });
+    await denied("confirm", { previewId, expectedRevision, confirmId, bindingDigest, choice, scope: "session", operationId: opId("pend_lost") });
+    assert.deepEqual(dsh.calls, sameCalls);
+    assert.equal(dsh.calls.open + dsh.calls.send, 0);
+    assert.deepEqual(ledger.dispatchConfig.getPreview(session, previewId).preview, revised.preview);
+    assert.deepEqual(ledger.coord.getPendingDispatchForConfig(coordScope, pendingInfo.confirmId, clock.now), pendingInfo);
+    dsh.setHost1Revoked(false);
     const pConf = await service.rpc(session, "bot/dispatch/confirm", {
-      schemaVersion: 1, threadId: THREAD, previewId: pPrep.preview.previewId, confirmId: pPrep.preview.confirmId,
-      operationId: opId("pend_c"), expectedRevision: pPrep.preview.revision, bindingDigest: pPrep.preview.bindingDigest,
-      choice: pPrep.preview.choice, scope: "session",
+      schemaVersion: 1, threadId: THREAD, previewId, confirmId, operationId: opId("pend_c"), expectedRevision, bindingDigest, choice, scope: "session",
     }, signal);
     assert.equal(pConf.task.delivery, "accepted");
+    assert.deepEqual([dsh.calls.open, dsh.calls.send], [1, 1]);
+    assert.notEqual(pendingInfo.source.requestId,pConf.task.sendRequestId);
+    const promoted = ledger.coord.following(session).find(i => i.configAttempt === pConf.attemptId);
+    assert.equal(promoted.requestId,pConf.task.sendRequestId);
     // Once settled, pending_dispatch is no longer readable as pending
     assert.equal(ledger.coord.getPendingDispatchForConfig({ nodeId: NODE_A, botId: BOT_A, accountId: ACC_A, threadId: THREAD }, "cfm_det_001", 10_000), null);
+
+    // A converted pending card has two numbers. Even on loss only the one sent to the Bridge may be inspected.
+    const lostCard = { ...pendingAction, confirmId: "cfm_det_002", turnId: "turn_det_2", requestId: "req_det_2", sourceMessageId: "user:turn_det_2" };
+    ledger.coord.detach(coordScope,auth,lostCard,()=>{});
+    const reserved = ledger.coord.getPendingDispatchForConfig(coordScope,lostCard.confirmId,clock.now).source.requestId;
+    const lostOrigin = await rpc("origin",{kind:"pending",confirmId:lostCard.confirmId,operationId:opId("lost_o")});
+    const {preview: lostPreview} = await rpc("prepare",{originRef:lostOrigin.originRef,originRevision:lostOrigin.originRevision,operationId:opId("lost_p")});
+    let actual;
+    const inspected = [];
+    dsh.onSend(({bound})=>{ actual=bound.sendRequestId; throw new BotError("dsh/result-unknown"); });
+    const lost = await rpc("confirm",{previewId:lostPreview.previewId,confirmId:lostPreview.confirmId,operationId:opId("lost_c"),
+      expectedRevision:lostPreview.revision,bindingDigest:lostPreview.bindingDigest,choice:lostPreview.choice,scope:"session"});
+    assert.equal(lost.task.delivery,"unknown");
+    assert.notEqual(actual,reserved);
+    assert.equal(ledger.coord.unsettled(coordScope),undefined);
+    assert.equal(ledger.dispatchConfig.unsettled(session,{threadId:THREAD}).sendRequestId,actual);
+    dsh.setInspectReply(args=>{ inspected.push(args.sendRequestId); return { delivery:"accepted",sessionId:args.sessionId,revision:4,verification:"pending",observedAt:clock.now,sessionBusy:true }; });
+    const before = [dsh.calls.open,dsh.calls.send];
+    const status = await service.verifyDelivery(session,{threadId:THREAD},lost.dispatchId,lost.attemptId,signal);
+    assert.match(status,/已受理.*执行中/);
+    assert.deepEqual(inspected,[actual]);
+    const recovered = ledger.dispatchConfig.unsettledForTopic(session,{threadId:THREAD},undefined,true);
+    assert.deepEqual(recovered.map(i=>i.sendRequestId),[actual]);
+    const follow = await service.verifyDelivery(session,{threadId:THREAD},lost.dispatchId,lost.attemptId,signal);
+    assert.match(follow,/已受理.*执行中/);
+    assert.ok(inspected.every(id=>id===actual));
+    assert.deepEqual([dsh.calls.open,dsh.calls.send],before);
+    dsh.onSend(undefined);
+    dsh.setInspectReply(undefined);
 
     // Plan cancel refuses when dispatch_occupancy is held for plan item
     const planItemId = plan.itemIds[0];

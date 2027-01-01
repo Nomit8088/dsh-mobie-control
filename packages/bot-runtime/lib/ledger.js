@@ -361,6 +361,16 @@ export class BotLedger {
             throw error;
         }
     }
+    /** An earlier request in the same session must not inherit the latest attempt or tree. */
+    getDshAttemptByRequest(scope) {
+        const matches = this.#db.prepare(`SELECT task_id,attempt_id,binding_revision FROM bot_dsh_dispatch_attempts
+      WHERE account_id=? AND node_id=? AND bot_id=? AND space_id=? AND thread_id=? AND host_id=? AND session_id=?
+      AND workspace_id=? AND grant_epoch=? AND switch_revision=? AND request_id=? LIMIT 2`).all(scope.accountId, scope.nodeId, scope.botId, scope.spaceId, scope.threadId, scope.hostId, scope.sessionId, scope.workspaceId, scope.grantEpoch, scope.switchRevision, scope.requestId);
+        if (matches.length !== 1)
+            return;
+        const row = matches[0];
+        return { taskId: String(row.task_id), attemptId: String(row.attempt_id), bindingRevision: Number(row.binding_revision) };
+    }
     getLatestDshDispatchAttempt(scope) {
         const raw = this.#db.prepare(`SELECT attempt_id,task_id,request_id,account_id,node_id,bot_id,space_id,thread_id,host_id,workspace_id,session_id,grant_epoch,switch_revision,binding_revision,created_at
       FROM bot_dsh_dispatch_attempts
@@ -442,6 +452,8 @@ export class BotLedger {
     }
     /** P7 topic space bindings and temporary contexts (tables created on first use). */
     get spaces() { return this.#spaces ??= new BotSpaceStore(this.#db, this.#taskNow); }
+    /** Read-only projections must not bootstrap the space schema. */
+    get spaceScopeReady() { return this.#spaces !== undefined; }
     /** P7 space and global memories, physically separate from legacy L1/L2 (tables created on first use). */
     get spaceMemory() { return this.#spaceMemory ??= new BotSpaceMemory(this.#db); }
     /** P7 owner-initiated classification of legacy memories, on this ledger's connection. */
@@ -567,6 +579,14 @@ export class BotLedger {
         updated_at INTEGER NOT NULL,
         PRIMARY KEY (bot_id, account_id, request_id)
       );
+
+      CREATE TABLE IF NOT EXISTS project_read_receipts (
+        turn_id TEXT PRIMARY KEY REFERENCES turn_intents(turn_id) ON DELETE CASCADE,
+        message_id TEXT NOT NULL REFERENCES thread_history_index(message_id) ON DELETE CASCADE,
+        filter_digest TEXT NOT NULL, observed_at INTEGER NOT NULL,
+        visible_count INTEGER NOT NULL CHECK(visible_count BETWEEN 0 AND 100)
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS project_read_filter ON project_read_receipts(filter_digest,observed_at);
 
       CREATE INDEX IF NOT EXISTS idx_turn_intents_active
         ON turn_intents (bot_id, account_id, status);
@@ -1426,6 +1446,27 @@ export class BotLedger {
         else
             this.notifyUsageChanged();
     }
+    /** Only a completed, still indexed answer is usable. Erasing its topic removes the receipt. */
+    projectReadReceipts(filter, now) {
+        return this.#db.prepare(`SELECT DISTINCT r.observed_at AS at, r.visible_count AS count FROM project_read_receipts r
+      JOIN turn_intents t USING(turn_id) WHERE r.filter_digest=? AND t.status='completed'
+      AND r.observed_at BETWEEN ? AND ? ORDER BY r.observed_at DESC LIMIT 101`)
+            .all(filter, now - 26 * 3600_000, now);
+    }
+    followsProjectRead(turnId, filter) {
+        const last = this.#db.prepare(`SELECT r.filter_digest FROM turn_intents t
+      JOIN turn_intents current ON current.turn_id=? AND current.thread_id=t.thread_id
+        AND current.account_id=t.account_id AND current.bot_id=t.bot_id AND t.rowid<current.rowid
+      LEFT JOIN project_read_receipts r ON r.turn_id=t.turn_id AND t.status='completed'
+      ORDER BY t.rowid DESC LIMIT 1`).get(turnId);
+        return last?.filter_digest === filter;
+    }
+    recordProjectRead(turnId, filter, at, count) {
+        this.#db.prepare(`INSERT INTO project_read_receipts SELECT t.turn_id,h.message_id,?,?,? FROM turn_intents t
+      JOIN thread_history_index h ON h.message_id='read:'||t.turn_id AND h.role='assistant'
+      AND h.thread_id=t.thread_id AND h.account_id=t.account_id AND h.bot_id=t.bot_id
+      WHERE t.turn_id=? AND t.status='dispatched'`).run(filter, at, count, turnId);
+    }
     writeTurnSettlement(turnId, status, details, now) {
         this.privateRecords.finish(turnId, status, now);
         this.#db
@@ -1570,6 +1611,14 @@ export class BotLedger {
         SELECT turn_id FROM turn_intents WHERE bot_id = ? AND account_id = ? AND thread_id = ?
       )
     `).run(botId, accountId, threadId);
+    }
+    /** Use insertion order even when adjacent turns have the same millisecond timestamp. */
+    previousCompletedTurn(turnId) {
+        const previous = this.#db.prepare(`SELECT p.turn_id, p.status, p.thread_id, t.thread_id AS topic
+      FROM turn_intents t JOIN turn_intents p ON p.bot_id=t.bot_id AND p.account_id=t.account_id
+      WHERE t.turn_id=? AND p.rowid<t.rowid ORDER BY p.rowid DESC LIMIT 1`).get(turnId);
+        if (previous?.status === 'completed' && previous.thread_id === previous.topic)
+            return String(previous.turn_id);
     }
     getTurnById(turnId) {
         const row = this.#db

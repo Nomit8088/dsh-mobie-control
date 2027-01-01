@@ -112,7 +112,7 @@ internal object CetusPushPolicy {
     "bot/schedule-fired" -> "定时任务已触发"
     "bot/task-milestone" -> "任务阶段进展"
     "bot/task-attention" -> "任务需要关注"
-    "bot/task-result" -> "任务已完成"
+    "bot/task-result" -> "任务有新结果"
     "bot/group-message" -> "新消息"
     "bot/group-mention" -> "有人 @ 你"
     "bot/group-confirm-request" -> "等待确认"

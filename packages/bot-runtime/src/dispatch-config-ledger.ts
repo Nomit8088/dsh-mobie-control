@@ -13,6 +13,7 @@ import {
   BotError,
   platformCanonicalJson,
   sameDispatchModelChoice,
+  type BotAuthEpoch,
   type BotDispatchReceiptMeta,
   type BotDispatchReceiptMilestone,
   type BotPrivateSource,
@@ -30,6 +31,8 @@ import {
   type DispatchWireTask,
 } from "@dsh-mobile/protocol";
 import { nodeSha256Hex } from "./admission.ts";
+import type { CoordBinding } from "./coord-ledger.ts";
+import { dispatchReceiptText } from "./dispatch-receipt-text.ts";
 
 const sha256 = (value: string) => nodeSha256Hex(Buffer.from(value));
 const randomSendReqId = () => `bot_${randomBytes(16).toString("hex")}`;
@@ -50,12 +53,17 @@ export interface StoredOrigin {
   originRef: string;
   owner: string;
   topic: BotPrivateTopic;
-  kind: "message" | "pending" | "direct" | "recheck";
+  kind: "message" | "pending" | "direct" | "recheck" | "work";
+  /** Original authorization remains required even after this preview is claimed. */
+  workSource?: { dispatchId: string; attemptId: string; bindingDigest: string };
   source: BotPrivateSource;
   humanSource?: DispatchHumanSource;
   instruction: string;
   instructionDigest: string;
   pendingConfirmId?: string;
+  pendingBindingDigest?: string;
+  /** Local only. Claiming consumes the pending row, but its grant still protects the instruction. */
+  pendingGrant?: CoordBinding;
   replaceItemId?: string;
   replaceQueueRevision?: number;
   recheckDispatchId?: string;
@@ -73,8 +81,13 @@ export interface StoredOrigin {
 
 export interface StoredPreview {
   preview: DispatchPreview;
+  /** A restricted original-operation card cannot be converted to an adjustable dispatch. */
+  originalWork?: true;
+  /** Local integrity check for presentation fields outside the protocol binding. */
+  previewDigest?: string;
   owner: string;
   topic: BotPrivateTopic;
+  authEpoch?: Pick<BotAuthEpoch, "account" | "node" | "botGrant">;
   grantEpoch: number;
   policyRevision: number;
   switchRevision: number;
@@ -120,6 +133,7 @@ export interface StoredIntent {
   actualTruncated: boolean;
   verification: "pending" | "matched" | "mismatch" | "unknown";
   delivery: DispatchDelivery;
+  recoveredDelivery?: boolean;
   result: DispatchTaskResult;
   taskId?: string;
   runId?: string;
@@ -134,8 +148,11 @@ export interface StoredIntent {
   sourceRevision: number;
   revision: number;
   freshness: "current" | "stale" | "offline";
+  inspectRevision?: number;
+  inspectObservedAt?: number;
   verifiedAt?: number;
   progress?: DispatchWireProgress;
+  filesReported?: boolean;
   files: StoredFileCoord[];
   humanSource?: DispatchHumanSource;
   queueRevision?: number;
@@ -153,6 +170,11 @@ export type StoredLookupRef =
 
 const ACTIVE_OCCUPANCY_DELIVERIES = new Set<DispatchDelivery>(["prepared", "creating", "created", "configuring", "configured", "sending", "accepted", "unknown"]);
 const EXECUTION_DONE_RESULTS = new Set<DispatchTaskResult>(["not_sent", "cancelled", "turn_end", "succeeded", "failed", "interrupted"]);
+
+export function currentDispatchFiles(intent: StoredIntent): StoredFileCoord[] {
+  return intent.freshness === "current" && intent.filesReported && intent.runId && intent.delivery === "accepted"
+    ? intent.files.filter(f => f.hostId === intent.target.hostId && f.sessionId === intent.boundSessionId) : [];
+}
 
 function holdsExecutionOccupancy(intent: Pick<StoredIntent, "delivery" | "result" | "route">): boolean {
   if (intent.delivery === "denied") return false;
@@ -488,6 +510,7 @@ export class DispatchConfigLedger {
       const origin = this.getOrigin(owner, entry.preview.originRef);
       if (!origin || origin.state !== "active" || origin.expiresAt <= now) throw new BotError("confirm/expired");
       if (origin.previewId && origin.previewId !== entry.preview.previewId) throw new BotError("private/conflict");
+      entry.previewDigest = sha256(JSON.stringify(entry.preview));
       this.db.prepare(`INSERT INTO dispatch_preview VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`)
         .run(entry.preview.previewId, entry.preview.originRef, entry.preview.confirmId, ok, owner.accountId, owner.botId,
           tk, entry.topic.threadId, entry.state, entry.preview.revision, entry.preview.expiresAt, JSON.stringify(entry));
@@ -527,7 +550,17 @@ export class DispatchConfigLedger {
     return row ? JSON.parse(row.data) as StoredPreview : null;
   }
 
-  cancelPendingPreviewsForTopic(owner: DispatchOwner, topic: BotPrivateTopic, now: number): number {
+  pendingWorkPreviews(owner: DispatchOwner, threadId: string, now: number, previewId?: string): StoredPreview[] {
+    return this.db.prepare(`SELECT data FROM dispatch_preview WHERE owner=? AND topic_key=? AND thread_id=?
+      AND state='pending' AND expires_at>? AND (? IS NULL OR preview_id=?)
+      AND preview_id=json_extract(data,'$.preview.previewId') AND origin_ref=json_extract(data,'$.preview.originRef')
+      AND confirm_id=json_extract(data,'$.preview.confirmId') AND revision=json_extract(data,'$.preview.revision')
+      AND expires_at=json_extract(data,'$.preview.expiresAt')`)
+      .all(dispatchOwnerKey(owner), dispatchTopicKey({ threadId }), threadId, now, previewId ?? null, previewId ?? null)
+      .map(row => JSON.parse(String(row.data)) as StoredPreview);
+  }
+
+  cancelPendingPreviewsForTopic(owner: DispatchOwner, topic: BotPrivateTopic, now: number, canReplace: (entry: StoredPreview) => boolean): number {
     this.assertReady();
     const ok = dispatchOwnerKey(owner);
     const tk = dispatchTopicKey(topic);
@@ -538,13 +571,16 @@ export class DispatchConfigLedger {
       let count = 0;
       for (const row of rows) {
         const entry = JSON.parse(row.data) as StoredPreview;
+        if (!canReplace(entry)) continue;
         entry.state = "cancelled";
         entry.updatedAt = now;
+        entry.preview = { ...entry.preview, instruction: "已取消", ready: false };
         this.db.prepare("UPDATE dispatch_preview SET state='cancelled', data=? WHERE preview_id=? AND owner=?")
           .run(JSON.stringify(entry), row.preview_id, ok);
         const origin = this.getOrigin(owner, row.origin_ref);
         if (origin && origin.state === "active") {
           origin.state = "cancelled";
+          origin.instruction = "";
           origin.revision++;
           this.updateOrigin(origin);
         }
@@ -577,6 +613,7 @@ export class DispatchConfigLedger {
       }
       const current = this.getPreview(owner, previewId);
       if (!current || dispatchTopicKey(current.topic) !== tk) throw new BotError("confirm/not-found");
+      if (current.originalWork) throw new BotError("confirm/mismatch");
       if (current.state !== "pending") throw new BotError("confirm/already-consumed");
       if (current.preview.expiresAt <= now) {
         current.state = "expired";
@@ -584,6 +621,15 @@ export class DispatchConfigLedger {
         throw new BotError("confirm/expired");
       }
       if (current.preview.revision !== expectedRevision) throw new BotError("private/stale");
+      if (current.previewDigest && current.previewDigest !== sha256(JSON.stringify(current.preview))) {
+        // A legacy preview may have had its lifetime shortened. Only a new revision can use it.
+        const row = this.db.prepare("SELECT expires_at FROM dispatch_preview WHERE preview_id=? AND owner=?")
+          .get(previewId, ok) as { expires_at: number };
+        if (current.preview.expiresAt >= row.expires_at
+          || current.previewDigest !== sha256(JSON.stringify({ ...current.preview, expiresAt: row.expires_at }))) {
+          throw new BotError("confirm/mismatch");
+        }
+      }
       const next = updater(structuredClone(current));
       const origin = this.getOrigin(owner, current.preview.originRef);
       // Modifying options NEVER extends preview expiresAt or personal executeBy!
@@ -601,6 +647,7 @@ export class DispatchConfigLedger {
         }
       }
       next.preview = { ...next.preview, revision: current.preview.revision + 1 };
+      next.previewDigest = sha256(JSON.stringify(next.preview));
       next.updatedAt = now;
       this.db.prepare("UPDATE dispatch_preview SET revision=?, data=?, expires_at=? WHERE preview_id=?")
         .run(next.preview.revision, JSON.stringify(next), next.preview.expiresAt, previewId);
@@ -658,6 +705,7 @@ export class DispatchConfigLedger {
       }
       if (entry.preview.revision !== params.expectedRevision) throw new BotError("private/stale");
       if (entry.preview.bindingDigest !== params.bindingDigest) throw new BotError("confirm/mismatch");
+      if (entry.previewDigest && entry.previewDigest !== sha256(JSON.stringify(entry.preview))) throw new BotError("confirm/mismatch");
       if (!entry.preview.ready || !entry.preview.choice || !sameDispatchModelChoice(entry.preview.choice, params.choice)) {
         throw new BotError("dsh/target-changed");
       }
@@ -678,6 +726,11 @@ export class DispatchConfigLedger {
 
       // Resource occupancy check (exempt only when rechecking the exact same waiting/paused item).
       const { target } = entry.preview;
+      // Binding a new session moves the workspace lock. The original create is still
+      // in flight until send has a known outcome, including across process restarts.
+      if (target.route === "ordinary" && this.unsettled(params.owner, params.topic, target)) {
+        throw new BotError("turn/busy", "previous delivery needs verification");
+      }
       const resourceKey = target.mode === "continue"
         ? sessionResourceKey(target.hostId, target.sessionId)
         : workspaceResourceKey(target.hostId, target.workspaceId);
@@ -881,32 +934,27 @@ export class DispatchConfigLedger {
   updateIntentPhase(
     owner: DispatchOwner,
     dispatchId: string,
-    patch: Partial<Pick<StoredIntent, "delivery" | "result" | "applied" | "actual" | "actualTruncated" | "verification" | "runId" | "taskId" | "evidenceRef" | "reasonCode" | "freshness" | "verifiedAt" | "progress" | "files" | "queueItemId" | "queueRevision" | "boundSessionId" | "boundConfigRevision">>,
+    patch: Partial<Pick<StoredIntent, "delivery" | "result" | "applied" | "actual" | "actualTruncated" | "verification" | "runId" | "taskId" | "evidenceRef" | "reasonCode" | "freshness" | "inspectRevision" | "verifiedAt" | "progress" | "filesReported" | "files" | "queueItemId" | "queueRevision" | "boundSessionId" | "boundConfigRevision">>,
     now: number,
   ): StoredIntent {
     const out = this.atomic(() => {
       const intent = this.getIntentByDispatch(owner, dispatchId);
       if (!intent) throw new BotError("private/stale");
-      // Monotonic guard: accepted never regresses to prepared/creating/configuring/sending.
-      if (intent.delivery === "accepted" && patch.delivery && ["prepared", "creating", "created", "queued", "configuring", "configured", "sending"].includes(patch.delivery)) {
-        delete patch.delivery;
+      // The host's inspection revision and clock are independent of the local card revision.
+      if (patch.inspectRevision !== undefined && intent.inspectRevision !== undefined
+        && (patch.inspectRevision < intent.inspectRevision || (patch.verifiedAt ?? 0) < (intent.inspectObservedAt ?? 0))) return intent;
+      const prevObservedAt = intent.inspectObservedAt;
+      if (patch.verifiedAt !== undefined) intent.inspectObservedAt = patch.verifiedAt;
+      const changedRun = !!intent.runId && !!patch.runId && patch.runId !== intent.runId;
+      const regressesDelivery = intent.delivery === "accepted" && patch.delivery && patch.delivery !== "accepted";
+      const regressesResult = !changedRun && EXECUTION_DONE_RESULTS.has(intent.result) && patch.result && patch.result !== intent.result
+        && (intent.result !== "turn_end" || !EXECUTION_DONE_RESULTS.has(patch.result));
+      if (regressesDelivery || regressesResult) {
+        if (patch.inspectRevision === undefined) return intent;
+        // A weaker probe cannot undo the last verified outcome or refresh its files.
+        patch = { inspectRevision: patch.inspectRevision, freshness: "stale", filesReported: false, files: [] };
       }
-      // Monotonic terminal guard: late running/pending/turn_end never overwrite a terminal result,
-      // and late succeeded never overwrites failed/cancelled/interrupted.
-      const terminalResults = new Set<DispatchTaskResult>(["failed", "cancelled", "interrupted", "succeeded"]);
-      if (terminalResults.has(intent.result) && patch.result) {
-        if (patch.result === "pending" || patch.result === "running" || patch.result === "turn_end" || patch.result === "unknown") {
-          delete patch.result;
-        } else if (intent.result !== "succeeded" && patch.result === "succeeded") {
-          delete patch.result;
-        }
-      }
-      // Do not let a late out-of-order pending/unknown probe strip verified matched evidence from a succeeded intent.
-      if (intent.result === "succeeded" && intent.verification === "matched"
-        && (patch.verification === "pending" || patch.verification === "unknown")) {
-        delete patch.verification;
-      }
-      const beforeSemantic = platformCanonicalJson({
+      const semantic = () => platformCanonicalJson({
         delivery: intent.delivery,
         result: intent.result,
         applied: intent.applied ?? null,
@@ -919,41 +967,34 @@ export class DispatchConfigLedger {
         reasonCode: intent.reasonCode ?? null,
         freshness: intent.freshness,
         progress: intent.progress ?? null,
+        filesReported: intent.filesReported ?? false,
         files: intent.files,
         queueItemId: intent.queueItemId ?? null,
         queueRevision: intent.queueRevision ?? null,
         boundSessionId: intent.boundSessionId ?? null,
         boundConfigRevision: intent.boundConfigRevision ?? null,
       });
-      const prevVerifiedAt = intent.verifiedAt;
+      const beforeSemantic = semantic();
+      const prevVerifiedAt = intent.verifiedAt, prevInspectRevision = intent.inspectRevision;
+      if (changedRun) {
+        intent.actual = [];
+        intent.actualTruncated = false;
+        delete intent.evidenceRef;
+        delete intent.receiptMessageId;
+        delete intent.progress;
+        intent.files = [];
+        intent.filesReported = false;
+        intent.verification = "pending";
+      }
+      if (intent.route === "ordinary" && intent.delivery === "unknown" && patch.delivery === "accepted") intent.recoveredDelivery = true;
       Object.assign(intent, patch);
       if (patch.actual) intent.actual = patch.actual.slice(0, BOT_DISPATCH_ACTUAL_MAX_INLINE);
-      // Enforce succeeded invariant strictly: accepted + matched + runId + evidenceRef required.
-      if (intent.result === "succeeded" && (intent.delivery !== "accepted" || intent.verification !== "matched" || !intent.runId || !intent.evidenceRef)) {
+      if (intent.result === "succeeded" && (intent.delivery !== "accepted" || intent.verification !== "matched" || !intent.runId || !intent.evidenceRef || !intent.actual.length)) {
         intent.result = "turn_end";
       }
-      const afterSemantic = platformCanonicalJson({
-        delivery: intent.delivery,
-        result: intent.result,
-        applied: intent.applied ?? null,
-        actual: intent.actual,
-        actualTruncated: intent.actualTruncated,
-        verification: intent.verification,
-        runId: intent.runId ?? null,
-        taskId: intent.taskId ?? null,
-        evidenceRef: intent.evidenceRef ?? null,
-        reasonCode: intent.reasonCode ?? null,
-        freshness: intent.freshness,
-        progress: intent.progress ?? null,
-        files: intent.files,
-        queueItemId: intent.queueItemId ?? null,
-        queueRevision: intent.queueRevision ?? null,
-        boundSessionId: intent.boundSessionId ?? null,
-        boundConfigRevision: intent.boundConfigRevision ?? null,
-      });
       // Avoid revision churn and changed -> inspect -> changed loops on identical observations.
-      if (beforeSemantic === afterSemantic) {
-        if (patch.verifiedAt !== undefined && patch.verifiedAt !== prevVerifiedAt) {
+      if (beforeSemantic === semantic()) {
+        if (intent.verifiedAt !== prevVerifiedAt || intent.inspectRevision !== prevInspectRevision || intent.inspectObservedAt !== prevObservedAt) {
           this.writeIntentRow(intent);
         }
         return intent;
@@ -1001,6 +1042,66 @@ export class DispatchConfigLedger {
     const rows = this.db.prepare("SELECT data FROM dispatch_intent WHERE owner=? AND topic_key=? ORDER BY updated_at DESC LIMIT ?")
       .all(dispatchOwnerKey(owner), dispatchTopicKey(topic), limit) as { data: string }[];
     return rows.map(r => JSON.parse(r.data) as StoredIntent);
+  }
+
+  hasTopicIntents(owner: DispatchOwner, threadId: string) {
+    return !!this.db.prepare('SELECT 1 FROM dispatch_intent WHERE owner=? AND topic_key=? AND thread_id=? LIMIT 1')
+      .get(dispatchOwnerKey(owner), dispatchTopicKey({ threadId }), threadId);
+  }
+
+  /** A later send on the same session invalidates the selected edition even if it already finished. */
+  superseded(intent: StoredIntent, exceptDispatchId?: string): boolean {
+    return !!this.db.prepare(`SELECT 1 FROM dispatch_intent WHERE owner=? AND host_id=? AND bound_session_id=?
+      AND rowid > (SELECT rowid FROM dispatch_intent WHERE dispatch_id=?) AND dispatch_id IS NOT ?
+      AND result != 'not_sent' LIMIT 1`)
+      .get(intent.owner, intent.target.hostId, intent.boundSessionId ?? null, intent.dispatchId, exceptDispatchId ?? null);
+  }
+
+  /** A purged topic can retain occupancy for recovery. Only a claimed original and preview make it visible. */
+  workPage(owner: DispatchOwner, threadId: string, cursor?: string, dispatchId?: string) {
+    this.assertReady();
+    const rows = this.db.prepare(`SELECT i.rowid AS position, i.data, p.data AS preview, o.data AS origin,
+        json_extract(i.data,'$.route')='ordinary' AND i.plan_item_id IS NULL AND i.queue_item_id IS NULL
+        AND i.dispatch_id=json_extract(i.data,'$.dispatchId') AND i.attempt_id=json_extract(i.data,'$.attemptId')
+        AND i.send_request_id=json_extract(i.data,'$.sendRequestId') AND i.bound_session_id IS json_extract(i.data,'$.boundSessionId')
+        AND i.host_id=json_extract(i.data,'$.target.hostId') AND i.workspace_id=json_extract(i.data,'$.target.workspaceId')
+        AND i.created_at=json_extract(i.data,'$.createdAt') AND i.revision=json_extract(i.data,'$.revision')
+        AND i.delivery=json_extract(i.data,'$.delivery') AND i.result=json_extract(i.data,'$.result')
+        AND p.preview_id=json_extract(p.data,'$.preview.previewId') AND p.confirm_id=json_extract(p.data,'$.preview.confirmId')
+        AND p.revision=json_extract(p.data,'$.preview.revision') AND o.origin_ref=json_extract(o.data,'$.originRef') AS linked
+      FROM dispatch_intent i LEFT JOIN dispatch_preview p ON p.preview_id=i.preview_id AND p.origin_ref=i.origin_ref
+        AND p.owner=i.owner AND p.topic_key=i.topic_key AND p.thread_id=i.thread_id AND p.state='claimed'
+      LEFT JOIN dispatch_origin o ON o.origin_ref=i.origin_ref AND o.owner=i.owner AND o.topic_key=i.topic_key AND o.thread_id=i.thread_id
+      WHERE i.owner=? AND i.account_id=? AND i.bot_id=? AND i.thread_id=? AND i.topic_key=?
+        AND i.rowid < ? ${dispatchId === undefined ? '' : 'AND i.dispatch_id=?'}
+      ORDER BY i.rowid DESC LIMIT 51`).all(dispatchOwnerKey(owner), owner.accountId, owner.botId, threadId,
+        dispatchTopicKey({ threadId }), cursor === undefined ? Number.MAX_SAFE_INTEGER : Number(cursor),
+        ...(dispatchId === undefined ? [] : [dispatchId]));
+    const page = rows.slice(0, 50);
+    return {
+      partial: page.some(row => row.linked !== 1),
+      entries: page.filter(row => row.linked === 1).map(row => ({ intent: JSON.parse(String(row.data)) as StoredIntent,
+        entry: JSON.parse(String(row.preview)) as StoredPreview, origin: JSON.parse(String(row.origin)) as StoredOrigin })),
+      ...(rows.length > 50 && { nextCursor: String(rows[49]!.position) }),
+    };
+  }
+
+  /** An operational guard must not page through the presentation history. */
+  unsettled(owner: DispatchOwner, topic: BotPrivateTopic, target?: Pick<DispatchTarget, "hostId"> & { workspaceId?: string; sessionId?: string }): StoredIntent | undefined {
+    return this.unsettledForTopic(owner, topic, target)[0];
+  }
+
+  unsettledForTopic(owner: DispatchOwner, topic: BotPrivateTopic, target?: Pick<DispatchTarget, "hostId"> & { workspaceId?: string; sessionId?: string }, includeRecovered = false): StoredIntent[] {
+    const rows = this.db.prepare(`SELECT data FROM dispatch_intent WHERE owner=? AND topic_key=?
+      AND json_extract(data,'$.route')='ordinary'
+      AND (delivery IN ('prepared','creating','created','configuring','sending','unknown') OR result='unknown'
+        OR (?=1 AND delivery='accepted' AND json_extract(data,'$.recoveredDelivery')=1))
+      AND result NOT IN ('not_sent','cancelled','turn_end','succeeded','failed','interrupted')
+      AND (? IS NULL OR host_id=?) AND (? IS NULL OR workspace_id=?)
+      AND (? IS NULL OR bound_session_id=?) ORDER BY updated_at DESC LIMIT 2`)
+      .all(dispatchOwnerKey(owner), dispatchTopicKey(topic), Number(includeRecovered), target?.hostId ?? null, target?.hostId ?? null,
+        target?.workspaceId ?? null, target?.workspaceId ?? null, target?.sessionId ?? null, target?.sessionId ?? null);
+    return rows.map(row => JSON.parse(String(row.data)) as StoredIntent);
   }
 
   isOccupiedForPlan(planItemId: string): boolean {
@@ -1128,10 +1229,11 @@ export class DispatchConfigLedger {
     messageId: string,
     meta: BotDispatchReceiptMeta,
     now: number,
+    expectedRevision: number,
   ): { claimed: boolean; intent: StoredIntent } | null {
     return this.atomic(() => {
       const intent = this.getIntentByDispatch(owner, dispatchId);
-      if (!intent) return null;
+      if (!intent || intent.revision !== expectedRevision || intent.result !== milestone) return null;
       const seen = new Set(intent.notifiedMilestones ?? []);
       if (seen.has(milestone)) return { claimed: false, intent };
       const ok = dispatchOwnerKey(owner);
@@ -1213,6 +1315,19 @@ export class DispatchConfigLedger {
   }
 
   toWireTask(intent: StoredIntent, hostVisible: boolean, includeReceipt = false): DispatchWireTask {
+    if (!hostVisible) {
+      // The wire shape requires a target and model even on a non-actionable historical card.
+      const target = { hostId: `h_${"0".repeat(32)}`, workspaceId: "hidden", route: intent.route };
+      return {
+        dispatchId: intent.dispatchId, attemptId: intent.attemptId, sendRequestId: intent.sendRequestId,
+        source: intent.source, revision: intent.revision, updatedAt: intent.updatedAt, origin: intent.origin,
+        target: intent.target.mode === "continue" ? { ...target, mode: "continue", sessionId: "hidden" } : { ...target, mode: "create" },
+        title: "电脑任务", hostName: "电脑不可见", workspaceName: "工作区不可见", statusText: "当前无权查看原电脑的执行详情",
+        requested: { provider: "hidden", model: "hidden", effortMode: "unsupported" }, actualTruncated: false,
+        delivery: intent.delivery, result: intent.result === "succeeded" ? "turn_end" : intent.result,
+        verification: "unknown", freshness: "stale", files: [], canOpenWorkbench: false,
+      };
+    }
     const statusText = this.describeStatus(intent);
     return {
       dispatchId: intent.dispatchId,
@@ -1231,7 +1346,7 @@ export class DispatchConfigLedger {
       origin: intent.origin,
       ...(intent.queueItemId && intent.queueRevision ? { queue: { itemId: intent.queueItemId, revision: intent.queueRevision, executeBy: intent.executeBy } } : {}),
       statusText,
-      ...(hostVisible && intent.boundSessionId ? { workbenchRef: `wb_${intent.attemptId}` } : {}),
+      ...(intent.boundSessionId ? { workbenchRef: `wb_${intent.attemptId}` } : {}),
       actualTruncated: intent.actualTruncated,
       requested: intent.requested,
       ...(intent.applied ? { applied: intent.applied } : {}),
@@ -1244,24 +1359,28 @@ export class DispatchConfigLedger {
       ...(intent.verifiedAt ? { verifiedAt: intent.verifiedAt } : {}),
       ...(intent.progress ? { progress: intent.progress } : {}),
       ...(intent.evidenceRef ? { evidenceRef: intent.evidenceRef } : {}),
-      files: hostVisible ? intent.files.map(f => ({ ref: f.ref, name: f.name })) : [],
-      canOpenWorkbench: Boolean(hostVisible && intent.boundSessionId),
+      files: currentDispatchFiles(intent).map(f => ({ ref: f.ref, name: f.name })),
+      canOpenWorkbench: Boolean(intent.boundSessionId),
       ...(intent.reasonCode ? { reasonCode: intent.reasonCode } : {}),
       ...(includeReceipt && intent.receiptMessageId ? { receiptMessageId: intent.receiptMessageId } : {}),
     };
   }
 
   private describeStatus(intent: StoredIntent): string {
-    if (intent.freshness === "offline") return "断线 · 状态待核实";
+    if (intent.freshness === "offline") return "电脑离线，仅有上次记录，当前状态待核实";
+    if (intent.result === "cancelled") {
+      if (intent.delivery === "accepted") return dispatchReceiptText.cancelled;
+      if (intent.delivery === "queued") return "队列项已取消";
+      return intent.delivery === "denied" ? "已取消，未投递" : "已取消，投递情况待核实";
+    }
+    if (intent.freshness === "stale") return "仅有上次记录，当前状态待核实，请只查原单";
     if (intent.delivery === "created" && intent.result === "not_sent") return "会话已创建，尚未投递";
     if (intent.delivery === "configured" && intent.result === "not_sent") return "配置已修改，尚未投递";
     if (intent.delivery === "queued" && intent.result === "paused") return "个人队列已暂停，请重新核对";
     if (intent.delivery === "queued") return "已入队，等待电脑受理";
     if (intent.delivery === "unknown" || intent.result === "unknown") return "投递结果待核实，请只查原单";
     if (intent.delivery === "denied" || intent.result === "not_sent") return "复核未通过，未派发";
-    if (intent.result === "cancelled") return "已取消，未投递";
-    if (intent.result === "succeeded") return "已完成（证据已核实）";
-    if (intent.result === "turn_end") return "本轮已结束，任务结果待核实";
+    if (intent.result === "succeeded" || intent.result === "turn_end") return dispatchReceiptText[intent.result];
     if (intent.result === "failed") return "执行失败，请查看原会话";
     if (intent.result === "interrupted") return "本轮已中断，任务结果待核实";
     if (intent.result === "needs_user") return "等待电脑处理审批或提问";

@@ -20,6 +20,7 @@ export interface MailFolderInfo {
 }
 export interface MailMessageSummary {
     readonly uid: number;
+    readonly uidValidity?: number;
     readonly folder: string;
     readonly subject: string;
     readonly from: string;
@@ -29,7 +30,6 @@ export interface MailMessageSummary {
     readonly size: number;
 }
 export interface MailMessageDetail extends MailMessageSummary {
-    readonly uidValidity?: number;
     readonly cc: string;
     readonly messageId: string;
     readonly body: string;
@@ -64,7 +64,7 @@ export declare function defaultMailTlsConnect(options: {
 export declare function decodeImapUtf7(input: string): string;
 export declare function encodeImapUtf7(input: string): string;
 export declare function decodeRfc2047(value: string): string;
-export declare function extractMimeContent(raw: Buffer): {
+export declare function extractMimeContent(raw: Buffer, requireComplete?: boolean): {
     headers: Map<string, string>;
     text: string;
     attachments: string[];
@@ -87,10 +87,13 @@ export declare class BotMailClient {
         readonly query: string;
         readonly folder?: string;
         readonly limit?: number;
+        verifyComplete?: () => void;
     }, signal?: AbortSignal): Promise<readonly MailMessageSummary[]>;
     readMessage(creds: MailCredentials, params: {
         readonly uid: number;
         readonly folder?: string;
+        expectedUidValidity?: number;
+        verifyComplete?: () => void;
     }, signal?: AbortSignal): Promise<MailMessageDetail>;
     sendMessage(creds: MailCredentials, input: MailSendInput, signal?: AbortSignal, beforeOutbound?: () => void): Promise<{
         readonly accepted: number;

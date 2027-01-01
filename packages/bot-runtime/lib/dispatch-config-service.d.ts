@@ -8,10 +8,12 @@
 import { randomBytes } from "node:crypto";
 import { type BotDispatchConfigMethod, type BotDispatchLookupArgs, type BotDispatchLookupResult, type BotDispatchReceiptMeta, type BotDispatchReceiptMilestone, type BotPrivateSource, type BotPrivateTopic, type DispatchModelChoice, type DispatchTarget, type DispatchWireTask } from "@dsh-mobile/protocol";
 import { type BotAuthenticatedSession } from "./admission.ts";
+import type { CoordBinding } from "./coord-ledger.ts";
 import type { BotDshDispatch } from "./dsh-dispatch.ts";
-import { type DispatchOwner, type StoredIntent } from "./dispatch-config-ledger.ts";
+import { type DispatchOwner, type StoredIntent, type StoredPreview } from "./dispatch-config-ledger.ts";
+import { type OriginalWorkOptions } from "./work-original-dispatch.ts";
 import type { BotLedger } from "./ledger.ts";
-export declare const DISPATCH_CONTEXT_RULES = "Rules: For progress, status, results or deliverable lists of a verified terminal task (result=succeeded and verification=matched, or verified failed/cancelled/interrupted), answer directly from the ledger without calling `bot_dsh_read`. Read only for running or unverified tasks (e.g. pending), or explicit requests for live session details or logs. NEVER claim a task is complete unless result=succeeded and verification=matched. NEVER call `bot_dsh_dispatch` again for an existing dispatch unless the user explicitly asks to start a new dispatch or retry after confirming.";
+export declare const DISPATCH_CONTEXT_RULES = "For the current verified turn (result=succeeded and verification=matched, or verified failed/cancelled/interrupted), answer directly from the ledger without calling `bot_dsh_read`. Read only for running or unverified turns or explicit requests for live session details or logs. Accepted means receipt only. A completed turn and its evidence establish only this run. Never infer overall task completion, delivery or readability. Files are declarations only. An unknown file list, stale or offline record cannot establish current files or progress. NEVER call `bot_dsh_dispatch` again for an existing dispatch unless the user explicitly requests a new dispatch or confirms a retry.";
 export declare function dispatchConfigEnabled(session: BotAuthenticatedSession): boolean;
 export declare function dispatchReceiptsEnabled(session: BotAuthenticatedSession): boolean;
 export interface PersistedUserMessage {
@@ -23,6 +25,7 @@ export interface PersistedUserMessage {
 }
 export interface PendingCoordDispatchInfo {
     readonly confirmId: string;
+    readonly auth: CoordBinding;
     readonly source: BotPrivateSource;
     readonly target: DispatchTarget;
     readonly hostName: string;
@@ -110,6 +113,23 @@ export declare class DispatchConfigService {
     private assertAccess;
     /** Lookup helper for `bot/private/lookup` dispatch namespaces. */
     lookup(session: BotAuthenticatedSession, args: BotDispatchLookupArgs): BotDispatchLookupResult;
+    private hasGrant;
+    private validPending;
+    private currentPending;
+    private canReadPreview;
+    private requirePreview;
+    private canReadIntent;
+    workSource(session: BotAuthenticatedSession): import("./work-read.ts").WorkSource & {
+        check(): void;
+        running(label: string): StoredIntent | undefined;
+        original(dispatchId?: string, label?: string, continuation?: {
+            claimId?: string;
+        }): import("./work-dispatch.ts").DispatchWorkEntry | undefined;
+    };
+    originalDispatch(session: BotAuthenticatedSession, dispatchId?: string): StoredIntent | undefined;
+    originalPreviews(session: BotAuthenticatedSession): StoredPreview[];
+    originalWork(session: BotAuthenticatedSession, options: OriginalWorkOptions): import("./engine/work-handoff.ts").WorkHandoff;
+    historyReceipt(session: BotAuthenticatedSession, threadId: string, receipt: BotDispatchReceiptMeta): BotDispatchReceiptMeta | undefined;
     private wireTask;
     /** Tasks projection embedded in `bot/private/records` when `dispatchConfig` is negotiated. */
     tasksForRecords(session: BotAuthenticatedSession, topic: BotPrivateTopic, limit?: number): DispatchWireTask[];
@@ -125,7 +145,7 @@ export declare class DispatchConfigService {
     pendingContextSummary(session: BotAuthenticatedSession, topic: BotPrivateTopic): string | undefined;
     /**
      * Read-only summary of recent confirmed DSH dispatches in this topic so the Bot knows
-     * when a user confirmed dispatch, its target session, and its verified status/files.
+     * when a user confirmed dispatch, its target session, turn outcome and file declarations.
      */
     dispatchContextSummary(session: BotAuthenticatedSession, topic: BotPrivateTopic): string | undefined;
     /** Return the newest active non-expired pending preview for reconnect recovery, if any. */
@@ -134,6 +154,7 @@ export declare class DispatchConfigService {
         originRevision: number;
         previewId: string;
     } | null;
+    verifyDelivery(session: BotAuthenticatedSession, topic: BotPrivateTopic, dispatchId: string, attemptId: string, signal: AbortSignal): Promise<string | undefined>;
     /** Open the adjustable confirmation sheet for a target the turn already verified. Does not create a session. */
     presentVerified(session: BotAuthenticatedSession, topic: BotPrivateTopic, turnId: string, userMessageId: string, choice: StoredTargetChoice & {
         instruction?: string;

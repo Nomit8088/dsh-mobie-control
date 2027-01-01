@@ -718,8 +718,8 @@ export class BotGoogleConnections {
         }
         const invoke = () => {
             switch (request.action) {
-                case "search": return this.#api.search(record.accessToken, request.service, request.query, signal, driveAllowedIds ? { driveAllowedIds } : undefined);
-                case "read": return this.#api.read(record.accessToken, request.service, request.id, signal, driveAllowedIds ? { driveAllowedIds } : undefined);
+                case "search": return this.#api.search(record.accessToken, request.service, request.query, signal, { driveAllowedIds, range: options.range, requireComplete: options.requireComplete, checkAccess: checkGrant });
+                case "read": return this.#api.read(record.accessToken, request.service, request.id, signal, { driveAllowedIds, requireBody: options.requireComplete });
                 case "send": return this.#api.sendMail(record.accessToken, request, signal);
                 case "create_draft": return this.#api.createDraft(record.accessToken, request, signal);
                 case "create_event": return this.#api.createCalendarEvent(record.accessToken, request, signal);

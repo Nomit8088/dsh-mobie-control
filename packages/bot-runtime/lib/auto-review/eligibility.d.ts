@@ -1,5 +1,5 @@
 /** Reused on every turn grant hit, even when no model call is required. */
-export declare function reviewCandidate(userIntent: string, rawEvidence: unknown, rawAction: unknown): "stale" | "insufficient_evidence" | "out_of_scope" | "uncertain" | "sensitive" | {
+export declare function reviewCandidate(userIntent: string, rawEvidence: unknown, rawAction: unknown): "stale" | "uncertain" | "sensitive" | "out_of_scope" | "insufficient_evidence" | {
     evidence: import("@dsh-mobile/protocol").MacBrowserEvidence;
     action: import("@dsh-mobile/protocol").MacBrowserAction;
     prompt: {

@@ -57,8 +57,33 @@ test("T05/T12 历史四字段只显示关联会话，打开原工作台，撤权
   assert.doesNotMatch(text(tree()), /成功|完成|已派发|受理/);
   nodes(tree()).find(n => n.type === "Pressable").props.onPress();
   assert.deepEqual(calls, [receipt]);
+  const declared = () => renderReceipt({ dispatchReceipt: { ...receipt, milestone: "succeeded", files: [{ ref: "f", name: "report.md" }] } });
+  assert.match(text(declared()), /声明了 1 个文件/);
+  assert.doesNotMatch(text(declared()), /已核实|可读|交付|已完成/);
+  const open = nodes(declared()).find(n => n.type === "Pressable").props;
+  assert.match(open.accessibilityLabel, /声明了 1 个文件/);
+  open.onPress();
+  assert.deepEqual(calls, [receipt, receipt]);
   hosts.clear();
   assert.equal(text(tree()), "");
+  assert.equal(text(declared()), "");
+});
+
+test("B05 指定会话停止要确认执行时的当前回合，仍可拒绝，目标准确才允许逐次批准", () => {
+  const card = render("BotConfirmationCard"), calls = [];
+  const argsPreview = { ...receipt, action: "stop" };
+  const confirmation = { toolName: "bot_dsh_stop", allowTurnGrant: true, expiresAt: Date.now() + 60000, argsPreview };
+  const tree = () => card({ confirmation, answerable: true, busy: false, onRespond: d => calls.push(d) });
+  assert.match(text(tree()), /执行时.*当前回合.*可能与预览时不同/);
+  assert.equal(button(tree(), "本回合免再问"), undefined);
+  button(tree(), "允许停止").onPress();
+  assert.deepEqual(calls, []);
+  button(tree(), "再次点击 · 确认停止").onPress();
+  assert.deepEqual(calls, [{ approved: true }]);
+  delete argsPreview.sessionId;
+  assert.equal(button(tree(), "确认操作").disabled, true);
+  button(tree(), "拒绝").onPress();
+  assert.deepEqual(calls.at(-1), { approved: false });
 });
 
 test("T04/T05 普通派发说明预览边界，仅二次确认后响应，缺失指令禁止批准", () => {
@@ -179,7 +204,7 @@ test("T04/T12/T13 仅在前台有权且收到当前选择时显示，进度不�
   const active = { context, connectionState: "connected", tasks: { items: [], summaryItems: [] }, messages: [], pendingConfirmations: [],
     streaming: { tools: [{ toolName: "bot_resolve_execution_target" }] } };
   const run = render("Gate", `export const Gate = appForeground => { ${body} return { routeChoice, needsDsh }; }`, {
-    useSyncExternalStore: (_, read) => read(), noSubscription: noop,
+    useSyncExternalStore: (_, read) => read(), noSubscription: noop, privateDispatchSnap: null,
     active, useState: () => [null], useMemo: fn => fn(), useEffect: noop, botStore: { isCurrentDshConnection: () => true, spaces: { sendTarget: noop } },
     spacesSnapshot, isBotDshTool: () => true, taskCenterRequested: false, supportsBotRouteOptions, BOT_CAP_PERSONAL,
     detailsOpen: false, platformAccount: null, nodeId: "node", botId: "bot", PRIVATE_CHAT_V2: false,

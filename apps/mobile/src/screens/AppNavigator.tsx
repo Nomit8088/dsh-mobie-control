@@ -1069,7 +1069,9 @@ export function AppNavigator() {
     if (!botStore || !dispatchFileModal) return () => {};
     const unsubscribeBot = botStore.subscribe(listener);
     const unsubscribeSpaces = botStore.spaces.subscribe(listener);
-    return () => { unsubscribeBot(); unsubscribeSpaces(); };
+    const unsubscribeDispatch = botStore.privateDispatch.subscribe(listener);
+    const unsubscribeWork = botStore.work?.subscribe(listener);
+    return () => { unsubscribeBot(); unsubscribeSpaces(); unsubscribeDispatch(); unsubscribeWork?.(); };
   }, [botStore, dispatchFileModal]);
   const fileAuthorized = useSyncExternalStore(watchFileAccess, () => dispatchFileModal?.isCurrent() ?? false);
   useEffect(() => {
@@ -1149,6 +1151,12 @@ export function AppNavigator() {
       <View style={{ flex: 1, display: openingBot?.routes === routes && !locating ? "none" : "flex" }}>
         <BotChatScreen key={`${route.nodeId}:${route.botId}`} nodeId={route.nodeId} botId={route.botId} personalScope={route.personalScope}
           initialSettings={route.initialSettings}
+          onOpenWorkBot={(nodeId, botId) => {
+            const current = store.getState().routes;
+            if (current.at(-1) === route && botScope !== null && botStore?.getSnapshot().personal.scope === botScope) {
+              store.setState({ routes: [...current.slice(0, -1), { name: 'bot_chat', nodeId, botId, personalScope: botScope }] });
+            }
+          }}
           onShowChat={() => {
             const current = store.getState().routes;
             if (route.initialSettings && current.at(-1) === route
@@ -1169,7 +1177,8 @@ export function AppNavigator() {
             <DeliverablePreviewModal
               visible
               title={fileBytes?.name ?? textPreview?.name ?? dispatchFileModal.coord.name}
-              subtitle={fileBytes ? `${fileBytes.mode.toUpperCase()} · ${fileBytes.byteLength ?? fileBytes.bytes.byteLength} B` : "交付文件"}
+              subtitle={fileBytes ? `${fileBytes.mode.toUpperCase()} · ${fileBytes.byteLength ?? fileBytes.bytes.byteLength} B`
+                : textPreview ? "交付文件" : "文件声明"}
               file={fileBytes}
               textPreview={textPreview}
               loading={dispatchFileModal.loading && !dispatchFileModal.error}

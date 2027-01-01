@@ -240,6 +240,24 @@ export declare class BotLedger {
     recordDshDispatchAttempt(input: Omit<BotDshDispatchAttemptRecord, "taskId" | "attemptId" | "bindingRevision" | "createdAt"> & {
         createdAt?: number;
     }): BotDshDispatchAttemptRecord;
+    /** An earlier request in the same session must not inherit the latest attempt or tree. */
+    getDshAttemptByRequest(scope: {
+        accountId: string;
+        nodeId: string;
+        botId: string;
+        spaceId: string;
+        threadId: string;
+        hostId: string;
+        sessionId: string;
+        workspaceId: string;
+        grantEpoch: number;
+        switchRevision: number;
+        requestId: string;
+    }): {
+        taskId: string;
+        attemptId: string;
+        bindingRevision: number;
+    } | undefined;
     getLatestDshDispatchAttempt(scope: {
         accountId: string;
         nodeId: string;
@@ -282,6 +300,8 @@ export declare class BotLedger {
     }): void;
     /** P7 topic space bindings and temporary contexts (tables created on first use). */
     get spaces(): BotSpaceStore;
+    /** Read-only projections must not bootstrap the space schema. */
+    get spaceScopeReady(): boolean;
     /** P7 space and global memories, physically separate from legacy L1/L2 (tables created on first use). */
     get spaceMemory(): BotSpaceMemory;
     /** P7 owner-initiated classification of legacy memories, on this ledger's connection. */
@@ -358,6 +378,13 @@ export declare class BotLedger {
         errorCode?: string;
         errorMessage?: string;
     }, now?: number): void;
+    /** Only a completed, still indexed answer is usable. Erasing its topic removes the receipt. */
+    projectReadReceipts(filter: string, now: number): {
+        at: number;
+        count: number;
+    }[];
+    followsProjectRead(turnId: string, filter: string): boolean;
+    recordProjectRead(turnId: string, filter: string, at: number, count: number): void;
     private writeTurnSettlement;
     /**
      * Startup crash reconciliation:
@@ -380,6 +407,8 @@ export declare class BotLedger {
     }): void;
     readFailedTurnMessages(botId: string, accountId: string, threadId: string, limit?: number): BotHistoryItem[];
     clearFailedTurnMessages(botId: string, accountId: string, threadId: string): void;
+    /** Use insertion order even when adjacent turns have the same millisecond timestamp. */
+    previousCompletedTurn(turnId: string): string | undefined;
     getTurnById(turnId: string): BotTurnIntentRecord | null;
     getTurnByRequestId(botId: string, accountId: string, requestId: string): BotTurnIntentRecord | null;
     getActiveTurn(botId: string, accountId: string): BotTurnIntentRecord | null;

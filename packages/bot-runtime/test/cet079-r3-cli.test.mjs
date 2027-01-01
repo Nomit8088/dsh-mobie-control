@@ -79,7 +79,8 @@ test("CET-079 R3 CLI receipts must match the approved action and target in the p
       const threadScope = scope(threadId);
       const actor = { ...threadScope, authEpoch: { account: 1, node: 1, botGrant: 1 } };
       let confirmId;
-      const text = args.repo ? "在 GitHub acme/cetus 创建 issue 或评论" : args.action === "im_send" ? "在飞书发送消息" : "在飞书创建日程";
+      const text = args.repo ? `在 GitHub ${args.repo} ${args.action.startsWith("create_") ? "创建" : "评论"} ${args.action.endsWith("_pr") ? "PR" : "issue"}`
+        : args.action === "im_send" ? "在飞书发送消息" : "在飞书创建日程";
       await turn(threadId, text, {
         steps: [[[tool, args]]],
         onApproval: async (event, engine) => {

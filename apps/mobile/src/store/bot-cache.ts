@@ -32,6 +32,7 @@ import {
 } from "@dsh-mobile/protocol";
 import type { PlatformSessionRecord } from "../contracts/platform-session.ts";
 import type { KeyValueStore } from "../contracts/storage.ts";
+import { dispatchReceiptText } from "./dispatch-receipt-text.ts";
 import { PrivateRequests } from "./private-requests.ts";
 import {
   groupHistoryForCache, groupMemberGrants, groupSummaryForCache, parseCachedGroup, sameGroupGrants,
@@ -287,14 +288,29 @@ export function extractBotPreviewText(text: string, maxChars = DEFAULT_PREVIEW_M
   return `${clip(chosen, limit - 1).trimEnd()}…`;
 }
 
-function projectLatestMessagePreview(
+// These replies only have proof on the live connection. Neither previews nor offline history inherit it.
+export function recheckBotReply<T extends { role: string; messageId: string; text: string }>(message: T): T {
+  if (message.role !== 'assistant' || !/^(?:read|work):/.test(message.messageId)) return message;
+  const text = '此查询结果需要重新核实，请再次查询。';
+  return message.text === text ? message : { ...message, text };
+}
+
+// Project the bounded read only. Rewriting stored entries during init would trigger a cache migration.
+function visibleHistory(history: CachedBotHistory): CachedBotHistory {
+  return { ...history, messages: history.messages.map(message => {
+    const text = dispatchReceiptText(message);
+    return text === message.text ? message : { ...message, text };
+  }) };
+}
+
+export function projectLatestMessagePreview(
   messages: readonly CachedBotMessage[] | undefined,
 ): { readonly lastMessagePreview?: string; readonly lastMessageAt?: number } {
   if (!messages || messages.length === 0) return {};
   for (let i = messages.length - 1; i >= 0; i--) {
     const msg = messages[i]!;
     if (msg.role !== "user" && msg.role !== "assistant") continue;
-    const preview = extractBotPreviewText(msg.text);
+    const preview = extractBotPreviewText(dispatchReceiptText(recheckBotReply(msg)));
     if (preview) {
       return {
         lastMessagePreview: preview,
@@ -328,6 +344,7 @@ function projectMessages(
   rawMessages: readonly { messageId: string; role: string; text: string; createdAt: number; truncated?: boolean }[],
   savedAt: number,
   initialPartial: boolean,
+  mode: "read" | "write",
 ): CachedBotHistory | null {
   const accepted: CachedBotMessage[] = [];
   let partial = initialPartial || rawMessages.length > BOT_CACHE_LIMITS.maxMessagesPerBot;
@@ -336,7 +353,8 @@ function projectMessages(
     if (entry.role !== "user" && entry.role !== "assistant") continue;
     if (typeof entry.messageId !== "string" || entry.messageId.length === 0 || entry.messageId.length > 256) continue;
     if (typeof entry.text !== "string" || !entry.text.trim() || !isTimestamp(entry.createdAt)) continue;
-    const clipped = clipMessageText(entry.text);
+    const safe = recheckBotReply(entry);
+    const clipped = clipMessageText(mode === "write" ? dispatchReceiptText(safe) : safe.text);
     const truncated = entry.truncated === true || clipped.truncated;
     if (!clipped.text.trim()) continue;
     partial ||= truncated;
@@ -473,6 +491,7 @@ function parseStoredEntry(value: unknown, owner: BotCacheSessionOwner): StoredBo
       }),
       h.savedAt,
       h.partial,
+      "read",
     );
   }
 
@@ -881,7 +900,7 @@ export class BotCache {
     }
     const expectedKey = botCacheScopeKey(scope);
     const now = this.now();
-    const history = projectMessages(items, now, partial);
+    const history = projectMessages(items, now, partial, "write");
     const idx = this.entries.findIndex(e => e.nodeId === scope.nodeId && e.botId === scope.botId);
     const existing = idx >= 0 ? this.entries[idx]! : null;
     const historyThread = threadId && CACHE_ID_RE.test(threadId) ? { historyThreadId: threadId } : {};
@@ -920,12 +939,7 @@ export class BotCache {
   getHistory(scope: BotCacheScopeTuple): CachedBotHistory | null {
     const key = botCacheScopeKey(scope);
     const found = this.entries.find(e => e.scopeKey === key);
-    if (!found || !found.history) return null;
-    return {
-      savedAt: found.history.savedAt,
-      partial: found.history.partial,
-      messages: found.history.messages,
-    };
+    return found?.history ? visibleHistory(found.history) : null;
   }
 
   /** Read offline history for `(nodeId, botId)` under the active owner + confirmed registration + optional grantEpoch. */
@@ -955,11 +969,7 @@ export class BotCache {
       botGrantEpoch: entry.grantEpoch,
     });
     if (entry.scopeKey !== expectedKey) return null;
-    return {
-      savedAt: entry.history.savedAt,
-      partial: entry.history.partial,
-      messages: entry.history.messages,
-    };
+    return visibleHistory(entry.history);
   }
 
   getPendingTurn(scope: BotCacheScopeTuple): CachedBotPendingTurn | null {

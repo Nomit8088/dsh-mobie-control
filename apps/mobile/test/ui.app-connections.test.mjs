@@ -10,6 +10,7 @@ import {
   BOT_CAP_CTEAM_CONNECTION,
   BOT_CAP_DSH_DISPATCH,
   BOT_CAP_GITLAB_CONNECTION,
+  BOT_CAP_GITLAB_PROJECT_READ,
   BOT_CAP_GOOGLE_CONNECTION,
   BOT_CAP_OBSIDIAN_CONNECTION,
   BOT_CAP_MAIL_CONNECTION,
@@ -958,6 +959,43 @@ test("CTeam is hidden from the global list, category, search, and detail route u
   } finally { f.dispose(); }
 });
 
+test('GitLab 项目范围由本人单独核对，撤销带最新修订', async () => {
+  const f = fixture(), instanceId = 'c'.repeat(32);
+  let scope = null, revision = 5;
+  const writes = [];
+  f.setAppHandler((kind, input) => {
+    assert.equal(kind, 'gitlab');
+    const { action } = input;
+    if (action === 'list') return { action, connections: [{ instanceId, revision, baseUrl: 'https://gitlab.example.com',
+      alias: '研发', state: 'connected', botEnabled: true }] };
+    assert.equal(input.instanceId, instanceId);
+    if (action === 'set_project_scope') {
+      assert.equal(input.revision, revision++);
+      writes.push(input.scope);
+      scope = input.scope;
+    } else assert.equal(action, 'get_project_scope');
+    return { action, instanceId, revision, scope };
+  });
+  try {
+    f.setActiveBot(research, fullContext({ negotiatedCaps: [BOT_CAP_GITLAB_CONNECTION, BOT_CAP_GITLAB_PROJECT_READ],
+      gitlabConnection: true, workLookup: true }));
+    await f.flush();
+    await f.press('开发');
+    await f.press('GitLab');
+    await f.press('私聊查证范围');
+    await f.typeText('项目 ID（数字）', '51');
+    await f.typeText('完整项目路径（组名/项目名）', 'team/repo');
+    await f.typeText('用于统计未关闭缺陷的标签（可选）', '缺陷');
+    await f.press('核对并允许查证');
+    assert.match(f.getAlert().message, /team\/repo.*51.*缺陷/);
+    assert.deepEqual(writes, []);
+    await f.confirm();
+    await f.press('私聊查证范围');
+    await f.press('撤销项目范围');
+    assert.deepEqual(writes, [{ projectId: 51, path: 'team/repo', bugLabel: '缺陷' }, null]);
+  } finally { f.dispose(); }
+});
+
 test("GitLab alias search, test and account disconnect reuse the correct transport without a Bot switch", async () => {
   const f = fixture();
   const context = fullContext({ negotiatedCaps: [BOT_CAP_GITLAB_CONNECTION], gitlabConnection: true });
@@ -994,6 +1032,7 @@ test("GitLab alias search, test and account disconnect reuse the correct transpo
     f.setActiveBot(support, context);
     await f.flush();
     await f.press("GitLab");
+    assert.equal(f.lookup('私聊查证范围'), undefined);
     await f.press("测试连接");
     assert.match(f.text(), /连接测试通过/);
     assert.match(f.text(), /Team Forge/);

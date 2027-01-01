@@ -211,8 +211,107 @@ function makeControllerFixture() {
     now: () => 5_000,
   });
 
-  return { ctrl, counts: () => ({ confirmCount, previewCalls, reviseCalls }) };
+  return { ctrl, conn, requests, counts: () => ({ confirmCount, previewCalls, reviseCalls }) };
 }
+
+test("B04 缩起和展开的派发配置失权即退出，重授、迟到刷新和旧按钮不能复活预览或更改未决日志", async () => {
+  const { ctrl, conn, requests } = makeControllerFixture();
+  const action = { originRef: "orig_v2", originRevision: 1, previewId: "pv_v2" };
+  const calls = [], gate = Promise.withResolvers();
+  const rpc = conn.rpc;
+  conn.rpc = async (method, args) => {
+    calls.push(method);
+    if (calls.length === 2) await gate.promise;
+    return rpc(method, args);
+  };
+  await requests.reserveDispatch({ scope: SCOPE, login: LOGIN, threadId: "th_main_001", namespace: "confirm",
+    operationId: "op_keep_1", previewId: "pv_v2", createdAt: 1 });
+  const journal = await requests.listDispatch(SCOPE);
+  assert.equal(journal.length, 1);
+  const both = new Set([HOST_MAC, HOST_DAISY]), daisy = new Set([HOST_DAISY]);
+  const cleared = () => {
+    const sheet = ctrl.getSnapshot().sheet;
+    assert.equal(sheet.preview, undefined);
+    assert.equal(sheet.open, false);
+    assert.doesNotMatch(JSON.stringify(sheet), /Mac mini|统计|pv_v2|dsh-mobie-control/);
+  };
+  ctrl.restrictHosts(both);
+  await ctrl.openFromActionResult(action);
+  const shown = ctrl.getSnapshot().sheet.preview;
+  assert.equal(shown.hostName, "Mac mini");
+  ctrl.minimize();
+  const late = ctrl.openFromActionResult(action);
+  ctrl.restrictHosts(daisy);
+  cleared();
+  ctrl.restrictHosts(both);
+  gate.resolve();
+  await late;
+  cleared();
+  await ctrl.reopen();
+  assert.equal(await ctrl.confirm(shown), null);
+  await ctrl.dismiss();
+  ctrl.restrictHosts(daisy);
+  await ctrl.openFromActionResult(action);
+  cleared();
+  ctrl.restrictHosts(both);
+  await ctrl.openFromActionResult(action);
+  assert.equal(ctrl.getSnapshot().sheet.open, true);
+  ctrl.restrictHosts(daisy);
+  cleared();
+  assert.deepEqual(calls, Array(4).fill("bot/dispatch/preview"));
+  assert.deepEqual(await requests.listDispatch(SCOPE), journal);
+});
+
+test("B04 首次加载期间撤权再恢复，只丢弃曾失权主机的旧响应，允许重新读取", async () => {
+  for (const remaining of [HOST_DAISY, HOST_MAC]) {
+    const { ctrl, conn, counts } = makeControllerFixture();
+    const action = { originRef: "orig_v2", originRevision: 1, previewId: "pv_v2" };
+    const ready = Promise.withResolvers(), gate = Promise.withResolvers(), rpc = conn.rpc;
+    conn.rpc = async (method, args) => {
+      const result = await rpc(method, args);
+      ready.resolve();
+      await gate.promise;
+      return result;
+    };
+    const both = new Set([HOST_MAC, HOST_DAISY]);
+    ctrl.restrictHosts(both);
+    const initial = ctrl.openFromActionResult(action);
+    await ready.promise;
+    ctrl.restrictHosts(new Set([remaining]));
+    ctrl.restrictHosts(both);
+    gate.resolve();
+    await initial;
+    const sheet = ctrl.getSnapshot().sheet;
+    assert.equal(sheet.open, remaining === HOST_MAC);
+    assert.equal(sheet.preview?.hostName, remaining === HOST_MAC ? "Mac mini" : undefined);
+    await ctrl.openFromActionResult(action);
+    assert.equal(ctrl.getSnapshot().sheet.preview.hostName, "Mac mini");
+    assert.equal(counts().confirmCount, 0);
+  }
+});
+
+test("B04 撤销其他主机不影响有效配置或切换，重新查证被拒绝则清除详情", async () => {
+  const { ctrl, conn, counts } = makeControllerFixture();
+  const both = new Set([HOST_MAC, HOST_DAISY]);
+  ctrl.restrictHosts(both);
+  await ctrl.openFromActionResult({ originRef: "orig_v2", originRevision: 1, previewId: "pv_v2" });
+  const preview = ctrl.getSnapshot().sheet.preview;
+  await ctrl.openFieldPicker("host");
+  ctrl.restrictHosts(new Set([HOST_MAC]));
+  assert.equal(ctrl.getSnapshot().sheet.preview, preview);
+  assert.deepEqual(ctrl.getSnapshot().sheet.hostOptions.map(o => o.optionId), [HOST_MAC]);
+  await ctrl.switchHost(HOST_DAISY);
+  assert.equal(counts().reviseCalls.length, 0);
+  ctrl.restrictHosts(both);
+  await ctrl.switchHost(HOST_DAISY);
+  ctrl.restrictHosts(new Set([HOST_DAISY]));
+  assert.equal(ctrl.getSnapshot().sheet.preview.hostName, "DAISY");
+  conn.rpc = async () => { throw new BotError("permission/denied"); };
+  await ctrl.reconcilePending();
+  assert.equal(ctrl.getSnapshot().sheet.preview, undefined);
+  assert.doesNotMatch(JSON.stringify(ctrl.getSnapshot().sheet), /DAISY|统计/);
+  assert.equal(counts().confirmCount, 0);
+});
 
 test("T06, T07, T08, T12, T13: inline host/workspace/session switching, reconnect preview refresh, and single-flight confirm", async () => {
   const { ctrl, counts } = makeControllerFixture();
@@ -243,6 +342,9 @@ test("T06, T07, T08, T12, T13: inline host/workspace/session switching, reconnec
 
   // T13: Reconnect refreshes the open preview without auto-confirming
   const beforePreviewCalls = counts().previewCalls;
+  ctrl.reset(true);
+  assert.equal(ctrl.getSnapshot().sheet.needsRefresh, true);
+  assert.equal(await ctrl.confirm(), null);
   await ctrl.reconcilePending();
   assert.equal(counts().previewCalls, beforePreviewCalls + 1);
   assert.equal(counts().confirmCount, 0);
@@ -403,6 +505,7 @@ test("Real-device regression: inspectTask updates running->succeeded and resolve
             source: { threadId: "th_main_001", requestId: "req_1", turnId: "turn_1", sourceMessageId: "user:turn_1", sourceKind: "user", sourceRevision: 1 },
             target: { hostId: HOST_MAC, workspaceId: "ws_mac_cetus", route: "ordinary", mode: "create" },
             revision: 7, title: "统计待开发需求", hostName: "Mac mini", workspaceName: "dsh-mobie-control",
+            boundSessionId: "session-4795ba93", runId: "run", evidenceRef: "evidence",
             origin: "host_default", statusText: "已完成（证据已核实）", actualTruncated: false,
             requested: { provider: "magpie-responses", model: "codex/gpt-6.3-astra", effortMode: "explicit", reasoningEffort: "medium" },
             applied: { provider: "magpie-responses", model: "codex/gpt-6.3-astra", effortMode: "explicit", reasoningEffort: "medium" },
@@ -442,6 +545,9 @@ test("Real-device regression: inspectTask updates running->succeeded and resolve
   assert.equal(errors.length, 1);
   assert.equal(opened.length, 0);
 
+  await ctrl.resolveWorkbench("att_poll", "wb_att_poll");
+  assert.equal(opened.length, 0, "a denied link stays retired until a new inspection");
+  await ctrl.inspectTask("dp_poll", "att_poll");
   await ctrl.resolveWorkbench("att_poll", "wb_att_poll");
   assert.equal(opened.length, 1);
   assert.equal(opened[0].sessionId, "session-4795ba93");

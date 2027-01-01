@@ -6,6 +6,8 @@ type RouteContext = {
     dispatchContextSummary?: string;
     mcpServerId?: string;
     handoff?: boolean;
+    scoped?: boolean;
+    allowTool?: (name: string) => boolean;
 };
 export declare class ActionTools {
     /** Observe only a real projected connector call for the exact target bound from the original request. */

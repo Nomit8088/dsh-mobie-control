@@ -23,11 +23,15 @@ import {
   BOT_CAP_COMPUTER,
   BOT_CAP_CONFIRMATIONS,
   BOT_CAP_CORE,
+  BOT_CAP_WORK_LOOKUP, acceptsBotWork, parseBotWorkLookupArgs, parseBotWorkLookupResult, parseBotRpcArgs,
+  BOT_CAP_WORK_ENTRY, BOT_CAP_GITLAB_PROJECT_READ, parseBotWorkEntryArgs, parseBotWorkEntryResult,
+  type BotWorkLookupArgs, type BotWorkViewFrame,
   BOT_CAP_CTEAM_CONNECTION,
   BOT_CAP_DSH_DISPATCH,
   BOT_CAP_ROUTE_OPTIONS,
   BOT_CAP_PENDING_DISPATCH, BOT_CAP_COORD_VIEW, BOT_CAP_COORD_TOPICS, BOT_CAP_COORD_PLAN, BOT_CAP_TASK_PUSH, isBotCoordMethod, parseBotCoordRpcArgs,
   BOT_CAP_PRIVATE_RECORDS, BOT_CAP_PRIVATE_APPROVAL, BOT_CAP_PRIVATE_LEGACY_LIVE, BOT_CAP_REPLY_ACTIONS,
+  BOT_CAP_TOOL_TRACE, acceptsBotToolTrace, parseBotToolTraceArgs, parseBotToolTraceResult, isOwnedBotThreadId,
   BOT_CAP_DISPATCH_CONFIG,
   BOT_CAP_DISPATCH_RECEIPTS,
   BOT_DISPATCH_LOOKUP_NAMESPACES,
@@ -402,6 +406,7 @@ export interface BotConnectionCloseInfo {
 
 export interface BotConnectionHandle {
   readonly context: BotContextV1;
+  readonly offeredCaps?: readonly string[];
   readonly binding: BotBinding;
   readonly generation: PlatformTransportGeneration;
   readonly isOpen: () => boolean;
@@ -452,7 +457,10 @@ export interface BotConnectSessionOptions {
   readonly heartbeatIntervalMs?: number;
   readonly groups?: boolean;
   readonly groupScope?: BotSharedGroupScope;
+  readonly toolTrace?: boolean;
   readonly onPush: (frame: BotPushFrame) => void;
+  /** Transient, socket-local receiver for private chat. Never use the chat push sink. */
+  readonly onWorkView?: (frame: BotWorkViewFrame) => void;
   readonly onRevoked?: (frame: BotAccessRevokedFrame) => void;
   readonly onClosed: (info: BotConnectionCloseInfo) => void;
 }
@@ -469,6 +477,38 @@ const SHARED_GROUP_RPCS: ReadonlySet<BotRpcMethod> = new Set([
   "bot/group/turn/subscribe", "bot/group/memory/list", "bot/group/memory/search", "bot/group/memory/upsert",
   "bot/group/memory/delete", "bot/group/memory/clear",
 ]);
+
+const submittedLookups = new WeakMap<BotConnectionHandle, Set<string>>();
+/** A single draft generation. Never retry a send, including after reconnect or an unknown response. */
+export function workDraft(connection: BotConnectionHandle, args: BotWorkLookupArgs, text: string,
+  pending: () => boolean, route: 'current' | 'other-bot' | 'store') {
+  const query = parseBotWorkLookupArgs(args);
+  if (!query) throw new BotError('protocol/args-invalid');
+  const { threadId, timeZone, viewRef, ordinal } = query;
+  return async (requestId?: string) => {
+    if (!pending() || !connection.isOpen()) throw new BotError('turn/cancelled');
+    const used = submittedLookups.get(connection) ?? new Set<string>();
+    if (used.has(query.requestId)) throw new BotError('turn/cancelled');
+    if (used.size >= 512) throw new BotError('turn/busy');
+    used.add(query.requestId);
+    submittedLookups.set(connection, used);
+    const first = parseBotWorkLookupResult(await connection.rpc('bot/work/lookup', query));
+    if (!first || first.requestId !== query.requestId || first.outcome !== 'needs_context' && first.threadId !== threadId) {
+      throw new BotError('protocol/bad-frame');
+    }
+    if (!pending() || !connection.isOpen()) throw new BotError('turn/cancelled');
+    if (first.outcome !== 'needs_context' || route !== 'current') return first;
+    if (!requestId || requestId === query.requestId) throw new BotError('turn/request-id-conflict');
+    const send = parseBotRpcArgs('bot/turn/send', { threadId, requestId, text,
+      workContext: { timeZone, ...(viewRef && { viewRef }), ...(ordinal && { ordinal }) } });
+    try { return await connection.rpc('bot/turn/send', send); }
+    catch (error) {
+      if (!connection.isOpen() || !connection.context.turnStatus || !connection.context.negotiatedCaps.includes(BOT_CAP_TURN_STATUS)
+        || !(error instanceof BotError) || !['transport/idle-timeout', 'turn/result-unknown'].includes(error.code)) throw error;
+      return connection.rpc('bot/turn/status', { threadId, requestId });
+    }
+  };
+}
 
 export async function connectBotSession(options: BotConnectSessionOptions): Promise<BotConnectionHandle> {
   const binding = parseBotBinding(options.binding);
@@ -511,7 +551,9 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
     t: "bot/offer",
     schemaVersion: 1,
     caps: shared ? [BOT_CAP_CORE, BOT_CAP_GROUPS, BOT_CAP_MULTI_USER_GROUPS]
-      : options.groups ? [...botClientCaps(), BOT_CAP_GROUPS, BOT_CAP_GROUP_SENDER_NAME] : [...botClientCaps()],
+      : [...botClientCaps(), ...(options.groups ? [BOT_CAP_GROUPS, BOT_CAP_GROUP_SENDER_NAME] : []),
+        ...(options.toolTrace && PRIVATE_CHAT_V2 && !options.groups ? [BOT_CAP_TOOL_TRACE] : []),
+        ...(options.onWorkView && !options.groups ? [BOT_CAP_WORK_LOOKUP, BOT_CAP_WORK_ENTRY, BOT_CAP_GITLAB_PROJECT_READ] : [])],
     binding,
     connectionNonce,
     lease,
@@ -531,11 +573,14 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
       started: number; probe: boolean } | undefined;
     let acceptsGroupPushes = false;
     let acceptsCoordChanges = false;
+    const workRequests = new Map<string, { threadId: string; seq: number; ref?: string; final?: boolean }>();
+    let workThread: string | undefined, workGeneration = 0;
     let acceptsPrivateRecords = false;
     let acceptsPrivateApproval = false;
     let acceptsActions = false;
     let acceptsDispatchConfig = false;
     let acceptsConnectorAccess = false;
+    let acceptsProjectRead = false;
 
     const failAllPending = (error: unknown) => {
       for (const [id, entry] of pendingRpcs.entries()) {
@@ -779,11 +824,17 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
         acceptsCoordChanges = !shared && ctx.coordView === true && ctx.negotiatedCaps.includes(BOT_CAP_COORD_VIEW);
         const acceptsKnowledgeHub = !shared && offer.caps.includes(BOT_CAP_KNOWLEDGE_HUB) && supportsBotKnowledgeHub(ctx);
         acceptsPrivateRecords = !shared && offer.caps.includes(BOT_CAP_PRIVATE_RECORDS) && supportsBotPrivateRecords(ctx);
+        const acceptsTrace = acceptsPrivateRecords && acceptsBotToolTrace(offer.caps, ctx);
         acceptsPrivateApproval = acceptsPrivateRecords && offer.caps.includes(BOT_CAP_PRIVATE_APPROVAL) && supportsBotPrivateApproval(ctx);
         const acceptsAutoReview = acceptsPrivateApproval && offer.caps.includes(BOT_CAP_AUTO_REVIEW) && supportsBotAutoReview(ctx);
         const acceptsReviewRouting = acceptsAutoReview && offer.caps.includes(BOT_CAP_REVIEW_ROUTING) && supportsBotReviewRouting(ctx);
         acceptsActions = acceptsPrivateRecords && offer.caps.includes(BOT_CAP_REPLY_ACTIONS) && supportsBotReplyActions(ctx);
         acceptsDispatchConfig = acceptsPrivateApproval && offer.caps.includes(BOT_CAP_DISPATCH_CONFIG) && supportsBotDispatchConfig(ctx);
+        const acceptsWork = !!options.onWorkView && !ctx.managedSkillSpaceId && acceptsBotWork(offer.caps, ctx);
+        const acceptsWorkViews = acceptsWork && acceptsCoordChanges && ctx.dshDispatch === true
+          && ctx.negotiatedCaps.includes(BOT_CAP_DSH_DISPATCH);
+        acceptsProjectRead = acceptsWork && !!ctx.gitlabConnection
+          && offer.caps.includes(BOT_CAP_GITLAB_PROJECT_READ) && ctx.negotiatedCaps.includes(BOT_CAP_GITLAB_PROJECT_READ);
         acceptsConnectorAccess = !shared && offer.caps.includes(BOT_CAP_CONNECTOR_ACCESS)
           && ctx.connectorAccess === true && ctx.negotiatedCaps.includes(BOT_CAP_CONNECTOR_ACCESS);
         if (shared && (!acceptsGroupPushes || ctx.multiUserGroups !== true || !ctx.negotiatedCaps.includes(BOT_CAP_MULTI_USER_GROUPS))) {
@@ -811,6 +862,44 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
           if (rpcOptions?.signal?.aborted) {
             return Promise.reject(new BotError("turn/cancelled", "rpc aborted"));
           }
+          const work = method === 'bot/work/lookup' ? parseBotWorkLookupArgs(args) : undefined;
+          const entry = method === 'bot/work/entry' ? parseBotWorkEntryArgs(args) : undefined;
+          if (method === 'bot/gitlab/connection' && 'action' in args && (args.action === 'get_project_scope' || args.action === 'set_project_scope')) {
+            if (!acceptsProjectRead) return Promise.reject(new BotError('capability/unavailable'));
+            try { parseBotRpcArgs(method, args); } catch (error) { return Promise.reject(error); }
+          }
+          if (method === 'bot/work/entry') {
+            if (!acceptsWorkViews || !offer.caps.includes(BOT_CAP_WORK_ENTRY)
+              || !ctx.negotiatedCaps.includes(BOT_CAP_WORK_ENTRY)) return Promise.reject(new BotError('capability/unavailable'));
+            if (!entry || !isOwnedBotThreadId(entry.threadId, ctx.botId, ctx.accountId)) return Promise.reject(new BotError('protocol/args-invalid'));
+            if (entry.threadId !== workThread || ![...workRequests.values()].some(r => r.threadId === entry.threadId && r.ref === entry.viewRef)) {
+              return Promise.reject(new BotError('turn/cancelled'));
+            }
+          }
+          const workTurn = method === 'bot/turn/send' && Object.hasOwn(args, 'workContext');
+          if (method === 'bot/work/lookup' || workTurn) {
+            if (!acceptsWork || (method === 'bot/work/lookup' && (!acceptsWorkViews || !acceptsBotWork(offer.caps, ctx, work?.query.scope)))) {
+              return Promise.reject(new BotError('capability/unavailable'));
+            }
+            if (work === null) return Promise.reject(new BotError('protocol/args-invalid'));
+            try { parseBotRpcArgs(method, args); } catch (error) { return Promise.reject(error); }
+            if (!('threadId' in args) || !args.threadId || !isOwnedBotThreadId(args.threadId, ctx.botId, ctx.accountId)) {
+              return Promise.reject(new BotError('permission/denied'));
+            }
+            if (!acceptsWorkViews && 'workContext' in args && args.workContext && Object.hasOwn(args.workContext, 'viewRef')) {
+              return Promise.reject(new BotError('capability/unavailable'));
+            }
+          }
+          if (options.onWorkView && (work || method === 'bot/history' || method === 'bot/turn/send') && 'threadId' in args
+            && typeof args.threadId === 'string' && args.threadId !== workThread) {
+            workThread = args.threadId; workGeneration++; workRequests.clear();
+          }
+          const generation = workGeneration;
+          if (workTurn && acceptsWorkViews
+            && 'requestId' in args && typeof args.requestId === 'string' && 'threadId' in args && typeof args.threadId === 'string') {
+            if (workRequests.size >= 32) workRequests.delete(workRequests.keys().next().value!);
+            workRequests.set(args.requestId, { threadId: args.threadId, seq: 0 });
+          }
           let privateRequest: { method: BotPrivateMethod; args: BotPrivateRpcArgsMap[BotPrivateMethod] } | undefined;
           let dispatchConfigRequest: { method: BotDispatchConfigMethod; args: BotDispatchConfigRpcArgsMap[BotDispatchConfigMethod] } | undefined;
           let dispatchLookupRequest = false;
@@ -826,7 +915,12 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
               return Promise.reject(new BotError("protocol/args-invalid"));
             }
           }
-          if (isBotDispatchConfigMethod(method)) {
+          const trace = method === "bot/private/toolTrace" ? parseBotToolTraceArgs(args) : undefined;
+          if (method === "bot/private/toolTrace") {
+            if (!acceptsTrace) return Promise.reject(new BotError("capability/unavailable"));
+            if (!trace) return Promise.reject(new BotError("protocol/args-invalid"));
+            if (!isOwnedBotThreadId(trace.threadId, ctx.botId, ctx.accountId)) return Promise.reject(new BotError("permission/denied"));
+          } else if (isBotDispatchConfigMethod(method)) {
             if (!acceptsDispatchConfig || shared) return Promise.reject(new BotError("capability/unavailable"));
             const parsed = parseBotDispatchConfigRpcArgs(method, args);
             if (!parsed) return Promise.reject(new BotError("protocol/args-invalid"));
@@ -877,9 +971,9 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
             return Promise.reject(new BotError("permission/denied"));
           }
           const id = `r_${++reqCounter}`;
-          const reqFrame: BotReqFrame<M> = { t: "req", id, method, args: dispatchConfigRequest?.args ?? privateRequest?.args ?? settingsPatch ?? args } as BotReqFrame<M>;
+          const reqFrame: BotReqFrame<M> = { t: "req", id, method, args: trace ?? dispatchConfigRequest?.args ?? privateRequest?.args ?? settingsPatch ?? args } as BotReqFrame<M>;
           const encoded = encodeBotFrame(reqFrame);
-          if ((privateRequest || isBotKnowledgeHubRpcMethod(method)) && utf8(encoded).length > maxFrameBytes) return Promise.reject(new BotError("transport/frame-too-large"));
+          if ((trace || privateRequest || isBotKnowledgeHubRpcMethod(method)) && utf8(encoded).length > maxFrameBytes) return Promise.reject(new BotError("transport/frame-too-large"));
           return new Promise((resRpc, rejRpc) => {
             const timeoutMs = rpcOptions?.timeoutMs ?? defaultRpcTimeoutMs;
             const onRpcAbort = () => {
@@ -898,7 +992,26 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
             }, timeoutMs);
             rpcOptions?.signal?.addEventListener("abort", onRpcAbort, { once: true });
             pendingRpcs.set(id, {
-              resolve: method === "bot/computer/settings/get" || method === "bot/computer/settings/set" ? value => {
+              resolve: trace ? value => {
+                const result = parseBotToolTraceResult(value);
+                if (result) resRpc(result);
+                else rejRpc(new BotError("protocol/bad-frame"));
+              } : entry ? value => {
+                if (generation !== workGeneration) { rejRpc(new BotError('turn/cancelled')); return; }
+                const result = parseBotWorkEntryResult(value);
+                if (result) resRpc(result);
+                else rejRpc(new BotError('protocol/bad-frame'));
+              } : work ? value => {
+                if (generation !== workGeneration) { rejRpc(new BotError('turn/cancelled')); return; }
+                const result = parseBotWorkLookupResult(value);
+                if (!result || result.requestId !== work.requestId || result.outcome !== 'needs_context' && result.threadId !== work.threadId) {
+                  rejRpc(new BotError('protocol/bad-frame')); return;
+                }
+                if (workRequests.size >= 32) workRequests.delete(workRequests.keys().next().value!);
+                if (result.outcome !== 'needs_context') workRequests.set(result.requestId,
+                  { threadId: result.threadId, seq: 1, ref: result.viewRef, final: result.phase === 'final' });
+                resRpc(result);
+              } : method === "bot/computer/settings/get" || method === "bot/computer/settings/set" ? value => {
                 const result = parseBotComputerSettings(value);
                 if (!result || (result.localReviewState !== undefined) !== acceptsReviewRouting
                   || (result.autoReview?.route && !acceptsReviewRouting) || (result.autoReview && !acceptsAutoReview)) {
@@ -941,6 +1054,7 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
 
         const handle: BotConnectionHandle = {
           context: ctx,
+          offeredCaps: [...offer.caps],
           binding,
           generation: options.generation,
           isOpen: () => state === "ready",
@@ -1060,9 +1174,23 @@ export async function connectBotSession(options: BotConnectSessionOptions): Prom
             && frame.t !== "bot/group/confirm/request" && frame.t !== "bot/group/confirm/closed"))) options.onPush(frame);
           return;
         }
+        case 'bot/gitlab/project-changed':
+          if (acceptsProjectRead) options.onPush(frame);
+          return;
         case "bot/connector/changed":
           if (acceptsConnectorAccess) options.onPush(frame);
           return;
+        case 'bot/work/view': {
+          const owner = workRequests.get(frame.requestId);
+          if (!owner || owner.threadId !== frame.threadId || owner.seq + 1 !== frame.seq) return;
+          if (frame.phase === 'clear') workRequests.delete(frame.requestId);
+          else {
+            if (owner.final || owner.ref && owner.ref !== frame.viewRef) return;
+            owner.seq = frame.seq; owner.ref = frame.viewRef; owner.final = frame.phase === 'final';
+          }
+          try { options.onWorkView?.(frame); } catch { /* Dedicated observer only. */ }
+          return;
+        }
         case "bot/coord/changed":
           if (acceptsCoordChanges) options.onPush(frame);
           return;

@@ -59,7 +59,7 @@ const PROBE_TURNS = [
     id: "warm_followup_status", phase: "warm", advanceMs: 90_000,
     dispatchContextSummary: [
       "Recent confirmed DSH dispatches in this thread (authoritative ledger facts, isolated to this Bot & topic):",
-      `- attemptId=att_live dispatchId=dsp_live host="Mac mini" (${HOST_MAC}) workspace="dsh-mobie-control" session=${SESS_MAC} mode=create delivery=accepted result=succeeded verification=matched files=["report.md"] updatedAt=2026-12-26T02:03:00.000Z`,
+      `- attemptId=att_live dispatchId=dsp_live host="Mac mini" (${HOST_MAC}) workspace="dsh-mobie-control" session=${SESS_MAC} mode=create delivery=accepted result=succeeded verification=matched freshness=current fileList=reported files=["report.md"] updatedAt=2026-12-26T02:03:00.000Z`,
       DISPATCH_CONTEXT_RULES,
     ].join("\n"),
     text: "刚才派发到 Mac mini 的任务现在是什么状态？交付了什么文件？",
@@ -552,6 +552,7 @@ function createOfflineHarness({ botProfile, configProfile, initialNowMs = Date.U
       nodeId: NODE_ID,
       botId: BOT_ID,
       accountId: ACCOUNT_ID,
+      authEpoch: { account: 1, node: 1, botGrant: 1, registration: 1 },
       leaseExpiresAt: nowMs + 9_000_000,
       context: {
         dshDispatch: true,
@@ -937,7 +938,7 @@ function buildScenarios(botProfile) {
         ].join("\n");
         const ctx2 = [
           "Recent confirmed DSH dispatches in this thread (authoritative ledger facts, isolated to this Bot & topic):",
-          `- attemptId=att_1 dispatchId=dsp_1 host="Mac mini" (${HOST_MAC}) workspace="dsh-mobie-control" session=${SESS_MAC} mode=create delivery=accepted result=succeeded verification=matched files=["report.md"] updatedAt=2026-12-26T02:02:15.000Z`,
+          `- attemptId=att_1 dispatchId=dsp_1 host="Mac mini" (${HOST_MAC}) workspace="dsh-mobie-control" session=${SESS_MAC} mode=create delivery=accepted result=succeeded verification=matched freshness=current fileList=reported files=["report.md"] updatedAt=2026-12-26T02:02:15.000Z`,
           DISPATCH_CONTEXT_RULES,
         ].join("\n");
         const t1 = await h.runTurn(threadId, "看一下 Mac mini 上那个任务的进展", {
@@ -948,7 +949,7 @@ function buildScenarios(botProfile) {
         const t2 = await h.runTurn(threadId, "刚才派发的任务 progress 和 report.md 结果怎么样了？", {
           advanceMs: 130_000,
           dispatchContextSummary: ctx2,
-          reply: "任务已完成并通过校验，交付文件 report.md。",
+          reply: "电脑本轮执行成功，记录中声明了 report.md，整项任务及文件交付仍待核实。",
         });
         return {
           turns: [t1, t2],
@@ -1058,7 +1059,7 @@ async function probeDispatchPrefix(h, configProfile) {
     ["bot_dsh_read", { action: "preflight_dispatch", hostQuery: "Mac mini", workspaceQuery: "dsh-mobie-control" }],
     ["bot_dsh_dispatch", { action: "create_and_send", hostId: HOST_MAC, workspaceId: WS_MAC, instruction: "运行只读健康检查" }],
   ] });
-  const t3 = await h.runTurn(thread, status.text, status);
+  const t3 = await h.runTurn(thread, status.text, { ...status, reply: "本轮执行成功，记录中列有 report.md，文件交付仍待核实。" });
   assert.ok([t1, t2, t3].every(t => t.terminal?.status === "completed"));
   assert.equal(t1.gitlabDelta, 1);
   const previous = t2.calls[0].messages.filter(m => m.role !== "system");
@@ -1077,9 +1078,15 @@ async function probeDispatchPrefix(h, configProfile) {
   const before = prefix(t2.calls.at(-1)), after = prefix(t3.calls[0]);
   const turn3 = extractCallParts(t3.calls[0]);
   assert.ok((turn3.system + turn3.material).includes("dispatchId=dsp_live"));
+  assert.ok(t2.calls.every(call => call.tools.some(tool => tool.name === "bot_dsh_dispatch")));
+  assert.ok(t3.calls.every(call => !call.tools.some(tool => tool.name === "bot_dsh_dispatch")));
   if (configProfile.p2.stablePrefix !== false) {
     assert.ok(turn3.material.includes("dispatchId=dsp_live"));
-    assert.ok(before === after && t2.calls.every(call => prefix(call) === after), `${configProfile.id} Turn 2→3 prefix changed`);
+    // Status follow-ups lose dispatch authority. Compare every remaining byte and report raw reuse below.
+    for (const call of t2.calls) {
+      assert.equal(prefix(call), before);
+      assert.equal(prefix({ ...call, tools: call.tools.filter(tool => tool.name !== "bot_dsh_dispatch") }), after);
+    }
   }
   const commonBytes = commonPrefixBytes(before, after);
   return { turn2Bytes: Buffer.byteLength(before), turn3Bytes: Buffer.byteLength(after),

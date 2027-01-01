@@ -97,7 +97,29 @@ EXPO_PUBLIC_CETUS_DISPATCH_CONFIG=0 pnpm --filter @dsh-mobile/mobile export:andr
 
 [交互回归](../../apps/mobile/test/private-step-review.test.mjs)默认运行重连、按钮及业务控件测试。额外的渲染计数要求 Node 能解析匹配的 React 与 `react-test-renderer`。原生点击还需在已有 Android 工程和 SDK 的环境从仓库根执行 `apps/mobile/android/gradlew -p apps/mobile/android --offline :dsh-mobile-native:testDebugUnitTest`，并核对[后台通知和冷启动](../shared/platform.md#独立审批事件)。
 
+新版私聊默认提议[技术详情](../shared/protocol.md#按需技术详情)，需原连接接受私聊记录和详情能力。`EXPO_PUBLIC_CETUS_TOOL_TRACE` 与 `EXPO_PUBLIC_CETUS_WORK_LOOKUP` 分别控制详情和[工作查证](#原话题与跨话题跟进)。未设置或设为 `1` 时提议，设为 `0` 或无效值时关闭对应能力，修改后需重新构建并连接。[回复菜单](../../apps/mobile/src/ui/codex/PrivateReplyMenu.tsx)通过已验证的回复与回合关联定位，普通操作记录沿用已有步骤。技术详情仅在点按后单独读取。离开、切题、清空、断线、换号、授权改变和到期后不再展示，旧请求不能覆盖新视图。运行 `node --test apps/mobile/test/cet090-tool-trace.test.mjs` 核对菜单、临时数据、旧端和晚到响应。
+
 ## 原话题与跨话题跟进
+
+临时视图中的文件跳转需要原题唯一匹配的派发文件、可用预览处理器和仍获权的主机。协调记录沿用原入口，打开时重验。点名另一种文件时不自动打开上份预览。普通待办快捷查询只读取协调列表，空结果仅适用于该列表。主模型不可用时可从任务中心进入跨话题跟进，选择获权原任务查看进度。
+
+手机通过原话题观察和原卡读取恢复，不重发指令。旧列表收到清除帧后立即丢弃旧序，已单独核权的详情按自身请求处理。清除当前卡同时使预览、旧点击、部分帧超时回调失效。没有逐项坐标的混合卡整卡撤下。当前 Bot 的电脑授权收缩不撤销单独获权的其他 Bot 连接。见[恢复回环](../../apps/mobile/test/work-recovery.test.mjs)。
+
+两版私聊共用[跨 Bot 签名回环](../../apps/mobile/test/work-cross-runtime.test.mjs)。独立扫码入口仅提示原工作台，不借用托管授权。GitLab 项目范围的读写和变更通知须通过[实际协商](../shared/protocol.md#工作查证只读契约)。前台仅接受当前请求的 `read:` 正文，历史索引、预览、缓存和迟到终帧保留重查提示。用[项目回执](../../apps/mobile/test/project-receipts.test.mjs)和[多来源测试](../../apps/mobile/test/service-loop.test.mjs)复核第二连接撤权、换题和回放。
+
+[装配入口](../../apps/mobile/src/bootstrap.ts)默认为两版托管私聊提供[工作查证](../shared/protocol.md#工作查证只读契约)临时接收器。仅协商到服务读取时，本题普通纯文本可附提问时区，不发电脑快查、原入口或跨题请求。两版输入框都在旧快捷查询和普通发送前分流。点名其他 Bot 只查本地可见目录，选定后独立取租约，仅传结构化条件。普通同题快查收到 `needs_context` 时，[控制器](../../apps/mobile/src/store/bot-work.ts)核对草稿编辑代次，由原发送流程用新号交接原文一次。回执未知只查原号。
+
+只在终帧提供下一页。结构化查询沿用原条件与时区，原文回合由节点恢复筛选条件。点击后立即废弃旧按钮，新号只送查证。后台跟进、清空或撤权改变快照时停止续页。重新提问会重查第一页。[原号和翻页回环](../../apps/mobile/test/work-official.test.mjs)覆盖非静默跟进、三页去重、旧游标失效与主动重查。[同题文件](../../apps/mobile/test/work-file-loop.test.mjs)另验真实沙箱字节、同名冲突和撤权。
+
+[原入口](../shared/protocol.md#本人待办和原入口)可用时，手机按完整问句分开请求本人审批、提问或普通派发。点击临时项后再读原卡，计划项须重读并比对实际展示的顺序和逐项修订，工作台重核主机。文件操作只随原话发送已展示的视图引用。切换来源、话题或连接时丢弃迟到回包。参见[手机回环](../../apps/mobile/test/work-pending-loop.test.mjs)。
+
+计划列表刷新结束时按最新打开或关闭状态处理焦点。仅在同一绑定、同一目标与修订且刷新成功时保留原计划项。单项暂缓入口只核对状态，不提供取消或整组暂停。参见[在途刷新回归](../../apps/mobile/test/work-original.test.mjs)和[卡片交互](../../apps/mobile/test/p4-coord-ui.test.mjs)。
+
+[临时卡](../../apps/mobile/src/ui/codex/WorkView.tsx)在聊天列表外渲染，实际布局后登记任务和文件位置。首答与后续事件按连接、原题、请求、视图和顺序验收。约 2.5 秒提示，5 秒先显示已有事实。收到部分帧后连续 15 秒没有更新时保留仍有权的部分，清除帧、切题、断开和失权会收起内容并使预览失效。原记录和文件仍由原入口复核。运行 `node --test apps/mobile/test/work-*.test.mjs apps/mobile/test/cet080-work.test.mjs`，覆盖[私聊回环](../../apps/mobile/test/work-integration.test.mjs)和[传输回退](../../apps/mobile/test/cet080-work.test.mjs)。真机时延、滚动及输入法另验。
+
+[派发状态](../../apps/mobile/src/store/private-dispatch.ts)供[卡片与朗读](../../apps/mobile/src/ui/codex/TaskReceipt.tsx)和[首页](../../apps/mobile/src/store/bot-home-tasks.ts)共用。优先判断离线、过期及未知。普通派发单轮 `succeeded` 仍在首页待核实范围内，不能用旧节点返回的完成文案或清单勾选数覆盖。[结果通知](../../apps/mobile/src/store/notification-center.ts)在展示来源时使用「任务有新结果」，隐私隐藏和待处理提醒另行判断。会话停止步骤只表示提交请求，执行时作用于指定会话的当前回合。
+
+[历史回执](../../apps/mobile/src/store/dispatch-receipt-text.ts)按助手角色和 `drec:<尝试号>:<里程碑>` 识别成功、结轮、待本人处理、失败、中断和取消。重连、分页和旧离线缓存缺少元数据时也只显示该里程碑，不按相同正文替换普通助手或用户消息。可操作的文件只从当前任务声明获取。解析结果须与原派发、尝试、主机、会话和声明匹配。等待回包时若换题、重连、更新任务或撤权，原查看器和旧重试失效。失权时同时收起相关文件及待确认配置，保留未决确认日志。核对[控制器回归](../../apps/mobile/test/dispatch-config.test.mjs)、[旧缓存](../../apps/mobile/test/bot-cache.test.mjs)及[首页投影](../../apps/mobile/test/cet031-bot-tasks.test.mjs)。
 
 [跨话题跟进](../../apps/mobile/src/store/bot-coord-topics.ts)限显式协商后的当前授权连接。以原目标和事件序号读取时间线，单独保留内存视图。切换连接、话题和权限时丢弃迟到结果。任务行打开只读面板，后台摘要不得调用手动创建、切题、订阅或消息恢复。明确的进度问句走只读 RPC，结果不写聊天缓存。运行 `node --test apps/mobile/test/p5-*.test.mjs` 核对签名回环和组件操作，真机另测输入法、滚动锚点、流式增长及 TalkBack。
 

@@ -17,7 +17,7 @@ export declare class RouteOptions {
     close(): void;
     current(sourceMessageId: string): {
         intentId?: undefined;
-        readonly revision?: undefined;
+        revision?: undefined;
         expiresAt?: undefined;
     } | {
         intentId: `${string}-${string}-${string}-${string}-${string}`;

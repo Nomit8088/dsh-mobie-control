@@ -9,6 +9,7 @@ import type { BotLedger } from "../ledger.ts";
 import type { BotToolMap } from "./registry.ts";
 import { executionTargetSchema, type ExecutionOption, type ExecutionTargets } from "../execution-target.ts";
 import type { BotSendTurnInput, RouteChoice } from "../engine/types.ts";
+import { ordinaryStopIntent, RUN_STOP_UNAVAILABLE } from "../engine/stop-policy.ts";
 import type { PendingAction } from "../pending-action.ts";
 
 export const isDshWriteTool = (tool: string) => tool === "bot_dsh_dispatch" || tool === "bot_dsh_stop" || tool === "bot_dsh_personal";
@@ -151,6 +152,9 @@ export function createDshDispatchTools(options: {
   routeChoice?: BotSendTurnInput["routeChoice"];
   presentDispatchSheet?: BotSendTurnInput["presentDispatchSheet"];
   trackDispatch?: BotSendTurnInput["trackDispatch"];
+  onStopAccepted?: (message: string) => void;
+  stopText?: string;
+  checkDispatch?: (target?: { hostId: string; workspaceId?: string; sessionId?: string }) => void;
   consumeApproval: (tool: string, callId: string | undefined, args: unknown, binding: Record<string, unknown>) => void;
   original?: {ledger: BotLedger; turnId: string; text: string};
   onReceipt: (receipt: BotDshDispatchReceipt) => void;
@@ -158,7 +162,7 @@ export function createDshDispatchTools(options: {
   pendingDispatch: (args: unknown) => Pick<PendingAction, "target" | "request" | "catalog"> | undefined;
   releaseDispatch: (args: unknown) => void;
   reselect: (tool: string) => string | undefined } {
-  const { service, session, signal, targets } = options;
+  const { service, session, signal, targets, stopText } = options;
   const aggregate = !!(targets && options.aggregate);
   let selected: RouteChoice | undefined;
   let selecting: Promise<RouteChoice | undefined> | undefined;
@@ -189,6 +193,17 @@ export function createDshDispatchTools(options: {
 
   async function before(tool: string, args: WriteInput) {
     try {
+      if ((tool === "bot_dsh_stop") !== (args.action === "stop")) throw new BotError("permission/denied");
+      if (args.action === "stop") {
+        const intent = ordinaryStopIntent(stopText ?? "", args);
+        if (intent === "run") return { proceed: false as const, output: {
+          ok: false, code: "capability/unavailable", error: RUN_STOP_UNAVAILABLE,
+        } };
+        const parsed = stopInput.safeParse(args);
+        if (!parsed.success || intent !== "session") throw new BotError("permission/denied");
+        args = parsed.data;
+      }
+      if (tool === "bot_dsh_dispatch" && !("targetRef" in args)) options.checkDispatch?.(args);
       if (session.context?.dispatchConfig === true && tool === "bot_dsh_dispatch") {
         if (!options.presentDispatchSheet) {
           return {
@@ -211,6 +226,7 @@ export function createDshDispatchTools(options: {
         } else {
           resolvedRequest = args;
         }
+        if ("targetRef" in args) options.checkDispatch?.(resolvedRequest);
         const verified = await service.prepare(session, resolvedRequest, signal, options.hosts);
         if (!verified.workspaceId) throw new BotError("dsh/target-changed");
         const hostName = redactDshText(verified.host.displayAlias ?? verified.host.displayName, 160) || verified.host.hostId;
@@ -285,7 +301,8 @@ export function createDshDispatchTools(options: {
         if (aggregate && args.action !== "stop") throw new BotError("dsh/target-changed");
         request = args;
       }
-      const target = await service.prepare(session, request, signal, options.hosts);
+      if (tool === "bot_dsh_dispatch" && "targetRef" in args) options.checkDispatch?.(request);
+      const target = await service.prepare(session, request, signal, options.hosts, request.action === "stop" ? stopText : undefined);
       // Detaching requires a catalog match. A stop or a superseded receipt cannot fall back to inline approval.
       const superseded = request.action === "send_to_session" && options.superseded?.hostId === request.hostId
         && options.superseded.sessionId === request.sessionId;
@@ -300,7 +317,7 @@ export function createDshDispatchTools(options: {
       if (bound && (bound.hostId !== target.host.hostId || bound.hostName !== hostName || bound.workspaceId !== target.workspaceId
         || bound.workspaceName !== target.workspaceName || (bound.sessionId ?? null) !== (target.sessionId ?? null)
         || (bound.sessionId && bound.sessionName !== target.sessionName))) throw new BotError("dsh/target-changed");
-      const title = request.action === "stop" ? "停止 DSH 回合" : request.action === "create_and_send" ? "新建 DSH 会话并派发" : "续发至 DSH 会话";
+      const title = request.action === "stop" ? "请求停止该 DSH 会话在执行时的当前回合" : request.action === "create_and_send" ? "新建 DSH 会话并派发" : "续发至 DSH 会话";
       const preview = { action: request.action, hostId: target.host.hostId, hostName, workspaceName: target.workspaceName,
         ...(target.sessionId ? { sessionId: target.sessionId, sessionName: target.sessionName } : {}),
         ...(request.action === "stop" ? {} : { instruction: redactDshText(request.instruction, 360) }),
@@ -313,6 +330,9 @@ export function createDshDispatchTools(options: {
       return;
     } catch (error) {
       const code = error instanceof BotError ? error.code : "dsh/unavailable";
+      if (code === "dsh/result-unknown") return { proceed: false as const, output: {
+        ok: false, code, error: "Previous delivery needs verification at the original workbench. Do not submit again.",
+      } };
       const message = code === "capability/unavailable"
         ? "The target DSH Bridge does not support dispatch model configuration (dispatch/config-v1). Report this Bridge capability gap to the user and do NOT fall back to computer/shell CLI commands."
         : code === "permission/denied"
@@ -335,6 +355,7 @@ export function createDshDispatchTools(options: {
     try {
       const result = await service.execute(session, approved.request, approved.target, signal, () => {
         options.checkTurn?.();
+        if (tool === "bot_dsh_dispatch") options.checkDispatch?.(approved.request);
         if (approved.ref) targets!.assertCurrent();
         options.consumeApproval(tool, callId, args, approved.details.binding);
         selected?.claim();
@@ -345,6 +366,12 @@ export function createDshDispatchTools(options: {
         options.onReceipt(receipt);
         recorded = true;
       }, requestId);
+      if (approved.request.action === "stop") {
+        if (!("accepted" in result) || result.accepted !== true || result.sessionId !== approved.request.sessionId) throw new BotError("dsh/result-unknown");
+        const message = "停止请求已受理，执行状态待核实。请回原工作台核对。";
+        options.onStopAccepted?.(message);
+        return { accepted: true, sessionId: result.sessionId, message };
+      }
       if ("hostId" in result) {
         track?.("accepted", requestId!, approved.target, result);
         sending = false;
@@ -436,7 +463,7 @@ export function createDshDispatchTools(options: {
         beforeApproval: args => before("bot_dsh_dispatch", args as WriteInput),
         execute: (args, context) => execute("bot_dsh_dispatch", args as WriteInput, context?.agent?.toolCallId) }),
       bot_dsh_stop: createTool({ id: "bot_dsh_stop", requireApproval: true, inputSchema: stopInput,
-        description: "Request confirmation to stop the active DSH turn in the selected host session.",
+        description: "Confirm stopping whichever turn is active in the specified DSH session at execution. Never use for a specific run. Acceptance does not prove termination.",
         beforeApproval: args => before("bot_dsh_stop", args as WriteInput),
         execute: (args, context) => execute("bot_dsh_stop", args as WriteInput, context?.agent?.toolCallId) }),
     },

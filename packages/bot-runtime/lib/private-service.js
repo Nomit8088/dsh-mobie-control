@@ -93,6 +93,69 @@ export class PrivateService {
             return false;
         }
     }
+    /** Only previously approved operations. Do not open a card, reconcile a write or sweep on a query. */
+    workSource(session) {
+        const { ledger, admission } = this.options;
+        const { botId, accountId, nodeId, scope } = session;
+        const hostId = 'bot-local', grantEpoch = session.authEpoch.botGrant;
+        return { id: 'receipts', projection: 'current', botId, accountId, nodeId, hostId,
+            page: ({ access, across, now, allows, need }, cursor) => {
+                const { threadId } = scope;
+                if (!privateApprovalEnabled(session) || !admission.privateChatEnabled(accountId, BOT_CAP_PRIVATE_APPROVAL)
+                    || !admission.checkRuntimeAccess(session).allowed || access.loginSessionId !== session.loginSessionId
+                    || access.threadId !== threadId || threadId !== session.context.threadsSummary?.activeThreadId
+                    || access.spaceId !== null || !ledger.spaceScopeReady || !allows(hostId, grantEpoch)
+                    || ledger.spaces.threadScope(botId, accountId, threadId) || ledger.coord.erasing(botId, accountId, threadId)) {
+                    throw new BotError('permission/denied');
+                }
+                if (across || need === 'artifact' || need === 'content')
+                    return { rows: [], partial: across };
+                const rows = [];
+                const offset = Number(cursor ?? 0);
+                const page = ledger.privateRecords.workReceipts(scope, offset);
+                let partial = false;
+                for (const { card, operation, createdAt, toolName, succeededAt } of page) {
+                    if (!isCet079ConnectorWriteTool(toolName) || card.mode !== 'live')
+                        continue;
+                    if (!this.visible(session, threadId, card.turnId, card.confirmId)) {
+                        partial = true;
+                        continue;
+                    }
+                    const source = card.source;
+                    const step = operation.steps.find(s => s.toolCallId === card.toolCallId);
+                    const confirmation = ledger.getConfirmation(card.confirmId);
+                    if (!confirmation || confirmation.nodeId !== nodeId || confirmation.accountId !== accountId || confirmation.botId !== botId
+                        || confirmation.status !== 'approved' || confirmation.toolName !== toolName || confirmation.toolCallId !== card.toolCallId
+                        || confirmation.turnId !== card.turnId || confirmation.argsDigest !== card.argsDigest
+                        || !step || card.decision !== 'approved' || card.grantScope !== 'once' || source.threadId !== threadId
+                        || operation.source.requestId !== source.requestId || operation.source.turnId !== source.turnId
+                        || card.updatedAt < createdAt || createdAt < operation.at || card.updatedAt > now
+                        || !parseBotPrivateResult('bot/private/card', { schemaVersion: 1, card, complete: false, details: [] })) {
+                        partial = true;
+                        continue;
+                    }
+                    const binding = { accountId, botId, nodeId, threadId, spaceId: null, authority: 'private', hostId, grantEpoch,
+                        originalId: card.confirmId, requirement: source.sourceRevision, requestId: source.requestId,
+                        sessionId: threadId, dispatchId: operation.operationId, attemptId: card.toolCallId, runId: card.turnId };
+                    const stamp = { binding, at: card.updatedAt, observedAt: card.updatedAt };
+                    const verified = card.execution === 'succeeded' && step.state === 'succeeded' && !card.reasonCode;
+                    const events = [];
+                    if (verified) {
+                        events.push({ ...stamp, kind: 'operation', id: card.confirmId,
+                            ...(succeededAt === card.updatedAt && { finishedAt: succeededAt }) });
+                    }
+                    else if (card.execution === 'failed' || card.execution === 'running') {
+                        events.push({ ...stamp, kind: 'run', state: card.execution, id: card.toolCallId });
+                    }
+                    else if (card.execution === 'unknown')
+                        events.push({ ...stamp, kind: 'receipt', state: 'unknown', id: card.confirmId });
+                    rows.push({ binding, title: step.label, assignedAt: operation.at, activity: [operation.at, createdAt, card.updatedAt],
+                        sequence: card.revision, observedAt: card.updatedAt, canonical: true, completionScope: 'operation', events,
+                        pending: false, freshness: 'current' });
+                }
+                return { rows, partial, ...(page.length === 100 && { nextCursor: String(offset + page.length) }) };
+            } };
+    }
     invalidate(owner, taskOnly = false, withdrawn) {
         for (const peer of this.hooks.peers) {
             const display = this.#displays.get(peer);

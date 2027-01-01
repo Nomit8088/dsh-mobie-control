@@ -4,7 +4,8 @@ import { vaultStorage } from "./obsidian-vault-fs.ts";
 import {
   BOT_SKILL_MAX_CONTENT_BYTES, BotError, isPlatformAccountId,
   type BotCTeamConnection, type BotCTeamConnectionRequest, type BotCTeamConnectionResponse,
-  type BotGitLabConnection, type BotGitLabConnectionRequest, type BotGitLabConnectionResponse,
+  parseBotGitLabConnectionRequest, type BotGitLabConnection, type BotGitLabConnectionRequest, type BotGitLabConnectionResponse,
+  type BotGitLabProjectScope,
   type BotObsidianConnection, type BotObsidianConnectionRequest, type BotObsidianConnectionResponse,
 } from "@dsh-mobile/protocol";
 import type { AppConnectorAccess } from "./app-connector-access.ts";
@@ -26,7 +27,7 @@ import {
 import { ObsidianVault, ObsidianVaultError } from "./obsidian-vault.ts";
 import type { AccountSkillUpsertRecord, BotSkillStore } from "./skill-store.ts";
 import { parseSkillMarkdown } from "./skills.ts";
-import { BotConnectorApiError, connectorRedactor } from "./rest-api-common.ts";
+import { BotConnectorApiError, connectorRedactor, jsonObject } from "./rest-api-common.ts";
 
 interface StoredConnection {
   readonly accountEpoch: number;
@@ -36,7 +37,9 @@ interface StoredConnection {
   readonly intranet: boolean;
 }
 
-type StoredGitLab = StoredConnection & Pick<BotGitLabConnection, "instanceId" | "baseUrl" | "alias">;
+type StoredGitLab = StoredConnection & Pick<BotGitLabConnection, "instanceId" | "baseUrl" | "alias"> & {
+  readonly projectScope?: BotGitLabProjectScope | null;
+};
 type StoredCTeam = StoredConnection & Pick<BotCTeamConnection, "userId"> & { readonly baseUrl: string };
 type StoredObsidian = StoredConnection & Pick<BotObsidianConnection, "remoteUrl" | "branch" | "notesSubdir" | "skillsSubdir" | "writePolicy">;
 type KnowledgeGitGuard = (scope: { platformId: string; nodeId: string; accountId: string }, remoteUrl: string) => boolean;
@@ -265,6 +268,25 @@ export class BotAppConnections {
     const entry = visible.find(item => item.instanceId === args.instanceId);
     if (args.action === "view") return { action: "view", connection: entry ? gitlabView(entry, actor, revision) : null };
     if (!entry) throw disconnected();
+    if (args.action === "get_project_scope" || args.action === "set_project_scope") {
+      if (!actor.negotiated?.includes("gitlab") || !viewFlags(entry, actor, revision).botEnabled) throw disconnected();
+      const { instanceId } = entry;
+      if (args.action === "get_project_scope") return { action: args.action, instanceId, revision, scope: entry.projectScope ?? null };
+      if (revision !== args.revision) throw conflict();
+      const parsed = parseBotGitLabConnectionRequest(structuredClone(args));
+      if (parsed?.action !== "set_project_scope") throw new BotError("protocol/args-invalid");
+      const { scope } = parsed;
+      const signal = outer ?? new AbortController().signal;
+      const check = () => {
+        signal.throwIfAborted();
+        this.check(actor, "gitlab", this.isIntranet("gitlab", entry));
+      };
+      if (scope && !await this.verifyGitlabProject(actor, instanceId, revision, signal, check, scope.projectId, scope.path)) throw conflict();
+      check();
+      const next = { ...entry, projectScope: scope, generation: randomBytes(16).toString("hex") };
+      const nextRevision = this.save("gitlab", actor, revision, entries.map(item => item === entry ? next : item));
+      return { action: args.action, instanceId, revision: nextRevision, scope };
+    }
     if (args.action === "test") {
       if (viewFlags(entry, actor, revision).state !== "connected") throw disconnected();
       const intranet = this.isIntranet("gitlab", entry);
@@ -319,6 +341,22 @@ export class BotAppConnections {
     })) };
   }
 
+  /** Local disambiguation only. A named but unavailable instance must not route to another one. */
+  gitlabNamesForSelection(actor: AppConnectorAccess) {
+    this.check(actor, "gitlab");
+    const { value } = this.load<readonly StoredGitLab[]>("gitlab", actor);
+    return (value ?? []).map(({ instanceId, alias }) => ({ instanceId, alias }));
+  }
+
+  gitlabReadScope(actor: AppConnectorAccess, instanceId: string, revision: number): BotGitLabProjectScope | undefined {
+    if (!actor.negotiated?.includes("gitlab")) return;
+    const { intranetAllowed } = this.check(actor, "gitlab");
+    const data = this.load<readonly StoredGitLab[]>("gitlab", actor);
+    if (data.revision !== revision) return;
+    const entry = data.value?.find(item => item.instanceId === instanceId);
+    if (entry?.projectScope && this.available("gitlab", entry, actor, revision, intranetAllowed)) return entry.projectScope;
+  }
+
   /** Resolve a pasted issue link locally against a unique authorized base, including its port and subpath. */
   resolveGitlabIssueLink(actor: AppConnectorAccess, projectUrl: string) {
     if (!actor.negotiated?.includes("gitlab")) return;
@@ -358,6 +396,29 @@ export class BotAppConnections {
     assertAccess: () => void, id: number, path: string) {
     const run = this.gitlabSession(actor, instanceId, revision, signal, assertAccess);
     return run(session => gitlabProjectMatches(session, id, path));
+  }
+
+  /** Internal readers may only fetch this immutable project ID or its approved open defect list. */
+  readScopedGitlab<T>(actor: AppConnectorAccess, instanceId: string, revision: number, signal: AbortSignal,
+    assertAccess: () => void, work: (session: GitLabSession, scope: BotGitLabProjectScope) => Promise<T>) {
+    assertAccess();
+    const scope = this.gitlabReadScope(actor, instanceId, revision);
+    if (!scope) throw new BotError("permission/denied");
+    const run = this.gitlabSession(actor, instanceId, revision, signal, assertAccess);
+    const path = ["api", "v4", "projects", String(scope.projectId)];
+    return run(session => work({ ...session, request: async input => {
+      const { segments, query } = input;
+      if (input.method && input.method !== "GET" || input.body !== undefined || !path.every((part, i) => part === segments[i])) throw unavailable();
+      const headers = { "PRIVATE-TOKEN": session.token };
+      if (segments.length === 4 && !query) {
+        const row = jsonObject(await session.request({ segments: path, headers }, session.signal));
+        if (row.id !== scope.projectId || row.path_with_namespace !== scope.path) throw conflict();
+        return row;
+      }
+      if (segments.length !== 5 || segments[4] !== "issues" || !scope.bugLabel || !query || Object.keys(query).length !== 5
+        || query.scope !== "all" || query.page !== 1 || query.per_page !== 100 || query.state !== "opened" || query.labels !== scope.bugLabel) throw unavailable();
+      return session.request({ segments: [...path, "issues"], headers, query: { ...query }, onPage: input.onPage }, session.signal);
+    } }, Object.freeze(scope)));
   }
 
   gitlabComments(actor: AppConnectorAccess, instanceId: string, revision: number, signal: AbortSignal, assertAccess: () => void) {

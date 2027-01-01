@@ -1,5 +1,5 @@
 import { createPrivateKey, type KeyObject } from "node:crypto";
-import { BOT_CAP_PRIVATE_RECORDS, BOT_CAP_PRIVATE_APPROVAL, BOT_CAP_REPLY_ACTIONS, BOT_CAP_DISPATCH_CONFIG, type BotAcceptedFrame, type BotAccessRevokedReason, type BotAccountPermissions, type BotAccountPolicyEntry, type BotAccountQuotas, type BotActiveTurnSnapshot, type BotAuthEpoch, type BotBinding, type BotChallengeFrame, type BotChatFeatures, type BotComputerContext, type BotContextV1, type BotDefinitionPolicyEntry, type BotErrorCode, type BotHandshakeRejectCode, type BotHelloFrame, type TrustKeyset, type BotLease, type BotModelOptions, type BotNodeCapabilitiesReport, type BotNodePolicySnapshot, type BotOfferFrame, type BotPurpose, type BotReasoningEffort, type BotRejectedFrame, type BotSha256Hex, type BotSigned, type BotSubjectEpochEntry, type BotSharedGroupPolicy, type BotSharedGroupScope, type BotUnsigned, type BotVerify, type PlatformTime } from "@dsh-mobile/protocol";
+import { BOT_CAP_TOOL_TRACE, BOT_CAP_PRIVATE_RECORDS, BOT_CAP_PRIVATE_APPROVAL, BOT_CAP_REPLY_ACTIONS, BOT_CAP_DISPATCH_CONFIG, type BotAcceptedFrame, type BotAccessRevokedReason, type BotAccountPermissions, type BotAccountPolicyEntry, type BotAccountQuotas, type BotActiveTurnSnapshot, type BotAuthEpoch, type BotBinding, type BotChallengeFrame, type BotChatFeatures, type BotComputerContext, type BotContextV1, type BotDefinitionPolicyEntry, type BotErrorCode, type BotHandshakeRejectCode, type BotHelloFrame, type TrustKeyset, type BotLease, type BotModelOptions, type BotNodeCapabilitiesReport, type BotNodePolicySnapshot, type BotOfferFrame, type BotPurpose, type BotReasoningEffort, type BotRejectedFrame, type BotSha256Hex, type BotSigned, type BotSubjectEpochEntry, type BotSharedGroupPolicy, type BotSharedGroupScope, type BotUnsigned, type BotVerify, type PlatformTime } from "@dsh-mobile/protocol";
 import { type BotRuntimeConfig, type EffectiveBotDefinition } from "./config.ts";
 import type { BotLedger } from "./ledger.ts";
 import { BotModelCatalogManager } from "./model-catalog.ts";
@@ -35,6 +35,10 @@ export interface BotSessionActor {
     readonly context: BotContextV1;
 }
 export interface BotAuthenticatedSession extends BotSessionActor {
+    readonly workOffer?: readonly string[];
+    /** Pinned at handshake. A connector-only session cannot grow a computer grant. */
+    readonly workDispatch?: true;
+    readonly traceOffer?: readonly string[];
     /** Server-only accessor for the original authenticated envelope. */
     readonly getSignedLease: () => BotSigned<"bot-lease">;
 }
@@ -139,9 +143,12 @@ export declare class BotAdmissionController {
     taskWritesEnabled(): boolean;
     routeOptionsEnabled(): boolean;
     autoReviewStage(accountId: string): false | import("@dsh-mobile/protocol").BotReviewStage;
-    privateChatEnabled(accountId: string, cap: typeof BOT_CAP_PRIVATE_RECORDS | typeof BOT_CAP_PRIVATE_APPROVAL | typeof BOT_CAP_REPLY_ACTIONS | typeof BOT_CAP_DISPATCH_CONFIG): boolean;
+    privateChatEnabled(accountId: string, cap: typeof BOT_CAP_PRIVATE_RECORDS | typeof BOT_CAP_PRIVATE_APPROVAL | typeof BOT_CAP_REPLY_ACTIONS | typeof BOT_CAP_DISPATCH_CONFIG | typeof BOT_CAP_TOOL_TRACE): boolean;
     /** Requires DSH dispatch and an enabled personal queue. Host authorization is checked separately. */
     personalQueueEnabled(): boolean;
+    workDispatchEnabled(scope: BotActorScope): boolean;
+    workModel(scope: BotActorScope, override?: string): string | undefined;
+    workFollowEnabled(_botId: string): boolean;
     coordEnabled(cap: string): boolean;
     coordTopicOptions(): {
         autoCreate: boolean;

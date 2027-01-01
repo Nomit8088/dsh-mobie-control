@@ -1,5 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
-import { type BotPrivateCard, type BotPrivateDecideArgs, type BotPrivateDecision, type BotPrivateExecution, type BotPrivateLookupArgs, type BotPrivateLookupResult, type BotPrivateOperation, type BotPrivateRecordsArgs, type BotPrivateRecordsResult, type BotPrivateRetryReadArgs, type BotPrivateSource, type BotPrivateStep, type BotPrivateTopic, type BotTurnSpaceRoute, type BotTurnTerminalStatus, type BotTurnUsage } from "@dsh-mobile/protocol";
+import { type BotPrivateCard, type BotPrivateDecideArgs, type BotPrivateDecision, type BotPrivateExecution, type BotPrivateLookupArgs, type BotPrivateLookupResult, type BotPrivateOperation, type BotPrivateRecordsArgs, type BotPrivateRecordsResult, type BotPrivateRetryReadArgs, type BotPrivateSource, type BotPrivateStep, type BotAuthEpoch, type BotDeliverableSummary, type BotPrivateTopic, type BotTurnSpaceRoute, type BotTurnTerminalStatus, type BotTurnUsage } from "@dsh-mobile/protocol";
 import type { Retirement } from "./engine/approval-retirement.ts";
 import type { BotActorScope } from "./types.ts";
 import { type ReplyRead } from "./reply-action-read.ts";
@@ -44,6 +44,7 @@ type Stored = {
     toolName: string;
     instanceId?: string;
     connectorRevision?: number;
+    succeededAt?: number;
     textDigest?: string;
     sealed?: string;
     receipt?: string;
@@ -83,6 +84,26 @@ export declare class PrivateLedger {
     private stored;
     card(scope: BotActorScope, confirmId: string): BotPrivateCard | undefined;
     private erasing;
+    workReceipts(scope: BotActorScope, offset: number): {
+        card: BotPrivateCard;
+        toolName: string;
+        operation: BotPrivateOperation;
+        createdAt: number;
+        succeededAt: number | undefined;
+    }[];
+    recordDelivery(scope: BotActorScope, epoch: BotAuthEpoch, turnId: string, call: string, tool: string, file: BotDeliverableSummary, at: number): void;
+    hasDeliveryGaps(scope: BotActorScope, epoch: BotAuthEpoch): boolean;
+    workDeliveries(scope: BotActorScope, epoch: BotAuthEpoch, offset: number, id?: string): {
+        file: BotDeliverableSummary;
+        tool: string;
+        requestId: string;
+        turnId: string;
+        call: string;
+        seq: number;
+        assigned: number;
+        observed: number;
+        at: number;
+    }[];
     material(scope: BotActorScope, confirmId: string): Stored;
     detached(turnId: string): boolean;
     pendingDetached(): {

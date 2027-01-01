@@ -13,6 +13,7 @@ import {
   BotError,
   DEFAULT_BOT_ACCOUNT_QUOTAS,
   isBotNodeId,
+  isBotChatModelId,
   isBotId,
   isSkillResourceId,
   isSkillResourceName,
@@ -124,6 +125,8 @@ export interface BotModelConfigEntry {
   readonly providerId?: string;
   readonly inputModalities?: readonly BotModelInputModality[];
   readonly reasoningEfforts?: readonly BotReasoningEffort[];
+  /** Node-local tool support override for managed read turns. Never projected to the Gateway. */
+  readonly supportsTools?: boolean;
 }
 
 export const DEFAULT_COMPUTER_INTERNAL_LISTEN_HOST = "127.0.0.1" as const;
@@ -366,6 +369,8 @@ export interface BotRuntimeConfig {
   readonly privateChat?: {
     readonly accountIds?: readonly string[];
     readonly records?: boolean;
+    /** Set false to disable connection-local, on-demand diagnostics. */
+    readonly toolTrace?: boolean;
     readonly replyActions?: boolean;
     readonly approval?: boolean;
     /** Suggest only by default. Enforcement additionally requires an explicit user opt-in. */
@@ -384,6 +389,17 @@ export interface BotRuntimeConfig {
     readonly budget?: boolean;
     readonly modelWindows?: Readonly<Record<string, number>>;
     readonly mcp?: McpActionPolicy;
+  };
+  /** Managed private reads and follow-up default on, subject to live authorization and negotiation. */
+  readonly readToolTrial?: {
+    readonly enabled?: boolean;
+    /** Consume verified events on existing private subscriptions only. */
+    readonly workFollow?: boolean;
+    /** @deprecated Accepted for older configurations, ignored for eligibility. */
+    readonly botIds?: readonly string[];
+    /** Optional capability limits. An explicit empty list supports none. */
+    readonly adapters?: readonly ("chat" | "responses")[];
+    readonly toolModels?: readonly string[];
   };
   readonly nodeId: string;
   readonly nodeDisplayName?: string;
@@ -862,6 +878,9 @@ export function normalizeStaticModelEntries(models: readonly BotModelConfigEntry
     if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
       throw new BotError("protocol/args-invalid", "model entry must be an object");
     }
+    if (entry.supportsTools !== undefined && typeof entry.supportsTools !== "boolean") {
+      throw new BotError("protocol/args-invalid", "model supportsTools must be a boolean");
+    }
     const slashIdx = typeof entry.id === "string" ? entry.id.indexOf("/") : -1;
     const providerId = entry.providerId === undefined && slashIdx > 0 ? entry.id.slice(0, slashIdx) : entry.providerId;
     const candidate = {
@@ -885,6 +904,33 @@ export function normalizeStaticModelEntries(models: readonly BotModelConfigEntry
   return out;
 }
 
+/** Shared by admission and each turn. The caller still checks the actor, scene and source grants. */
+export function readToolExclusion(
+  config: BotRuntimeConfig,
+  model: string,
+  catalog: { hasModel(id: string): boolean; supportsTools?(id: string): boolean | undefined },
+): "off" | "adapter" | "model" | undefined {
+  const policy = config.readToolTrial;
+  if (policy?.enabled === false) return "off";
+  if (!isBotChatModelId(model)) return "model";
+  const slash = model.indexOf("/");
+  if (slash < 1 || slash === model.length - 1) return "adapter";
+  const key = model.slice(0, slash);
+  const provider = config.providers && Object.hasOwn(config.providers, key) ? config.providers[key] : undefined;
+  if (!provider || provider.exposeToGateway === false) return "adapter";
+  const api = provider.api === undefined ? "chat" : provider.api;
+  if ((api !== "chat" && api !== "responses") || (policy?.adapters && !policy.adapters.includes(api))) return "adapter";
+  if (!catalog.hasModel(model) || (policy?.toolModels && !policy.toolModels.includes(model))) return "model";
+  // Older catalog implementations have no live override. A hot removal must not revive the startup value.
+  const supported = catalog.supportsTools ? catalog.supportsTools(model)
+    : config.models?.find(entry => entry.id === model)?.supportsTools;
+  if (supported === false) return "model";
+}
+
+export function workFollowEnabled(config: BotRuntimeConfig): boolean {
+  return config.readToolTrial?.enabled !== false && config.readToolTrial?.workFollow !== false;
+}
+
 export function privateChatAccountEnabled(chat: BotRuntimeConfig["privateChat"], accountId: string): boolean {
   return !!chat && (chat.accountIds === undefined || chat.accountIds.includes(accountId));
 }
@@ -904,6 +950,7 @@ function resolvePrivateChat(config: BotRuntimeConfig) {
   const dispatchConfig = chat?.dispatchConfig ?? dispatchAvailable;
   if (chat !== undefined && (!chat || !platformExact(chat, {
     ...(chat.records !== undefined ? { records: value => typeof value === "boolean" } : {}),
+    ...(chat.toolTrace !== undefined ? { toolTrace: value => typeof value === "boolean" && (!value || records) } : {}),
     ...(chat.accountIds !== undefined ? { accountIds: ids => Array.isArray(ids) && ids.every(isPlatformAccountId) && new Set(ids).size === ids.length } : {}),
     ...(chat.approval !== undefined ? { approval: value => typeof value === "boolean" } : {}),
     ...(chat.autoReview !== undefined ? { autoReview: value => value === false || (approval && (value === "shadow" || value === "enforce")) } : {}),
@@ -924,6 +971,20 @@ export function validateBotRuntimeConfig(config: BotRuntimeConfig): BotRuntimeCo
     throw new BotError("protocol/args-invalid", "A managed runtime requires managed configuration");
   }
   const privateChat = resolvePrivateChat(config);
+  const trial = config.readToolTrial;
+  if (trial !== undefined && (!trial || typeof trial !== "object" || Array.isArray(trial)
+    || Object.keys(trial).some(key => !["enabled", "botIds", "adapters", "toolModels", "workFollow"].includes(key))
+    || (trial.workFollow !== undefined && typeof trial.workFollow !== "boolean")
+    || (trial.toolModels !== undefined && (!Array.isArray(trial.toolModels) || !trial.toolModels.every(isBotChatModelId)
+      || new Set(trial.toolModels).size !== trial.toolModels.length))
+    || (trial.enabled !== undefined && typeof trial.enabled !== "boolean")
+    || (trial.enabled !== false && trial.botIds?.length === 0)
+    || (trial.botIds !== undefined && (!Array.isArray(trial.botIds) || !trial.botIds.every(isBotId)
+      || new Set(trial.botIds).size !== trial.botIds.length))
+    || (trial.adapters !== undefined && (!Array.isArray(trial.adapters) || trial.adapters.some(v => v !== "chat" && v !== "responses")
+      || new Set(trial.adapters).size !== trial.adapters.length)))) {
+    throw new BotError("protocol/args-invalid", "invalid readToolTrial settings");
+  }
   const rollout = config.p2;
   if (rollout?.mcp !== undefined) {
     const rules = rollout.mcp;

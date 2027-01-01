@@ -114,6 +114,10 @@ export function createPersonalAgentTools(options) {
         });
     }
     if (memoryStore && !unattended && memoryEnabled && !space) {
+        const check = (name) => {
+            if (options.allowTool && !options.allowTool(name))
+                throw new BotError("permission/denied");
+        };
         tools.bot_memory_save = createTool({
             id: "bot_memory_save",
             description: "Save a concise durable memory (<= 500 chars) about the user's preferences, profile, project facts, or workflow. " +
@@ -131,6 +135,7 @@ export function createPersonalAgentTools(options) {
             execute: async (input) => {
                 const targetScope = input.scope === "account" && inheritAccountMemory ? "account" : "bot";
                 try {
+                    check("bot_memory_save");
                     const res = memoryStore.upsert({
                         scope: targetScope,
                         accountId: scope.accountId,
@@ -191,6 +196,7 @@ export function createPersonalAgentTools(options) {
                     return { error: true, code: "memory/not-found", message: "memory item not found" };
                 }
                 try {
+                    check("bot_memory_update");
                     const res = memoryStore.upsert({
                         scope: input.scope,
                         accountId: scope.accountId,
@@ -243,6 +249,7 @@ export function createPersonalAgentTools(options) {
                     return { error: true, code: "permission/denied", message: "Account memory inheritance is disabled for this Bot." };
                 }
                 try {
+                    check("bot_memory_delete");
                     const res = memoryStore.delete({
                         scope: input.scope,
                         accountId: scope.accountId,

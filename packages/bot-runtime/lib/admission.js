@@ -1,7 +1,7 @@
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, sign as cryptoSign, verify as cryptoVerify, } from "node:crypto";
 import { isPersonalQueueActor } from "./personal-queue.js";
-import { BOT_CAP_AGENT_PROFILE, BOT_CAP_BROWSER, BOT_CAP_CHAT_FEATURES, BOT_CAP_CORE, BOT_CAP_COMPUTER, BOT_CAP_MEMORY, BOT_CAP_PERSONAL_SETTINGS, BOT_CAP_PERSONAL, BOT_CAP_ACCOUNT_CONNECTORS, BOT_CAP_CONNECTOR_ACCESS, BOT_CAP_GOOGLE_CONNECTION, BOT_CAP_CLI_CONNECTORS, BOT_CAP_MCP_CONNECTIONS, BOT_CAP_MCP_TOOL_DIRECTORY, BOT_CAP_MAIL_CONNECTION, BOT_CAP_GITLAB_CONNECTION, BOT_CAP_CTEAM_CONNECTION, BOT_CAP_DSH_DISPATCH, BOT_CAP_TASKS, BOT_CAP_TASKS_VIEW, BOT_CAP_TASK_INTERACTIONS, BOT_CAP_TASK_FILES, BOT_CAP_TASK_QUEUE, BOT_CAP_TASK_REFUSAL, BOT_CAP_TASK_BIND_REFUSAL, BOT_CAP_TASK_ANCHORS, BOT_CAP_TASK_COMMAND_READ, BOT_CAP_TASKS_EXECUTE, BOT_CAP_OBSIDIAN_CONNECTION, BOT_CAP_ROUTE_OPTIONS, BOT_CAP_COORD_PLAN, BOT_CAP_COORD_TOPICS, BOT_CAP_COORD_VIEW, BOT_CAP_PENDING_DISPATCH, BOT_CAP_TASK_PUSH, BOT_CAP_PRIVATE_RECORDS, BOT_CAP_PRIVATE_APPROVAL, BOT_CAP_PRIVATE_LEGACY_LIVE, BOT_CAP_REPLY_ACTIONS, BOT_CAP_AUTO_REVIEW, BOT_CAP_REVIEW_ROUTING, BOT_CAP_DISPATCH_CONFIG, BOT_CAP_DISPATCH_RECEIPTS, BOT_CAP_MODEL_OPTIONS, BOT_CAP_REASONING, BOT_CAP_RECENT_HISTORY, BOT_CAP_SCHEDULES, BOT_CAP_SEARCH, BOT_CAP_SKILLS, BOT_CAP_MANAGED_SKILLS, BOT_CAP_MANAGED_SKILLS_DISPATCH, BOT_CAP_THREADS, BOT_CAP_THREAD_SUGGEST, isBotCoordTopicId, BOT_CAP_TURN_SOURCES, BOT_CAP_TURN_STATUS, BOT_CHAT_ATTACHMENT_MIME_TYPES, BOT_DEFAULT_LIMITS, BOT_CAP_GROUPS, BOT_CAP_GROUP_SENDER_NAME, BOT_CAP_KNOWLEDGE, BOT_CAP_KNOWLEDGE_HUB, BOT_CAP_SPACES, BOT_CAP_MULTI_USER_GROUPS, BOT_SHARED_GROUP_ANCHOR, BOT_SHARED_GROUP_MAX_PER_ACCOUNT, BOT_GROUP_MAX_BOTS, BOT_GROUP_MAX_CHAIN_REPLIES, BOT_GROUP_MAX_GROUPS_PER_ACCOUNT, BOT_PROTOCOL_PATH, BOT_PROTOCOL_VERSION, BotError, PLATFORM_CHALLENGE_LIFETIME_MS, b64urlDecode, b64urlEncode, botAuthEpochsEqual, botMainThreadId, botSigningBytes, checkPlatformTime, computeBotBindingId, sameBotSharedGroupScope, computeBotOfferDigest, isBotChatImageMimeType, parseBotHandshakeFrame, verifyBotAppProof, verifyBotNodeProof, verifyBotSigned, } from "@dsh-mobile/protocol";
-import { autoReviewRollout, dshTaskQueueEnabled, dshTaskWritesEnabled, getEffectiveBotDefinition, privateChatAccountEnabled, resolveBotMemoryConfig, resolveBotThreadsConfig, resolveEffectiveQuotas, } from "./config.js";
+import { BOT_CAP_AGENT_PROFILE, BOT_CAP_BROWSER, BOT_CAP_CHAT_FEATURES, BOT_CAP_CORE, BOT_CAP_COMPUTER, BOT_CAP_MEMORY, BOT_CAP_PERSONAL_SETTINGS, BOT_CAP_PERSONAL, BOT_CAP_ACCOUNT_CONNECTORS, BOT_CAP_CONNECTOR_ACCESS, BOT_CAP_GOOGLE_CONNECTION, BOT_CAP_CLI_CONNECTORS, BOT_CAP_MCP_CONNECTIONS, BOT_CAP_MCP_TOOL_DIRECTORY, BOT_CAP_MAIL_CONNECTION, BOT_CAP_GITLAB_CONNECTION, BOT_CAP_GITLAB_PROJECT_READ, BOT_CAP_CTEAM_CONNECTION, BOT_CAP_DSH_DISPATCH, BOT_CAP_TASKS, BOT_CAP_TASKS_VIEW, BOT_CAP_TASK_INTERACTIONS, BOT_CAP_TASK_FILES, BOT_CAP_TASK_QUEUE, BOT_CAP_TASK_REFUSAL, BOT_CAP_TASK_BIND_REFUSAL, BOT_CAP_TASK_ANCHORS, BOT_CAP_TASK_COMMAND_READ, BOT_CAP_TASKS_EXECUTE, BOT_CAP_OBSIDIAN_CONNECTION, BOT_CAP_ROUTE_OPTIONS, BOT_CAP_COORD_PLAN, BOT_CAP_COORD_TOPICS, BOT_CAP_COORD_VIEW, BOT_CAP_PENDING_DISPATCH, BOT_CAP_TASK_PUSH, BOT_CAP_WORK_LOOKUP, BOT_CAP_WORK_ENTRY, BOT_CAP_TOOL_TRACE, isBotChatModelId, isBotWorkThread, BOT_CAP_PRIVATE_RECORDS, BOT_CAP_PRIVATE_APPROVAL, BOT_CAP_PRIVATE_LEGACY_LIVE, BOT_CAP_REPLY_ACTIONS, BOT_CAP_AUTO_REVIEW, BOT_CAP_REVIEW_ROUTING, BOT_CAP_DISPATCH_CONFIG, BOT_CAP_DISPATCH_RECEIPTS, BOT_CAP_MODEL_OPTIONS, BOT_CAP_REASONING, BOT_CAP_RECENT_HISTORY, BOT_CAP_SCHEDULES, BOT_CAP_SEARCH, BOT_CAP_SKILLS, BOT_CAP_MANAGED_SKILLS, BOT_CAP_MANAGED_SKILLS_DISPATCH, BOT_CAP_THREADS, BOT_CAP_THREAD_SUGGEST, isBotCoordTopicId, BOT_CAP_TURN_SOURCES, BOT_CAP_TURN_STATUS, BOT_CHAT_ATTACHMENT_MIME_TYPES, BOT_DEFAULT_LIMITS, BOT_CAP_GROUPS, BOT_CAP_GROUP_SENDER_NAME, BOT_CAP_KNOWLEDGE, BOT_CAP_KNOWLEDGE_HUB, BOT_CAP_SPACES, BOT_CAP_MULTI_USER_GROUPS, BOT_SHARED_GROUP_ANCHOR, BOT_SHARED_GROUP_MAX_PER_ACCOUNT, BOT_GROUP_MAX_BOTS, BOT_GROUP_MAX_CHAIN_REPLIES, BOT_GROUP_MAX_GROUPS_PER_ACCOUNT, BOT_PROTOCOL_PATH, BOT_PROTOCOL_VERSION, BotError, PLATFORM_CHALLENGE_LIFETIME_MS, b64urlDecode, b64urlEncode, botAuthEpochsEqual, botMainThreadId, botSigningBytes, checkPlatformTime, computeBotBindingId, sameBotSharedGroupScope, computeBotOfferDigest, isBotChatImageMimeType, parseBotHandshakeFrame, verifyBotAppProof, verifyBotNodeProof, verifyBotSigned, } from "@dsh-mobile/protocol";
+import { autoReviewRollout, dshTaskQueueEnabled, dshTaskWritesEnabled, getEffectiveBotDefinition, privateChatAccountEnabled, readToolExclusion, workFollowEnabled, resolveBotMemoryConfig, resolveBotDefaultMaxSteps, resolveBotThreadsConfig, resolveEffectiveQuotas, } from "./config.js";
 import { BotModelCatalogManager } from "./model-catalog.js";
 // ---------------------------------------------------------------------------
 // Node.js Ed25519 / SHA-256 adapters for @dsh-mobile/protocol callbacks
@@ -135,12 +135,29 @@ export class BotAdmissionController {
         return chat?.records === true && privateChatAccountEnabled(chat, accountId)
             && (cap === BOT_CAP_PRIVATE_RECORDS
                 || (cap === BOT_CAP_REPLY_ACTIONS ? chat.replyActions === true
-                    : cap === BOT_CAP_DISPATCH_CONFIG ? chat.dispatchConfig === true && chat.approval === true && this.#config.dshDispatch?.enabled === true
-                        : chat.approval === true));
+                    : cap === BOT_CAP_TOOL_TRACE ? chat.toolTrace !== false && this.#config.readToolTrial?.enabled !== false
+                        : cap === BOT_CAP_DISPATCH_CONFIG ? chat.dispatchConfig === true && chat.approval === true && this.#config.dshDispatch?.enabled === true
+                            : chat.approval === true));
     }
     /** Requires DSH dispatch and an enabled personal queue. Host authorization is checked separately. */
     personalQueueEnabled() {
         return this.#config.dshDispatch?.enabled === true && this.#config.dshDispatch.personalQueue === true;
+    }
+    workDispatchEnabled(scope) {
+        return scope.permissions.dshDispatch === true && this.coordEnabled(BOT_CAP_COORD_VIEW)
+            && this.#ledger.getDshDispatchSettings(scope.botId, scope.accountId).enabled;
+    }
+    workModel(scope, override) {
+        if (resolveBotDefaultMaxSteps(this.#config) < 2 || (!scope.permissions.connectors && !this.workDispatchEnabled(scope)))
+            return;
+        const allowed = scope.allowedModels.filter(isBotChatModelId);
+        const model = override ?? this.#ledger.getUserModel(scope.botId, scope.accountId, allowed)
+            ?? (scope.defaultModel && allowed.includes(scope.defaultModel) ? scope.defaultModel : allowed[0]);
+        if (model && allowed.includes(model) && !readToolExclusion(this.#config, model, this.#modelCatalog))
+            return model;
+    }
+    workFollowEnabled(_botId) {
+        return workFollowEnabled(this.#config) && this.coordEnabled(BOT_CAP_TASK_PUSH);
     }
     coordEnabled(cap) {
         const dsh = this.#config.dshDispatch;
@@ -148,7 +165,7 @@ export class BotAdmissionController {
             return false;
         if (cap === BOT_CAP_PENDING_DISPATCH)
             return dsh.pendingDispatch === true;
-        return dsh.coordView === true && (cap === BOT_CAP_COORD_VIEW || cap === BOT_CAP_TASK_PUSH && dsh.taskPush === true
+        return dsh.coordView !== false && (cap === BOT_CAP_COORD_VIEW || cap === BOT_CAP_TASK_PUSH && dsh.taskPush !== false
             || cap === BOT_CAP_COORD_TOPICS && dsh.coordTopics === true
             || cap === BOT_CAP_COORD_PLAN && dsh.coordPlan === true);
     }
@@ -869,7 +886,7 @@ export class BotAdmissionController {
         if (!scope.allowedModels.length)
             return null;
         // The personal socket can also host a group speaker. Its private approvals never travel with that speaker.
-        const { privateRecords, privateApproval, autoReview, reviewRouting, replyActions, dispatchConfig, ...groupContext } = anchor.context;
+        const { privateRecords, toolTrace, privateApproval, autoReview, reviewRouting, replyActions, dispatchConfig, ...groupContext } = anchor.context;
         return {
             nodeId: anchor.nodeId, botId, accountId: anchor.accountId, registrationId: anchor.registrationId, deviceId: anchor.deviceId,
             loginSessionId: anchor.loginSessionId, deviceKeyFingerprint: anchor.deviceKeyFingerprint, leaseId: anchor.leaseId,
@@ -877,7 +894,7 @@ export class BotAdmissionController {
             loginAbsoluteExpiresAt: anchor.loginAbsoluteExpiresAt, scope,
             context: { ...groupContext, botId, threadId: scope.threadId, authEpoch: subject.authEpoch,
                 negotiatedCaps: groupContext.negotiatedCaps.filter(cap => cap !== BOT_CAP_PRIVATE_RECORDS && cap !== BOT_CAP_PRIVATE_APPROVAL
-                    && cap !== BOT_CAP_PRIVATE_LEGACY_LIVE && cap !== BOT_CAP_REPLY_ACTIONS && cap !== BOT_CAP_DISPATCH_CONFIG
+                    && cap !== BOT_CAP_TOOL_TRACE && cap !== BOT_CAP_PRIVATE_LEGACY_LIVE && cap !== BOT_CAP_REPLY_ACTIONS && cap !== BOT_CAP_DISPATCH_CONFIG
                     && cap !== BOT_CAP_DISPATCH_RECEIPTS && cap !== BOT_CAP_AUTO_REVIEW && cap !== BOT_CAP_REVIEW_ROUTING),
                 capabilityPacks: scope.capabilityPacks, modelCatalog: scope.allowedModels, selectedModel: scope.defaultModel ?? null,
                 activeTurn: null, pendingConfirmations: [] },
@@ -1264,9 +1281,33 @@ export class BotNodeHandshakeSession {
             && lease.botId !== BOT_SHARED_GROUP_ANCHOR && this.#offeredCaps.includes(BOT_CAP_SPACES)
             && (admission.accountPolicy.spaces !== undefined || hubOffered);
         const autoReview = this.#controller.autoReviewStage(lease.accountId);
+        const privateRead = admission.kind === 'personal' && !lease.groupScope && !managedSpace
+            && admission.localBot.ownerAccountId === lease.accountId && isBotWorkThread(scope.threadId)
+            && this.#offeredCaps.includes(BOT_CAP_THREADS) && this.#offeredCaps.includes(BOT_CAP_WORK_LOOKUP)
+            && !this.#controller.managedSkillSpace(lease.accountId, lease.botId)
+            && !this.#controller.ledger.spaces.threadScope(lease.botId, lease.accountId, scope.threadId)
+            && !!this.#controller.workModel(scope);
+        const workDispatch = privateRead && !!admission.accountPolicy.dshHosts?.length
+            && this.#offeredCaps.includes(BOT_CAP_COORD_VIEW) && this.#offeredCaps.includes(BOT_CAP_DSH_DISPATCH)
+            && this.#controller.workDispatchEnabled(scope);
+        const serviceRead = privateRead && scope.permissions.connectors && (this.googleConnectionEnabled && this.#offeredCaps.includes(BOT_CAP_GOOGLE_CONNECTION)
+            || this.mailConnection !== undefined && this.#offeredCaps.includes(BOT_CAP_MAIL_CONNECTION)
+            || nodeCaps.gitlabConnector && this.#offeredCaps.includes(BOT_CAP_GITLAB_CONNECTION));
         const negotiatedCaps = this.#offeredCaps.filter(cap => {
+            if (cap === BOT_CAP_GITLAB_PROJECT_READ)
+                return serviceRead && nodeCaps.gitlabConnector && this.#offeredCaps.includes(BOT_CAP_GITLAB_CONNECTION);
+            if (cap === BOT_CAP_WORK_LOOKUP)
+                return workDispatch || serviceRead;
+            if (cap === BOT_CAP_WORK_ENTRY)
+                return workDispatch;
             if (admission.kind === "shared")
                 return cap === BOT_CAP_CORE || cap === BOT_CAP_GROUPS || cap === BOT_CAP_MULTI_USER_GROUPS;
+            if (cap === BOT_CAP_TOOL_TRACE)
+                return !lease.groupScope && admission.localBot.ownerAccountId === lease.accountId
+                    && isBotWorkThread(scope.threadId) && !this.#controller.managedSkillSpace(lease.accountId, lease.botId)
+                    && !this.#controller.ledger.spaces.threadScope(lease.botId, lease.accountId, scope.threadId)
+                    && this.#offeredCaps.includes(BOT_CAP_THREADS) && this.#offeredCaps.includes(BOT_CAP_PRIVATE_RECORDS)
+                    && this.#controller.privateChatEnabled(lease.accountId, cap);
             if (cap === BOT_CAP_AUTO_REVIEW || cap === BOT_CAP_REVIEW_ROUTING) {
                 return !!autoReview && !lease.groupScope && lease.botId !== BOT_SHARED_GROUP_ANCHOR && !scope.threadId.startsWith("group:")
                     && !isBotCoordTopicId(scope.threadId) && !!computerContext && scope.permissions.computer === true
@@ -1413,6 +1454,7 @@ export class BotNodeHandshakeSession {
             bindingId: binding.bindingId,
             threadId: scope.threadId,
             negotiatedCaps,
+            ...(negotiatedCaps.includes(BOT_CAP_WORK_LOOKUP) && { workLookup: true }),
             ...(negotiatedCaps.includes(BOT_CAP_GROUPS) ? { groups: {
                     enabled: true, maxGroupsPerAccount: admission.kind === "shared" ? BOT_SHARED_GROUP_MAX_PER_ACCOUNT : BOT_GROUP_MAX_GROUPS_PER_ACCOUNT,
                     maxBotsPerGroup: BOT_GROUP_MAX_BOTS, maxChainReplies: BOT_GROUP_MAX_CHAIN_REPLIES,
@@ -1452,6 +1494,7 @@ export class BotNodeHandshakeSession {
             ...(negotiatedCaps.includes(BOT_CAP_COMPUTER) && computerContext ? { computer: computerContext } : {}),
             ...(negotiatedCaps.includes(BOT_CAP_TURN_STATUS) ? { turnStatus: true } : {}),
             ...(negotiatedCaps.includes(BOT_CAP_PRIVATE_RECORDS) ? { privateRecords: true } : {}),
+            ...(negotiatedCaps.includes(BOT_CAP_TOOL_TRACE) && { toolTrace: true }),
             ...(negotiatedCaps.includes(BOT_CAP_PRIVATE_APPROVAL) ? { privateApproval: true } : {}),
             ...(autoReview && negotiatedCaps.includes(BOT_CAP_AUTO_REVIEW) ? { autoReview } : {}),
             ...(negotiatedCaps.includes(BOT_CAP_REVIEW_ROUTING) ? { reviewRouting: true } : {}),
@@ -1532,6 +1575,9 @@ export class BotNodeHandshakeSession {
             leaseExpiresAt: lease.expiresAt,
             loginAbsoluteExpiresAt: lease.loginAbsoluteExpiresAt,
             getSignedLease: () => signedLease,
+            ...(context.workLookup && { workOffer: [...this.#offeredCaps] }),
+            ...(workDispatch && { workDispatch: true }),
+            ...(context.toolTrace && { traceOffer: [...this.#offeredCaps] }),
             ...(lease.groupScope ? { groupScope: lease.groupScope } : {}),
             scope,
             context,

@@ -310,7 +310,7 @@ test("TLS Bot route has separate slots, a hard dispatcher whitelist, and fenced 
   assert.deepEqual((await rpc(client, "pending/snapshot")).value, { items: [{ sessionId: "s1", kind: "approval" }] });
   const unsupported = ["skill/list", "pending/list", "task/discover", "task/bind", "task/submit", "task/status",
     "host/info", "command/execute", "session/subscribe", "session/queue/update", "session/settings/update",
-    "file/read", "attachment/begin", "dev-preview/start", "approval/respond", "question/respond", "workspace/create", "device/fs/read",
+    "file/list", "file/stat", "file/read", "attachment/begin", "dev-preview/start", "approval/respond", "question/respond", "workspace/create", "device/fs/read",
     "dev-preview/open", "device/capabilities", "session/access/get", "session/access/update", "workspace/rename", "workspace/remove",
     "workspace/file/read", "workspace/tree", "workspace/git-diff/summary", "workspace/git-diff/patch", "session/turn-diff/summary",
     "session/turn-diff/patch", "session/job/kill", "session/fork", "session/archive"];
@@ -339,7 +339,9 @@ test("TLS Bot route has separate slots, a hard dispatcher whitelist, and fenced 
   const lost = await rpc(client, "session/send", { ...validSend, requestId: "lose-reply-id", content: [{ type: "text", text: "lose reply" }] });
   assert.equal(lost.error.code, "operation/unknown");
   assert.doesNotMatch(JSON.stringify(lost), /private host diagnostics/);
+  assert.equal((await rpc(client, "session/stop", { sessionId: "created", runId: "K1" })).error.code, "protocol/args-invalid");
   assert.equal((await rpc(client, "session/stop", { sessionId: "created" })).value.accepted, true);
+  assert.deepEqual(b.calls.filter(([method]) => method === "cancel"), [["cancel", { sessionId: "created" }]]);
 
   b.delayCreate();
   const replies = [];

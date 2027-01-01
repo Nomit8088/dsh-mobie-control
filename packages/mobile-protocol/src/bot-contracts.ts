@@ -882,6 +882,8 @@ export interface BotContextV1 {
   readonly pendingDispatch?: true;
   readonly coordView?: true;
   readonly coordTopics?: true;
+  /** Explicit private work lookup support, in addition to negotiated threads. */
+  readonly workLookup?: true;
   /** Explicit P6 plan projection and item cancellation support. */
   readonly coordPlan?: true;
   readonly taskPush?: true;
@@ -923,6 +925,7 @@ export interface BotContextV1 {
   readonly threadsSummary?: BotThreadsContext;
   /** Private extensions require explicit acceptance. Legacy nodes echo unrecognized caps. */
   readonly privateRecords?: true;
+  readonly toolTrace?: true;
   readonly privateApproval?: true;
   readonly autoReview?: BotReviewStage;
   readonly reviewRouting?: true;

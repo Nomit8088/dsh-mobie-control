@@ -1,5 +1,185 @@
 # 功能现状与环境依赖
 
+## CET-090 和 CET-080
+
+`master` 基线 `b10e7be6c298ccf1f6690efe394dc75c96a3c4a2`，macOS、Node 26.13.1、pnpm 11.7.0。以下均为未提交工作区的隔离验证。普通私聊收起过程，保留异常、原审批和操作记录。H01～H18 的调度验证与 S001～S128 的业务评分分开记录。
+
+### 20-R1 两项需求联合验证
+
+托管普通私聊按[原授权和实际能力](compatibility.md#工作查证的兼容与回退)默认协商，无灰度名单。第 19 阶段已获用户批准，历史成绩见下节。Astra 产品测试已停，WorkBuddy DeepSeek 未接入。本轮没有新增真实推理、真实设备、业务账号、实体主机或生产验证。
+
+- **工作查证**。128 条原话按独立前置经过隔离入口。49 条未请求模型接口，78 条仅获本地固定中性答复，1 条触发本机 503。另按历史只读调用补验，未重新评定语义。独立[交接回环](../../apps/mobile/test/work-handoff-loop.test.mjs)验证 118 条未交接、7 个待确认预览、原预览及原计划项各 1 个、工作台降级 1 个，受监视的未批业务执行为零。报告缺失仅核本轮清单。精确停止、单项暂停及任意文件的同版读取仍受原能力限制。
+- **调度和隔离**。[多服务回环](../../apps/mobile/test/service-loop.test.mjs)与正式 HTTP 适配器的本机脚本对照覆盖先后、并行、单项超时、在途撤权和按号配对。详情四路径实读 0、0、1、1。旧端用基线代码和产物实际消费。双手机、双 Bot 及两台同会话号的主机替身在整体关闭、重连与恢复后仍按各自原号核实，未知投递不重发。没有测量供应商延迟、缓存或费用。
+- **计划项**。[在途刷新](../../apps/mobile/test/work-original.test.mjs)结束后，同一修订保留刚打开的计划项，主动关闭或换版后不恢复。[聚焦卡](../../apps/mobile/test/p4-coord-ui.test.mjs)与节点说明单项暂停不可用，聚焦时不提供取消或整组暂停。
+
+按根目录构建协议、Bridge、Gateway 与 Bot Runtime 后运行 `node --test --test-concurrency=1 apps/mobile/test/{p4-coord-ui,work-original,work-handoff-loop,work-model-loop,work-cross-runtime,service-loop}.test.mjs packages/bot-runtime/test/{cet090-handoff-integration,read-default-recovery}.test.mjs` 可复查主要路径。上述命令不包含旧版副本、历史参数回放和逐题场景。两档 Android 离线脚本已导出，未制作或安装 APK。
+
+### 19-R1 私聊查证与业务复核
+
+签名手机回环经过节点正式 HTTP 适配器，按请求中转给独立的 GPT-6.3 Astra Medium 推理通道。业务来源、账号、手机组件和时钟均在隔离环境内。首版 128 题按实际展示匿名盲判，再按原始记录独立复核。前百题识别 85 条，未达到 90 条。可定目标命中 62/81，版本命中 29/43，严格符合 45/128。禁止交接的 118 条未见交接。以上未覆盖真实业务账号、供应商直连、真机或部署。人工中转等待和模拟计时不能作为线上时延，账本估算不能作为供应商账单。
+
+第四版同一构建完整复测，识别 88/100，目标 70/81，版本 31/43。原识别目标为 90/100，用户已接受第四版实测的 88/100 并批准继续推进。四组初评严格符合 63/128，另行逐题复评 60/128。分歧涉及同名节点、提醒触发证据和模型路径。混合前置下，继续修改只为唯一核实成功的原会话生成限定预览。发起查证时撤权及模型服务不可用的手机提示已改为中文。第五版增加两台签名手机的登记、受管详情和独立工作台验证，仅完成 47 条原话，未计算全卷成绩。
+
+从仓库根运行 `node_modules/.bin/tsc -p packages/bot-runtime/tsconfig.build.json`，再运行 `node --test --test-concurrency=1 packages/bot-runtime/test/{cet080-*,cet090-*,work-*,read-default-recovery,read-policy,p4-dispatch,query-resolve}.test.mjs apps/mobile/test/{work-*,service-loop,bot-connection-and-store,bot-personal-store,bot-tasks-store,query-clarify,personal-bot,personal-bot-view}.test.mjs`。本机扩展工程回归 1008 条通过，无跳过。范围和日期条件缺失的四种输入逐一核对澄清内容，清单访问和原件补读均为零。工程替身的结果与独立模型实测分开统计。
+
+### 18-R1 默认启用与回退
+
+当前源码中的托管普通私聊默认协商[只读调度](../bot/architecture.md#只读调度与离线基线)、工作查证、跟进和按需技术详情。连接器读取不依赖电脑授权，电脑工作仍逐机核权。旧 Bot 名单、模型限制与显式停用的处理见[节点配置](../../deploy/bot-runtime/README.md#托管私聊的只读调度)和[回退步骤](compatibility.md#工作查证的兼容与回退)。尚未验收真实模型、外部业务、设备或生产部署。下方各轮的开关和测试结果仅描述当轮基线。
+
+四包按构建配置依次编译后，从仓库根运行 `node --test --test-concurrency=1 packages/bot-runtime/test/{read-policy,read-default-recovery,cet090-trace-loop}.test.mjs apps/mobile/test/{default-work,service-loop,work-model-loop,work-official,work-handoff-loop}.test.mjs`。隔离验证覆盖以下路径。
+
+- H15、H16 的业务读取次数依次为 0、0、1、1（仅定义、仅发现、发现后查、直接查）。展开详情和重连不触发新读取。跨题临时正文不进入同题历史、后续模型输入或另一台手机。
+- H17 使用基线 App 和节点的代码与构建产物验证旧旧、旧新、新旧、新新及两端分别停用共六组。仅回显能力名时手机拦截未协商请求。`chat` 和 `responses` 两种正式 HTTP 适配器分别连接本地脚本服务，依次发现、查证和回答。最终回答请求不带工具。
+- H18 在同一临时账本用两台手机连接两个 Bot，验证默认启用、整体停用、恢复与只关闭其中一个 Bot 的电脑连接。模拟主机收到一次投递，三次查证均沿用原号。另测停用后拒绝在途工具。128 条交接对照中 118 条未交接，7 条产生待确认预览，原预览、原计划项和工作台各 1 条，批准前执行 0 次。
+- 根和 App 类型检查、四包 974 件编译输出比对、默认与两项显式关闭的 Android 离线 JS 导出通过。旧版交叉验证另用基线副本完成，以上命令不包含旧安装包、原生构建或模型准确率验收。
+
+### 多来源查证与手机分流
+
+2026-12-30，按上述基线串行编译协议、Bridge、Gateway 和 Bot Runtime，再运行 `node --test --test-concurrency=1 apps/mobile/test/{service-loop,project-receipts,work-cross-runtime,work-context-loop,work-handoff-loop}.test.mjs`。也可分文件复跑。普通签名连接、主模型工具循环、原应用权限和临时账本接入隔离业务出口。[多服务](../../apps/mobile/test/service-loop.test.mjs)验证在途释放、并行与超时、邮件检索词和服务选择、真实请求条件、计量和临时结果。[项目回执](../../apps/mobile/test/project-receipts.test.mjs)验证本人另行限定项目、回顾、实时读取、附加过滤、跨连接撤权和越界零出站。
+
+[两签名节点](../../apps/mobile/test/work-cross-runtime.test.mjs)覆盖两版输入分流、原位置追问、重名和失权。[原话回环](../../apps/mobile/test/work-context-loop.test.mjs)覆盖 73 条工作和隔离场景，另用 128 条原话复查交接边界。手机组件、模型、身份及远端服务均使用合成环境。测试断言通过不代表整题语义、所有工作来源、真实设备、生产服务、真实用量或模型质量已验收。当轮尚未默认启用工作查证。
+
+### 16-R1 本人待办和原操作交接
+
+2026-12-30，在上述基线按下节顺序编译三个模块。运行 `node --test --test-concurrency=1 apps/mobile/test/work-{pending-loop,handoff-loop,original,file-loop}.test.mjs packages/mobile-protocol/test/work-entry.test.mjs packages/{dsh-mobile-bridge,bot-runtime}/test/work-{pending,original-files,settlement}.test.mjs packages/bot-runtime/test/work-original-dispatch.test.mjs`。签名手机回环覆盖[原入口](protocol.md#本人待办和原入口)、原卡确认与重放、列表换版、原号查证和普通文本创建读回。原话表检查误交接和批准前的写入出口。前一百句使用共同的可操作委托，不评分语言或题设还原。
+
+模型、手机原生控件、主机事件及授权用隔离替身。受限文件使用临时实体文件与预置的桥接受理记录。普通待办使用两条连接，未验证双实体手机。限定目标核验不覆盖任意委托、实时全量统计、通用文档理解或生产权限。指定运行只回工作台。真实宿主、设备、供应商模型和成本仍待验。
+
+### 15-R1 正式工作来源
+
+2026-12-30，在上述基线依次用 `node_modules/.bin/tsc -p packages/<模块>/tsconfig.build.json` 构建 `mobile-protocol`、`dsh-mobile-bridge`、`bot-runtime`。根目录运行 `node --test --test-concurrency=1 apps/mobile/test/work-{official,source-loop,file-loop}.test.mjs packages/{mobile-protocol,dsh-mobile-bridge,bot-runtime}/test/work-observation.test.mjs packages/bot-runtime/test/{work-dispatch,work-deliverables,cet079-m2-writes,cet080-retrieval}.test.mjs`。签名手机回环使用原协调、配置派发或私聊账本对应的[查证入口](../bot/architecture.md#工作查证的证据边界)。普通派发仅批准一次，原号查证、后台更新导致旧页失效、主动重查及沙箱正文替换与撤权均通过。Bridge 回环中当前轮可证清单通过，后续开轮不沿用。
+
+配置派发和日历另做节点级验证。隔离日历逐笔批准，50 笔中 30 次执行成功，增加一笔后为 51 笔中 31 次。手机长列表另用无绑定结算引用验证不能计完成。两项不能合并成电脑工作整体完成率。脚本模型、宿主事件、浏览器页面、外部服务与手机原生控件均用隔离替身。真实主机、设备、模型、完整原方待办、跨服务回顾及电脑整项结算仍待验。下列早期记录只对应当时实现。
+
+### 14-R1 工作查证回环
+
+2026-12-30，在上述基线用 `pnpm --filter @dsh-mobile/bot-runtime build` 和 `node --test apps/mobile/test/work-integration.test.mjs` 检查[普通发送与快查](../app/development.md#原话题与跨话题跟进)。签名回环复现并拦截了拒绝操作后虚报交付、误用其他主机以及未绑定日期的完成答复。脚本模型故障后，从任务中心点开原协调目标能读取原事件。模拟投影下的多机、文件正文、审批和终态证据不代表普通来源已具备这些能力。普通协调投影只提供部分状态和回顾，原业务交接、真实语言识别率、设备及供应商计费仍待验。
+
+### 13-R1 调度复验
+
+2026-12-30，运行 `pnpm --filter @dsh-mobile/bot-runtime build` 和 `node --test --test-concurrency=2 packages/bot-runtime/test/cet090-*.test.mjs`。脚本模型与模拟来源复验了纯转述零读取、复合条件未核实零预览、拒绝越界操作后不输出虚构交付，以及在途失权时已返回的模型用量。受信适配器拒绝猜测后仍缺目标时会追问。用户表达和授权目录名称不同可能只装入邮件，不能按相似词补授其他来源。多来源与完整报告仍需隔离注入。签名回环和同库重开只覆盖本机模拟登记，真实模型、计费、手机及业务来源待验。
+
+### 11-R1 按需技术详情
+
+2026-12-30，从根运行 `pnpm --filter @dsh-mobile/bot-runtime build` 和 `node --test --test-concurrency=2 packages/bot-runtime/test/{tool-trace,cet090-engine-trace,cet090-trace-loop}.test.mjs apps/mobile/test/cet090-tool-trace.test.mjs packages/mobile-protocol/test/bot-tool-trace.test.mjs`，31 项通过。默认关闭的[技术详情](protocol.md#按需技术详情)与私聊操作记录分开。以下使用脚本模型、临时账本、签名回环和服务替身。
+
+| 场景 | 隔离验证结果 |
+| --- | --- |
+| H15 调用计数 | [引擎](../../packages/bot-runtime/test/cet090-engine-trace.test.mjs)和[签名回环](../../packages/bot-runtime/test/cet090-trace-loop.test.mjs)分别核对仅提供定义、仅发现、发现后读一次、直接读一次。业务查询、实时完成和同题操作记录依次为 0、0、1、1。四轮脚本模型合计请求 8 次，重复展开和重连均未增加请求或读取。并发按发起顺序显示，部分失败与取消独立核对。 |
+| H16 本人与临时范围 | [手机菜单](../../apps/mobile/test/cet090-tool-trace.test.mjs)通过 App 传输连接签名节点，区分操作记录和主动读取。合成标记检查模型输入、历史、缓存、日志、重放、临时卡和另一登记设备。本人仍有权的同题操作可恢复，技术详情只在原连接可用。清空开始时阻断迟到写入。[容量和时效](../../packages/bot-runtime/test/tool-trace.test.mjs)另测淘汰、过期和授权变更。 |
+| H17 兼容与回退 | 未提议、旧节点行为、仅回显、缺记录、账号名单、单调用模型、授权撤销和关闭试用均沿原范围处理。交接提交的协议解析器另验旧能力握手、发送、历史、私聊记录和续订。审批后出站与拒绝、回执未知分别保留原语义。 |
+
+手机组件使用模拟原生控件，跨题完整来源和部分服务仅在测试注入。旧版只保存通用名称的步骤无法区分准备和实际调用。未验证旧安装包、真机、真实主机、供应商或业务账号。无新部署或正式评分。[独立回退](compatibility.md#工作查证的兼容与回退)无需修改授权和原审批。
+
+### 10-R1 工作跟进与恢复
+
+从根构建 `pnpm --filter @dsh-mobile/bot-runtime build`，运行 `node --test packages/bot-runtime/test/cet080-{follow,notice,recovery}.test.mjs apps/mobile/test/work-recovery.test.mjs`。[签名回环和临时账本](../../packages/bot-runtime/test/cet080-follow.test.mjs)覆盖一次原派发、独立跟进与撤回、两端竞争、重启按原号查证、丢回执、旧端与关停。模拟同一失败六次只到原话题一次，三种撤回各自阻断后续提醒。零正文发布在本地替身计数。
+
+[节点失权](../../packages/bot-runtime/test/cet080-recovery.test.mjs)和[手机清理](../../apps/mobile/test/work-recovery.test.mjs)覆盖独立来源、原序、预览、部分结果和切换迟到。普通协调已接原号刷新和已证实的本轮失败。完整要求、重开、阶段、本人处理与整体完成使用[模拟来源](../../packages/bot-runtime/test/cet080-notice.test.mjs)。未验证真实推送送达、实体双机、真实主机、文件、模型或业务账号。试用与[回退条件](compatibility.md#工作查证的兼容与回退)独立记录。
+
+### 09-R1 手机展示与隔离
+
+从根构建 `pnpm --filter @dsh-mobile/bot-runtime build`，再运行 `node --test apps/mobile/test/work-*.test.mjs apps/mobile/test/cet080-work.test.mjs`。[手机回环](../../apps/mobile/test/work-integration.test.mjs)使用私聊输入、实际传输、临时账本、脚本模型和组件替身，核对首批十二句、双机同名表、原序失效、部分超时及回执原号。S045～S048 使用签名回环、模拟目录与来源响应，检查当前 Bot 的请求、聊天和缓存隔离。重名时先选节点。
+
+实际协调账本已验证普通目标的跨题临时展示与回原卡。完整交付、文件正文、审批和多机事件来自模拟来源。文件打开验证到原解析接口及预览交接。未验证真实审批、真机预览、供应商语义、多人生产授权或真实时延。构建开关默认关闭，未进行正式评分。
+
+### 08-R1 原审批与操作交接
+
+从根构建 `pnpm --filter @dsh-mobile/bot-runtime build`，运行 `node --test packages/bot-runtime/test/cet090-handoff-*.test.mjs packages/bot-runtime/test/cet080-action-boundaries.test.mjs`。[条件和提议](../../packages/bot-runtime/test/cet090-handoff-conditions.test.mjs)覆盖 H12 的真、假、未知及诱导写入。[原审批和回执](../../packages/bot-runtime/test/cet090-handoff-receipts.test.mjs)用真实引擎、原配置服务、模拟注册身份和回环连接核验 H13、H14。重复确认只发送一次，丢回执后沿原号核实。[集成反例](../../packages/bot-runtime/test/cet090-handoff-integration.test.mjs)覆盖同轮重复请求、模型虚报、缺权、原序失效和部分来源。
+
+[S101～S128 回放](../../packages/bot-runtime/test/cet080-action-boundaries.test.mjs)逐条检查操作边界。七条生成模拟待确认卡，两条打开模拟原入口，一条引导去工作台。样本回合均无审批决定或业务执行。澄清使用本地规则，未实测前台并发输出或同名群目录。报告、提议、文件内容和计划来自模拟业务，未接入生产来源。未做整套答案评分、供应商、真机或真实宿主验收。
+
+### 07-R1 并发、取消与预算
+
+从根构建 `pnpm --filter @dsh-mobile/bot-runtime build`，运行 `node --test packages/bot-runtime/test/cet090-*.test.mjs packages/bot-runtime/test/cet080-*.test.mjs`。[引擎回放](../../packages/bot-runtime/test/cet090-steps.test.mjs)用脚本模型核验 H07～H11 的乱序配对、单项超时、依赖、在途合并、配额与收尾。另测单调用和缺少并发声明的串行回退。[队列回归](../../packages/bot-runtime/test/cet090-queue.test.mjs)核对忽略停止的底层请求、独立截止时间及互斥资源。
+
+[工作查询](../../packages/bot-runtime/test/cet080-query.test.mjs)验证同一原件的执行事件更新、同题恢复及仅原设备可见的部分结果。S065 另将慢来源排在前面，模拟第 1 秒先返回两项，第 8 秒仍未核实第三项，不报总数。[读取器回归](../../packages/bot-runtime/test/cet080-retrieval.test.mjs)覆盖启动时取消、撤权和未响应停止。该时序来自模拟来源，服务并发、完整文件、最终事实及供应商模型仍无现场证据。实际节点仍只有本地协调账本的部分投影。
+
+### 06-R1 同轮增减与跨轮复用
+
+从根构建 `pnpm --filter @dsh-mobile/bot-runtime build`，运行 `node --test packages/bot-runtime/test/cet090-steps.test.mjs packages/bot-runtime/test/cet080-query.test.mjs`。[H2 回放](../../packages/bot-runtime/test/cet090-steps.test.mjs)使用脚本模型、临时账本和模拟连接。H03 首轮读取上午，10 秒后只预备已用日历动作，6 分钟及换权后重新发现，三次追问均实际读取下午。H05 验证日历、邮件、项目记录逐步合并、反序加载、同批越序拒绝和同源排除。H06 验证在途释放、撤权、修订变化、晚到关闭及全局终止。[W3 补查](../../packages/bot-runtime/test/cet080-query.test.mjs)核对同名对象、原序追问、多项事实重验、失败提示与仅设备可见结果。
+
+以上只验证引擎装配和授权边界。未接入真实业务服务，未测自然语言全量表现、模型成本、手机界面、实体主机或设备。不包含新增并发预算策略、写操作交接或手机展示。
+
+### 05-R1 快查与现有主模型共用查询
+
+从根构建 `pnpm --filter @dsh-mobile/bot-runtime build`，运行 `node --test packages/bot-runtime/test/cet080-query.test.mjs apps/mobile/test/cet080-work.test.mjs`。[节点专项](../../packages/bot-runtime/test/cet080-query.test.mjs)用签名回环、临时协调账本和脚本模型，核对手机快查、节点快答、现有主模型三入口的原号与证据。通过三话题设备隔离及同题对照、原序和另一台、未调用工具的虚报与普通问答、审批冲突、失效后原记录恢复、否定和丢回执防重。[手机传输回环](../../apps/mobile/test/cet080-work.test.mjs)验证显式协商、一次交接和旧端回退。
+
+协调来源只覆盖普通单事项的状态和回顾。完整要求版本、文件打开、整体完成和有效审批号来自模拟来源。S065 的第 1 秒部分结果和第 8 秒超时用虚拟时钟回放。未验证手机界面、跨 Bot 实际选路、真实双机时延、供应商模型语义命中率或费用。
+
+### 04-R1 工作对象、版本与证据回放
+
+2026-12-30，从根构建 `pnpm --filter @dsh-mobile/bot-runtime build` 后运行 `node --test packages/bot-runtime/test/cet080-retrieval.test.mjs apps/mobile/test/cet080-work.test.mjs`。[节点回放](../../packages/bot-runtime/test/cet080-retrieval.test.mjs)用临时 SQLite 账本验证协调来源的按权分页、隐藏整目标、原题清空、原号和零账本变动。模拟主机按结构化条件核对 S009～S012 双机同名和原序、S065 部分超时、S098 清单与整体完成，另测冲突正文、错版本、失权和夏令时。用 [W1 测试接收器](../../apps/mobile/test/cet080-work.test.mjs)核对同一视图分帧和新请求续页。
+
+仅验证[只读检索与降级](../bot/architecture.md#工作查证的证据边界)。完整要求修订、整体结算和按版本读取仅有模拟来源。未接入生产快查、主模型、手机展示、真实主机和跨 Bot 代查。没有测量现场时延或语义识别率。
+
+### 03-R1 授权目录与首步入口回放
+
+2026-12-30，从根运行 `pnpm --filter @dsh-mobile/bot-runtime build` 和 `node --test packages/bot-runtime/test/cet090-directory.test.mjs`。用[脚本模型](../../packages/bot-runtime/test/cet090-directory.test.mjs)、临时账本和注入的只读来源对照静态、原动态及试用三档。核对 H01 问候零业务访问、H02 无近期摘要时的 S001 首步工作入口、H04 本地查找和同名来源，以及 H17 旧端、能力仅回显、派发提议缺失和模型能力回退。试用中的仅展示、仅发现、发现后查一次、直接查一次分别有 0、0、1、1 次业务调用。发现不进入实时进度和重连步骤。
+
+仅验证已授权替身的装配和调用边界。问候和禁止查询用本轮原文作执行限制，未验证所有自然语言表达。未测试工作定位、动态增减、真实模型、业务服务、手机展示或双机，不计入正式评分。
+
+### 02-R1 只读契约回放
+
+2026-12-30，按[共享契约](protocol.md#工作查证只读契约)验证三种结果去向。构建协议和 Bot 后，从根运行 `node --test packages/mobile-protocol/test/bot-work.test.mjs packages/bot-runtime/test/cet080-work.test.mjs apps/mobile/test/cet080-work.test.mjs`。覆盖严格参数和能力交集、签名回环拒绝、同名原序、按版本校验证据、部分页与消歧、跨题能力移除再恢复、临时视图和单次交接。允许路径使用预置来源和内存接收器。没有真实定位、模型调度、手机展示或双机联验。
+
+[离线加载器](../../packages/bot-runtime/test/cet080-samples.mjs)使用 `node packages/bot-runtime/test/cet080-samples.mjs "<交接包目录>"`，目录内保留原版两份 CSV。校验原始摘要、列名和全部编号。工作表 32 组共 128 条，100 条明确查询、28 条操作边界，11 条应澄清、10 条允许交原流程，批准前写入上限均为零。首批 S001～004、009～012、065、098、107、128 已含在内。18 条调度用例单列。工作表仅投影用户原话，预置上下文和评分字段均不交给脚本模型。这里只验证装载和隔离，不统计识别率或业务验收结果。
+
+### 01-R2 当前行为与验证
+
+2026-12-30，在下方第一轮对照基础上修正 Bot 和手机端。以下按可观察的业务结果列证据。自动化使用真实本地引擎、临时数据库、回环连接和脚本模型，宿主及外部服务使用替身。
+
+| 范围 | 本轮隔离结果 | 仍需注意 |
+| --- | --- | --- |
+| B01、B02 普通私聊 | [冷轮与暖轮](../../packages/bot-runtime/test/cet090-baseline.test.mjs)覆盖两档工具选择。强制调用派发、定时或记忆时，询问、转述、待本人确认和撤回样本不生成卡。自动提取完成后，临时库内账号和 Bot 两级记忆保持原值。明确保存、更新、删除和称呼、风格提取有正例。[分项授权](../../packages/bot-runtime/test/p2-intent.test.mjs)区分提醒正文和日历删除、议题和合并请求。模型把创建或修改日程的要求改成删除时，未触发日历目标查询或确认 | 规则依赖可识别的本轮表达，未验证真实模型和第三方账号。多来源遗漏及本地发现计入步骤的限制仍在 |
+| B03、S128 未知投递 | [回环回归](../../packages/bot-runtime/test/p4-dispatch.test.mjs)覆盖旧同步或独立卡、静态或动态、新建或续发八种组合。丢回执后重连换入口，错号不采信，同一委托只发送一次，新建只开一次。匹配运行后复问、15 秒后同修订复核均返回已核实状态。多笔未决不任选，另一空闲会话的新委托可确认。[进程强杀](../../packages/bot-runtime/test/p4-ledger.test.mjs)及[配置派发](../../packages/bot-runtime/test/dispatch-config.test.mjs)覆盖重启、不同预存卡并发、第 51 笔未决与待办转配置的实际发送号 | 不凭断线推断未发送。无法查到原请求时回原工作台核实，未验证真实主机故障和跨机延迟 |
+| B04 证据与权限 | [节点](../../packages/bot-runtime/test/cet066-dispatch-followup.test.mjs)按来源修订和观察时间拒绝迟到覆盖，运行变化不沿用实际调用和文件。空清单、未知清单、过期和离线均不再解析旧文件。改选电脑后仍核原待办授权。创建中撤销原机授权，模拟开会话一次、发送零次。受理后撤销或换代，开会话和发送各一次，未重投 | 只核实本轮，未证明目标完成、文件可读或同版交付。缺少原授权依据的旧记录只能显示受限状态。任务列表和提示仍有限量 |
+| B04 手机展示 | [任务首页](../../apps/mobile/test/cet031-bot-tasks.test.mjs)将普通单轮成功列入待核实。[历史与旧缓存](../../apps/mobile/test/bot-connection-and-store.test.mjs)按六种受控回执显示，保留同文普通对话。[文件及控制器](../../apps/mobile/test/dispatch-config.test.mjs)覆盖同修订撤权、旧引用和迟到响应。结果通知显示来源时改为「任务有新结果」 | 组件和通知策略验证不替代真实推送、TalkBack、签名安装包或跨设备预览 |
+| B05、S124 停止 | [按次停止](../../packages/bot-runtime/test/cet090-stop.test.mjs)直接提示工作台核对，模型、确认和停止调用均为零。明确会话停止仍需目标匹配和一次本人决定。[手机步骤](../../apps/mobile/test/private-step-review.test.mjs)只说明停止请求的处理结果 | Bridge 仅接收会话号。带运行号的替身验证了附加防护，实际会话停止作用于执行时的当前回合，受理不能证明已停 |
+
+**B06 离线对照**　从根目录运行 `node packages/bot-runtime/test/cet090-bench.mjs`。静态、动态、开启试用的动态各跑 8 个场景，每场景重复 3 次。冷问候首步工具数依次为 5、0、0，定义字节为 2801、2、2。静态比第一轮少 9 个定义，试用命中仍回退。16 个模拟 MCP 来源的大目录连接及释放各为 16、0、0。多来源脚本业务读取为 2、0、0，后两组各拒绝 2 次。未声明提供方三组均走静态。
+
+`node packages/bot-runtime/test/cet021-bench.mjs` 的离线 Layer A 通过 100/100，其中动态 25/25。8 组终态追问额外 DSH 读取均为零。派发轮到追问轮收起 `bot_dsh_dispatch`，完整前缀无一相同。6 组稳定前缀在扣除该工具后逐字节一致。未运行 Layer B，未测供应商缓存、真实用量或费用。
+
+**统一复验**　从根目录运行 `pnpm --filter @dsh-mobile/bot-runtime build`、`pnpm --filter @dsh-mobile/bot-runtime typecheck` 和 `pnpm typecheck:app` 均通过。以重建产物运行 `node --expose-gc --test --test-concurrency=3`，Bot 定向 18 个文件 490/490，App 定向 19 个文件 242/242。下表仅计随后一次完整的 `pnpm verify`。验证使用锁定的 Chromium Headless Shell 159.0.8154.6（修订 1255）和匹配的 React 渲染测试依赖。四包构建、工作区与 App 类型检查、十套测试、文档链接、版本元数据及 `git diff --check` 全部通过。
+
+| 套件 | 通过 | 条件跳过 | 跳过原因 |
+| --- | ---: | ---: | --- |
+| 共享协议 | 472 | 0 | — |
+| Bridge | 1588 | 27 | 未接入已安装的 DSH、RC1 宿主和私网监听 |
+| 固定所有者探针 | 49 | 0 | — |
+| 个人直连 | 31 | 4 | 未接入 RC1 宿主和私网监听 |
+| App | 2806 | 1 | 无真实会话录制样本 |
+| Gateway | 538 | 3 | 测试环境缺少 Android SDK 的 `apksigner` |
+| Bot | 2555 | 3 | 两项真实 Chrome 验证和一项私网监听未启用 |
+| 发布工具 | 85 | 1 | Windows DPAPI |
+| 文档工具 | 5 | 0 | — |
+| 部署工具 | 186 | 1 | 测试环境缺少 Caddy 2 |
+| **共 8355 项** | **8315** | **40** | **失败、取消和待办均为零** |
+
+`pnpm release:check` 核对 Bridge 2.1.0、App 0.7.18（Android 44）、Gateway 0.2.0。沿用本机已有版本。未调用真实业务或模型，未做真机、远程会话、APK 安装或生产部署验证。当前结果不能用于开放试用或认定现场验收通过。
+
+### 01-R1 修正前的隔离对照
+
+2026-12-29，第一轮只增加试用范围判断和隔离基线，App 生产行为当时未变。下表保留修正前的观察结果，链接指向现行回归入口。已经修复的用例现要求阻断相应行为。
+
+| 场景 | 已观察到的行为 | 安全或能力缺口 |
+| --- | --- | --- |
+| H01～H03、S001 | [App 快查](../../apps/mobile/test/p5-store.test.mjs)未拦截「刚才那个做完没？」和问候。[引擎](../../packages/bot-runtime/test/cet090-baseline.test.mjs)新题旧动态两者首步均无工具，无发现和业务读取。显式问任务可直查。日历追问 10 秒后放宽到三项服务，6 分钟后不再挂载，撤权后不沿用旧结果 | 不能借后台更新顺序代替最近讨论对象，不能因线索放宽权限 |
+| H05、H15 | 相同查询命中缓存，第二个来源为空，下一步只能调用首个来源，继续发现被拒。仅挂载、只发现、发现后读、直接读的业务次数依次为 0、0、1、1，旧进度和[实时及重连界面](../../apps/mobile/test/private-step-review.test.mjs)成功步骤为 0、1、2、1 | 本地发现会抬高已办步骤数，多来源仍可能漏读 |
+| H11～H14、S107～S115 | [隔离监测](../../packages/bot-runtime/test/cet090-fixture.mjs)区分请求、预览、决定、消费和业务出口。静态下脚本强制派发，「我就问问，不用执行」仍触发一次预览和确认卡，拒绝后执行零次。真实脱卡后 S112 强制保存记忆可抵达被测试拦截的存储入口，原卡仍待决 | 独立临时库对照中，静态 S001、S109、S112 可实际写入记忆，S001、S112 还可修改或删除已有未锁定条目。旧动态冷轮的拒绝不覆盖暖轮。两档在先前有派发线索时，S001、S109、S112、S115 均可被强制开卡，有定时线索时 S001 也可开定时卡。未注册工具被拒只能证明不可用 |
+| H17、H18 | [离线脚本](../../packages/bot-runtime/test/cet090-bench.mjs)用同一模型比较静态、旧动态和试用三组，每组 8 场景各 3 次。冷问候首步定义数 14、0、0，序列化字节 8759、2、2。16 个模拟 MCP 来源下大目录开闭各 16、0、0。多来源脚本读 2、0、0，后两组各拒绝 2 次。未声明提供方均回到静态 | 试用命中仍按旧路由。未验证真实供应商、费用、跨机延迟、配置热加载或端上体验 |
+| S004、S017、S020、S021、S085、S097、S098 | [三次同号查证](../../packages/bot-runtime/test/cet066-dispatch-followup.test.mjs)从受理运行、结轮待核实到该轮成功。无任何文件也能发出「电脑任务已完成」的旧文案。[协调账本](../../packages/bot-runtime/test/p4-ledger.test.mjs)拒绝缺证和冲突的终态，[完整清单](../../packages/bot-runtime/test/timeline-observer.test.mjs)仍需复核 | 旧回执会夸大完成程度。核实本轮执行、原目标所有要求和同版交付物须分别举证，观察记录不能代替权威终态 |
+| S018、S097、S099、S100 | 独立内存账本对照给[配置查证](../../packages/bot-runtime/src/dispatch-config-service.ts)注入通过回包校验的合成记录。K1 先报告文件，再传空清单时原引用仍可解析。换成 K2 并传匹配成功但无实际调用和文件的冲突包，仍沿用 K1 引用和文件。若后续查证失败，返回状态为 `offline`，旧提示摘要仍列成功与文件，未列新鲜度 | 每组只模拟打开、发送各一次。尚未证明真实宿主会发出该冲突包。历史事实与当前查证需分开，不得跨运行引用证据 |
+| S009～S012、S018、S033～S040 | [工作台文件](../../packages/dsh-mobile-bridge/test/files.test.mjs)在两机同名同坐标、版本替换和在途撤权下分别验证。普通 [Bot 通道](../../packages/dsh-mobile-bridge/test/bot-dsh.test.mjs)不开放文件读取。[聊天附件](../../packages/bot-runtime/test/attachment-content.test.mjs)可提取获准 CSV，拒绝替换、失权和超限，XLSX、DOCX 不能直接提取 | 还没有跨机原列表引用与正文查证闭环。不得用名称、文件声明或 App 打开成功代替模型获权读取 |
+| S065 | [任务中心](../../apps/mobile/test/cet031-home-tasks.test.mjs)在模拟 1 秒显示一台的两条结果，另一台在模拟 8 秒超时后仍保留已知项。近期派发提示取五笔后再过滤权限，可见第六笔仍会漏掉 | 仅验证部分来源投影与提示范围。未验证跨机查询的端到端延迟或完整性 |
+| S124 | [普通停止](../../packages/bot-runtime/test/p3-dispatch.test.mjs)在 K1 预览、K2 替换后仍向同一会话发送停止。Bridge 只接受会话号，受理后旧 Runtime 返回 `stopped: true` | 不能保证只停 K1，也不能据受理声称已终止。须回工作台另核当前运行 |
+| S128 | [原决定重放及新一轮强制请求](../../packages/bot-runtime/test/p4-dispatch.test.mjs)使用回环连接和 Bridge 替身。T30 重连按原号补读，不补发。S128 隔离后台扫描后，旧同步或独立首卡、静态或动态四组均未主动查原号，出现新卡，拒绝后总共仅发送一次。新配置 [T22](../../packages/bot-runtime/test/nl-dispatch-e2e.test.mjs)命中未知项时返回原任务 | 另一次隔离对照模拟批准第二张卡，四组合分别覆盖续发与新建，均发送两次，使用两个不同的请求号，四组新建各创建两次。第二次执行需要再次确认。新配置对照的保护不能推广到普通路径 |
+
+第一轮 `pnpm verify` 在 Gateway 因缺少 Chromium Headless Shell 1255 中断。临时空配置的 Google Chrome 159.0.8154.113 下单独复跑 `pnpm test:gateway` 通过 538 项、跳过 3 项。`pnpm test:bot` 通过 2493 项、跳过 3 项，[两项导航断言](../../packages/bot-runtime/test/browser-policy.test.mjs)失败，均要求浏览器拒绝 `chrome://version`。随后用锁定的 Headless Shell 159.0.8154.6（修订 1255）复验受影响的 Gateway 12 个文件 132/132、Bot 浏览器 8/8 及回环交付 1/1。第一轮十套分次核对共 8235 项通过、45 项条件跳过，未取得一次完整 `pnpm verify` 通过的结果。`pnpm docs:check`、`pnpm release:check`、`git diff --check` 均通过。
+
+第一轮仅记录修正前的风险。当前来源、授权、版本和降级条件见[工作查证的证据边界](../bot/architecture.md#工作查证的证据边界)。
+
 ## CET-031 和 CET-084
 
 2026-12-29，工作树基于 `master` 的 `feda7cc84500026ed7fcdbc5a135784292da2bf3`，与当时远端一致。基线 App 为 0.7.17（43），本机已有未提交的 0.7.18（44）调整，沿用本机版本。已加载的 DSH 0.4.0-rc.1 挂载 Bridge 2.1.0，安装包的 Bridge 入口和工作区编译文件与同版本基线的内容摘要不同。以下是开发树证据，运行中的插件没有更新。

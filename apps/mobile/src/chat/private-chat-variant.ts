@@ -2,6 +2,8 @@ import type { KeyValueStore } from "../contracts/storage.ts";
 
 // Expo inlines these exact property accesses. Invalid explicit values fail closed.
 const allowed = (flag: string | undefined) => flag === undefined || flag === "1";
+export const WORK_LOOKUP = allowed(process.env.EXPO_PUBLIC_CETUS_WORK_LOOKUP);
+export const TOOL_TRACE = allowed(process.env.EXPO_PUBLIC_CETUS_TOOL_TRACE);
 export const privateChatBuild = {
   chat: allowed(process.env.EXPO_PUBLIC_CETUS_PRIVATE_CHAT_V2),
   actions: allowed(process.env.EXPO_PUBLIC_CETUS_REPLY_ACTIONS),

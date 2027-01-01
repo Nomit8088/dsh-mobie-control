@@ -2,6 +2,7 @@ import { memo, useCallback, useSyncExternalStore } from "react";
 import { Pressable, Text, View } from "react-native";
 import type { BotPrivateStep } from "@dsh-mobile/protocol";
 import type { BotStore } from "../../store/bot-store.ts";
+import { DISPATCH_PREVIEW_STEP, STOP_REQUEST_STEP } from "../../store/private-steps.ts";
 import { AlertCircleIcon, ChevronDownIcon, ClockIcon, HandIcon, QuestionCircleIcon, StopIcon, SuccessIcon, SyncIcon } from "./icons.tsx";
 import { text } from "./Primitives.tsx";
 import { useCodexColors, useCodexFonts } from "./tokens.ts";
@@ -9,6 +10,16 @@ import { useCodexColors, useCodexFonts } from "./tokens.ts";
 const status = {
   preparing: "准备中", running: "进行中", succeeded: "已完成", failed: "失败", waiting: "等待确认", stopped: "已停止", unknown: "待核实",
 };
+
+function stepStatus(step: BotPrivateStep) {
+  if (step.label === "调用工具" && step.state === "succeeded") return "已记录";
+  if (step.label === STOP_REQUEST_STEP) {
+    if (step.state === "succeeded") return "请求已处理，是否停止待核实";
+    if (step.state === "stopped") return "请求已取消或被拒绝";
+  }
+  if (step.label === DISPATCH_PREVIEW_STEP && step.state === "succeeded") return "";
+  return status[step.state];
+}
 
 type StepProps = { step: BotPrivateStep; turnId: string; store: BotStore };
 
@@ -49,14 +60,16 @@ export const Step = memo(function Step({ step, turnId, store }: StepProps) {
   return <View style={{ flexDirection: "row", alignItems: "center", gap: 8, minHeight: 32, flexWrap: "wrap" }}>
     <StepStateIcon state={step.state} />
     <Text style={text(fonts.small, { color: step.state === "running" ? tone : colors.text, weight: step.state === "running" ? "600" : "400", flex: 1 })}>
-      {step.label}
+      {step.label === "调用工具" ? "操作记录（用途未区分）" : step.label}
     </Text>
-    <Text style={text(fonts.tiny, { color: tone })}>{status[step.state]}</Text>
+    <Text style={text(fonts.tiny, { color: tone })}>{stepStatus(step)}</Text>
     {step.retryable && <RetryRead step={step} turnId={turnId} store={store} />}
   </View>;
 });
 
-export const PrivateSteps = memo(function PrivateSteps({ store, turnId, messageId }: { store: BotStore; turnId?: string; messageId?: string }) {
+export const PrivateSteps = memo(function PrivateSteps({ store, turnId, messageId, inline }: {
+  store: BotStore; turnId?: string; messageId?: string; inline?: boolean;
+}) {
   const id = turnId ?? store.getSnapshot().active?.privateOperations?.find(op => op.source.sourceMessageId === messageId)?.source.turnId ?? "";
   const source = store.privateSteps;
   const group = useSyncExternalStore(useCallback(fn => source.subscribe(id, fn), [source, id]), () => source.get(id));
@@ -64,18 +77,26 @@ export const PrivateSteps = memo(function PrivateSteps({ store, turnId, messageI
   const fonts = useCodexFonts();
   if (!group?.steps.length) return null;
   const { steps, total, expanded } = group;
-  const current = steps.find(s => s.state === "waiting") ?? [...steps].reverse().find(s => s.state !== "succeeded") ?? steps[steps.length - 1]!;
+  const issue = steps.find(s => s.state === "waiting") ?? steps.findLast(s => s.state === "failed" || s.state === "unknown"
+    || s.state === "stopped" || s.label === STOP_REQUEST_STEP || s.label === DISPATCH_PREVIEW_STEP);
+  if (inline && !issue) return null;
+  const current = issue ?? steps.findLast(s => s.state !== "succeeded") ?? steps[steps.length - 1]!;
   const count = steps.filter(s => s.state === "succeeded").length;
   const allDone = count === total && current.state === "succeeded";
   const partial = total > steps.length;
-  const summary = allDone && !partial ? `已完成 ${total} 项操作` : `${current.label} · ${status[current.state]}`;
+  // Legacy ledgers used the same generic label for discovery and real calls.
+  const ambiguous = steps.some(s => s.label === "调用工具");
+  const summary = current.label === STOP_REQUEST_STEP && current.state === "succeeded" ? stepStatus(current)
+    : current.label === DISPATCH_PREVIEW_STEP && current.state === "succeeded" ? current.label
+    : ambiguous && !issue ? "操作记录" : current.label === "调用工具" ? `操作记录 · ${stepStatus(current)}`
+    : allDone && !partial ? `已完成 ${total} 项操作` : `${current.label} · ${stepStatus(current)}`;
   return <View>
     <Pressable accessibilityRole="button" accessibilityState={{ expanded: !!expanded }}
-      accessibilityLabel={`${summary}，${partial ? `显示 ${steps.length} 步` : `已完成 ${count} 步`}，共 ${total} 步`} onPress={() => source.toggle(id)}
+      accessibilityLabel={ambiguous ? summary : `${summary}，${partial ? `显示 ${steps.length} 步` : `已完成 ${count} 步`}，共 ${total} 步`} onPress={() => source.toggle(id)}
       style={{ minHeight: 44, flexDirection: "row", alignItems: "center", gap: 7 }}>
       <StepStateIcon state={current.state} />
       <Text numberOfLines={1} style={text(fonts.small, { flexShrink: 1, color: colors.textSecondary, weight: "500" })}>{summary}</Text>
-      {!allDone ? <Text style={text(fonts.tiny, { color: colors.textSecondary })}>{partial ? `共 ${total} 步` : `${count}/${total}`}</Text> : null}
+      {!allDone && !ambiguous ? <Text style={text(fonts.tiny, { color: colors.textSecondary })}>{partial ? `共 ${total} 步` : `${count}/${total}`}</Text> : null}
       <View style={{ transform: [{ rotate: expanded ? "180deg" : "0deg" }] }}>
         <ChevronDownIcon size={12} color={colors.textSecondary} />
       </View>

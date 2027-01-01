@@ -2,7 +2,7 @@ import { type BotAuthEpoch, type BotConnectorTarget, type BotGoogleConnectionReq
 import type { BotSessionActor } from "./admission.ts";
 import { type ConnectorAccessAdapter, type ConnectorAccessService, type ConnectorExecutionSnapshot, type ConnectorScene } from "./connector-access.ts";
 import type { SpaceToolGate } from "./engine/space-tools.ts";
-import { type GoogleCalendarEventMeta, type GoogleDriveFileMeta } from "./google-api.ts";
+import { type GoogleCalendarEventMeta, type GoogleCalendarRange, type GoogleDriveFileMeta } from "./google-api.ts";
 import type { BotGoogleStore } from "./google-store.ts";
 export declare const GOOGLE_DEFAULT_TARGET: BotConnectorTarget;
 export interface BotGoogleOptions {
@@ -130,5 +130,8 @@ export declare class BotGoogleConnections {
     /** Pure-read Drive metadata inspection for resource scope enforcement & update version checks. */
     inspectDriveFile(actor: BotConnectorActor, fileId: string, assertAccess: () => void, options?: Pick<BotConnectorExecutionOptions, "signal" | "spaceGate">): Promise<GoogleDriveFileMeta | null>;
     execute(session: BotSessionActor, request: BotGoogleToolRequest, signal: AbortSignal): Promise<import("./google-api.ts").GoogleItem[]>;
-    executeForActor(actor: BotConnectorActor, input: BotGoogleToolRequest, assertAccess: () => void, options?: BotConnectorExecutionOptions): Promise<import("./google-api.ts").GoogleItem[]>;
+    executeForActor(actor: BotConnectorActor, input: BotGoogleToolRequest, assertAccess: () => void, options?: BotConnectorExecutionOptions & {
+        range?: GoogleCalendarRange;
+        requireComplete?: boolean;
+    }): Promise<import("./google-api.ts").GoogleItem[]>;
 }

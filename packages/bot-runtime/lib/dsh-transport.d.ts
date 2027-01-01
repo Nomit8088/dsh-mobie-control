@@ -2,6 +2,8 @@ import { type ConnectionOptions, type TLSSocket } from "node:tls";
 import { type BotDispatchRoute } from "@dsh-mobile/protocol";
 export interface DshSocket {
     readonly observeAdvertised?: boolean;
+    readonly workObserveAdvertised?: boolean;
+    readonly workDetailAdvertised?: boolean;
     readonly timelineAdvertised?: boolean;
     readonly configAdvertised?: boolean;
     readonly knowledgeAdvertised?: boolean;

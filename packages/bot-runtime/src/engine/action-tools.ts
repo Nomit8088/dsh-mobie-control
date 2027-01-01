@@ -4,15 +4,16 @@ import { flattenDshActionBranches, getDshActionBranches } from "../capabilities/
 import { BOT_GOOGLE_READ_ONLY_ACTIONS } from "../capabilities/search.ts";
 import { BOT_MAIL_READ_ONLY_ACTIONS } from "../mail-connections.ts";
 import { issueRequest, type ReplyIssue } from "../reply-action-read.ts";
+import { ordinaryStopIntent } from "./stop-policy.ts";
 import { gitlabReadToolInputSchema } from "../gitlab-api.ts";
-import { advice, connectorDomains, connectorOf, explicitDispatchNegated, historyRequest, instructionOf, negated, ordinaryCardRequest, pendingConsent, progressQuestion, readRequest, requestedRoute, turnIntent, type TurnIntent } from "./turn-intent.ts";
+import { advice, connectorDomains, connectorOf, historyRequest, instructionOf, negated, ordinaryCardRequest, pendingConsent, privateWritePolicy, progressQuestion, readRequest, requestedRoute, turnIntent, type TurnIntent } from "./turn-intent.ts";
 
 type Tools = Record<string, any>;
 type Hint = { scope: string; intent: TurnIntent; target: ReturnType<typeof targetOf>; expires: number; remaining: number };
 type ComputerHint = { scope: string; expires: number; remaining: number };
-type RouteContext = { pendingDispatchContext?: string; dispatchContextSummary?: string; mcpServerId?: string; handoff?: boolean };
+type RouteContext = { pendingDispatchContext?: string; dispatchContextSummary?: string; mcpServerId?: string; handoff?: boolean; scoped?: boolean; allowTool?: (name: string) => boolean };
 type Domain = ReturnType<typeof connectorDomains>[number] | "dsh_ordinary" | "web" | "schedule" | "mcp";
-type Domains = { scope: string; expires: Map<Domain, number>; mcpServerId?: string; dispatch?: boolean };
+type Domains = { scope: string; expires: Map<Domain, number>; mcpServerId?: string };
 
 function ownerOf(scope: string) {
   return scope.startsWith("[") ? JSON.stringify(JSON.parse(scope).slice(0, 3)) : scope;
@@ -157,7 +158,7 @@ function ordinaryDshTools(
       out,
       "bot_dsh_stop",
       ["stop"],
-      "Confirm stopping a running DSH turn only when clearly asked.",
+      "Only request a stop for the explicitly selected session's current execution. Acceptance does not prove it stopped.",
       target,
       host,
     );
@@ -204,7 +205,7 @@ function dshTools(tools: Tools, intent: TurnIntent, text: string, target: Return
     case "stop":
       if (route === 'personal' || /暂停队列|停止回复|停止\s*Bot/iu.test(text)) break;
       if (!target.hostId || !target.sessionId) read("list_sessions");
-      add("bot_dsh_stop", ["stop"], "Confirm the exact session before stopping it.");
+      add("bot_dsh_stop", ["stop"], "Confirm the exact session. Acceptance of the stop request does not prove execution stopped.");
       break;
     case "continue": case "create": case "dispatch": {
       const workspace = intent === "create" && /(?:工作区|worktree|工作树|workspace|项目|\bproject\b)/iu.test(text) && !/会话|任务|session|task/iu.test(text);
@@ -293,14 +294,14 @@ function readOnlyConnectorTool(id: string, tool: any) {
 
 const CONNECTOR_WRITE_VERB_RE = /发送|发一封|创建|新建|删除|更新|标记|写入|修改|改动|改到|改为|改成|改期|调整|推迟|提前|顺延|延后|挪到|移到|重设|改时间|变更|\b(send|create|delete|update|edit|modify|reschedule|move)\b/iu;
 
-function connectorTools(tools: Tools, text: string, discovery: boolean, service = connectorOf(text)) {
+function connectorTools(tools: Tools, text: string, discovery: boolean, service = connectorOf(text), currentWritesFiltered = false) {
   const out: Tools = {};
   const clean = instructionOf(text);
-  const write = !discovery && !negated.test(text) && !readRequest.test(text) && !advice.test(text)
+  const write = !discovery && (currentWritesFiltered || (!negated.test(text) && !readRequest.test(text) && !advice.test(text)
     && !pendingConsent(text)
     && !/先讨论|暂不|只读|[?？]|是否|能否|可否|吗|如果|假如|假设|评估|风险|示例|举例|解释|翻译/u.test(text)
     && clean.split(/[，,。；;\n]|然后|接着|随后|顺便/u).some(part => connectorOf(part) === service
-      && !/派发|工作区|会话|定时任务/u.test(part) && CONNECTOR_WRITE_VERB_RE.test(part));
+      && !/派发|工作区|会话|定时任务/u.test(part) && CONNECTOR_WRITE_VERB_RE.test(part))));
   const googleSub = service === "google"
     ? (/日历|日程|calendar/iu.test(clean) ? "calendar" : /gmail/iu.test(clean) ? "gmail" : /云盘|drive/iu.test(clean) ? "drive" : undefined)
     : undefined;
@@ -438,7 +439,7 @@ export class ActionTools {
     const previous = this.domains.get(ownerOf(scope));
     if (previous?.scope !== scope || COMPUTER_HINT_RESET_RE.test(text)) return;
     const expires = new Map([...previous.expires].filter(([, until]) => until > now));
-    if (expires.size) return { scope, expires, dispatch: expires.has("dsh_ordinary") && previous.dispatch,
+    if (expires.size) return { scope, expires,
       mcpServerId: expires.has("mcp") ? previous.mcpServerId : undefined };
   }
 
@@ -491,18 +492,14 @@ export class ActionTools {
       if (domain === "dsh_ordinary") {
         if (intent === "clarify" || intent === "stop" || (!card && (selected.bot_computer_exec || hasSelectedGuiTool(selected)))) continue;
         const explicit = !!selected.bot_dsh_dispatch || card;
-        const reuse = (pending || (state.dispatch && (summary || !dsh))) && !negated.test(text) && !advice.test(text)
-          && !pendingConsent(text) && intent !== "deferred";
-        const suppress = explicitDispatchNegated.test(text) || /先(?:讨论|聊|沟通|商量)|暂不|不派发|只(?:讨论|聊|看|查|做检查)|仅(?:查看|查询|讨论)|^(?:请)?只读|(?:不要|别|不许|不准|禁止|无需|勿)[^，,。；;\n]{0,30}(?:改派|建个?任务|派发|新开|开会话)/u.test(text);
         // The same read family covers preflight, running tasks and explicit requests for live details.
         family = ordinaryDshTools(tools, text, target, hosts);
         delete family.bot_dsh_stop;
         delete family.bot_dsh_environments;
-        if (!(explicit || reuse) || suppress || family.bot_dsh_dispatch?.requireApproval !== true) {
+        if (!explicit || family.bot_dsh_dispatch?.requireApproval !== true) {
           delete family.bot_dsh_dispatch;
           delete selected.bot_dsh_dispatch;
         }
-        if (current.has(domain)) state.dispatch = !!family.bot_dsh_dispatch;
       } else if (domain === "web") {
         for (const id of ["bot_web_search", "bot_read_public_url"]) if (tools[id]) family[id] = tools[id];
       } else if (domain === "schedule") {
@@ -543,19 +540,19 @@ export class ActionTools {
 
   project(tools: Tools, text: string, scope: string, dynamic: boolean, discoveryQuery?: string, allowedHosts?: ReadonlySet<string>, context: RouteContext = {}) {
     const discovery = discoveryQuery !== undefined;
+    const allow = context.allowTool ?? privateWritePolicy(text, !!context.pendingDispatchContext?.trim());
+    const hasPersonal = Boolean(tools.bot_dsh_personal);
+    const hasResolver = Boolean(tools.bot_resolve_execution_target);
     const instruction = instructionOf(text);
+    tools = Object.fromEntries(Object.entries(tools).filter(([id, tool]) => allow(id)
+      && (!discovery || (!tool.requireApproval && id !== "bot_dsh_personal"))));
     const query = discoveryQuery ?? instruction;
-    let intent = turnIntent(query, discovery);
+    let intent: TurnIntent = !discovery && !context.scoped && ordinaryStopIntent(text) === "session" ? "stop" : turnIntent(query, discovery);
     // A discovery query comes from the model and cannot override an explicit user target.
     let target = targetOf(instruction);
     const owner = ownerOf(scope);
-    const hasPersonal = Boolean(tools.bot_dsh_personal);
-    const hasResolver = Boolean(tools.bot_resolve_execution_target);
     if (!dynamic && !discovery && !hasPersonal && !hasResolver) {
-      // Default static approval-gated mode (A2A collaborator + daily/project assistant):
-      // mount authorized read-only and confirmation-gated tools (including ordinary DSH tools)
-      // directly from authorization facts rather than regex-gating natural language, while keeping
-      // unapproved external write connectors read-only unless explicitly requested.
+      // Static mode retains authorized reads across domains after filtering current writes.
       this.hints.delete(owner);
       this.computerHints.delete(owner);
       const selected: Tools = intent === "connector" ? connectorTools(tools, query, false) : {};
@@ -599,8 +596,12 @@ export class ActionTools {
       }
     }
     const selected = intent === "ambiguous" && (dynamic || discovery) ? {}
-      : intent === "connector" ? connectorTools(tools, query, discovery)
+      : intent === "connector" ? connectorTools(tools, query, discovery, undefined, !context.scoped)
       : intent === "external" ? externalTools(tools, query, discovery) : dshTools(tools, intent, query, target, allowedHosts);
+    if (ordinary && !context.scoped) {
+      // Only directives that passed the trusted current-turn filter remain available.
+      for (const id of ["bot_memory_save", "bot_memory_update", "bot_memory_delete"]) if (tools[id]) selected[id] = tools[id];
+    }
     // Discovery text is model-generated and must not promote a local Computer
     // capability that the user's instruction did not request.
     const selectedComputer = computerTools(tools, instruction, intent, hasComputerHint);

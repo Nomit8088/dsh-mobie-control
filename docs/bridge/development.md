@@ -65,6 +65,14 @@ RC1 在首轮 `turn/start` 前保持 `blank: true`。新建会话已经取得 ID
 
 Bot 进度回答必须优先使用[时间线进度规范](../shared/timeline-progress.md)。当前 `session/timeline/get` 返回树、任务、讨论和报告，但没有宿主 ETA、Timeline revision、`timeline_pull` 结果或事件游标。Bridge 不得根据工作台 UI 的粗略剩余时间公式向 Bot 伪造 ETA。
 
+[普通原号观察](../../packages/dsh-mobile-bridge/src/dispatch-observation.ts)发送时登记工作区和环境摘要。读[清单扩展](../shared/protocol.md#工作查证只读契约)须核对原授权、独占所有者、可见会话、原环境和稳定落盘快照。[清单核验](../../packages/dsh-mobile-bridge/src/work-observation.ts)要求该轮只有对应用户消息，`timeline_tasks` 调用、变化凭据、成功回执与当前树一致，有效叶全部完成。空变化、后来开轮或重开不再给清单。运行 `node --test packages/dsh-mobile-bridge/test/work-observation.test.mjs` 前先构建协议与节点。回环用合成宿主事件和隔离授权，真实宿主另验。
+
+### 原件与本人待办核验
+
+[原轮待办](../../packages/dsh-mobile-bridge/src/work-pending.ts)需要所有者就绪、当前提醒可核、原工具与原轮相符且尚无处理结果。缺宿主原生到期字段时只在有效提醒窗口内提供证据。文本目标只接受指定单行内容新建成功、随即完整读回且相符的两份工具回执。后续开轮、额外交付、未决或证据冲突时不提供该结论。
+
+[文件核验](../../packages/dsh-mobile-bridge/src/work-original-files.ts)复用已声明的 `present` 坐标和工作台文件描述符检查。仅支持工作区根目录中每件不超过 256 KiB 的 UTF-8 订单 CSV，或一表加一份 TXT 或 Markdown。完整解析唯一订单号列，按后续重复行计数。报告须有唯一明确的末行结论。无报告只限当次完整的单件交付清单。版本从首次核验起固定，声明没有保存发布时字节。按[协议](../shared/protocol.md#本人待办和原入口)检查新旧连接，运行 `node --test --test-concurrency=1 packages/dsh-mobile-bridge/test/work-*.test.mjs`。
+
 ## 派发前核对模型与思考强度
 
 在 DSH Web 的「插件」中打开 `@dsh-mobile/bridge` 配置页。保存后重启当前 DSH 实例，Bridge 在启动时读取这两个开关。已安装的旧版插件需要先更新到带有这些字段的构建。

@@ -12,6 +12,11 @@ import {
   BotError,
 } from "@dsh-mobile/protocol";
 import { BotLedger } from "../lib/ledger.js";
+import { PrivateService } from '../lib/private-service.js';
+import { evaluateWork } from '../lib/work-evidence.js';
+import { WorkReader } from '../lib/work-read.js';
+import { digestApproval } from '../lib/pending-action.js';
+import { access as workAccess } from './cet080-fixture.mjs';
 import { ConnectorAccessService } from "../lib/connector-access.js";
 import { BotGoogleConnections } from "../lib/google-connections.js";
 import {
@@ -220,7 +225,7 @@ function createHarness(t, opts = {}) {
     access,
   );
 
-  const sessionA = makeSession("bot_a");
+  const sessionA = makeSession("bot_a", opts.accountId, opts.nodeId);
   const sessionB = makeSession("bot_b");
 
   async function applyPolicy(session, policy, oauthCode = "code_write") {
@@ -460,6 +465,114 @@ test("G08/G09/G10: Calendar write enforces split actions, If-Match 412, recurren
   );
   assert.equal(h.counts().patchCount, 1, "HTTP 412 MUST NOT retry");
   h.setForcePatchStatus(null);
+});
+
+async function receiptHarness(t) {
+  const owner = workAccess('bot_a');
+  const h = createHarness(t, owner.context), s = h.sessionA;
+  const { ledger, now } = h;
+  const policy = { service: 'calendar', actions: ['search', 'read', 'create_event'], resource: { kind: 'primary' }, groupRead: false, scheduleRead: false };
+  await h.applyPolicy(s, policy);
+  const { threadId } = ledger.threads.ensureMainThread(s.botId, s.accountId, now());
+  ledger.setGrantStatus(s.botId, s.accountId, 'enabled', 1, now());
+  ledger.spaces.threadScope(s.botId, s.accountId, threadId);
+  s.context.threadsSummary = { activeThreadId: threadId };
+  s.scope.threadId = threadId;
+  const service = new PrivateService({ ledger, connectorAccess: h.access, now, admission: {
+    privateChatEnabled: () => true, checkRuntimeAccess: () => ({ allowed: true }), checkAccountBotAccess: () => ({ allowed: true }),
+  } }, { visible: (_, owner) => owner.threadId === threadId });
+  const source = service.workSource(s);
+  const page = () => source.page({ access: { threadId, spaceId: null, loginSessionId: s.loginSessionId },
+    need: 'recap', now: now(), allows: (id, epoch) => id === 'bot-local' && epoch === 1 });
+  const tool = createGoogleCalendarWriteTool({ scope: s.scope, ledger, signal: new AbortController().signal, now,
+    calendarWrite: { allowedActions: ['create_event'],
+      resolveSnapshot: action => h.google.resolveSnapshotForActor(s, 'calendar', action, () => {}, 'primary', 'private'),
+      executeWrite: (req, opts) => h.google.executeForActor(s, req, () => {}, { signal: opts.signal, scene: 'private',
+        resourceId: 'primary', approvedSnapshot: opts.approvedSnapshot, beforeOutbound: opts.beforeOutbound }) } });
+  const args = { action: 'create_event', calendarId: 'primary', summary: '隔离讨论',
+    start: '2026-05-04T10:00:00+08:00', end: '2026-05-04T11:00:00+08:00' };
+  return { h, s, ledger, now, policy, args, tool, page, source, owner };
+}
+
+test('原日历回执按实批实发结算该操作，未知只查本地原记录，撤权后不再可见', async t => {
+  const { h, s, ledger, now, policy, args, tool, page } = await receiptHarness(t);
+  const prepared = await tool.prepareConnectorApproval(args, 'create');
+  const { confirmId, card } = h.registerTurnAndCard(s, 'day_turn', 'create', prepared, digestApproval(args, prepared.binding));
+  assert.deepEqual(page().rows, []);
+  ledger.consumeConfirmation({ ...s.scope, confirmId, turnId: card.turnId, toolCallId: 'create', argsDigest: card.argsDigest,
+    approved: true, grantScope: 'once', now: now() });
+  const result = await tool.execute(args, { agent: { toolCallId: 'create' },
+    claimOutbound: rec => ledger.privateRecords.claimLiveOutbound(card.turnId, 'create', now(), rec) });
+  assert.equal(result.ok, true);
+  ledger.privateRecords.liveExecution(card.turnId, 'create', 'unknown', now());
+  const read = () => evaluateWork(page().rows[0], [], now(), false);
+  assert.equal(read().finishedAt, undefined);
+  assert.match(JSON.stringify(read().item), /原号回执待核实/);
+  const verified = await reconcileConnectorWrite({ connectorAccess: h.access, google: h.google }, s, prepared.connectorBinding,
+    () => {}, new AbortController().signal);
+  assert.equal(verified, 'succeeded');
+  h.advance(100);
+  ledger.privateRecords.execution(confirmId, verified, now());
+  const calls = h.counts();
+  assert.equal(read().finishedAt, undefined, '重核日不是完成日');
+  assert.equal(read().settled, true);
+  assert.deepEqual(page().rows[0].events.map(e => e.kind), ['operation']);
+  assert.match(JSON.stringify(read().item), /仅此项操作已完成/);
+  assert.equal(read().item.goal, 'unverified');
+  assert.equal(calls.postCount, 1);
+  assert.deepEqual(h.counts(), calls);
+  await h.applyPolicy(s, { ...policy, actions: ['search', 'read'] });
+  assert.deepEqual(page().rows, []);
+});
+
+test('逐笔原卡和隔离日历回执跨页统计，未执行不计成功，核实操作不结算上层委托', async t => {
+  const { h, s, ledger, now, args, tool, page, source, owner } = await receiptHarness(t);
+  owner.context.leaseExpiresAt = owner.context.policyExpiresAt = now() + 60000;
+  owner.loginSessionId = s.loginSessionId;
+  const frames = [], signal = new AbortController().signal;
+  const reader = new WorkReader(() => ({ access: owner, completeSources: [source.id],
+    hosts: [{ hostId: 'bot-local', grantEpoch: 1, label: '本话题', actions: ['recap'] }] }), [source], now,
+    (_conn, _device, frame) => { frames.push(frame); });
+  t.after(() => reader.close());
+  async function count(total, succeeded) {
+    const calls = h.counts();
+    assert.equal(calls.postCount, succeeded);
+    const rows = page().rows;
+    assert.equal(new Set(rows.map(r => r.binding.originalId)).size, total);
+    assert.equal(rows.filter(r => evaluateWork(r, [], now(), false).finishedAt !== undefined).length, succeeded);
+    let cursor, seen = 0, completed = 0;
+    do {
+      const turn = reader.begin(makeOpId(), { timeZone: 'Asia/Shanghai' }, { collection: true });
+      await turn.display({ need: 'recap', period: { basis: 'assigned', day: 'today' }, ...(cursor && { cursor }) }, signal);
+      const frame = frames.at(-1);
+      assert.equal(frame.outcome, 'found');
+      assert.ok(frame.items.every(i => i.goal === 'unverified'));
+      if (!cursor) assert.match(frame.items[0].facts[0].text, new RegExp(`已查到 ${total} 项记录，其中 ${succeeded} 项有完成证据`));
+      seen += frame.items.length;
+      completed += frame.items.filter(i => i.facts?.some(f => f.text.includes('仅此项操作已完成'))).length;
+      cursor = frame.nextCursor;
+    } while (cursor);
+    assert.deepEqual([seen, completed], [total, succeeded]);
+    assert.deepEqual(h.counts(), calls);
+    t.diagnostic(JSON.stringify({ seen, completed, sends: calls.postCount, lookupWrites: 0 }));
+  }
+  for (let i = 1; i <= 51; i++) {
+    h.advance(10);
+    const turnId = `meeting_${i}`, call = `create_${i}`, input = { ...args, summary: `讨论 ${i}` };
+    const prepared = await tool.prepareConnectorApproval(input, call);
+    const { confirmId, card } = h.registerTurnAndCard(s, turnId, call, prepared, digestApproval(input, prepared.binding));
+    ledger.consumeConfirmation({ ...s.scope, confirmId, turnId, toolCallId: call, argsDigest: card.argsDigest,
+      approved: true, grantScope: 'once', now: now() });
+    if (i <= 20) ledger.privateRecords.liveExecution(turnId, call, 'not_executed', now());
+    else {
+      const result = await tool.execute(input, { agent: { toolCallId: call },
+        claimOutbound: rec => ledger.privateRecords.claimLiveOutbound(turnId, call, now(), rec) });
+      assert.equal(result.ok, true);
+      ledger.privateRecords.liveExecution(turnId, call, 'succeeded', now());
+    }
+    ledger.settleTurn(turnId, 'completed', { estimatedTokens: 0 }, now());
+    if (i === 50 || i === 51) await count(i, i - 20);
+  }
 });
 
 test("G11/G12: Revocation invalidates pending & waiting cards, crash recovery separates waiting vs running, and pure-read reconcile handles create/update/delete", async t => {

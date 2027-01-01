@@ -15,7 +15,7 @@ import {
   base64Encode,
 } from "@dsh-mobile/protocol";
 import { DISPATCH_CONFIG } from "../src/chat/private-chat-variant.ts";
-import { dispatchTaskStatus, PrivateDispatchController } from "../src/store/private-dispatch.ts";
+import { dispatchFiles, dispatchTaskStatus, PrivateDispatchController } from "../src/store/private-dispatch.ts";
 import { PrivateRequests } from "../src/store/private-requests.ts";
 import { readDeliverableFile } from "../src/store/platform-business/files.ts";
 
@@ -66,7 +66,7 @@ function loadComponent(relPath, extraModules = {}) {
     react: React,
     "react/jsx-runtime": { jsx, jsxs: jsx, Fragment: React.Fragment },
     "react-native": rn,
-    "../../store/private-dispatch.ts": { dispatchTaskStatus },
+    "../../store/private-dispatch.ts": { dispatchFiles, dispatchTaskStatus },
     "../../theme/ThemeProvider.tsx": { useTheme: () => ({ reduceMotion: true }) },
     "./Motion.tsx": { BusyIndicator: "BusyIndicator" },
     "./tokens.ts": {
@@ -123,7 +123,7 @@ test("Round 3 Issue 5: readDeliverableFile reads real temp bytes by exact (seq, 
     ["11:0", { name: "report.md", path: fileA, version: "v11", kind: "text" }],
     ["12:0", { name: "report.md", path: fileB, version: "v12", kind: "text" }],
   ]);
-  let authorized = true;
+  let authorized = true, changed = false;
   let state = { sessionId: "sess_1", caps: ["file"], fileBytes: null, preview: null };
   const active = {
     context: { mode: "exclusive" },
@@ -139,6 +139,8 @@ test("Round 3 Issue 5: readDeliverableFile reads real temp bytes by exact (seq, 
           return { name: entry.name, kind: entry.kind, inWorkspace: true, bytes: buf.length, version: entry.version };
         }
         if (method === "file/read") {
+          assert.equal(args.expectedVersion, entry.version);
+          if (changed) return { version: "replaced" };
           const offset = args.offset ?? 0;
           const length = Math.min(args.length ?? buf.length, buf.length - offset);
           const slice = buf.subarray(offset, offset + length);
@@ -176,6 +178,11 @@ test("Round 3 Issue 5: readDeliverableFile reads real temp bytes by exact (seq, 
   assert.equal(state.fileBytes.name, "report.md");
   assert.equal(Buffer.from(state.fileBytes.bytes).toString("utf8"), "CONTENT_SEQ_12_INDEX_0_DIFFERENT\n");
 
+  // A resolved declaration and a successful stat are still not proof the original version can be read.
+  host.closeFile();
+  changed = true;
+  await assert.rejects(readDeliverableFile(host, { seq: 11, index: 0 }, "preview"), { code: "file/conflict" });
+  assert.equal(state.fileBytes, null);
   authorized = false;
   await assert.rejects(readDeliverableFile(host, { seq: 11, index: 0 }, "preview"), /permission\/denied/);
 });
@@ -297,6 +304,7 @@ test("Round 3 Issue 6: mounted DispatchSheet & TaskReceipt drive target reselect
   ctrl.ingestTasks([{
     dispatchId: "dp_1", attemptId: "att_1", sendRequestId: `bot_${"0".repeat(32)}`,
     source: previewBase.source, target: previewBase.target, revision: 1, title: "Task 1",
+    runId: "run", boundSessionId: "s1", evidenceRef: "evidence",
     hostName: "Mac Mini", workspaceName: "Cetus", origin: "host_default", statusText: "ok",
     actualTruncated: true,
     requested: { provider: "openai", model: "m1", effortMode: "explicit", reasoningEffort: "low" },

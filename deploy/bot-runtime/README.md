@@ -35,6 +35,34 @@ CET-078 开发树增加[独立本机向导](../../packages/bot-runtime/src/perso
 3. **单写者约束**：`ledger.sqlite` 与 `mastra.sqlite` 均使用本地 SQLite WAL，同一数据卷严禁多副本并发写入（`replicas: 1`）。
 4. **零敏感信息外泄**：Bot 系统提示词（`systemPrompt`）与模型供应商 API Key 仅存放于 Bot 节点本地 `/etc/cetus-bot/` 与本地环境变量中，绝不上传至 Gateway。
 
+## 托管私聊的只读调度
+
+普通托管私聊默认协商工作查证、只读服务和按需技术详情。使用默认值时，`bots.json` 不用添加 `readToolTrial`，App 无需额外构建变量。群聊、定时任务、独立扫码和受限空间不接入这条路径。升级前核对以下范围。
+
+- **模型**。主模型须在当前可用目录和授权内，支持工具调用，至少有两步预算。节点使用已声明提供方的 `chat` 或 `responses` 接口，省略 `api` 按 `chat`。已知不支持工具的模型在本地 `models` 对应项设置 `supportsTools: false`。设为 `true` 不能绕过权限或接口限制，也不保证供应商调用成功。
+- **旧配置**。`readToolTrial.botIds` 仅兼容解析，原有效名单不再限制哪些 Bot 可用。不要依赖该名单隔离用户。`enabled` 未显式关闭时，空 `botIds` 会导致校验失败。`adapters` 和 `toolModels` 可省略，显式配置时仍按接口和完整模型 ID 取交集，任一空数组均拒绝该只读路径。原 `p2` 配置、账号和资源授权继续生效。
+- **服务**。日历、Gmail 和 QQ 邮箱按原服务、动作与资源权限接入，无需电脑或派发权限。GitLab 还需本人在[手机连接设置](../../docs/app/usage.md#私聊工作查证)中单独确认项目，缺陷统计另需标签。[并发和收尾预算](../../docs/bot/architecture.md#同步读取取消与收尾预算)无需新增配置。缺少并发声明时串行。
+- **电脑**。查电脑任务仍需平台派发权限、单 Bot 开关、逐机授权和实际协商。`dshDispatch.coordView` 和 `taskPush` 默认随派发启用，显式 `false` 继续生效。跨话题、计划和独立待确认仍分别受 `coordTopics`、`coordPlan` 和 `pendingDispatch` 控制。
+
+### 停用与恢复
+
+整体停用时，在原节点配置中将 `readToolTrial.enabled` 设为 `false`，保留已有的模型限制等其他字段。没有该配置时可合并以下片段。
+
+```json
+{"readToolTrial":{"enabled":false}}
+```
+
+按原部署方式重启节点并重新连接手机。总开关关闭工作查证、只读调度、扩展跟进和技术详情。若要恢复，移除 `enabled: false` 或改为 `true`，重启并重新协商。删除整个 `readToolTrial` 会恢复默认启用并移除其中的限制。单项停用可用以下设置。
+
+- `readToolTrial.workFollow: false` 只停用[工作跟进](../../docs/bot/architecture.md#工作跟进与恢复)。缺省开启时，仍须协商工作查证、协调视图和任务推送，有原题有效订阅且本人明确要求跟进。恢复后需重新提出跟进。
+- `privateChat.toolTrace: false` 只停用[按需技术详情](../../docs/shared/protocol.md#按需技术详情)。缺省随私聊记录启用，需新版私聊、原账号权限和原连接接受。详情只在点按时读取，不持久保存。手机也可用[构建变量](../../docs/app/development.md#新版私聊开关)独立关闭。
+
+工作查证按原权限读取协调事项、配置派发、已批准的连接器操作回执以及节点原生浏览器交付物。原号清单还需 Bridge 协商[观察扩展](../../docs/shared/protocol.md#工作查证只读契约)。旧步骤和旧派发缺少版本或授权关联时不追溯补造。回退保留既有数据库及新增关联表，禁止重投未决动作。
+
+关停后仍核对本轮写入意图、原请求和回执。升级后若旧卡缺少原授权依据，节点会限制查看和操作。请先在原工作台核实是否投递以及当前执行情况。保留节点账本和手机上的未决记录，避免通过删库、换电脑或重复确认来恢复。降级前按[兼容规则](../../docs/shared/compatibility.md#工作查证的兼容与回退)核实未决项和旧版支持的配置字段。
+
+排查只读调度中断时，请分别看模型请求、已返回的用量和实际业务出站。撤权后不提供原技术详情，账本仍结算已收到的用量。复合条件未核实不准备普通派发。多来源与依赖解析的[验证范围](../../docs/shared/feature-matrix.md#cet-090-和-cet-080)限于隔离出口。
+
 ## 私聊快捷操作
 
 专属 Chrome 的[浏览器审批](../../docs/bot/architecture.md#私聊记录与人工审批)默认仅建议，个人偏好默认逐次确认。试用时保留 `privateChat.autoReview` 为 `"shadow"`，用 `privateChat.accountIds` 限定私聊试用账号，核实自动建议、转人工原因和执行回执。确认适用后可显式设置 `"enforce"`。该操作会让已有智能偏好对新的合格任务生效。回退时用 `false` 关闭协商，保留记录与未结审批。

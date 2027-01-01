@@ -1,15 +1,19 @@
 import { BOT_MEMORY_MAX_CONTENT, } from "@dsh-mobile/protocol";
 import { detectMemoryInjection, detectMemorySecret } from "../memory-guard.js";
+import { memoryDirectives } from "./turn-intent.js";
 /**
  * Lightweight, deterministic post-turn extractor inspecting ONLY the user's direct turn message
  * (never webpage/email/connector/attachment outputs) to extract explicit durable preferences
  * or user profile facts without blocking the primary reply stream.
  */
 export function extractDurableMemoryCandidates(userText, inheritAccountMemory) {
-    const trimmed = userText.trim();
-    if (trimmed.length < 4 || trimmed.length > 4_000)
+    const raw = userText.trim();
+    if (raw.length < 4 || raw.length > 4_000)
         return [];
-    if (detectMemorySecret(trimmed).rejected || detectMemoryInjection(trimmed))
+    if (detectMemorySecret(raw).rejected || detectMemoryInjection(raw))
+        return [];
+    const trimmed = memoryDirectives(raw).filter(m => m.tool === "bot_memory_save").map(m => m.clause).join("\n");
+    if (!trimmed)
         return [];
     const out = [];
     const seenKeys = new Set();

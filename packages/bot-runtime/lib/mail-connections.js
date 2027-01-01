@@ -244,12 +244,14 @@ export class BotMailConnections {
                             query: request.query,
                             folder: request.folder,
                             limit: request.limit,
+                            verifyComplete: options.requireComplete ? checkCurrent : undefined,
                         }, signal),
                     };
                 case "read":
                     return {
                         action: "read",
-                        message: await this.#client.readMessage(creds, { uid: request.uid, folder: request.folder }, signal),
+                        message: await this.#client.readMessage(creds, { uid: request.uid, folder: request.folder,
+                            expectedUidValidity: options.expectedUidValidity, verifyComplete: options.requireComplete ? checkCurrent : undefined }, signal),
                     };
                 case "send": {
                     const sent = await this.#client.sendMessage(creds, request, signal, claimBeforeOutbound);

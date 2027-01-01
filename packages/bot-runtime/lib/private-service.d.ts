@@ -5,6 +5,7 @@ import type { BotWssServerOptions } from "./transport.ts";
 import type { CoordService } from "./coord-service.ts";
 import type { DispatchConfigService } from "./dispatch-config-service.ts";
 import { type StartActionRead } from "./reply-action-service.ts";
+import type { WorkSource } from './work-read.ts';
 type Session = BotAuthenticatedSession;
 interface Peer {
     readonly id: string;
@@ -30,12 +31,14 @@ export declare class PrivateService<P extends Peer> {
     private readonly hooks;
     constructor(options: BotWssServerOptions, hooks: Hooks<P>);
     private visible;
+    /** Only previously approved operations. Do not open a card, reconcile a write or sweep on a query. */
+    workSource(session: Session): WorkSource;
     invalidate(owner: {
         botId?: string;
         accountId: string;
         threadId?: string;
     }, taskOnly?: boolean, withdrawn?: ReadonlyMap<string, number>): void;
-    rpc(peer: P, session: Session, method: BotPrivateMethod, raw: unknown, retry: (args: BotPrivateRetryReadArgs) => Promise<unknown>, startRead: StartActionRead): Promise<import("@dsh-mobile/protocol").BotPrivateCardResult | import("@dsh-mobile/protocol").BotPrivateDecideResult | import("@dsh-mobile/protocol").BotPrivateTrustResult | import("@dsh-mobile/protocol").BotPrivateRecordsResult | import("@dsh-mobile/protocol").BotPrivateLookupResult | import("@dsh-mobile/protocol").BotActionListResult | import("@dsh-mobile/protocol").BotActionResult | import("@dsh-mobile/protocol").BotPrivateRetryReadResult>;
+    rpc(peer: P, session: Session, method: BotPrivateMethod, raw: unknown, retry: (args: BotPrivateRetryReadArgs) => Promise<unknown>, startRead: StartActionRead): Promise<import("@dsh-mobile/protocol").BotPrivateRecordsResult | import("@dsh-mobile/protocol").BotPrivateCardResult | import("@dsh-mobile/protocol").BotPrivateLookupResult | import("@dsh-mobile/protocol").BotActionListResult | import("@dsh-mobile/protocol").BotActionResult | import("@dsh-mobile/protocol").BotPrivateTrustResult | import("@dsh-mobile/protocol").BotPrivateDecideResult | import("@dsh-mobile/protocol").BotPrivateRetryReadResult>;
     /** Recheck the stored connector and grant without the originating phone. No network or write tool here. */
     private canNotify;
     private mayWithdraw;

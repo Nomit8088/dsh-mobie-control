@@ -43,6 +43,8 @@ export declare class BotDshHandshake {
 }
 export interface BotDshRequestScope {
     readonly observeScope?: string;
+    readonly workObserveClient?: boolean;
+    readonly workDetailClient?: boolean;
     readonly timelineScope?: string;
     readonly knowledgeScope?: string;
     readonly configScope?: string;
@@ -120,7 +122,9 @@ declare class BotDshConnection {
     private readonly transport;
     private readonly socket;
     private readonly dispatchWatchClient;
-    constructor(transport: BotDshTransport, socket: WebSocket, dispatchWatchClient?: boolean);
+    private readonly workObserveClient;
+    private readonly workDetailClient;
+    constructor(transport: BotDshTransport, socket: WebSocket, dispatchWatchClient?: boolean, workObserveClient?: boolean, workDetailClient?: boolean);
     get accepted(): boolean;
     sendDispatchEvent(event: DshDispatchChangedEvent): boolean;
     private clearTimers;

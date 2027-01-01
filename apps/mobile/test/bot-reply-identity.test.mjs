@@ -42,6 +42,10 @@ test("only a terminal binds its assistant message and same-thread history replac
 test("live visible text advances once, preserves raw text and ignores late deltas after a stop", async t => {
   const { active, push, revision } = await open(t);
   push(delta(1, "内部", { kind: "reasoning" }));
+  await waitFor(() => active().streaming?.thinking);
+  assert.equal(active().streaming.lastSeq, 1);
+  assert.doesNotMatch(JSON.stringify(active()), /内部/);
+  assert.equal(revision(), 0);
   push(delta(2, " \n"));
   push(delta(3, "正文"));
   push(delta(3, "重复"));

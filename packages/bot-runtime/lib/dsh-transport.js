@@ -5,7 +5,7 @@ import { createServer } from "node:http";
 import { isIP } from "node:net";
 import { connect as connectTls } from "node:tls";
 import { WebSocket, WebSocketServer } from "ws";
-import { BOT_CAP_DSH_TIMELINE_READ, BOT_DSH_CONFIG, BOT_DSH_CONFIG_HEADER, BOT_DSH_DISPATCH_WATCH, BOT_DSH_DISPATCH_WATCH_HEADER, BOT_DSH_KNOWLEDGE, BOT_DSH_KNOWLEDGE_HEADER, BOT_DSH_PATH, BOT_DSH_OBSERVE, BOT_DSH_OBSERVE_HEADER, BOT_DSH_TIMELINE_HEADER, BOT_TASK_PATH, parseBotTaskEndpoint, MAX_INBOUND_FRAME_BYTES, OUTBOUND_BUFFER_MAX_BYTES, BOT_DSH_CONFIG_ROUTE_HEADER, isPlatformBase64url, isTailnetHost, parseBotDshEndpoint, } from "@dsh-mobile/protocol";
+import { BOT_CAP_DSH_TIMELINE_READ, BOT_DSH_CONFIG, BOT_DSH_CONFIG_HEADER, BOT_DSH_DISPATCH_WATCH, BOT_DSH_DISPATCH_WATCH_HEADER, BOT_DSH_KNOWLEDGE, BOT_DSH_KNOWLEDGE_HEADER, BOT_DSH_WORK_OBSERVE, BOT_DSH_WORK_OBSERVE_HEADER, BOT_DSH_WORK_DETAIL, BOT_DSH_WORK_DETAIL_HEADER, BOT_DSH_PATH, BOT_DSH_OBSERVE, BOT_DSH_OBSERVE_HEADER, BOT_DSH_TIMELINE_HEADER, BOT_TASK_PATH, parseBotTaskEndpoint, MAX_INBOUND_FRAME_BYTES, OUTBOUND_BUFFER_MAX_BYTES, BOT_DSH_CONFIG_ROUTE_HEADER, isPlatformBase64url, isTailnetHost, parseBotDshEndpoint, } from "@dsh-mobile/protocol";
 export const DSH_TAILNET_RELAY_PATH = "/internal/dsh-relay/v1";
 export const DSH_TAILNET_RELAY_SLOTS = 8;
 export const DSH_TAILNET_RELAY_READY = "ready";
@@ -127,6 +127,8 @@ function verifyPeerPin(socket, expectedPin) {
 }
 class TextWebSocket {
     observeAdvertised = false;
+    workObserveAdvertised = false;
+    workDetailAdvertised = false;
     timelineAdvertised = false;
     configAdvertised = false;
     knowledgeAdvertised = false;
@@ -269,13 +271,17 @@ export async function openDirectDshSocket(target, signal, dependencies = {}) {
             ...WS_LIMITS,
             createConnection: () => socket,
             followRedirects: false,
-            ...(!target.taskVersion ? { headers: { [BOT_DSH_DISPATCH_WATCH_HEADER]: BOT_DSH_DISPATCH_WATCH } } : {}),
+            ...(!target.taskVersion ? { headers: { [BOT_DSH_DISPATCH_WATCH_HEADER]: BOT_DSH_DISPATCH_WATCH,
+                    [BOT_DSH_WORK_OBSERVE_HEADER]: BOT_DSH_WORK_OBSERVE, [BOT_DSH_WORK_DETAIL_HEADER]: BOT_DSH_WORK_DETAIL } } : {}),
         });
         channel = new TextWebSocket(ws);
         const direct = channel;
         ws.once('upgrade', response => {
             direct.observeAdvertised = !target.taskVersion && response.headers[BOT_DSH_OBSERVE_HEADER] === BOT_DSH_OBSERVE;
             direct.timelineAdvertised = !target.taskVersion && response.headers[BOT_DSH_TIMELINE_HEADER] === BOT_CAP_DSH_TIMELINE_READ;
+            direct.workObserveAdvertised = direct.observeAdvertised && direct.timelineAdvertised
+                && response.headers[BOT_DSH_WORK_OBSERVE_HEADER] === BOT_DSH_WORK_OBSERVE;
+            direct.workDetailAdvertised = !target.taskVersion && response.headers[BOT_DSH_WORK_DETAIL_HEADER] === BOT_DSH_WORK_DETAIL;
             direct.configAdvertised = !target.taskVersion && response.headers[BOT_DSH_CONFIG_HEADER] === BOT_DSH_CONFIG;
             direct.knowledgeAdvertised = direct.configAdvertised && response.headers[BOT_DSH_KNOWLEDGE_HEADER] === BOT_DSH_KNOWLEDGE;
             direct.dispatchWatchAdvertised = direct.configAdvertised && response.headers[BOT_DSH_DISPATCH_WATCH_HEADER] === BOT_DSH_DISPATCH_WATCH;

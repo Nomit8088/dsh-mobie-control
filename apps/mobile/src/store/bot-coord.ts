@@ -2,7 +2,7 @@ import {
   BOT_CAP_COORD_PLAN, BOT_CAP_COORD_TOPICS, BOT_CAP_COORD_VIEW, BOT_CAP_PENDING_DISPATCH, BOT_COORD_MAX_LIMIT, BOT_COORD_TOPICS_RESET, BotError, botAuthEpochsEqual,
   isBotCoordChanged, parseBotCoordResult, parseBotCoordRpcArgs,
   type BotContextV1, type BotCoordChanged, type BotCoordEvent, type BotCoordGoal, type BotCoordMethod,
-  type BotCoordResults, type BotRpcArgsMap, type BotDispatchPending, type BotDispatchState,
+  type BotCoordResults, type BotRpcArgsMap, type BotDispatchPending, type BotDispatchState, type BotWorkEntry,
 } from "@dsh-mobile/protocol";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex, utf8ToBytes } from "@noble/hashes/utils.js";
@@ -18,6 +18,8 @@ export interface BotCoordSnapshot {
   goals: BotCoordTimeline[]; goalCursor?: string;
   decision?: { confirmId: string; state: BotDispatchState | "submitting" | "check" };
   plan?: BotCoordResults["bot/coord/plan"];
+  focusItemId?: string;
+  focusPending?: Pick<BotDispatchPending, "confirmId" | "revision">;
 }
 interface Options {
   now(): number;
@@ -31,6 +33,8 @@ interface Binding {
   work?: Promise<void>;
   resume?: BotCoordTimeline[];
   hosts?: ReadonlySet<string>;
+  planRead?: BotCoordResults["bot/coord/plan"];
+  displayed?: BotCoordResults["bot/coord/plan"];
 }
 
 function sameScope(a: BotContextV1, b: BotContextV1) {
@@ -84,7 +88,8 @@ export class BotCoordStore {
     if (this.context && (!sameScope(this.context, ctx) || this.state?.threadId !== threadId)) this.clear();
     if (active.connectionState !== "connected" || active.offlineReadOnly) {
       this.detach();
-      if (this.state?.online) this.publish({ ...this.state, online: false, busy: false, watching: false, decision: undefined });
+      if (this.state?.online) this.publish({ ...this.state, online: false, busy: false, watching: false, decision: undefined,
+        plan: undefined, focusItemId: undefined, focusPending: undefined });
       return;
     }
     if (!conn || conn.context !== ctx || !this.options.current(conn, threadId)) return this.clear();
@@ -138,8 +143,68 @@ export class BotCoordStore {
     if (!b || !state || !b.view || b.conn.context.coordPlan !== true
       || !b.conn.context.negotiatedCaps.includes(BOT_CAP_COORD_PLAN)) return;
     const goal = state.goals.find(item => item.goal.goalId === goalId)?.goal;
-    if (!goal || !this.current(b)) return;
-    return this.request(b, "bot/coord/plan", { threadId: goal.originThreadId, goalId });
+    if (!goal || goal.originThreadId !== b.threadId || !this.current(b)) return;
+    b.planRead = b.displayed = undefined;
+    const plan = await this.request(b, "bot/coord/plan", { threadId: b.threadId, goalId });
+    if (plan.goalId !== goalId || plan.revision < goal.revision) return;
+    return b.planRead = plan;
+  }
+
+  /** A read alone cannot establish what the user saw. The sheet acknowledges its rendered order. */
+  shownPlan(plan: BotCoordResults["bot/coord/plan"]) {
+    const b = this.binding;
+    if (b && b.planRead === plan && this.current(b)) b.displayed = plan;
+  }
+
+  planSelection(ordinal: number) {
+    const b = this.binding, plan = b?.displayed;
+    if (!b || !plan || !plan.items[ordinal - 1] || !this.current(b) || !b.conn.context.coordPlan
+      || !b.conn.offeredCaps?.includes(BOT_CAP_COORD_PLAN)
+      || !b.conn.context.negotiatedCaps.includes(BOT_CAP_COORD_PLAN)
+      || !this.state?.goals.some(g => g.goal.goalId === plan.goalId && g.goal.revision === plan.revision)) return;
+    return { viewRef: plan.goalId, ordinal };
+  }
+
+  async openOriginal(entry: Extract<BotWorkEntry, { kind: "dispatch" | "plan" }>, current: () => boolean, ordinal?: number) {
+    const b = this.binding;
+    if (!b || b.threadId !== entry.threadId || !current() || !this.current(b)) return false;
+    if (entry.kind === "plan") {
+      const shown = b.displayed;
+      if (!ordinal || shown?.items[ordinal - 1]?.itemId !== entry.itemId || this.planSelection(ordinal)?.viewRef !== entry.goalId) return false;
+      const plan = await this.request(b, "bot/coord/plan", { threadId: b.threadId, goalId: entry.goalId });
+      const item = plan.items[ordinal - 1];
+      if (!current() || !this.state || b.displayed !== shown || this.planSelection(ordinal)?.viewRef !== entry.goalId
+        || plan.goalId !== shown.goalId || plan.revision !== shown.revision
+        || plan.items.length !== shown.items.length || plan.items.some((row, i) => row.itemId !== shown.items[i]?.itemId
+          || row.revision !== shown.items[i]?.revision) || !item || item.revision !== entry.revision || !item.ready
+        || item.delivery !== "prepared" || item.execution !== "unknown" || item.freshness !== "current"
+        || item.pending !== "none" || item.reason) return false;
+      this.publish({ ...this.state, plan, focusItemId: item.itemId, focusPending: undefined });
+      return true;
+    }
+    if (!b.pending) return false;
+    await this.refresh();
+    const seen = new Set<string>();
+    while (this.current(b) && current()) {
+      const page = this.state;
+      if (!page?.online || page.busy || page.error) break;
+      const row = page.pending.find(p => p.confirmId === entry.confirmId);
+      if (row) {
+        if (row.revision !== entry.revision || row.expiresAt <= this.options.now() || !b.hosts?.has(row.preview.hostId)) break;
+        this.publish({ ...page, focusPending: { confirmId: row.confirmId, revision: row.revision }, plan: undefined, focusItemId: undefined });
+        return true;
+      }
+      if (!page.pendingCursor || seen.has(page.pendingCursor) || seen.size >= 40) break;
+      seen.add(page.pendingCursor);
+      await this.refresh("pending");
+    }
+    return false;
+  }
+
+  closeOriginal() {
+    if (this.state?.plan || this.state?.focusPending) {
+      this.publish({ ...this.state, plan: undefined, focusItemId: undefined, focusPending: undefined });
+    }
   }
 
   /** Cancel one unsubmitted plan item with the original revision and an idempotent operation id. */
@@ -290,6 +355,12 @@ export class BotCoordStore {
       // A claim confirms receipt of a decision only. No item-to-confirmation mapping is on the wire.
       if (next.decision?.state === "claimed" || (!next.goals.length && !next.pending.length)) next.decision = undefined;
     }
+    // The user may have opened or closed the original item while this list was in flight.
+    const plan = this.state?.plan;
+    next.plan = plan && !next.error && next.goals.some(g => g.goal.goalId === plan.goalId && g.goal.revision === plan.revision)
+      ? plan : undefined;
+    next.focusItemId = next.plan ? this.state?.focusItemId : undefined;
+    if (next.focusPending !== this.state?.focusPending) next.focusPending = undefined;
     this.publish(next);
   }
 

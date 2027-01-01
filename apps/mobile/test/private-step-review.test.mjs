@@ -106,7 +106,7 @@ test('R7 同号话题和回合在授权代次变更后重新折叠', async t => 
   assert.equal(h.group().expanded, false);
 });
 
-function stepButtons(h, id) {
+function stepButtons(h, id, inline = false) {
   const { PrivateSteps } = mount({ ...h, variant: true, renderer: {
     configure(m) {
       const { jsx } = m['react/jsx-runtime'];
@@ -118,8 +118,71 @@ function stepButtons(h, id) {
   } });
   const buttons = n => Array.isArray(n) ? n.flatMap(buttons) : !n?.props ? [] :
     n.type === 'Pressable' ? [n.props] : buttons(n.props.children);
-  return () => buttons(PrivateSteps({ store: h.store, turnId: id }));
+  return () => buttons(PrivateSteps({ store: h.store, turnId: id, inline }));
 }
+
+test('B05 停止请求只说明请求已处理，重连兼容旧步骤，取消和待审批均不声称会话已停', async t => {
+  const h = await open(t, [], []);
+  const draw = stepButtons(h, turnId);
+  h.progress(2, 'awaiting_confirmation', 'stop', 'bot_dsh_stop');
+  await waitFor(() => h.group()?.steps[0]?.state === 'waiting');
+  assert.match(draw()[0].accessibilityLabel, /提交会话停止请求.*等待确认/);
+  h.progress(3, 'completed', 'stop', 'bot_dsh_stop');
+  await waitFor(() => h.group()?.steps[0]?.state === 'succeeded');
+  assert.match(draw()[0].accessibilityLabel, /请求已处理，是否停止待核实/);
+  const step = { ...operation.steps[0], toolCallId: 'stop', label: '停止电脑任务', state: 'succeeded' };
+  h.operations.push({ ...operation, steps: [step] });
+  h.dropSockets();
+  await waitFor(() => h.active().connectionState === 'offline');
+  await h.store.reconnectActive();
+  await h.store.refreshPrivateRecords();
+  assert.equal(h.group().steps[0].label, '提交会话停止请求');
+  assert.match(draw()[0].accessibilityLabel, /请求已处理，是否停止待核实/);
+  for (const [state, expected] of [['waiting', /等待确认/], ['failed', /失败/], ['stopped', /请求已取消或被拒绝/], ['unknown', /待核实/]]) {
+    h.operations[0] = { ...operation, revision: h.operations[0].revision + 1, steps: [{ ...step, toolCallId: `stop_${state}`, state }] };
+    await h.store.refreshPrivateRecords();
+    assert.match(draw()[0].accessibilityLabel, expected);
+    assert.doesNotMatch(draw()[0].accessibilityLabel, /已停止|停止电脑任务/);
+  }
+  const other = { ...step, label: '停止电脑任务说明', state: 'failed' };
+  h.operations[0] = { ...operation, revision: 99, steps: [other] };
+  await h.store.refreshPrivateRecords();
+  assert.equal(h.group().steps[0].label, other.label);
+});
+
+test('B04 打开派发配置卡后实时步骤保留等待确认', async t => {
+  const h = await open(t, [], []);
+  h.push({ t: 'bot/tool/progress', seq: 2, toolCallId: 'dispatch', toolName: 'bot_dsh_dispatch', phase: 'completed',
+    summary: '已准备派发配置，等待确认', at: Date.now() });
+  await waitFor(() => h.group()?.steps[0]?.state === 'succeeded');
+  assert.match(stepButtons(h, turnId)()[0].accessibilityLabel, /^已准备派发配置，等待确认/);
+});
+
+test('H15 旧实时发现只推进序号，原题真实步骤可查，重连的通用标签不推定业务完成', async t => {
+  const h = await open(t, [], []);
+  const draw = stepButtons(h, turnId);
+  const inline = stepButtons(h, turnId, true);
+  assert.deepEqual(draw(), []);
+  const steps = [];
+  for (const [toolName, label] of [['bot_discover_capabilities', '调用工具'], ['bot_google_workspace', '查询 Google 应用']]) {
+    const order = steps.length + 1, toolCallId = `call_${order}_0`;
+    h.progress(order * 2, 'started', toolCallId, toolName);
+    h.progress(order * 2 + 1, 'completed', toolCallId, toolName);
+    steps.push({ toolCallId, label, order, revision: 2, state: 'succeeded' });
+    await waitFor(() => h.store.turnProgress.get(turnId)?.seq === order * 2 + 1);
+    assert.deepEqual(inline(), []);
+    if (order === 1) assert.equal(h.group(), undefined);
+    else assert.deepEqual(h.group().steps.map(s => s.toolCallId), [toolCallId]);
+  }
+  h.operations.push({ ...operation, total: 2, steps });
+  h.dropSockets();
+  await waitFor(() => h.active().connectionState === 'offline');
+  await h.store.reconnectActive();
+  await h.store.refreshPrivateRecords();
+  assert.deepEqual(inline(), []);
+  assert.equal(draw()[0].accessibilityLabel, '操作记录');
+  assert.deepEqual(h.group().steps.map(s => s.toolCallId), steps.map(s => s.toolCallId));
+});
 
 const approval = (toolCallId, execution = 'running') => ({
   confirmId: `cf_${toolCallId}`, toolCallId, turnId, source, argsDigest: 'a'.repeat(64), mode: 'live',
@@ -299,7 +362,8 @@ const renderTest = (title, run) => test(title, { skip: !renderer && 'requires re
   await act(async () => { tree = Test.create(el(Chat, { nodeId: h.nodeId, botId: h.botId })); });
   try {
     const button = pattern => tree.root.findAllByType('Pressable').find(n => pattern.test(n.props.accessibilityLabel));
-    await act(async () => { button(/网页搜索/).props.onPress(); button(/搜索公开资料/).props.onPress(); });
+    await act(async () => { button(/网页搜索/).props.onPress(); });
+    assert.equal(button(/搜索公开资料/), undefined);
     await run({ ...h, tree, act, counts, button });
   } finally { await act(async () => tree.unmount()); }
 });
@@ -311,7 +375,8 @@ renderTest('R7 电脑与选择器真实阶段变化只刷新对应步骤与汇�
   assert.equal(h.button(/^重新查询/).props.disabled, true);
   await act(async () => { first.props.onFocus(); first.props.onChangeText('保留草稿'); });
   assert.equal(first.props.value, '保留草稿');
-  assert.ok(counts.history && counts['previous-step'] && counts.search && counts.input);
+  assert.ok(counts.history && counts['previous-step'] && counts.input);
+  assert.equal(counts.search, undefined);
   const before = { ...counts };
   let seq = 2;
   for (const [id, name] of [['mac', 'bot_computer_click'], [intentId, 'bot_resolve_execution_target']]) {
@@ -331,5 +396,5 @@ renderTest('R7 电脑与选择器真实阶段变化只刷新对应步骤与汇�
   }
   const delta = Object.fromEntries(Object.entries(counts).map(([k, n]) => [k, n - (before[k] ?? 0)]));
   console.log('R7 render delta', delta);
-  assert.deepEqual(delta, { history: 0, previous: 0, 'previous-step': 0, user: 0, input: 0, search: 0, t1: 6, mac: 3, intent_abc: 3 });
+  assert.deepEqual(delta, { history: 0, previous: 0, 'previous-step': 0, user: 0, input: 0, t1: 6 });
 });

@@ -4,6 +4,7 @@ import { BotError, BOT_COORD_DEFAULT_LIMIT, BOT_COORD_PAGE_BYTES, BOT_PUSH_EVENT
   makeBotPushEventId, parseBotCoordResult, type BotCoordEvent, type BotCoordGoal, type BotCoordItem,
   type BotCoordPlanItem, type BotCoordRpcArgsMap, type BotDispatchDecision, type BotDispatchPending, type BotDispatchState, type BotTaskPushKind } from "@dsh-mobile/protocol";
 import type { PendingAction } from "./pending-action.ts";
+import type { WorkNoticePreference } from "./work-notice.ts";
 import { CoordTopics, coordOwner as owner, type TopicIntent } from "./coord-topics.ts";
 
 const uid = (prefix: string) => prefix + randomBytes(16).toString("hex");
@@ -14,21 +15,29 @@ const conflict = () => new BotError("dsh/target-changed");
 export interface CoordScope { nodeId: string; botId: string; accountId: string; spaceId: string; threadId: string }
 export interface CoordBinding {
   hostId: string; grantEpoch: number; switchRevision: number; accountEpoch: number; nodeEpoch: number; botGrantEpoch: number;
+  workspaceId?: string;
   personalEpoch?: string; sessionId?: string; loginSessionId?: string; loginExpiresAt?: number;
 }
 export interface CoordSource extends CoordScope {
   route: BotCoordItem["route"]; requestId: string; sourceMessageId: string; auth: CoordBinding; sourceRef?: string;
+  settlement?: import('./work-settlement.ts').OrdinaryRequirement;
+  workFollow?: WorkNoticePreference | 'quiet';
+  workSince?: number;
+  followRevision?: number;
 }
 export interface CoordRow extends CoordSource, BotCoordItem {
   goalId: string; sourceRevision: number; runId?: string; ended?: boolean;
+  configAttempt?: string;
+  recovered?: boolean;
   observation?: { sourceId: string; revision: number; kind: string; verifiedAt: number };
 }
 // The private lookup has no message, goal, receipt, presentation fields or executable material.
 export type CoordProbe = Pick<CoordRow, keyof CoordScope | 'itemId' | 'requestId' | 'auth' | 'route' | 'delivery' |
-  'revision' | 'sourceRevision' | 'runId' | 'observation' | 'ended'>;
+  'revision' | 'sourceRevision' | 'runId' | 'observation' | 'ended' | 'configAttempt' | 'recovered'>;
 export type CoordView = CoordScope & { visible: (row: CoordProbe) => boolean };
 export interface CoordFact {
   observation?: CoordRow['observation'];
+  settlement?: CoordRow['settlement'];
   receipt?: BotCoordItem["receipt"];
   revision: number; kind: BotCoordEvent["kind"]; summary: string; at: number;
   delivery?: BotCoordItem["delivery"]; execution?: BotCoordItem["execution"]; pending?: BotCoordItem["pending"];
@@ -153,7 +162,7 @@ export class CoordLedger {
       const args = [account, bot, bot, thread ?? null, thread ?? null];
       // A publish lease is committed before the network call. It may have reached the gateway even without an ACK.
       this.db.prepare(`INSERT OR IGNORE INTO coord_revoke SELECT eventId,expiresAt,0,0 FROM report_outbox
-        WHERE (status IN ('sent','revoke') OR (status='pending' AND attempts>0))
+        WHERE (status IN ('sent','revoke','work-claimed','work-sent') OR (status='pending' AND attempts>0))
         AND itemId IN (SELECT itemId FROM coord_item WHERE goalId IN (${goals}))`).run(...args);
       if (thread) {
         // Late source callbacks must not recreate an erased goal, even after its private probe expires.
@@ -164,9 +173,9 @@ export class CoordLedger {
         const items = this.db.prepare(`SELECT record,source FROM coord_item WHERE goalId IN (${goals})
           AND json_extract(record,'$.route')='ordinary' AND json_extract(record,'$.delivery') IN ('unknown','sending')`).all(...args);
         for (const item of items) {
-          const {nodeId, accountId, botId, spaceId, threadId, itemId, requestId, auth, revision, sourceRevision, runId, observation} = JSON.parse(String(item.record)) as CoordRow;
+          const {nodeId, accountId, botId, spaceId, threadId, itemId, requestId, auth, revision, sourceRevision, runId, observation, configAttempt} = JSON.parse(String(item.record)) as CoordRow;
           const probe: CoordProbe = {nodeId, accountId, botId, spaceId, threadId, itemId, requestId, auth, revision, sourceRevision,
-            route:'ordinary', delivery:'unknown', ...(runId && {runId}), ...(observation && {observation})};
+            route:'ordinary', delivery:'unknown', ...(runId && {runId}), ...(observation && {observation}), ...(configAttempt && {configAttempt})};
           this.db.prepare('INSERT INTO coord_probe VALUES(?,?,?,?,?)').run(itemId,owner(probe),String(item.source),auth.loginExpiresAt ?? null,JSON.stringify(probe));
         }
       } else {
@@ -185,7 +194,13 @@ export class CoordLedger {
   // Contact state must not create progress, advance the event cursor or reissue an alert.
   contact(itemId: string, revision: number, freshness: BotCoordItem['freshness'], observation?: CoordRow['observation']) {
     const row = this.row(itemId);
-    if (!row || row.revision !== revision) return;
+    if (!row) {
+      // Inline requests have no public item. Refresh the proof on an equal-revision read too.
+      if (observation) this.db.prepare(`UPDATE coord_probe SET record=json_set(record,'$.observation',json(?))
+        WHERE itemId=? AND json_extract(record,'$.revision')=?`).run(JSON.stringify(observation),itemId,revision);
+      return;
+    }
+    if (row.revision !== revision) return;
     if (observation) row.observation = observation;
     else if (row.freshness === freshness) return;
     row.freshness = freshness;
@@ -203,12 +218,56 @@ export class CoordLedger {
   isPendingReport(eventId: string) {
     return !!this.db.prepare("SELECT 1 FROM report_outbox WHERE eventId=? AND status='pending'").get(eventId);
   }
+  claimWorkReport(report: Omit<Report, 'attempts' | 'status'>, silent = false) {
+    return this.db.prepare(`INSERT OR IGNORE INTO report_outbox(eventId,itemId,kind,occurredAt,expiresAt,nextAt,status)
+      VALUES(?,?,?,?,?,0,?)`).run(report.eventId, report.itemId, report.kind, report.occurredAt, report.expiresAt,
+        silent ? 'suppressed' : 'work-claimed').changes === 1;
+  }
+  workReportCurrent(eventId: string) {
+    return !!this.db.prepare("SELECT 1 FROM report_outbox WHERE eventId=? AND status='work-claimed'").get(eventId);
+  }
+  settleWorkReport(eventId: string, status: 'work-sent' | 'suppressed' | 'revoke') {
+    this.db.prepare("UPDATE report_outbox SET status=? WHERE eventId=? AND status='work-claimed'").run(status,eventId);
+  }
+  stopFollowing(botId: string, now: number) {
+    this.atomic(() => {
+      this.db.prepare(`UPDATE report_outbox SET status='revoke', nextAt=0 WHERE status IN ('work-claimed','work-sent')
+        AND itemId IN (SELECT itemId FROM coord_item JOIN coord_goal USING(goalId) WHERE botId=?)`).run(botId);
+      this.db.prepare(`UPDATE coord_item SET record=json_set(record,'$.workFollow','quiet','$.workSince',?,
+        '$.followRevision',coalesce(json_extract(record,'$.followRevision'),0)+1) WHERE json_extract(record,'$.workFollow')<>'quiet'
+        AND goalId IN (SELECT goalId FROM coord_goal WHERE botId=?)`).run(now,botId);
+    });
+  }
+  followedBots() {
+    return this.db.prepare(`SELECT DISTINCT botId FROM coord_goal JOIN coord_item USING(goalId)
+      WHERE json_extract(record,'$.workFollow')<>'quiet'`).all().map(r => String(r.botId));
+  }
+  setFollowPreference(row: CoordRow, preference: NonNullable<CoordRow['workFollow']>, now: number) {
+    return this.atomic(() => {
+      const live = this.row(row.itemId);
+      if (!live || live.requestId !== row.requestId || live.goalId !== row.goalId || live.revision !== row.revision
+        || live.followRevision !== row.followRevision) return false;
+      if (preference === 'quiet' && (!live.workFollow || live.workFollow === 'quiet')) return false;
+      if (live.workFollow === preference) return true;
+      // Only a prior withdrawal or shutdown makes the reactivation millisecond ambiguous.
+      // A second preference change at that instant must preserve the stricter boundary.
+      const reactivating = live.workFollow === 'quiet' && live.workSince !== undefined;
+      live.workSince = Math.max(live.workSince ?? 0, now + (reactivating ? 1 : 0));
+      live.workFollow = preference;
+      live.followRevision = (live.followRevision ?? 0) + 1;
+      this.db.prepare('UPDATE coord_item SET record=? WHERE itemId=?').run(JSON.stringify(live),row.itemId);
+      if (preference === 'quiet') this.db.prepare(`UPDATE report_outbox SET status='revoke',nextAt=0
+        WHERE itemId=? AND status IN ('work-claimed','work-sent')`).run(row.itemId);
+      return true;
+    });
+  }
   private readonly cursors = new Map<string,string>();
   following(s: Pick<CoordScope,'accountId'|'botId'>): CoordProbe[] {
     const key = JSON.stringify([s.accountId,s.botId]);
     const rows = this.db.prepare(`SELECT record FROM (
       SELECT itemId,record FROM coord_item JOIN coord_goal USING(goalId) WHERE accountId=? AND botId=?
       AND json_extract(record,'$.route')='ordinary' AND json_extract(record,'$.ended') IS NULL
+      AND json_extract(record,'$.workFollow') IS NULL
       AND json_extract(record,'$.delivery') IN ('accepted','unknown')
       UNION ALL SELECT itemId,record FROM coord_probe WHERE json_extract(scope,'$[1]')=? AND json_extract(scope,'$[2]')=?
       AND json_extract(record,'$.ended') IS NULL) WHERE itemId>? ORDER BY itemId LIMIT 4`)
@@ -220,6 +279,50 @@ export class CoordLedger {
   find(source: CoordSource): CoordRow | undefined {
     const row = this.db.prepare("SELECT record FROM coord_item WHERE scope=? AND source=?").get(owner(source), ref(source));
     return row && JSON.parse(String(row.record));
+  }
+  // Legacy inline confirmations have no coordination card. Store only the private
+  // recovery coordinates, in the same transaction domain as detached decisions.
+  trackInline(scope: CoordScope, auth: CoordBinding, requestId: string, phase: "sending" | "created" | "accepted" | "unknown", sessionId?: string) {
+    const source = ref({ ...scope, auth, requestId, route: "ordinary", sourceMessageId: "" });
+    const key = owner(scope);
+    if (phase === "sending") {
+      const probe: CoordProbe = { ...scope, itemId: uid("i_"), requestId, auth, route: "ordinary", delivery: "sending", revision: 1, sourceRevision: 0 };
+      this.db.prepare("INSERT INTO coord_probe VALUES(?,?,?,?,?)").run(probe.itemId,key,source,null,JSON.stringify(probe));
+    } else if (phase === "accepted") {
+      this.db.prepare("DELETE FROM coord_probe WHERE scope=? AND source=?").run(key,source);
+    } else if (phase === "created" && sessionId) {
+      this.db.prepare(`UPDATE coord_probe SET record=json_set(record,'$.auth.sessionId',?) WHERE scope=? AND source=?`).run(sessionId,key,source);
+    } else if (phase === "unknown") {
+      this.db.prepare(`UPDATE coord_probe SET record=json_set(record,'$.delivery','unknown') WHERE scope=? AND source=?`).run(key,source);
+    }
+  }
+  unsettled(scope: Omit<CoordScope,"spaceId">, target?: { hostId: string; workspaceId?: string; sessionId?: string }): CoordProbe | undefined {
+    return this.unsettledForTopic(scope, target)[0];
+  }
+  /** Two matches are sufficient to require the user to disambiguate. */
+  unsettledForTopic(scope: Omit<CoordScope,"spaceId">, target?: { hostId: string; workspaceId?: string; sessionId?: string }, includeRecovered = false): CoordProbe[] {
+    const raw = this.db.prepare(`SELECT record FROM (
+      SELECT record FROM coord_item i JOIN coord_goal g USING(goalId) WHERE g.accountId=? AND g.botId=? AND g.originThreadId=?
+      UNION ALL SELECT record FROM coord_probe WHERE json_extract(scope,'$[1]')=? AND json_extract(scope,'$[2]')=?)
+      WHERE json_extract(record,'$.nodeId')=? AND json_extract(record,'$.threadId')=?
+      AND json_extract(record,'$.route')='ordinary' AND json_extract(record,'$.configAttempt') IS NULL
+      AND ((json_extract(record,'$.delivery') IN ('sending','unknown') AND json_extract(record,'$.ended') IS NULL)
+        OR (? AND json_extract(record,'$.recovered')=1 AND json_extract(record,'$.delivery')='accepted' AND json_extract(record,'$.ended') IS NULL))
+      AND (? IS NULL OR json_extract(record,'$.auth.hostId')=?)
+      AND (? IS NULL OR json_extract(record,'$.auth.workspaceId') IS NULL OR json_extract(record,'$.auth.workspaceId')=?)
+      AND (? IS NULL OR json_extract(record,'$.auth.sessionId')=?) LIMIT 2`)
+      .all(scope.accountId,scope.botId,scope.threadId,scope.accountId,scope.botId,scope.nodeId,scope.threadId,Number(includeRecovered),
+        target?.hostId ?? null,target?.hostId ?? null,target?.workspaceId ?? null,target?.workspaceId ?? null,
+        target?.sessionId ?? null,target?.sessionId ?? null);
+    return raw.map(entry => JSON.parse(String(entry.record)) as CoordProbe);
+  }
+  // The pending card's request number was reserved for the legacy send. The
+  // confirmed configuration now owns recovery and uses its actual send number.
+  bindConfigAttempt(confirmId: string, attemptId: string, requestId: string) {
+    const p = this.pending(confirmId);
+    if (!p || p.state !== "claimed") return;
+    this.db.prepare(`UPDATE coord_item SET record=json_set(record,'$.configAttempt',?,'$.requestId',?) WHERE itemId=?`)
+      .run(attemptId,requestId,p.itemId);
   }
   /** Only a pre-write intent may establish provenance. Never infer a new association from a later receipt. */
   start(source: CoordSource, fact: CoordFact, longTerm?: TopicIntent) {
@@ -438,7 +541,10 @@ export class CoordLedger {
     if (fact.sessionId) probe.auth.sessionId = fact.sessionId;
     if (fact.runId) probe.runId = fact.runId;
     if (fact.observation) probe.observation = fact.observation;
-    if (fact.delivery === 'accepted') probe.delivery = 'accepted';
+    if (fact.delivery === 'accepted') {
+      if (probe.delivery === 'unknown' && fact.observation) probe.recovered = true;
+      probe.delivery = 'accepted';
+    }
     if (fact.ended) probe.ended = true;
     probe.sourceRevision = fact.revision;
     probe.revision++;
@@ -463,6 +569,8 @@ export class CoordLedger {
       row.revision++;
       row.sourceRevision = fact.revision;
       if (fact.observation) { row.observation = fact.observation; row.freshness = "current"; }
+      if (fact.settlement) row.settlement = fact.settlement;
+      if (row.delivery === 'unknown' && fact.delivery === 'accepted' && fact.observation) row.recovered = true;
       row.delivery = fact.delivery ?? row.delivery;
       row.execution = fact.execution ?? row.execution;
       row.pending = fact.pending ?? row.pending;
@@ -503,6 +611,8 @@ export class CoordLedger {
         .run(occurredAt, row.itemId);
     }
     if (!fact.historical && kind === 'pending' && row.pending === 'approval') this.batch!.push({goalId:row.goalId});
+    // Original detached approvals keep their own notification. Follow-up signals are verified separately.
+    if (row.workFollow && !(row.revision === 1 && kind === 'pending' && row.pending === 'approval')) return;
     if (fact.historical || fact.nativeApproval || kind === "progress" || kind === "closed" || (kind === "milestone" && row.pending !== "none")) return;
     const push: BotTaskPushKind = kind === "milestone" ? "bot/task-milestone" : kind === "final" ? "bot/task-result" : "bot/task-attention";
     const eventId = makeBotPushEventId(row.nodeId, row.botId, push, row.threadId, event.eventId, sha);
@@ -512,7 +622,7 @@ export class CoordLedger {
       .run(eventId, row.itemId, push, occurredAt, expiresAt, occurredAt + (kind === "milestone" ? 1500 : 0));
   }
   due(now: number): Report[] {
-    this.db.prepare("UPDATE report_outbox SET status='expired' WHERE expiresAt<=? AND status IN ('pending','sent','revoke')").run(now);
+    this.db.prepare("UPDATE report_outbox SET status='expired' WHERE expiresAt<=? AND status IN ('pending','sent','revoke','work-claimed','work-sent')").run(now);
     this.db.prepare('DELETE FROM coord_revoke WHERE expiresAt<=?').run(now);
     return this.db.prepare(`SELECT * FROM report_outbox WHERE status IN ('revoke','pending') AND nextAt<=?
       UNION ALL SELECT eventId,NULL,NULL,NULL,expiresAt,attempts,nextAt,'revoke' FROM coord_revoke WHERE nextAt<=?
@@ -529,20 +639,20 @@ export class CoordLedger {
   }
   revalidate(now: number, allowed: (row: CoordRow) => boolean) {
     const live = this.db.prepare(`SELECT record FROM coord_item WHERE itemId IN (
-      SELECT itemId FROM pending_dispatch WHERE state='pending' UNION SELECT itemId FROM report_outbox WHERE status='sent' AND expiresAt>?)`).all(now);
+      SELECT itemId FROM pending_dispatch WHERE state='pending' UNION SELECT itemId FROM report_outbox WHERE status IN ('sent','work-claimed','work-sent') AND expiresAt>?)`).all(now);
     for (const {record} of live) {
       const row: CoordRow = JSON.parse(String(record));
       if (allowed(row)) continue;
       this.invalidate(row.itemId,now);
-      this.db.prepare("UPDATE report_outbox SET status='revoke',nextAt=? WHERE itemId=? AND status='sent'").run(now,row.itemId);
+      this.db.prepare("UPDATE report_outbox SET status='revoke',nextAt=? WHERE itemId=? AND status IN ('sent','work-claimed','work-sent')").run(now,row.itemId);
     }
   }
-  detach(scope: CoordScope, auth: CoordBinding, action: PendingAction, settle: () => void, longTerm?: TopicIntent) {
+  detach(scope: CoordScope, auth: CoordBinding, action: PendingAction, settle: () => void, longTerm?: TopicIntent, workFollow?: CoordSource['workFollow']) {
     return this.atomic(() => {
       if (!parseBotCoordResult("bot/dispatch/pending", { items: [material(action)] })) throw conflict();
       const requestId = uid("bot_");
       const source: CoordSource = { nodeId: scope.nodeId, botId: scope.botId, accountId: scope.accountId, threadId: scope.threadId,
-        spaceId: scope.spaceId, route: "ordinary", auth, sourceMessageId: action.sourceMessageId, requestId };
+        spaceId: scope.spaceId, route: "ordinary", auth: { ...auth, workspaceId: action.target?.workspaceId ?? auth.workspaceId }, sourceMessageId: action.sourceMessageId, requestId, workFollow };
       const {hostId,hostName,workspaceName,sessionId} = action.preview;
       const itemId = this.start(source, { revision: 0, kind: "pending", pending: "approval", summary: "等待本人确认普通派发", at: action.createdAt, expiresAt: action.expiresAt,
         ...(sessionId && {receipt:{hostId,hostName,workspaceName,sessionId}}) },longTerm);
@@ -555,7 +665,26 @@ export class CoordLedger {
   private pending(confirmId: string) {
     return this.db.prepare("SELECT * FROM pending_dispatch WHERE confirmId=?").get(confirmId) as unknown as PendingRow | undefined;
   }
-  private change(p: PendingRow, state: BotDispatchState, now: number) {
+  /** Read only the original, unclaimed dispatch. Never sweep, claim or project the stored instructions. */
+  workPending(row: CoordRow, now: number, verify: (action: PendingAction) => boolean) {
+    if (row.route !== 'ordinary' || row.delivery !== 'prepared' || row.pending !== 'approval' || row.ended
+      || row.execution !== 'unknown' || row.runId || row.configAttempt || row.sourceRevision !== 0 || row.revision !== 1
+      || this.erasing(row.botId, row.accountId, row.threadId)) return;
+    const p = this.db.prepare(`SELECT p.* FROM pending_dispatch p JOIN coord_item i ON i.itemId=p.itemId
+      JOIN coord_goal g ON g.goalId=i.goalId WHERE p.itemId=? AND p.scope=? AND p.scope=i.scope AND i.scope=g.scope
+      AND g.goalId=? AND g.originThreadId=? AND g.sourceMessageId=? AND g.hold=0 AND p.requestId=?
+      AND p.state='pending' AND p.revision=1 AND p.expiresAt>?`).get(row.itemId, owner(row), row.goalId, row.threadId,
+        row.sourceMessageId, row.requestId, now);
+    if (!p || typeof p.body !== 'string' || sha(p.body) !== p.checksum || this.unsettled(row, row.auth)) return;
+    try {
+      const action = JSON.parse(p.body) as PendingAction;
+      if (action.confirmId !== p.confirmId || action.turnId !== p.turnId || action.toolCallId !== p.toolCallId
+        || action.expiresAt !== p.expiresAt || action.createdAt !== row.updatedAt || action.sourceMessageId !== row.sourceMessageId
+        || !parseBotCoordResult('bot/dispatch/pending', { items: [material(action)] }) || !verify(action)) return;
+      return { confirmId: action.confirmId, revision: Number(p.revision), expiresAt: action.expiresAt };
+    } catch { return; }
+  }
+  private change(p: PendingRow, state: BotDispatchState, now: number, settlement?: CoordRow['settlement']) {
     const changed = this.db.prepare(`UPDATE pending_dispatch SET state=?,revision=revision+1,body=NULL WHERE confirmId=? AND state=? AND revision=?`)
       .run(state, p.confirmId, p.state, p.revision);
     if (!changed.changes) throw conflict();
@@ -563,14 +692,17 @@ export class CoordLedger {
     const message = { claimed: "已认领，等待投递结果", denied: "已拒绝，未派发", invalidated: "绑定已失效，请重新预览", expired: "确认已过期，未派发",
       settled: "电脑已受理，任务结果待核实", unknown: "投递结果待核实，请在原电脑查证", pending: "等待确认" }[state];
     this.append(p.itemId, { revision: row.sourceRevision + 1, at: now, kind: state === "unknown" ? "failure" : "closed", summary: message,
+      ...(state === 'settled' && settlement && { settlement }),
       pending: "none", delivery: state === "claimed" ? "sending" : state === "settled" ? "accepted" : state === "unknown" ? "unknown" : "denied",
       ended: ["denied", "expired", "invalidated"].includes(state) });
   }
   sweep(now: number, restart = false) {
     this.atomic(() => {
       if (restart) {
+        this.db.prepare("UPDATE report_outbox SET status='revoke',nextAt=0 WHERE status='work-claimed'").run();
         // Claims are process-local safety fences. A restart never assumes a resource is still held.
         this.db.prepare("DELETE FROM coord_resource_claim").run();
+        this.db.prepare(`UPDATE coord_probe SET record=json_set(record,'$.delivery','unknown') WHERE json_extract(record,'$.delivery')='sending'`).run();
       }
       this.db.prepare('DELETE FROM coord_probe WHERE expiresAt<=?').run(now);
       this.db.prepare('DELETE FROM coord_operation WHERE expiresAt<=?').run(now);
@@ -618,6 +750,7 @@ export class CoordLedger {
       const action: PendingAction = JSON.parse(p.body);
       if (action.turnId !== args.turnId || action.toolCallId !== args.toolCallId || action.argsDigest !== args.argsDigest) throw conflict();
       if (!verify(action, row)) { this.change(p, "invalidated", now); return null; }
+      if (args.approved && this.unsettled(view,row.auth)) throw new BotError("turn/busy");
       const value = { confirmId: p.confirmId, revision: p.revision + 1, state: args.approved ? "claimed" as const : "denied" as const };
       this.change(p, value.state, now);
       this.db.prepare("INSERT INTO coord_operation VALUES(?,?,?,?,?)").run(owner(view), args.operationId, argsDigest, JSON.stringify(value), p.expiresAt);
@@ -626,15 +759,34 @@ export class CoordLedger {
     if (!result) throw conflict();
     return result;
   }
-  finish(confirmId: string, state: "unknown" | "settled" | "invalidated", now: number, itemId?: string) {
+  finish(confirmId: string, state: "unknown" | "settled" | "invalidated", now: number, itemId?: string,
+    settlement?: CoordRow['settlement'], plan?: readonly [string, string]) {
     this.atomic(() => {
       const p = this.pending(confirmId);
-      if (p?.state === "claimed") this.change(p, state, now);
+      if (p?.state === "claimed") {
+        this.change(p, state, now, settlement);
+        if (state === 'settled' && plan && p.itemId === itemId) this.registerIndependentItem(itemId, plan, now);
+      }
       else if (!p && itemId) {
         if (state === 'invalidated') this.db.prepare('DELETE FROM coord_probe WHERE itemId=?').run(itemId);
         if (state === 'settled') this.db.prepare(`UPDATE coord_probe SET record=json_set(record,'$.delivery','accepted') WHERE itemId=?`).run(itemId);
       }
     });
+  }
+
+  private registerIndependentItem(itemId: string, labels: readonly [string, string], now: number) {
+    const first = this.row(itemId);
+    if (!first || first.delivery !== 'accepted' || first.ended || first.configAttempt || first.route !== 'ordinary'
+      || this.planMeta(itemId) || this.erasing(first.botId, first.accountId, first.threadId)
+      || !this.db.prepare(`SELECT 1 FROM coord_goal g WHERE g.goalId=? AND g.hold=0
+        AND NOT EXISTS (SELECT 1 FROM coord_item i WHERE i.goalId=g.goalId AND itemId<>?)`).get(first.goalId, itemId)) return;
+    const { nodeId, accountId, botId, spaceId, threadId, goalId, sourceMessageId } = first;
+    const { sessionId: _session, ...auth } = first.auth;
+    // A local plan reference cannot be used as an ordinary host request or an approval.
+    const second = this.startPlanItem(goalId, { nodeId, accountId, botId, spaceId, threadId, sourceMessageId,
+      auth, requestId: uid('plan_'), route: 'ordinary' }, { revision: 0, kind: 'progress', at: now, summary: '独立计划项尚未派发' });
+    this.db.prepare('INSERT INTO coord_plan_item(itemId,goalId,label) VALUES(?,?,?),(?,?,?)')
+      .run(itemId, goalId, labels[0], second, goalId, labels[1]);
   }
 
   /**
@@ -643,6 +795,7 @@ export class CoordLedger {
    */
   getPendingDispatchForConfig(scope: { nodeId: string; botId: string; accountId: string; threadId: string }, confirmId: string, now: number): {
     confirmId: string;
+    auth: CoordBinding;
     source: { threadId: string; requestId: string; turnId: string; sourceMessageId: string; sourceKind: "user"; sourceRevision: number };
     target: { hostId: string; workspaceId: string; route: "ordinary"; mode: "create" } | { hostId: string; workspaceId: string; route: "ordinary"; mode: "continue"; sessionId: string };
     hostName: string;
@@ -666,6 +819,7 @@ export class CoordLedger {
     const plan = this.planMeta(row.itemId);
     return {
       confirmId: p.confirmId,
+      auth: row.auth,
       source: {
         threadId: row.threadId,
         requestId: row.requestId,

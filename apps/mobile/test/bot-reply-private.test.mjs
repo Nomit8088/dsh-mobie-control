@@ -71,7 +71,7 @@ test('开关默认开启，明确的 0 或无效参数回到原屏，输入、�
   assert.doesNotMatch(JSON.stringify(list.renderItem({ item: list.data[0], index: 0 })), /不能显示在此话题/);
 });
 
-test('顶栏仅在有权时显示电脑，待确认、查询、任务、待核实依次显示，离线时隐藏在线点', () => {
+test('顶栏仅在有权时显示电脑，待确认、回复、任务、待核实依次显示，隐藏查询过程', () => {
   const Header = render('PrivateChatHeader', { useCallback: fn => fn, useSyncExternalStore: (_, read) => read() }, {});
   const steps = new PrivateStepStore();
   const clicks = [];
@@ -92,7 +92,8 @@ test('顶栏仅在有权时显示电脑，待确认、查询、任务、待核�
   assert.equal(draw({ ...busy, online: false }).some(n => n.props.onPress === props.onPending), false);
   assert.match(title({ ...busy, pending: 0 }).accessibilityLabel, /回复中/);
   steps.progress({ turnId: 'turn', toolCallId: 'call', seq: 1, phase: 'started', toolName: 'bot_web_search' });
-  assert.match(title({ ...busy, pending: 0 }).accessibilityLabel, /正在搜索公开资料/);
+  assert.match(title({ ...busy, pending: 0 }).accessibilityLabel, /回复中/);
+  assert.doesNotMatch(title({ ...busy, pending: 0 }).accessibilityLabel, /搜索公开资料/);
   assert.match(title({ ...busy, pending: 0, busy: false }).accessibilityLabel, /电脑运行中/);
   assert.match(title({ uncertain: true }).accessibilityLabel, /待核实/);
   assert.doesNotMatch(title({ ...busy, online: false, status: '离线只读' }).accessibilityLabel, /在线|待确认|查询|电脑/);

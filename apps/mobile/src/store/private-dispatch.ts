@@ -31,6 +31,12 @@ function sameTarget(a: DispatchTarget, b: DispatchTarget): boolean {
     && (a.mode === "create" || (b.mode === "continue" && a.sessionId === b.sessionId));
 }
 
+/** A declaration can be resolved for this run. The workbench still has to stat and read the file. */
+export function dispatchFiles(task: DispatchWireTask): DispatchWireTask["files"] {
+  return task.canOpenWorkbench && task.freshness === "current" && task.delivery === "accepted" && task.runId && task.boundSessionId
+    ? task.files : [];
+}
+
 /** A receipt, its header and TalkBack must describe the same observation. */
 export function dispatchTaskStatus(task: DispatchWireTask): {
   tone: "ok" | "accent" | "warn" | "danger" | "muted";
@@ -44,7 +50,8 @@ export function dispatchTaskStatus(task: DispatchWireTask): {
   if (delivery === "unknown" || result === "unknown") return { tone: "warn", running: false, liveLabel: "结果待核实" };
   if (delivery === "denied") return { tone: "danger", running: false, liveLabel: "派发被拒绝" };
   if (result === "failed") return { tone: "danger", running: false, liveLabel: "执行失败" };
-  if (result === "cancelled") return { tone: "muted", running: false, liveLabel: "已取消" };
+  if (result === "cancelled") return { tone: "muted", running: false,
+    liveLabel: delivery === "accepted" ? "电脑已受理 · 本轮已取消" : delivery === "queued" ? "等待项已取消" : "已取消" };
   if (result === "turn_end") return { tone: "warn", running: false, liveLabel: "本轮已结束 · 结果待核实" };
   if (result === "interrupted") return { tone: "warn", running: false, liveLabel: "执行已中断 · 结果待核实" };
   if (result === "not_sent") return { tone: "muted", running: false, liveLabel: "尚未发送" };
@@ -52,7 +59,7 @@ export function dispatchTaskStatus(task: DispatchWireTask): {
   const leaves = counts && counts.total > 0 && counts.done >= 0 && counts.done <= counts.total ? counts : undefined;
   if (result === "paused") return { tone: "warn", running: false, liveLabel: "已暂停", leaves };
   if (result === "needs_user") return { tone: "warn", running: false, liveLabel: "需要你处理", leaves };
-  if (result === "succeeded") return { tone: "ok", running: false, liveLabel: "电脑任务已完成", leaves };
+  if (result === "succeeded") return { tone: "ok", running: false, liveLabel: "本轮执行成功 · 整项任务待核实" };
   if (delivery === "accepted" && result === "running") {
     return { tone: "accent", running: true, liveLabel: progress?.stage || "正在电脑端执行", leaves };
   }
@@ -172,7 +179,7 @@ export interface PrivateDispatchOptions {
   readonly getOwnerKeys: () => { readonly scope: string; readonly login: string } | null;
   readonly getTopic: () => BotPrivateTopic | null;
   readonly now?: () => number;
-  readonly onOpenFile?: (coord: Extract<DispatchResolveResult, { kind: "file" }>, retry: () => Promise<void>) => void;
+  readonly onOpenFile?: (coord: Extract<DispatchResolveResult, { kind: "file" }>, retry: () => Promise<void>, current: () => boolean) => void;
   readonly onOpenWorkbench?: (coord: Extract<DispatchResolveResult, { kind: "workbench" }>) => void;
   readonly onError?: (message: string) => void;
   /** Fired when a task with a new revision or receipt message id is ingested or inspected. */
@@ -182,6 +189,8 @@ export interface PrivateDispatchOptions {
 export class PrivateDispatchController {
   #sheet: DispatchSheetState = { ...INITIAL_SHEET };
   #tasks = new Map<string, DispatchWireTask>();
+  #hosts?: ReadonlySet<string>;
+  #loadingHosts?: { gen: number; hosts: ReadonlySet<string> };
   #expanded = new Set<string>();
   #extraCalls = new Map<string, DispatchActualCall[]>();
   #callsCursor = new Map<string, string | undefined>();
@@ -264,14 +273,20 @@ export class PrivateDispatchController {
     this.#callsError.delete(attemptId);
   }
 
-  /** Clear account/topic-scoped UI state immediately on account, logout, or thread switch. */
-  reset(): void {
+  /** Invalidate receipts on every reconnect. A same-scope preview must be checked again before use. */
+  reset(keepPreview = false): void {
     ++this.#scopeGen;
     ++this.#loadGen;
     this.#confirmInFlight = false;
-    this.#sheet = { ...INITIAL_SHEET };
-    this.#minimizedPreviewId = null;
+    if (keepPreview && this.#sheet.preview && !this.#sheet.confirming) {
+      this.#sheet = { ...this.#sheet, busy: false, needsRefresh: true, secondCheckConfirmed: false };
+    } else {
+      this.#sheet = { ...INITIAL_SHEET };
+      this.#minimizedPreviewId = null;
+    }
     this.#tasks.clear();
+    this.#hosts = undefined;
+    this.#loadingHosts = undefined;
     this.#expanded.clear();
     this.#extraCalls.clear();
     this.#callsCursor.clear();
@@ -286,7 +301,32 @@ export class PrivateDispatchController {
 
   #patchSheet(patch: Partial<DispatchSheetState>): void {
     this.#sheet = { ...this.#sheet, ...patch };
+    if (this.#hosts && (patch.hostOptions || patch.options)) this.#filterHostOptions(this.#hosts);
     this.#emit();
+  }
+
+  // Local removal only. A pending confirmation must still be recoverable by its original operation ID.
+  #forgetPreview(): void {
+    ++this.#loadGen;
+    this.#minimizedPreviewId = null;
+    this.#sheet = { ...INITIAL_SHEET };
+  }
+
+  #handleSheetDenial(scope: ScopeToken, gen: number, error: unknown): boolean {
+    if (!this.#sameScope(scope) || gen !== this.#loadGen) return true;
+    if (!(error instanceof BotError) || error.code !== "permission/denied") return false;
+    this.#forgetPreview();
+    this.#emit();
+    this.#opts.onError?.("当前电脑或账号授权状态已变更，请重新核对授权。");
+    return true;
+  }
+
+  #filterHostOptions(hosts: ReadonlySet<string>): boolean {
+    const { options, hostOptions } = this.#sheet;
+    const allowed = (item: DispatchTargetOption) => item.kind !== "host" || hosts.has(item.optionId);
+    if (options.every(allowed) && (!hostOptions || hostOptions.every(allowed))) return false;
+    this.#sheet = { ...this.#sheet, options: options.filter(allowed), hostOptions: hostOptions?.filter(allowed) };
+    return true;
   }
 
   #activeConn(): BotConnectionHandle {
@@ -329,11 +369,49 @@ export class PrivateDispatchController {
     this.#emit();
   }
 
+  #withoutLinks(task: DispatchWireTask): DispatchWireTask {
+    return { ...task, files: [], canOpenWorkbench: false, workbenchRef: undefined };
+  }
+
+  #visibleTask(task: DispatchWireTask): DispatchWireTask {
+    return this.#hosts && !this.#hosts.has(task.target.hostId) ? this.#withoutLinks(task) : task;
+  }
+
+  /** A new grant needs a fresh receipt. Never revive a previous viewer or retry. */
+  restrictHosts(hosts: ReadonlySet<string>): void {
+    // The target of a first preview is unknown until it arrives. A later grant cannot validate an earlier response.
+    if (this.#sheet.busy) {
+      const previous = this.#loadingHosts?.gen === this.#loadGen ? this.#loadingHosts.hosts : this.#hosts;
+      this.#loadingHosts = { gen: this.#loadGen, hosts: previous ? new Set([...previous].filter(id => hosts.has(id))) : hosts };
+    }
+    this.#hosts = hosts;
+    const hostId = this.#sheet.preview?.target.hostId ?? this.#sheet.selectedHostId;
+    let changed = this.#filterHostOptions(hosts);
+    if (hostId && !hosts.has(hostId)) {
+      this.#forgetPreview();
+      changed = true;
+    }
+    for (const [id, task] of this.#tasks) {
+      if (hosts.has(task.target.hostId) || !(task.canOpenWorkbench || task.files.length || task.workbenchRef)) continue;
+      this.#tasks.set(id, this.#withoutLinks(task));
+      changed = true;
+    }
+    if (changed) this.#emit();
+  }
+
+  #retireDeniedTask(task: DispatchWireTask | undefined, error: unknown): void {
+    if (task && error instanceof BotError && error.code === "permission/denied" && this.#tasks.get(task.attemptId) === task) {
+      this.#tasks.set(task.attemptId, this.#withoutLinks(task));
+      this.#emit();
+    }
+  }
+
   /** Ingest task updates from `bot/private/records` monotonically without collapsing expanded cards. */
   ingestTasks(tasks: readonly DispatchWireTask[]): void {
     let changed = false;
     const updated: DispatchWireTask[] = [];
-    for (const next of tasks) {
+    for (const task of tasks) {
+      const next = this.#visibleTask(task);
       const prev = this.#tasks.get(next.attemptId);
       if (!prev || next.revision > prev.revision) {
         if (prev && next.revision > prev.revision) this.#clearAttemptCalls(next.attemptId);
@@ -345,7 +423,8 @@ export class PrivateDispatchController {
         updated.push(next);
         changed = true;
       } else if (next.revision === prev.revision && (next.canOpenWorkbench !== prev.canOpenWorkbench
-        || next.files?.length !== prev.files?.length)) {
+        || next.workbenchRef !== prev.workbenchRef || next.freshness !== prev.freshness || next.runId !== prev.runId
+        || next.files?.length !== prev.files?.length || next.files?.some((f, i) => f.ref !== prev.files[i]?.ref || f.name !== prev.files[i]?.name))) {
         // Host visibility can change without a new task revision or receipt.
         this.#tasks.set(next.attemptId, next);
         changed = true;
@@ -426,7 +505,7 @@ export class PrivateDispatchController {
         });
       }
     } catch (error) {
-      if (!this.#sameScope(scope) || gen !== this.#loadGen) return;
+      if (this.#handleSheetDenial(scope, gen, error)) return;
       this.#patchSheet({ busy: false, error: error instanceof Error ? error.message : "加载派发选项失败" });
     }
   }
@@ -592,7 +671,7 @@ export class PrivateDispatchController {
       }) as { kind: "preview"; preview: DispatchPreview };
       if (!this.#sameScope(scope) || gen !== this.#loadGen) return;
       if (prep.kind === "preview") {
-        this.#applyPreview(prep.preview, orig.originRef, orig.originRevision);
+        if (!this.#applyPreview(prep.preview, orig.originRef, orig.originRevision)) return;
         const wanted = prev.choice;
         const matchModel = wanted ? prep.preview.catalog.models.find(m => m.provider === wanted.provider && m.model === wanted.model) : undefined;
         if (wanted && matchModel && (!prep.preview.choice || prep.preview.choice.provider !== wanted.provider || prep.preview.choice.model !== wanted.model)) {
@@ -600,7 +679,7 @@ export class PrivateDispatchController {
         }
       }
     } catch (error) {
-      if (!this.#sameScope(scope) || gen !== this.#loadGen) return;
+      if (this.#handleSheetDenial(scope, gen, error)) return;
       const formatted = this.#formatDispatchError(error, "重新核对配置失败");
       this.#patchSheet({ busy: false, error: formatted.message, needsRefresh: formatted.needsRefresh, ...(formatted.expired ? { expired: true } : {}) });
     }
@@ -610,16 +689,18 @@ export class PrivateDispatchController {
   async openFromActionResult(
     action: { readonly originRef: string; readonly originRevision: number; readonly previewId?: string },
     anchor?: DispatchAnchorState,
-    opts?: { readonly autoOpen?: boolean },
+    opts?: { readonly autoOpen?: boolean; readonly expectedRevision?: number; readonly current?: () => boolean },
   ): Promise<void> {
     if (this.#confirmInFlight || (this.#sheet.unverifiedOperationId && this.#sheet.preview?.previewId === action.previewId)) return;
+    if (opts?.expectedRevision !== undefined && (!action.previewId || this.#sheet.unverifiedOperationId)) return;
+    if (opts?.current && !opts.current()) return;
     const scope = this.#captureScope();
     const gen = ++this.#loadGen;
-    const stayMinimized = Boolean(action.previewId && this.#minimizedPreviewId === action.previewId) || opts?.autoOpen === false;
-    const shouldOpen = !stayMinimized;
+    const shouldOpen = opts?.autoOpen ?? !(action.previewId && this.#minimizedPreviewId === action.previewId);
     if (shouldOpen) this.#minimizedPreviewId = null;
     this.#sheet = {
-      ...(action.previewId && this.#sheet.preview?.previewId === action.previewId ? this.#sheet : INITIAL_SHEET),
+      ...(opts?.expectedRevision === undefined && action.previewId && this.#sheet.preview?.previewId === action.previewId
+        ? this.#sheet : INITIAL_SHEET),
       open: shouldOpen,
       busy: true,
       originRef: action.originRef,
@@ -637,7 +718,16 @@ export class PrivateDispatchController {
           schemaVersion: 1, ...topic, previewId: action.previewId,
         }) as { preview: DispatchPreview; expired?: true };
         if (!this.#sameScope(scope) || gen !== this.#loadGen) return;
-        this.#applyPreview(res.preview, action.originRef, action.originRevision);
+        if (opts?.current && !opts.current() || res.preview.previewId !== action.previewId || res.preview.originRef !== action.originRef
+          || opts?.expectedRevision !== undefined && (res.preview.revision !== opts.expectedRevision || res.expired || res.preview.expiresAt <= this.#now())
+          || res.preview.source && (res.preview.source.threadId !== topic.threadId || res.preview.source.spaceId !== topic.spaceId
+            || res.preview.source.contextId !== topic.contextId)) {
+          this.#forgetPreview();
+          this.#emit();
+          if (!opts?.current || opts.current()) this.#opts.onError?.("原预览已变更，请回原话题核对。");
+          return;
+        }
+        if (!this.#applyPreview(res.preview, action.originRef, action.originRevision)) return;
         if (res.expired) this.#patchSheet({ expired: true, needsRefresh: true });
         return;
       }
@@ -659,7 +749,12 @@ export class PrivateDispatchController {
       if (prep.kind === "preview") this.#applyPreview(prep.preview, action.originRef, action.originRevision);
       else this.#patchSheet({ busy: false, reselectingTarget: false, originRef: prep.originRef, originRevision: prep.originRevision, optionStep: "host", options: prep.page.items, optionsRevision: prep.page.revision, optionsNextCursor: prep.page.nextCursor });
     } catch (error) {
-      if (!this.#sameScope(scope) || gen !== this.#loadGen) return;
+      if (this.#handleSheetDenial(scope, gen, error)) return;
+      if (opts?.expectedRevision !== undefined) {
+        this.#forgetPreview();
+        this.#emit();
+        return;
+      }
       const formatted = this.#formatDispatchError(error, "打开派发核对失败");
       this.#patchSheet({ busy: false, error: formatted.message, needsRefresh: formatted.needsRefresh, ...(formatted.expired ? { expired: true } : {}) });
     }
@@ -688,7 +783,7 @@ export class PrivateDispatchController {
         busy: false, options: page.items, optionsRevision: page.revision, optionsNextCursor: page.nextCursor,
       });
     } catch (error) {
-      if (!this.#sameScope(scope) || gen !== this.#loadGen) return;
+      if (this.#handleSheetDenial(scope, gen, error)) return;
       this.#patchSheet({ busy: false, error: error instanceof Error ? error.message : "读取可选电脑失败" });
     }
   }
@@ -739,7 +834,7 @@ export class PrivateDispatchController {
         this.#patchSheet({ fieldBusy: null, sessionOptions: page.items });
       }
     } catch (error) {
-      if (!this.#sameScope(scope) || gen !== this.#loadGen) return;
+      if (this.#handleSheetDenial(scope, gen, error)) return;
       this.#patchSheet({
         fieldBusy: null,
         error: error instanceof Error ? error.message : "加载候选项失败",
@@ -776,7 +871,7 @@ export class PrivateDispatchController {
   /** Switch host in place, automatically matching the same-named workspace on the new host when present (T06). */
   async switchHost(hostId: string): Promise<void> {
     const preview = this.#sheet.preview;
-    if (!preview) return;
+    if (!preview || (this.#hosts && !this.#hosts.has(hostId))) return;
     if (preview.target.hostId === hostId) {
       this.#patchSheet({ activePicker: null, fieldBusy: null });
       return;
@@ -815,7 +910,7 @@ export class PrivateDispatchController {
       this.#patchSheet({ workspaceOptions: workspaces, sessionOptions: targets });
       await this.#reviseToTargetOption(preferred, scope, gen);
     } catch (error) {
-      if (!this.#sameScope(scope) || gen !== this.#loadGen) return;
+      if (this.#handleSheetDenial(scope, gen, error)) return;
       this.#patchSheet({ busy: false, error: error instanceof Error ? error.message : "切换电脑失败" });
     }
   }
@@ -846,7 +941,7 @@ export class PrivateDispatchController {
       this.#patchSheet({ sessionOptions: targets });
       await this.#reviseToTargetOption(preferred, scope, gen);
     } catch (error) {
-      if (!this.#sameScope(scope) || gen !== this.#loadGen) return;
+      if (this.#handleSheetDenial(scope, gen, error)) return;
       this.#patchSheet({ busy: false, error: error instanceof Error ? error.message : "切换工作区失败" });
     }
   }
@@ -890,7 +985,7 @@ export class PrivateDispatchController {
         });
       }
     } catch (error) {
-      if (!this.#sameScope(scope) || gen !== this.#loadGen) return;
+      if (this.#handleSheetDenial(scope, gen, error)) return;
       this.#patchSheet({ busy: false, fieldBusy: null, error: error instanceof Error ? error.message : "读取会话选项失败" });
     }
   }
@@ -904,13 +999,14 @@ export class PrivateDispatchController {
     try {
       await this.#reviseToTargetOption(option, scope, gen);
     } catch (error) {
-      if (!this.#sameScope(scope) || gen !== this.#loadGen) return;
+      if (this.#handleSheetDenial(scope, gen, error)) return;
       this.#patchSheet({ busy: false, error: error instanceof Error ? error.message : "切换会话失败" });
     }
   }
 
   /** Step host -> workspace -> target while clearing downstream stale selections immediately. */
   async selectOption(option: DispatchTargetOption): Promise<void> {
+    if (option.kind === "host" && this.#hosts && !this.#hosts.has(option.optionId)) return;
     const scope = this.#captureScope();
     const gen = ++this.#loadGen;
     const { originRef, originRevision, preview } = this.#sheet;
@@ -933,7 +1029,7 @@ export class PrivateDispatchController {
         if (!this.#sameScope(scope) || gen !== this.#loadGen) return;
         this.#patchSheet({ busy: false, options: page.items, optionsRevision: page.revision, optionsNextCursor: page.nextCursor });
       } catch (error) {
-        if (!this.#sameScope(scope) || gen !== this.#loadGen) return;
+        if (this.#handleSheetDenial(scope, gen, error)) return;
         this.#patchSheet({ busy: false, error: error instanceof Error ? error.message : "读取工作区失败" });
       }
       return;
@@ -955,7 +1051,7 @@ export class PrivateDispatchController {
         if (!this.#sameScope(scope) || gen !== this.#loadGen) return;
         this.#patchSheet({ busy: false, options: page.items, optionsRevision: page.revision, optionsNextCursor: page.nextCursor });
       } catch (error) {
-        if (!this.#sameScope(scope) || gen !== this.#loadGen) return;
+        if (this.#handleSheetDenial(scope, gen, error)) return;
         this.#patchSheet({ busy: false, error: error instanceof Error ? error.message : "读取会话列表失败" });
       }
       return;
@@ -1002,7 +1098,7 @@ export class PrivateDispatchController {
         this.#applyPreview(prep.preview, originRef, originRevision);
       }
     } catch (error) {
-      if (!this.#sameScope(scope) || gen !== this.#loadGen) return;
+      if (this.#handleSheetDenial(scope, gen, error)) return;
       this.#patchSheet({ busy: false, error: error instanceof Error ? error.message : "生成预览失败" });
     }
   }
@@ -1043,7 +1139,7 @@ export class PrivateDispatchController {
         optionsNextCursor: page.nextCursor,
       });
     } catch (error) {
-      if (!this.#sameScope(scope) || gen !== this.#loadGen) return;
+      if (this.#handleSheetDenial(scope, gen, error)) return;
       this.#patchSheet({ busy: false, error: error instanceof Error ? error.message : "加载更多选项失败" });
     }
   }
@@ -1101,7 +1197,7 @@ export class PrivateDispatchController {
         },
       });
     } catch (error) {
-      if (!this.#sameScope(scope) || gen !== this.#loadGen) return;
+      if (this.#handleSheetDenial(scope, gen, error)) return;
       const stale = error instanceof BotError && error.code === "private/stale";
       this.#patchSheet({
         modelsBusy: false,
@@ -1164,7 +1260,7 @@ export class PrivateDispatchController {
       }
       this.#applyPreview(nextPreview, this.#sheet.originRef, this.#sheet.originRevision, { keepModelPicker: true });
     } catch (error) {
-      if (!this.#sameScope(scope) || gen !== this.#loadGen) return;
+      if (this.#handleSheetDenial(scope, gen, error)) return;
       this.#patchSheet({ busy: false, error: error instanceof Error ? error.message : "更新模型配置失败" });
     }
   }
@@ -1174,7 +1270,14 @@ export class PrivateDispatchController {
     originRef?: string,
     originRevision?: number,
     opts?: { readonly keepModelPicker?: boolean },
-  ): void {
+  ): boolean {
+    const hosts = this.#loadingHosts?.gen === this.#loadGen ? this.#loadingHosts.hosts : this.#hosts;
+    this.#loadingHosts = undefined;
+    if (hosts && !hosts.has(preview.target.hostId)) {
+      this.#forgetPreview();
+      this.#emit();
+      return false;
+    }
     const expired = preview.expiresAt <= this.#now();
     const effortInvalid = preview.reasonCode === "effort_invalid";
     const previous = this.#sheet.preview;
@@ -1203,6 +1306,7 @@ export class PrivateDispatchController {
       secondCheckConfirmed: !expired && samePreview && this.#sheet.secondCheckConfirmed,
       // Keep instructionExpanded and instructionScrollY strictly preserved!
     });
+    return true;
   }
 
   /** Single-flight confirm with mandatory durable journal write before network call. */
@@ -1242,14 +1346,15 @@ export class PrivateDispatchController {
         ...(preview.needsSecondCheck ? { secondCheckConfirmed: true as const } : {}),
       }) as { task: DispatchWireTask };
       if (!this.#sameScope(scope) || gen !== this.#loadGen) return null;
-      this.#tasks.set(res.task.attemptId, res.task);
+      const task = this.#visibleTask(res.task);
+      this.#tasks.set(task.attemptId, task);
       const anchor = this.#sheet.anchor;
       this.#sheet = { ...INITIAL_SHEET };
       this.#emit();
       anchor?.onRestore?.();
-      return res.task;
+      return task;
     } catch (error) {
-      if (!this.#sameScope(scope) || gen !== this.#loadGen) return null;
+      if (this.#handleSheetDenial(scope, gen, error)) return null;
       const formatted = this.#formatDispatchError(error, "派发确认失败，请查证原单后再操作");
       const unknown = dispatched && (!(error instanceof BotError) || error.code === "transport/internal" || error.code === "transport/idle-timeout"
         || error.code.endsWith("/result-unknown") || error.code === "internal/error" || error.code === "protocol/bad-frame");
@@ -1305,6 +1410,7 @@ export class PrivateDispatchController {
   async inspectTask(dispatchId: string, attemptId: string, options?: { silent?: boolean }): Promise<DispatchWireTask | null> {
     if (this.#inspectingIds.has(attemptId)) return this.#tasks.get(attemptId) ?? null;
     const scope = this.#captureScope();
+    const original = this.#tasks.get(attemptId);
     this.#inspectingIds.add(attemptId);
     if (!options?.silent) this.#emit();
     let notifyTask: DispatchWireTask | null = null;
@@ -1314,18 +1420,14 @@ export class PrivateDispatchController {
       const res = await conn.rpc("bot/dispatch/inspect", { schemaVersion: 1, ...topic, dispatchId, attemptId }) as { task: DispatchWireTask };
       if (!this.#sameScope(scope)) return null;
       const prev = this.#tasks.get(attemptId);
-      if (!prev || res.task.revision > prev.revision) {
-        if (prev && res.task.revision > prev.revision) this.#clearAttemptCalls(attemptId);
-        this.#tasks.set(attemptId, res.task);
-        notifyTask = res.task;
-      } else if (res.task.revision === prev.revision) {
-        this.#tasks.set(attemptId, res.task);
-        if (res.task.receiptMessageId && res.task.receiptMessageId !== prev.receiptMessageId) {
-          notifyTask = res.task;
-        }
-      }
-      return res.task;
+      if (prev && (res.task.revision < prev.revision || (prev !== original && (!prev.canOpenWorkbench || res.task.revision === prev.revision)))) return prev;
+      const task = this.#visibleTask(res.task);
+      if (prev && task.revision > prev.revision) this.#clearAttemptCalls(attemptId);
+      this.#tasks.set(attemptId, task);
+      if (!prev || task.revision > prev.revision || (task.receiptMessageId && task.receiptMessageId !== prev.receiptMessageId)) notifyTask = task;
+      return task;
     } catch (error) {
+      if (this.#sameScope(scope)) this.#retireDeniedTask(original, error);
       if (!options?.silent && this.#sameScope(scope)) {
         this.#opts.onError?.(this.#formatDispatchError(error, "刷新任务状态失败，请稍后重试").message);
       }
@@ -1399,25 +1501,36 @@ export class PrivateDispatchController {
     return res;
   }
 
-  async resolveFile(dispatchId: string, attemptId: string, fileRef: string): Promise<void> {
+  async resolveFile(dispatchId: string, attemptId: string, fileRef: string, stillVisible = () => true): Promise<void> {
     const scope = this.#captureScope();
     const conn = this.#activeConn();
-    const res = await conn.rpc("bot/private/resolve", {
-      schemaVersion: 1, ...this.#topic(), kind: "file", ref: fileRef, dispatchId, attemptId,
-    }) as DispatchResolveResult;
-    if (!this.#sameScope(scope) || !conn.isOpen()) return;
-    if (res.kind !== "file") throw new BotError("confirm/not-found");
+    const task = this.#tasks.get(attemptId);
+    const file = task && dispatchFiles(task).find(f => f.ref === fileRef);
+    if (!task || task.dispatchId !== dispatchId || !file) throw new BotError("private/stale");
+    const current = () => stillVisible() && this.#sameScope(scope) && conn.isOpen() && this.#tasks.get(attemptId) === task;
+    let res: DispatchResolveResult;
+    try {
+      res = await conn.rpc("bot/private/resolve", {
+        schemaVersion: 1, ...this.#topic(), kind: "file", ref: fileRef, dispatchId, attemptId,
+      }) as DispatchResolveResult;
+    } catch (error) {
+      if (current()) this.#retireDeniedTask(task, error);
+      throw error;
+    }
+    if (!current()) return;
+    if (res.kind !== "file" || res.hostId !== task.target.hostId || res.sessionId !== task.boundSessionId
+      || res.name !== file.name) throw new BotError("confirm/not-found");
     if (!this.#opts.onOpenFile) throw new BotError("internal/error", "当前入口不支持读取交付文件");
     this.#opts.onOpenFile(res, async () => {
-      if (this.#sameScope(scope)) await this.openFile(dispatchId, attemptId, fileRef);
-    });
+      if (current()) await this.openFile(dispatchId, attemptId, fileRef, stillVisible);
+    }, current);
   }
 
   /** UI actions report errors here. Callers awaiting resolveFile retain the original RPC rejection. */
-  async openFile(dispatchId: string, attemptId: string, fileRef: string): Promise<void> {
+  async openFile(dispatchId: string, attemptId: string, fileRef: string, stillVisible = () => true): Promise<void> {
     const scope = this.#captureScope();
     try {
-      await this.resolveFile(dispatchId, attemptId, fileRef);
+      await this.resolveFile(dispatchId, attemptId, fileRef, stillVisible);
     } catch (error) {
       if (!this.#sameScope(scope)) return;
       this.#opts.onError?.(this.#formatDispatchError(error, "无法读取交付文件，请稍后重试").message);
@@ -1426,6 +1539,8 @@ export class PrivateDispatchController {
 
   async resolveWorkbench(attemptId: string, workbenchRef: string): Promise<void> {
     if (this.#resolvingWorkbenchId === attemptId) return;
+    const task = this.#tasks.get(attemptId);
+    if (!task?.canOpenWorkbench || task.workbenchRef !== workbenchRef) return;
     const scope = this.#captureScope();
     this.#resolvingWorkbenchId = attemptId;
     this.#emit();
@@ -1435,8 +1550,8 @@ export class PrivateDispatchController {
       const res = await conn.rpc("bot/private/resolve", {
         schemaVersion: 1, ...topic, kind: "workbench", ref: workbenchRef, attemptId,
       }) as DispatchResolveResult;
-      if (!this.#sameScope(scope)) return;
-      if (res.kind === "workbench") {
+      if (!this.#sameScope(scope) || !conn.isOpen() || this.#tasks.get(attemptId) !== task) return;
+      if (res.kind === "workbench" && res.hostId === task.target.hostId && res.sessionId === task.boundSessionId) {
         if (!this.#opts.onOpenWorkbench) this.#opts.onError?.("当前入口不支持打开工作台会话");
         else this.#opts.onOpenWorkbench(res);
       } else {
@@ -1444,6 +1559,7 @@ export class PrivateDispatchController {
       }
     } catch (error) {
       if (!this.#sameScope(scope)) return;
+      this.#retireDeniedTask(task, error);
       this.#opts.onError?.(this.#formatDispatchError(error, "无法打开工作台会话，请检查电脑连接和授权").message);
     } finally {
       if (this.#resolvingWorkbenchId === attemptId) {
@@ -1497,10 +1613,12 @@ export class PrivateDispatchController {
           schemaVersion: 1, ...topic, previewId: tracked.previewId,
         }) as { preview: DispatchPreview; expired?: true };
         if (this.#sameScope(scope) && this.#loadGen === gen && this.#sheet.preview === tracked && refreshed.preview.revision >= tracked.revision) {
-          this.#applyPreview(refreshed.preview, this.#sheet.originRef, this.#sheet.originRevision);
+          if (!this.#applyPreview(refreshed.preview, this.#sheet.originRef, this.#sheet.originRevision)) return;
           if (refreshed.expired) this.#patchSheet({ expired: true, needsRefresh: true });
         }
-      } catch { /* Keep current sheet state; user can cancel or refresh safely. */ }
+      } catch (error) {
+        if (this.#sheet.preview === tracked) this.#handleSheetDenial(scope, gen, error);
+      }
     }
   }
 

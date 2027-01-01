@@ -184,7 +184,8 @@ test("CET-021 P1: DSH and Computer flat schemas keep compact JSON Schema and str
   assert.equal(dispatchJson.includes("anyOf"), false);
   assert.equal("cwd" in (projected.bot_dsh_dispatch.inputSchema.shape ?? {}), false);
   assert.equal(projected.bot_dsh_dispatch.requireApproval, true);
-  assert.equal(projected.bot_dsh_stop.requireApproval, true);
+  assert.equal(projected.bot_dsh_stop, undefined);
+  assert.equal(actionTools.project(tools, "停止会话 sessionId=abc", "stop", false, undefined, new Set([HOST_A])).tools.bot_dsh_stop.requireApproval, true);
 
   // Strict per-action and allowedHosts locking still enforced
   assert.equal(projected.bot_dsh_read.inputSchema.safeParse({ action: "list_hosts" }).success, true);

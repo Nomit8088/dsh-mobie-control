@@ -1,14 +1,14 @@
 import { createHash, randomBytes } from "node:crypto";
 import { rename } from "node:fs/promises";
 import { vaultStorage } from "./obsidian-vault-fs.js";
-import { BOT_SKILL_MAX_CONTENT_BYTES, BotError, isPlatformAccountId, } from "@dsh-mobile/protocol";
+import { BOT_SKILL_MAX_CONTENT_BYTES, BotError, isPlatformAccountId, parseBotGitLabConnectionRequest, } from "@dsh-mobile/protocol";
 import { DEFAULT_OBSIDIAN_MAX_FILE_BYTES, DEFAULT_OBSIDIAN_MAX_VAULT_BYTES, DEFAULT_OBSIDIAN_SYNC_INTERVAL_SEC, } from "./config.js";
 import { parseConnectorBaseUrl, requestConnectorJson, resolveConnectorDestination, usesIntranetConnectorRoute, } from "./connector-http.js";
 import { executeCTeamAction, probeCTeamConnection } from "./cteam-api.js";
 import { executeGitLabAction, gitlabIssueSnapshot, gitlabProjectMatches, inspectGitlabIssueNote, isGitLabWriteAction, probeGitLabConnection, } from "./gitlab-api.js";
 import { ObsidianVault, ObsidianVaultError } from "./obsidian-vault.js";
 import { parseSkillMarkdown } from "./skills.js";
-import { BotConnectorApiError, connectorRedactor } from "./rest-api-common.js";
+import { BotConnectorApiError, connectorRedactor, jsonObject } from "./rest-api-common.js";
 const labels = { gitlab: "GitLab", cteam: "CTeam", obsidian: "Obsidian" };
 const unavailable = () => new BotError("capability/unavailable");
 const disconnected = () => new BotError("connector/not-connected");
@@ -226,6 +226,30 @@ export class BotAppConnections {
             return { action: "view", connection: entry ? gitlabView(entry, actor, revision) : null };
         if (!entry)
             throw disconnected();
+        if (args.action === "get_project_scope" || args.action === "set_project_scope") {
+            if (!actor.negotiated?.includes("gitlab") || !viewFlags(entry, actor, revision).botEnabled)
+                throw disconnected();
+            const { instanceId } = entry;
+            if (args.action === "get_project_scope")
+                return { action: args.action, instanceId, revision, scope: entry.projectScope ?? null };
+            if (revision !== args.revision)
+                throw conflict();
+            const parsed = parseBotGitLabConnectionRequest(structuredClone(args));
+            if (parsed?.action !== "set_project_scope")
+                throw new BotError("protocol/args-invalid");
+            const { scope } = parsed;
+            const signal = outer ?? new AbortController().signal;
+            const check = () => {
+                signal.throwIfAborted();
+                this.check(actor, "gitlab", this.isIntranet("gitlab", entry));
+            };
+            if (scope && !await this.verifyGitlabProject(actor, instanceId, revision, signal, check, scope.projectId, scope.path))
+                throw conflict();
+            check();
+            const next = { ...entry, projectScope: scope, generation: randomBytes(16).toString("hex") };
+            const nextRevision = this.save("gitlab", actor, revision, entries.map(item => item === entry ? next : item));
+            return { action: args.action, instanceId, revision: nextRevision, scope };
+        }
         if (args.action === "test") {
             if (viewFlags(entry, actor, revision).state !== "connected")
                 throw disconnected();
@@ -283,6 +307,23 @@ export class BotAppConnections {
                 instanceId: item.instanceId, alias: item.alias, host: parseConnectorBaseUrl(item.baseUrl, "gitlab").hostname,
             })) };
     }
+    /** Local disambiguation only. A named but unavailable instance must not route to another one. */
+    gitlabNamesForSelection(actor) {
+        this.check(actor, "gitlab");
+        const { value } = this.load("gitlab", actor);
+        return (value ?? []).map(({ instanceId, alias }) => ({ instanceId, alias }));
+    }
+    gitlabReadScope(actor, instanceId, revision) {
+        if (!actor.negotiated?.includes("gitlab"))
+            return;
+        const { intranetAllowed } = this.check(actor, "gitlab");
+        const data = this.load("gitlab", actor);
+        if (data.revision !== revision)
+            return;
+        const entry = data.value?.find(item => item.instanceId === instanceId);
+        if (entry?.projectScope && this.available("gitlab", entry, actor, revision, intranetAllowed))
+            return entry.projectScope;
+    }
     /** Resolve a pasted issue link locally against a unique authorized base, including its port and subpath. */
     resolveGitlabIssueLink(actor, projectUrl) {
         if (!actor.negotiated?.includes("gitlab"))
@@ -322,6 +363,31 @@ export class BotAppConnections {
     verifyGitlabProject(actor, instanceId, revision, signal, assertAccess, id, path) {
         const run = this.gitlabSession(actor, instanceId, revision, signal, assertAccess);
         return run(session => gitlabProjectMatches(session, id, path));
+    }
+    /** Internal readers may only fetch this immutable project ID or its approved open defect list. */
+    readScopedGitlab(actor, instanceId, revision, signal, assertAccess, work) {
+        assertAccess();
+        const scope = this.gitlabReadScope(actor, instanceId, revision);
+        if (!scope)
+            throw new BotError("permission/denied");
+        const run = this.gitlabSession(actor, instanceId, revision, signal, assertAccess);
+        const path = ["api", "v4", "projects", String(scope.projectId)];
+        return run(session => work({ ...session, request: async (input) => {
+                const { segments, query } = input;
+                if (input.method && input.method !== "GET" || input.body !== undefined || !path.every((part, i) => part === segments[i]))
+                    throw unavailable();
+                const headers = { "PRIVATE-TOKEN": session.token };
+                if (segments.length === 4 && !query) {
+                    const row = jsonObject(await session.request({ segments: path, headers }, session.signal));
+                    if (row.id !== scope.projectId || row.path_with_namespace !== scope.path)
+                        throw conflict();
+                    return row;
+                }
+                if (segments.length !== 5 || segments[4] !== "issues" || !scope.bugLabel || !query || Object.keys(query).length !== 5
+                    || query.scope !== "all" || query.page !== 1 || query.per_page !== 100 || query.state !== "opened" || query.labels !== scope.bugLabel)
+                    throw unavailable();
+                return session.request({ segments: [...path, "issues"], headers, query: { ...query }, onPage: input.onPage }, session.signal);
+            } }, Object.freeze(scope)));
     }
     gitlabComments(actor, instanceId, revision, signal, assertAccess) {
         const run = this.gitlabSession(actor, instanceId, revision, signal, assertAccess);

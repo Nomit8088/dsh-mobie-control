@@ -191,15 +191,17 @@ export async function createTaskHarness(t, options = {}) {
   const platformOrigin = "https://platform.example.com";
   const nodeId = "bn_" + "a".repeat(32);
   const botId = "research";
-  const accountId = "acc_" + b64urlEncode(randomBytes(16));
+  const accountId = options.accountId ?? "acc_" + b64urlEncode(randomBytes(16));
   const loginSessionId = "ls_" + b64urlEncode(randomBytes(16));
   const registrationId = "reg_" + b64urlEncode(randomBytes(16));
 
   const issuerKey = generateKeyPairSync("ed25519");
   const issuerKid = sha256Hex(rawPublicKey(issuerKey.publicKey));
-  const nodeKey = generateKeyPairSync("ed25519");
-  const nodePub = rawPublicKey(nodeKey.publicKey);
-  const nodeKeyFp = sha256Hex(nodePub);
+  const nodes = new Map([nodeId, ...(options.additionalNodes ?? [])].map(id => {
+    const nodeKey = generateKeyPairSync("ed25519");
+    const nodePub = rawPublicKey(nodeKey.publicKey);
+    return [id, { nodeKey, nodePub, nodeKeyFp: sha256Hex(nodePub) }];
+  }));
 
   const crypto = createNodeDeviceCrypto();
   const identity = await crypto.ensureIdentity();
@@ -279,6 +281,8 @@ export async function createTaskHarness(t, options = {}) {
       if (phase === "await_offer") {
         const frame = parseBotHandshakeFrame(JSON.parse(text));
         assert.ok(frame && frame.t === "bot/offer");
+        const { nodeId } = frame.binding;
+        const { nodeKey, nodeKeyFp } = nodes.get(nodeId);
         expectedOffer = frame;
         observedOffers.push(frame);
         const offerDigest = computeBotOfferDigest(frame, sha256Hex);
@@ -328,6 +332,7 @@ export async function createTaskHarness(t, options = {}) {
       }
 
       if (phase === "await_hello") {
+        const { nodeId } = expectedOffer.binding;
         const frame = parseBotHandshakeFrame(JSON.parse(text));
         assert.ok(frame && frame.t === "bot/hello");
         const verified = verifyBotAppProof(frame.proof, {
@@ -488,6 +493,7 @@ export async function createTaskHarness(t, options = {}) {
       },
     }),
     connectBot: async ({ nodeId: targetNodeId, botId: targetBotId, registrationId: regId }) => {
+      const { nodePub, nodeKeyFp } = nodes.get(targetNodeId) ?? nodes.get(nodeId);
       const now = Date.now();
       const leaseId = "lease_" + b64urlEncode(randomBytes(16));
       const bindingId = computeBotBindingId(

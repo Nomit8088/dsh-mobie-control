@@ -21,6 +21,8 @@ export declare class BotModelCatalogManager {
     getModel(modelId: string): BotModelMetadata | undefined;
     hasModel(modelId: string): boolean;
     supportsImages(modelId: string): boolean;
+    /** Undefined preserves the existing tool path for a configured chat or responses adapter. */
+    supportsTools(modelId: string): boolean | undefined;
     getReasoningEfforts(modelId: string): readonly BotReasoningEffort[] | undefined;
     getDigest(): string;
     /** Replace the complete local models list. On validation failure the current catalog stays active. */

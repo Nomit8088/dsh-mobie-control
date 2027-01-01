@@ -27,6 +27,7 @@ export interface ConnectorDestination {
 }
 
 export interface ConnectorHttpInput {
+  readonly onPage?: (headers: Readonly<Record<string, string | string[] | undefined>>) => void;
   readonly method?: "GET" | "POST" | "PUT";
   readonly segments: readonly string[];
   readonly query?: Readonly<Record<string, string | number | boolean>>;
@@ -215,6 +216,11 @@ export async function requestConnectorJson(options: {
     }
     if (!access().intranetAllowed && target.intranet) throw blocked();
     signal.throwIfAborted();
+    if (input.onPage && status === 200) {
+      const headers = response.headers;
+      input.onPage({ 'x-total': headers['x-total'], 'x-total-pages': headers['x-total-pages'],
+        'x-page': headers['x-page'], 'x-next-page': headers['x-next-page'], 'x-per-page': headers['x-per-page'] });
+    }
     return size === 0 ? null : JSON.parse(Buffer.concat(chunks, size).toString("utf8"));
   } catch (error) {
     if (error instanceof BotError) throw error;

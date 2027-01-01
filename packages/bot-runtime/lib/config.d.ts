@@ -72,6 +72,8 @@ export interface BotModelConfigEntry {
     readonly providerId?: string;
     readonly inputModalities?: readonly BotModelInputModality[];
     readonly reasoningEfforts?: readonly BotReasoningEffort[];
+    /** Node-local tool support override for managed read turns. Never projected to the Gateway. */
+    readonly supportsTools?: boolean;
 }
 export declare const DEFAULT_COMPUTER_INTERNAL_LISTEN_HOST: "127.0.0.1";
 export declare const DEFAULT_COMPUTER_INTERNAL_LISTEN_PORT: 8789;
@@ -250,6 +252,8 @@ export interface BotRuntimeConfig {
     readonly privateChat?: {
         readonly accountIds?: readonly string[];
         readonly records?: boolean;
+        /** Set false to disable connection-local, on-demand diagnostics. */
+        readonly toolTrace?: boolean;
         readonly replyActions?: boolean;
         readonly approval?: boolean;
         /** Suggest only by default. Enforcement additionally requires an explicit user opt-in. */
@@ -268,6 +272,17 @@ export interface BotRuntimeConfig {
         readonly budget?: boolean;
         readonly modelWindows?: Readonly<Record<string, number>>;
         readonly mcp?: McpActionPolicy;
+    };
+    /** Managed private reads and follow-up default on, subject to live authorization and negotiation. */
+    readonly readToolTrial?: {
+        readonly enabled?: boolean;
+        /** Consume verified events on existing private subscriptions only. */
+        readonly workFollow?: boolean;
+        /** @deprecated Accepted for older configurations, ignored for eligibility. */
+        readonly botIds?: readonly string[];
+        /** Optional capability limits. An explicit empty list supports none. */
+        readonly adapters?: readonly ("chat" | "responses")[];
+        readonly toolModels?: readonly string[];
     };
     readonly nodeId: string;
     readonly nodeDisplayName?: string;
@@ -375,6 +390,12 @@ export declare function resolveBotBrowserConfig(config: BotRuntimeConfig): BotBr
  */
 export declare function resolveEffectiveQuotas(config: BotRuntimeConfig, accountQuotas?: Partial<BotAccountQuotas>): BotAccountQuotas;
 export declare function normalizeStaticModelEntries(models: readonly BotModelConfigEntry[] | undefined): BotModelMetadata[];
+/** Shared by admission and each turn. The caller still checks the actor, scene and source grants. */
+export declare function readToolExclusion(config: BotRuntimeConfig, model: string, catalog: {
+    hasModel(id: string): boolean;
+    supportsTools?(id: string): boolean | undefined;
+}): "off" | "adapter" | "model" | undefined;
+export declare function workFollowEnabled(config: BotRuntimeConfig): boolean;
 export declare function privateChatAccountEnabled(chat: BotRuntimeConfig["privateChat"], accountId: string): boolean;
 export declare function autoReviewRollout(chat: BotRuntimeConfig["privateChat"], accountId: string): false | BotReviewStage;
 export declare function validateBotRuntimeConfig(config: BotRuntimeConfig): BotRuntimeConfig;

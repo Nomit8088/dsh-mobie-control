@@ -44,6 +44,23 @@ function mount() {
     text: () => render().filter(n => ["Text", "Hint"].includes(n.type)).flatMap(n => n.props.children).join("") };
 }
 
+test("暂缓单项的原入口只核对指定项，不用取消或整组暂停替代", () => {
+  const { snapshot, calls, button, text, sheet } = mount();
+  snapshot.pending = [];
+  snapshot.goals = [{ goal: { goalId: "g", title: "日常任务" }, items: [], events: [] }];
+  snapshot.plan = { goalId: "g", summary: { received: 1, total: 2, successful: 0, failed: 0 }, items: [
+    { itemId: "run", label: "运行中的任务", route: "ordinary", delivery: "accepted", execution: "running" },
+    { itemId: "next", label: "核对库存", route: "ordinary", delivery: "prepared", execution: "unknown", freshness: "current", ready: true },
+  ] };
+  snapshot.focusItemId = "next";
+  assert.equal(sheet().visible, true);
+  assert.match(text(), /第2项.*核对库存.*待投递.*无法单独暂停/);
+  assert.doesNotMatch(text(), /运行中的任务|可按原入口执行/);
+  assert.equal(button("取消此事项"), undefined);
+  assert.equal(button("暂停未发事项"), undefined);
+  assert.deepEqual(calls, []);
+});
+
 test("T29 查看和关闭不作决定，二次确认绑定当前预览，换卡或关面板后重新核对", () => {
   const { entry, snapshot, calls, button, text, sheet } = mount();
   button("普通派发待确认 · 1").onPress();

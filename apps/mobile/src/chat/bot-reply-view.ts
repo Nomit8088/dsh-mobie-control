@@ -12,7 +12,7 @@ function canBatch(previous: BotStoreSnapshot, next: BotStoreSnapshot) {
   const a = previous.active, b = next.active;
   return a?.streaming?.text.trimStart().length && b?.streaming && b.streaming.lastSeq > a.streaming.lastSeq &&
     sameExcept(previous, next, "active") && sameExcept(a, b, "streaming", "replyBodyRevision") &&
-    sameExcept(a.streaming, b.streaming, "lastSeq", "text", "reasoning");
+    sameExcept(a.streaming, b.streaming, "lastSeq", "text", "thinking");
 }
 
 /** 私聊屏独享的 React 订阅。底层 store 始终同步接收所有事件。 */

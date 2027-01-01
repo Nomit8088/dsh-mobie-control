@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { normalizeConnectorHost, parseConnectorBaseUrl } from "./connector-http.js";
 import { cteamOpenApiSchema } from "./cteam-api.js";
-import { BOT_ALLOWED_ATTACHMENT_MIME_TYPES, BOT_DEFAULT_LIMITS, BOT_MEMORY_DEFAULT_LIMIT, BOT_MAX_GITLAB_INSTANCES, BOT_QUOTA_BOUNDS, BOT_SKILL_DEFAULT_MAX_PER_ACCOUNT, BOT_THREAD_MAX_PER_BOT, BotError, DEFAULT_BOT_ACCOUNT_QUOTAS, isBotNodeId, isBotId, isSkillResourceId, isSkillResourceName, platformExact, isPlatformAccountId, isPlatformBase64url, isPublicPlatformOrigin, parseBotModelMetadata, parseBotSocketUrl, } from "@dsh-mobile/protocol";
+import { BOT_ALLOWED_ATTACHMENT_MIME_TYPES, BOT_DEFAULT_LIMITS, BOT_MEMORY_DEFAULT_LIMIT, BOT_MAX_GITLAB_INSTANCES, BOT_QUOTA_BOUNDS, BOT_SKILL_DEFAULT_MAX_PER_ACCOUNT, BOT_THREAD_MAX_PER_BOT, BotError, DEFAULT_BOT_ACCOUNT_QUOTAS, isBotNodeId, isBotChatModelId, isBotId, isSkillResourceId, isSkillResourceName, platformExact, isPlatformAccountId, isPlatformBase64url, isPublicPlatformOrigin, parseBotModelMetadata, parseBotSocketUrl, } from "@dsh-mobile/protocol";
 export const DEFAULT_MAX_DAILY_SEARCHES = DEFAULT_BOT_ACCOUNT_QUOTAS.maxDailySearches;
 export const DEFAULT_MAX_DAILY_BROWSER_PAGES = DEFAULT_BOT_ACCOUNT_QUOTAS.maxDailyBrowserPages;
 export const DEFAULT_BOT_ACTOR_QUOTAS = DEFAULT_BOT_ACCOUNT_QUOTAS;
@@ -454,6 +454,9 @@ export function normalizeStaticModelEntries(models) {
         if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
             throw new BotError("protocol/args-invalid", "model entry must be an object");
         }
+        if (entry.supportsTools !== undefined && typeof entry.supportsTools !== "boolean") {
+            throw new BotError("protocol/args-invalid", "model supportsTools must be a boolean");
+        }
         const slashIdx = typeof entry.id === "string" ? entry.id.indexOf("/") : -1;
         const providerId = entry.providerId === undefined && slashIdx > 0 ? entry.id.slice(0, slashIdx) : entry.providerId;
         const candidate = {
@@ -476,6 +479,34 @@ export function normalizeStaticModelEntries(models) {
     }
     return out;
 }
+/** Shared by admission and each turn. The caller still checks the actor, scene and source grants. */
+export function readToolExclusion(config, model, catalog) {
+    const policy = config.readToolTrial;
+    if (policy?.enabled === false)
+        return "off";
+    if (!isBotChatModelId(model))
+        return "model";
+    const slash = model.indexOf("/");
+    if (slash < 1 || slash === model.length - 1)
+        return "adapter";
+    const key = model.slice(0, slash);
+    const provider = config.providers && Object.hasOwn(config.providers, key) ? config.providers[key] : undefined;
+    if (!provider || provider.exposeToGateway === false)
+        return "adapter";
+    const api = provider.api === undefined ? "chat" : provider.api;
+    if ((api !== "chat" && api !== "responses") || (policy?.adapters && !policy.adapters.includes(api)))
+        return "adapter";
+    if (!catalog.hasModel(model) || (policy?.toolModels && !policy.toolModels.includes(model)))
+        return "model";
+    // Older catalog implementations have no live override. A hot removal must not revive the startup value.
+    const supported = catalog.supportsTools ? catalog.supportsTools(model)
+        : config.models?.find(entry => entry.id === model)?.supportsTools;
+    if (supported === false)
+        return "model";
+}
+export function workFollowEnabled(config) {
+    return config.readToolTrial?.enabled !== false && config.readToolTrial?.workFollow !== false;
+}
 export function privateChatAccountEnabled(chat, accountId) {
     return !!chat && (chat.accountIds === undefined || chat.accountIds.includes(accountId));
 }
@@ -494,6 +525,7 @@ function resolvePrivateChat(config) {
     const dispatchConfig = chat?.dispatchConfig ?? dispatchAvailable;
     if (chat !== undefined && (!chat || !platformExact(chat, {
         ...(chat.records !== undefined ? { records: value => typeof value === "boolean" } : {}),
+        ...(chat.toolTrace !== undefined ? { toolTrace: value => typeof value === "boolean" && (!value || records) } : {}),
         ...(chat.accountIds !== undefined ? { accountIds: ids => Array.isArray(ids) && ids.every(isPlatformAccountId) && new Set(ids).size === ids.length } : {}),
         ...(chat.approval !== undefined ? { approval: value => typeof value === "boolean" } : {}),
         ...(chat.autoReview !== undefined ? { autoReview: value => value === false || (approval && (value === "shadow" || value === "enforce")) } : {}),
@@ -513,6 +545,20 @@ export function validateBotRuntimeConfig(config) {
         throw new BotError("protocol/args-invalid", "A managed runtime requires managed configuration");
     }
     const privateChat = resolvePrivateChat(config);
+    const trial = config.readToolTrial;
+    if (trial !== undefined && (!trial || typeof trial !== "object" || Array.isArray(trial)
+        || Object.keys(trial).some(key => !["enabled", "botIds", "adapters", "toolModels", "workFollow"].includes(key))
+        || (trial.workFollow !== undefined && typeof trial.workFollow !== "boolean")
+        || (trial.toolModels !== undefined && (!Array.isArray(trial.toolModels) || !trial.toolModels.every(isBotChatModelId)
+            || new Set(trial.toolModels).size !== trial.toolModels.length))
+        || (trial.enabled !== undefined && typeof trial.enabled !== "boolean")
+        || (trial.enabled !== false && trial.botIds?.length === 0)
+        || (trial.botIds !== undefined && (!Array.isArray(trial.botIds) || !trial.botIds.every(isBotId)
+            || new Set(trial.botIds).size !== trial.botIds.length))
+        || (trial.adapters !== undefined && (!Array.isArray(trial.adapters) || trial.adapters.some(v => v !== "chat" && v !== "responses")
+            || new Set(trial.adapters).size !== trial.adapters.length)))) {
+        throw new BotError("protocol/args-invalid", "invalid readToolTrial settings");
+    }
     const rollout = config.p2;
     if (rollout?.mcp !== undefined) {
         const rules = rollout.mcp;

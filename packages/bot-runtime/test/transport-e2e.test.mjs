@@ -1107,8 +1107,9 @@ test("private detached GitLab approvals release the turn, converge across device
   }
   assert.equal((await second.rpc("bot/private/records", pending)).value.cards.length, 0);
   assert.equal((await second.rpc("bot/private/card", { ...topic, confirmId: another.confirmId })).value.card.decision, "expired");
-  await runTurn(first, "before_disconnect");
+  await runTurn(first, "before_disconnect", "Post a GitLab issue comment");
   const [revoked] = (await second.rpc("bot/private/records", pending)).value.cards;
+  assert.ok(revoked);
   const { revision, instanceId } = connected.value.connection;
   const disconnect = await first.rpc("bot/gitlab/connection", { action: "disconnect", instanceId, revision });
   assert.ok(disconnect.ok, JSON.stringify(disconnect));
@@ -2336,7 +2337,7 @@ describe("M1 /bot/v1 WebSocket E2E closed loop", () => {
         // Approve path
         const approveSend = await c2.rpc("bot/turn/send", {
           requestId: "req_confirm_approve",
-          text: "CASE_APPROVAL_TOOL yes create it",
+          text: "CASE_APPROVAL_TOOL yes create the schedule",
         });
         assert.equal(approveSend.ok, true);
         const cfmReq2 = await c2.waitForFrame(f => f.t === "bot/confirm/request");
@@ -3293,8 +3294,8 @@ describe("M2 /bot/v1 WebSocket E2E: isolated browser deliverables, approval tria
   );
 });
 
-async function runTurn(client, requestId) {
-  const sent = await client.rpc("bot/turn/send", { requestId, text: "hello" });
+async function runTurn(client, requestId, text = "hello") {
+  const sent = await client.rpc("bot/turn/send", { requestId, text });
   assert.equal(sent.ok, true, JSON.stringify(sent));
   const terminal = await client.waitForFrame(f => f.t === "bot/turn/terminal" && f.turnId === sent.value.turnId, 15_000);
   assert.equal(terminal.status, "completed");
@@ -3421,7 +3422,7 @@ test("attachment turns send image bytes and file-only facts through the actual H
 
   const approvalPicture = await upload("att_approval_picture", "schedule.png", "image/png", image);
   const approvalTurn = await client.rpc("bot/turn/send", {
-    requestId: "attachment_approval", text: "CASE_ATTACHMENT_APPROVAL", modelOverride: visionModel, attachments: [approvalPicture],
+    requestId: "attachment_approval", text: "CASE_ATTACHMENT_APPROVAL please create a schedule", modelOverride: visionModel, attachments: [approvalPicture],
   });
   assert.equal(approvalTurn.ok, true);
   const { confirmation } = await client.waitForFrame(frame => frame.t === "bot/confirm/request");

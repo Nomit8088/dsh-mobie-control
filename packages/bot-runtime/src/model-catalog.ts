@@ -131,6 +131,7 @@ function modelsEndpointForProvider(
 
 interface StaticModelEntry {
   readonly model: BotModelMetadata;
+  readonly supportsTools?: boolean;
   readonly overridesInputModalities: boolean;
   readonly overridesProviderId: boolean;
 }
@@ -138,6 +139,7 @@ interface StaticModelEntry {
 function staticModelsById(models: readonly BotModelConfigEntry[] | undefined): Map<string, StaticModelEntry> {
   return new Map(normalizeStaticModelEntries(models).map((model, index) => [model.id, {
     model,
+    supportsTools: models?.[index]?.supportsTools,
     overridesInputModalities: models?.[index]?.inputModalities !== undefined,
     overridesProviderId: models?.[index]?.providerId !== undefined,
   }]));
@@ -193,6 +195,11 @@ export class BotModelCatalogManager {
 
   supportsImages(modelId: string): boolean {
     return this.#byId.get(modelId)?.inputModalities.includes("image") === true;
+  }
+
+  /** Undefined preserves the existing tool path for a configured chat or responses adapter. */
+  supportsTools(modelId: string): boolean | undefined {
+    return this.#staticById.get(modelId)?.supportsTools;
   }
 
   getReasoningEfforts(modelId: string): readonly BotReasoningEffort[] | undefined {

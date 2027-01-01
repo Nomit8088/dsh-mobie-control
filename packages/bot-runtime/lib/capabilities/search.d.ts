@@ -87,7 +87,7 @@ export declare function createGoogleConnectionTool(params: {
     readonly readOnlyOnly?: boolean;
 }): Tool<{
     action: "search" | "read";
-    service: "calendar" | "drive" | "gmail";
+    service: "gmail" | "calendar" | "drive";
     query?: string | undefined;
     id?: string | undefined;
 }, {

@@ -227,6 +227,9 @@ test("C14-C16: PrivateDispatchController clears stale lower selections, preserve
   }
 });
 
+const fileTask = { attemptId: "att_A", dispatchId: "dp_A", revision: 2, files: [{ ref: "f_1", name: "A.md" }], canOpenWorkbench: true,
+  target: { hostId: HOST_1 }, runId: "run", boundSessionId: "s1", freshness: "current", delivery: "accepted" };
+
 test("Round 3 Issue 3: delayed inspect/file/workbench/calls responses are dropped across topic switch, A->B->A, and same-topic reconnect", async () => {
   if (!DISPATCH_CONFIG) return;
   let topic = "th_A";
@@ -241,7 +244,7 @@ test("Round 3 Issue 3: delayed inspect/file/workbench/calls responses are droppe
       isOpen: () => true,
       async rpc(method) {
         await gate.promise;
-        if (method === "bot/dispatch/inspect") return { task: { attemptId: "att_A", dispatchId: "dp_A", revision: 2 } };
+        if (method === "bot/dispatch/inspect") return { task: fileTask };
         if (method === "bot/private/resolve") return { kind: "file", hostId: HOST_1, sessionId: "s1", seq: 11, index: 0, name: "A.md" };
         if (method === "bot/dispatch/personal/inspect") return { schemaVersion: 1, hostId: HOST_1, sessionId: "s1", queueRevision: 1, paused: false, reason: "", items: [] };
         throw new Error(`unexpected ${method}`);
@@ -262,6 +265,7 @@ test("Round 3 Issue 3: delayed inspect/file/workbench/calls responses are droppe
   });
 
   // Case 1: A -> B -> A while inspect & file resolve are in flight
+  ctrl.ingestTasks([fileTask]);
   const pInsp = ctrl.inspectTask("dp_A", "att_A");
   const pFile = ctrl.resolveFile("dp_A", "att_A", "f_1");
   topic = "th_B";
@@ -286,6 +290,7 @@ test("Round 3 Issue 3: delayed inspect/file/workbench/calls responses are droppe
 
   // Case 3: unchanged scope delivers cleanly
   if (DISPATCH_CONFIG) {
+    ctrl.ingestTasks([fileTask]);
     gate = Promise.withResolvers();
     const pInsp3 = ctrl.inspectTask("dp_A", "att_A");
     const pFile3 = ctrl.resolveFile("dp_A", "att_A", "f_1");
@@ -299,7 +304,7 @@ test("Round 3 Issue 3: delayed inspect/file/workbench/calls responses are droppe
 test("CET-070: revocation updates an existing receipt without a revision bump and an old preview cannot retry across topics", async () => {
   if (!DISPATCH_CONFIG) return;
   const calls = [];
-  let retry;
+  let retry, current;
   const conn = {
     context: makeContext(), isOpen: () => true,
     async rpc(method, args) {
@@ -310,20 +315,62 @@ test("CET-070: revocation updates an existing receipt without a revision bump an
   const ctrl = new PrivateDispatchController({
     requests: new PrivateRequests(makeMemStore()), getConnection: () => conn,
     getOwnerKeys: () => ({ scope: SCOPE, login: LOGIN }), getTopic: () => ({ threadId: "th_A" }),
-    onOpenFile: (_, reopen) => { retry = reopen; },
+    onOpenFile: (_, reopen, valid) => { retry = reopen; current = valid; },
   });
-  const task = { attemptId: "att_A", dispatchId: "dp_A", revision: 2, files: [{ ref: "f_1", name: "A.md" }], canOpenWorkbench: true };
+  const task = fileTask;
   ctrl.ingestTasks([task]);
   await ctrl.openFile("dp_A", "att_A", "f_1");
+  assert.equal(current(), true);
   ctrl.ingestTasks([{ ...task, files: [], canOpenWorkbench: false }]);
   ctrl.ingestTasks([{ ...task, revision: 1, receiptMessageId: "late" }]);
   assert.deepEqual(ctrl.getSnapshot().tasks.att_A.files, []);
   assert.equal(ctrl.getSnapshot().tasks.att_A.canOpenWorkbench, false);
-  ctrl.ingestTasks([task]);
+  assert.equal(current(), false);
+  await retry();
+  await assert.rejects(ctrl.resolveFile("dp_A", "att_A", "f_1"), { code: "private/stale" });
+  ctrl.ingestTasks([{ ...task }]);
   assert.deepEqual(ctrl.getSnapshot().tasks.att_A.files, task.files);
+  await retry();
+  assert.equal(calls.length, 1, "regaining access must not reactivate the old retry");
+  await ctrl.openFile("dp_A", "att_A", "f_1");
+  assert.equal(current(), true);
   ctrl.reset();
   await retry();
-  assert.deepEqual(calls, [["bot/private/resolve", "f_1"]]);
+  assert.deepEqual(calls, Array(2).fill(["bot/private/resolve", "f_1"]));
+});
+
+test("B04 同修订撤权、替换文件和迟到查证不能恢复旧文件，解析坐标须与声明相符", { skip: !DISPATCH_CONFIG }, async () => {
+  const gate = Promise.withResolvers(), opened = [];
+  const coord = { kind: "file", hostId: HOST_1, sessionId: "s1", seq: 11, index: 0, name: "A.md" };
+  let result = coord;
+  const conn = { context: makeContext(), isOpen: () => true, async rpc(method) {
+    await gate.promise;
+    return method === "bot/dispatch/inspect" ? { task: fileTask } : result;
+  } };
+  const ctrl = new PrivateDispatchController({ getConnection: () => conn, getOwnerKeys: () => ({ scope: SCOPE, login: LOGIN }),
+    getTopic: () => ({ threadId: "th_A" }), onOpenFile: file => opened.push(file) });
+  const resolve = () => ctrl.resolveFile("dp_A", "att_A", "f_1");
+  ctrl.ingestTasks([fileTask]);
+  const pending = [resolve(), ctrl.inspectTask("dp_A", "att_A")];
+  ctrl.ingestTasks([{ ...fileTask, files: [], canOpenWorkbench: false }]);
+  gate.resolve();
+  await Promise.all(pending);
+  assert.equal(ctrl.getSnapshot().tasks.att_A.canOpenWorkbench, false);
+  assert.deepEqual(opened, []);
+  ctrl.ingestTasks([fileTask]);
+  const prior = resolve();
+  ctrl.ingestTasks([{ ...fileTask, files: [{ ref: "f_2", name: "B.md" }] }]);
+  await prior;
+  await assert.rejects(resolve(), { code: "private/stale" });
+  ctrl.ingestTasks([fileTask]);
+  for (const patch of [{ hostId: "other" }, { sessionId: "other" }, { name: "B.md" }]) {
+    result = { ...coord, ...patch };
+    await assert.rejects(resolve(), { code: "confirm/not-found" });
+  }
+  assert.deepEqual(opened, []);
+  result = coord;
+  await resolve();
+  assert.deepEqual(opened, [coord]);
 });
 
 test("Round 3 Issue 4: failed inspect retains confirm journal entry; PrivateRequests never silently evicts unresolved confirm entries", async () => {
@@ -359,6 +406,8 @@ test("Round 3 Issue 4: failed inspect retains confirm journal entry; PrivateRequ
     assert.equal((await requests.listDispatch(SCOPE)).length, 1);
     assert.deepEqual(Object.keys(ctrl.getSnapshot().tasks), []);
     // Second recovery after coming back online records task and only THEN retires the journal entry
+    ctrl.reset();
+    assert.deepEqual((await requests.listDispatch(SCOPE)).map(entry => entry.operationId), ["op_keep_1"]);
     inspectOnline = true;
     await ctrl.reconcilePending();
     assert.equal((await requests.listDispatch(SCOPE)).length, 0);

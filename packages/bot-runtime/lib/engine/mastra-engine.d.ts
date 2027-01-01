@@ -88,7 +88,23 @@ export interface MastraEngineOptions {
 }
 export interface BotTurnDiagnostics {
     readonly routing: Readonly<{
-        routingMode: "static" | "dynamic";
+        routingMode: "static" | "dynamic" | "read-only";
+        readToolTrial: "off" | "scene" | "model" | "adapter" | "no-read-grant" | "unimplemented" | "active";
+        discoveries?: number;
+        businessCalls?: number;
+        inspections?: number;
+        serviceSources?: number;
+        serviceHistory?: number;
+        serviceEmpty?: number;
+        serviceReads?: number;
+        serviceMerged?: number;
+        serviceReused?: number;
+        serviceFailures?: number;
+        serviceTimeouts?: number;
+        serviceOpened?: number;
+        serviceClosed?: number;
+        pairedCalls?: number;
+        terminatedCalls?: number;
         coldSmalltalkZeroTools: boolean;
         stickyDomains: readonly string[];
         authorizedToolCount: number;

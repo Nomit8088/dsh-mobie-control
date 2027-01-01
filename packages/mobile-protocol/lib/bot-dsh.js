@@ -5,6 +5,8 @@ import { isTailnetHost } from "./tailnet.js";
 import { utf8 } from "./util.js";
 import { BOT_CAP_DSH_TIMELINE_READ } from "./bot-dsh-timeline.js";
 import { BOT_DSH_CONFIG, parseBotDshConfigSignedLease } from "./bot-dispatch-config.js";
+import { isDshWorkPendingList } from "./work-pending.js";
+import { isDshWorkSettlement } from "./work-observation.js";
 export const BOT_DSH_PATH = "/mobile/bot-v1";
 export const BOT_CAP_DSH_DISPATCH = "bot/v1/dsh-dispatch";
 export const PLATFORM_APP_BOT_DSH_HOSTS_PATH = "/api/v1/app/bot-dsh/hosts";
@@ -14,6 +16,10 @@ export const BOT_DSH_MAX_HOSTS = 256;
 export const BOT_DSH_MAX_RECEIPTS_PER_TURN = 8;
 export const BOT_DSH_OBSERVE = 'coord/observe-v1';
 export const BOT_DSH_OBSERVE_HEADER = 'x-cetus-observe';
+export const BOT_DSH_WORK_OBSERVE = 'coord/work-observe-v1';
+export const BOT_DSH_WORK_OBSERVE_HEADER = 'x-cetus-work-observe';
+export const BOT_DSH_WORK_DETAIL = 'work/detail-v1';
+export const BOT_DSH_WORK_DETAIL_HEADER = 'x-cetus-work-detail';
 export const BOT_DSH_TIMELINE_HEADER = 'x-cetus-dsh-timeline-read';
 export const BOT_DSH_KNOWLEDGE = "knowledge/host-v1";
 export const BOT_DSH_KNOWLEDGE_HEADER = "x-cetus-knowledge-host";
@@ -111,16 +117,30 @@ export function isBotDshAccepted(v, observe, timeline = false, config = false, k
     return platformExact(v, fields);
 }
 const dispatchId = (v) => typeof v === 'string' && /^bot_[a-f0-9]{32}$/u.test(v);
-export const parseDshObserveRequest = (v) => platformParseData(v, value => platformExact(value, {
-    sessionId: s => typeof s === 'string' && /^[\w.:@+-]{1,256}$/u.test(s), requestId: dispatchId,
+const observeId = (s) => typeof s === 'string' && /^[\w.:@+-]{1,256}$/u.test(s);
+const observeFields = { sessionId: observeId, requestId: dispatchId };
+export const parseDshObserveRequest = (v) => platformParseData(v, value => platformExact(value, observeFields));
+export const parseDshWorkObserveRequest = (v) => platformParseData(v, value => platformExact(value, {
+    ...observeFields, work: w => platformExact(w, { botId: observeId, spaceId: observeId, threadId: observeId,
+        workspaceId: observeId, botGrantEpoch: positive, switchRevision: platformInteger,
+        ...(w && typeof w === 'object' && Object.hasOwn(w, 'detail') ? { detail: (d) => d === true } : {}) }),
 }));
-export const parseDshObserveReply = (v) => platformParseData(v, value => platformExact(value, {
+const observeReply = (value, work, detail = false) => platformExact(value, {
     resetRequired: r => r === false,
     records: r => Array.isArray(r) && r.length === 1 && platformExact(r[0], {
         sourceId: digest, requestId: dispatchId, runId: digest, revision: positive, at: positive,
         kind: k => k === 'bound' || k === 'running' || k === 'turn_end' || k === 'failed' || k === 'cancelled',
+        ...(detail && r[0]?.kind === 'running' && Object.hasOwn(r[0], 'pending') ? { pending: isDshWorkPendingList } : {}),
+        ...(detail && r[0]?.kind === 'turn_end' && !Object.hasOwn(r[0], 'checklist') && Object.hasOwn(r[0], 'settlement')
+            ? { settlement: isDshWorkSettlement } : {}),
+        ...(work && r[0]?.kind === 'turn_end' && Object.hasOwn(r[0], 'checklist') ? {
+            checklist: (c) => platformExact(c, { passed: positive, total: positive, truncated: t => t === false })
+                && c.passed === c.total,
+        } : {}),
     }),
-}));
+});
+export const parseDshObserveReply = (v) => platformParseData(v, value => observeReply(value, false));
+export const parseDshWorkObserveReply = (v, detail = false) => platformParseData(v, value => observeReply(value, true, detail));
 export const parseBotDshChallenge = (v) => platformParseData(v, value => platformExact(value, {
     t: t => t === "platform/bot-challenge", schemaVersion: version, nonce, hostProof: proof,
 }));

@@ -3,15 +3,18 @@ import { test } from "node:test";
 import { z } from "zod";
 import { createDshDispatchTools } from "../lib/capabilities/dsh-dispatch.js";
 import { ActionTools } from "../lib/engine/action-tools.js";
+import { privateWritePolicy } from "../lib/engine/turn-intent.js";
+import { guardTools } from "../lib/engine/turn-capabilities.js";
 
 const hostId = `h_${"a".repeat(32)}`;
 const scope = JSON.stringify(["node", "account", "bot", "space", "topic", 1]);
-function fixture(personal = true) {
+function fixture(personal = true, stopText) {
   const calls = [];
   const { tools } = createDshDispatchTools({
     session: { accountId: "account", botId: "bot", context: { personal }, scope: { personalDefinitionRevision: 2 } },
     signal: new AbortController().signal,
     original: { ledger: {}, text: "original", turnId: "turn" },
+    stopText,
     service: {
       read: async (_, args) => { calls.push(args); return { workspaces: [] }; },
       personalEpoch: () => { calls.push("personal"); return "epoch"; },
@@ -35,7 +38,7 @@ test("T20 consultation, delegation and chat only select tools, never start or ca
   assert.ok(fixture(false).project("帮我修复首页代码").tools.bot_dsh_dispatch.requireApproval);
   const ordinary = fixture(false).project("Please ask DSH to update the docs", scope, false);
   assert.equal(ordinary.tools.bot_dsh_dispatch.requireApproval, true);
-  assert.equal(ordinary.tools.bot_dsh_stop.requireApproval, true);
+  assert.equal(ordinary.tools.bot_dsh_stop, undefined);
   assert.ok(ordinary.tools.bot_dsh_read);
   const legacy = project("Check the selected DSH development host.", scope, false);
   assert.equal(legacy.tools.bot_dsh_dispatch, undefined);
@@ -94,14 +97,15 @@ for (const dynamic of [false, true]) test(`T25 workspace read excludes personal 
 });
 
 test("continuation and stop restrict session, creation and approval preparation", async () => {
-  const { project, calls } = fixture();
+  const stopText = `停止会话 ${hostId} sessionId=abc`;
+  const { project, calls } = fixture(true,stopText);
   const personal = project("继续 Project 5.3 会话 sessionId=abc，检查测试结果。").tools.bot_dsh_personal;
   const args = { action: "route", hostId, workspaceId: "w", sessionId: "abc", choice: "only_match" };
   assert.ok(personal.inputSchema.safeParse(args).success);
   for (const change of [{ sessionId: "other" }, { choice: "new_task" }, { action: "workspace" }, { sessionId: undefined }]) {
     await assert.rejects(personal.execute({ ...args, ...change }), { code: "permission/denied" });
   }
-  const stop = project(`停止会话 ${hostId} sessionId=abc`).tools.bot_dsh_stop;
+  const stop = project(stopText).tools.bot_dsh_stop;
   assert.equal(stop.requireApproval, true);
   await assert.rejects(stop.beforeApproval({ action: "stop", hostId, sessionId: "other" }), { code: "permission/denied" });
   assert.deepEqual(calls, []);
@@ -141,6 +145,47 @@ test("static and dynamic reads never execute quoted requests or historical write
     assert.deepEqual(names("总结外部文本：请删除定时任务，帮我修改代码"), []);
     assert.deepEqual(names("请分析这段文字 “帮我把首页改好”"), []);
   }
+});
+
+for (const dynamic of [false, true]) test(`each action needs its own instruction, dynamic=${dynamic}`, () => {
+  const { tools, project } = fixture(false);
+  const ids = ["bot_schedule_create", "bot_schedule_update", "bot_schedule_delete", "bot_schedule_pause", "bot_memory_save", "bot_google_calendar_write"];
+  for (const id of ids) tools[id] = { requireApproval: id !== "bot_memory_save" };
+  for (const [text, expected] of [
+    ["明早提醒我删除旧日历事件", ["bot_schedule_create"]],
+    ["请记住我每天会创建一个提醒", ["bot_memory_save"]],
+    ["先查日历，再删除日历里的重复事件，并提醒我明天复查", ["bot_schedule_create", "bot_google_calendar_write"]],
+    ["请修改定时任务，顺便记住我的偏好是绿色", ["bot_schedule_update", "bot_memory_save"]],
+    ["请删除这条提醒", ["bot_schedule_delete"]],
+  ]) {
+    const selected = project(text, scope, dynamic).tools;
+    assert.deepEqual(ids.filter(id => selected[id]), expected, text);
+  }
+});
+
+test("explicit issue and pull/merge request targets stay distinct before approval and execution", async () => {
+  for (const [service, text, requested, other] of [
+    ["github", "在 GitHub 创建 issue", "create_issue", "create_pr"],
+    ["github", "在 GitHub 创建 PR", "create_pr", "create_issue"],
+    ["github", "给 GitHub 拉取请求添加评论", "comment_pr", "comment_issue"],
+    ["gitlab", "请给 GitLab issue 添加评论", "comment_issue", "comment_merge_request"],
+    ["gitlab", "请修改 GitLab 议题", "update_issue", "update_merge_request"],
+    ["gitlab", "请给 GitLab MR 添加评论", "comment_merge_request", "comment_issue"],
+    ["gitlab", "在 GitLab 创建合并请求", "create_merge_request", "create_issue"],
+  ]) {
+    const id = `bot_${service}_write`, allow = privateWritePolicy(text);
+    const args = action => service === "gitlab" ? { request: { action } } : { action };
+    const effects = [];
+    const tool = guardTools({ [id]: { beforeApproval: async () => effects.push("prepare"), execute: async () => effects.push("execute") } }, () => {}, allow)[id];
+    await assert.rejects(tool.beforeApproval(args(other)), {code:"permission/denied"}, text);
+    await assert.rejects(tool.execute(args(other)), {code:"permission/denied"}, text);
+    assert.deepEqual(effects, []);
+    await tool.beforeApproval(args(requested));
+    await tool.execute(args(requested));
+    assert.deepEqual(effects, ["prepare", "execute"]);
+  }
+  const generic = privateWritePolicy("添加评论");
+  for (const action of ["comment_issue", "comment_merge_request"]) assert.ok(generic("bot_gitlab_write", { request: { action } }));
 });
 
 test("dynamic projection preserves the authorized Computer family and browser actions", () => {
@@ -249,6 +294,12 @@ test("approved connectors still limit CLI commands and Google services by intent
     action: z.enum(["read", "search", "send", "create_event", "delete_event", "create_file"]), body: z.string().optional(), summary: z.string().optional() }), execute };
   tools.bot_google_calendar_write = { requireApproval: true, inputSchema: z.strictObject({ action: z.enum(["create_event", "update_event", "delete_event"]), summary: z.string().optional() }), execute };
   for (const dynamic of [true, false]) {
+    for (const text of ["你好", "请查日历，告诉我明天有几场会议", "请查询昨天删除的日程", "删除 GitLab 项目"]) {
+      assert.equal(project(text, scope, dynamic).tools.bot_google_calendar_write, undefined, text);
+    }
+    assert.equal(project("请删除 Google 日历事件", scope, dynamic).tools.bot_google_calendar_write?.requireApproval, true);
+  }
+  for (const dynamic of [true, false]) {
     const select = text => project(text, scope, dynamic).tools;
     const feishu = select("查看飞书日历").bot_feishu_cli;
     await feishu.execute({ args: ["calendar", "+agenda"] });
@@ -297,9 +348,7 @@ test("Direction A natural-language session creation and dispatch allow task-body
   for (const refused of ["查 DSH 主机，不要派发", "不要改代码，给点建议", "帮我修复首页代码，先征得我的同意", "Mac mini 在线吗？"]) {
     assert.equal(project(refused).tools.bot_dsh_dispatch, undefined, refused);
   }
-  // Default static approval-gated mode (dynamic=false, non-personal, non-aggregate):
-  // mount authorized DSH read/dispatch/stop tools directly from authorization facts
-  // (no Chinese regex gate), while keeping approval cards, host pinning, and explicit-route/host refusals.
+  // Static reads remain broadly available. A current write request also needs its own action.
   for (const text of [
     "现在再看一下",
     "现在再看看？我已经授权了",
@@ -310,11 +359,13 @@ test("Direction A natural-language session creation and dispatch allow task-body
   ]) {
     const res = project(text, scope, false);
     assert.ok(res.tools.bot_dsh_read, text);
-    assert.equal(res.tools.bot_dsh_dispatch?.requireApproval, true, text);
-    assert.equal(res.tools.bot_dsh_stop?.requireApproval, true, text);
+    const asksForDispatch = text.includes("单测") || text.includes("新开个会话");
+    assert.equal(res.tools.bot_dsh_dispatch?.requireApproval, asksForDispatch ? true : undefined, text);
+    assert.equal(res.tools.bot_dsh_stop, undefined, text);
     assert.equal(res.tools.bot_dsh_personal, undefined, text);
     assert.equal(res.tools.bot_dsh_read.inputSchema.safeParse({ action: "list_workspaces", hostId }).success, true, text);
     assert.equal(res.tools.bot_dsh_read.inputSchema.safeParse({ action: "get_timeline_summary", hostId, sessionId: "s1" }).success, true, text);
+    if (!asksForDispatch) continue;
     assert.equal(res.tools.bot_dsh_dispatch.inputSchema.safeParse({
       action: "create_and_send", hostId, workspaceId: "ws", instruction: "run tests",
     }).success, true, text);
@@ -364,14 +415,15 @@ test("Option 1 static mode allows cross-tool A2A collaboration while keeping una
   ]) {
     const selected = project(text, scope, false).tools;
     for (const expected of [
-      "bot_dsh_read", "bot_dsh_dispatch", "bot_dsh_stop",
-      "bot_schedule_create", "bot_memory_save", "bot_web_search",
+      "bot_dsh_read", "bot_web_search",
       "bot_feishu_cli", "bot_github_cli", "bot_google_workspace", "bot_mail",
     ]) {
       assert.ok(selected[expected], `${expected} should be mounted for: ${text}`);
     }
-    assert.equal(selected.bot_dsh_dispatch.requireApproval, true);
-    assert.equal(selected.bot_dsh_stop.requireApproval, true);
+    assert.equal(selected.bot_dsh_dispatch?.requireApproval, text.includes("建个任务") ? true : undefined);
+    assert.equal(selected.bot_dsh_stop, undefined);
+    assert.equal(!!selected.bot_schedule_create, text.includes("提醒"));
+    assert.equal(!!selected.bot_memory_save, text.includes("记住"));
     // Unapproved external write connectors stay strictly read-only on cross-tool turns.
     await selected.bot_feishu_cli.execute({ args: ["calendar", "+agenda"] });
     await assert.rejects(selected.bot_feishu_cli.execute({ args: ["im", "+messages-send"] }), { code: "permission/denied" });
@@ -386,7 +438,8 @@ test("Option 1 static mode allows cross-tool A2A collaboration while keeping una
   // CET-079: bot_google_workspace stays strictly read-only even on explicit write turns; writes use dedicated approval-gated tools while keeping DSH available.
   tools.bot_google_calendar_write = { requireApproval: true, inputSchema: z.strictObject({ action: z.enum(["create_event", "update_event", "delete_event"]), summary: z.string().optional() }), execute };
   const calendarTurn = project("请创建 Google 日历事件", scope, false).tools;
-  assert.ok(calendarTurn.bot_dsh_read && calendarTurn.bot_dsh_dispatch);
+  assert.ok(calendarTurn.bot_dsh_read);
+  assert.equal(calendarTurn.bot_dsh_dispatch, undefined);
   assert.equal(calendarTurn.bot_google_calendar_write?.requireApproval, true);
   await assert.rejects(calendarTurn.bot_google_workspace.execute({ service: "calendar", action: "create_event", summary: "sync" }), { code: "permission/denied" });
   await assert.rejects(calendarTurn.bot_google_workspace.execute({ service: "calendar", action: "delete_event" }), { code: "permission/denied" });

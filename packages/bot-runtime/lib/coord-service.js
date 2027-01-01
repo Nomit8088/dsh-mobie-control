@@ -1,12 +1,17 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { BOT_CAP_COORD_PLAN, BOT_CAP_COORD_TOPICS, BOT_CAP_COORD_VIEW, BOT_CAP_PENDING_DISPATCH, BOT_CAP_TASK_PUSH, BOT_CAP_THREADS, BOT_CAP_PERSONAL, BOT_CAP_TASKS_VIEW, BOT_CAP_TASKS_EXECUTE, BotError, parseBotCoordResult, parseBotCoordRpcArgs } from "@dsh-mobile/protocol";
+import { isDeepStrictEqual } from "node:util";
+import { acceptsFollow, deliverWorkNotice, followCommand, followPreference } from "./work-follow.js";
+import { BOT_CAP_COORD_PLAN, BOT_CAP_COORD_TOPICS, BOT_CAP_COORD_VIEW, BOT_CAP_PENDING_DISPATCH, BOT_CAP_TASK_PUSH, BOT_CAP_THREADS, BOT_CAP_PERSONAL, BOT_CAP_TASKS_VIEW, BOT_CAP_TASKS_EXECUTE, BotError, parseBotCoordResult, parseBotCoordRpcArgs, parseDshObserveRequest } from "@dsh-mobile/protocol";
 import { taskHash } from "@dsh-mobile/protocol/task-journal";
 import { dispatchAuthorization, executePendingAction } from "./pending-action.js";
 import { followUpTitle } from "./coord-intent.js";
+import { hostPending, independentPlan, pendingDispatch } from "./work-pending.js";
+import { ordinaryRequirement, ordinaryChecks, ordinarySettlement } from "./work-settlement.js";
 const deny = () => new BotError("permission/denied");
 const turnEnd = "本轮已结束，任务结果待核实";
 const unknown = "投递结果待核实，请在原电脑查证";
 const accepted = "已受理，任务结果待核实";
+const observedStatus = { bound: accepted, running: "原请求执行中", turn_end: turnEnd, failed: "本轮执行失败，请在原工作台核查", cancelled: "本轮已取消" };
 const sameOwner = (s, row) => s.nodeId === row.nodeId && s.botId === row.botId && s.accountId === row.accountId;
 export class CoordService {
     ledger;
@@ -15,21 +20,26 @@ export class CoordService {
     now;
     readText;
     publisher;
+    readOrigin;
     onArchived;
     source = new AsyncLocalStorage();
     checking = new Map();
     executing = new Set();
+    following;
     stop = new AbortController();
     draining = false;
     get hasActiveWork() { return this.draining || this.executing.size > 0; }
     nextCheck = 0;
-    constructor(ledger, admission, dsh, now, readText, publisher) {
+    constructor(ledger, admission, dsh, now, readText, publisher, readOrigin) {
         this.ledger = ledger;
         this.admission = admission;
         this.dsh = dsh;
         this.now = now;
         this.readText = readText;
         this.publisher = publisher;
+        this.readOrigin = readOrigin;
+        this.following = new Set(ledger.coord.followedBots());
+        this.checkFollowSwitch();
         if (!admission.coordEnabled(BOT_CAP_COORD_VIEW))
             return;
         ledger.personal.onObservation = e => {
@@ -130,7 +140,7 @@ export class CoordService {
     }
     binding(session, target) {
         return { accountEpoch: session.authEpoch.account, botGrantEpoch: session.authEpoch.botGrant, nodeEpoch: session.authEpoch.node,
-            hostId: target.host.hostId, grantEpoch: target.host.grantEpoch, switchRevision: target.switchRevision,
+            hostId: target.host.hostId, grantEpoch: target.host.grantEpoch, switchRevision: target.switchRevision, workspaceId: target.workspaceId ?? undefined,
             ...(target.sessionId && { sessionId: target.sessionId }), loginSessionId: session.loginSessionId, loginExpiresAt: session.loginAbsoluteExpiresAt };
     }
     allowed(row) {
@@ -198,6 +208,185 @@ export class CoordService {
         return { ...this.view(s, thread), visible: row => this.visible(s, row)
                 && !!this.ledger.threads.getThread(s.botId, s.accountId, row.threadId) };
     }
+    /** Read the authorized projection directly. rpc/get may settle and notify. */
+    workSource(s, includesDispatch = false) {
+        const { nodeId, botId, accountId } = s;
+        return { id: "coord", projection: "coord", nodeId, botId, accountId, concurrency: 2,
+            page: ({ access, across, allows, now, need }, cursor) => {
+                const threadId = access.threadId;
+                const db = this.ledger.coord;
+                if (!this.ledger.spaceScopeReady || !isDeepStrictEqual(access.context, s.context) || s.loginSessionId !== access.loginSessionId
+                    || s.groupScope || !this.admission.checkRuntimeAccess(s).allowed || now >= s.loginAbsoluteExpiresAt
+                    || !this.admission.coordEnabled(BOT_CAP_COORD_VIEW) || !this.ledger.threads.getThread(botId, accountId, threadId)
+                    || db.erasing(botId, accountId, threadId))
+                    throw deny();
+                const base = across ? this.topicView(s, threadId) : this.view(s, threadId);
+                if (base.spaceId !== (access.spaceId ?? ""))
+                    throw deny();
+                let partial = !includesDispatch && this.ledger.dispatchConfig.hasTopicIntents(s, threadId);
+                const epoch = (row) => row.route === 'personal'
+                    ? this.dsh.turnGrant(s)?.hosts.find(h => h.hostId === row.auth.hostId)?.grantEpoch : row.auth.grantEpoch;
+                const view = { ...base, visible: row => {
+                        if (row.configAttempt) {
+                            partial ||= !includesDispatch;
+                            return false;
+                        }
+                        if (row.route === 'managed' || row.route === 'personal' && !s.context.personal) {
+                            partial = true;
+                            return false;
+                        }
+                        const grant = epoch(row);
+                        const visible = grant !== undefined && allows(row.auth.hostId, grant) && base.visible(row);
+                        if (!visible)
+                            partial = true;
+                        return visible;
+                    } };
+                const page = db.list(view, { threadId, cursor, ...(across && { across: true }) }, now);
+                const rows = [];
+                if (!("goals" in page))
+                    throw deny();
+                for (const goal of page.goals) {
+                    const origin = { ...view, threadId: goal.originThreadId };
+                    const items = db.items(origin, goal.goalId);
+                    const events = [];
+                    while (events.length < goal.revision && events.length < 10000) {
+                        const next = db.events(origin, { threadId: origin.threadId, goalId: goal.goalId, afterSeq: events.length }, now);
+                        if (next.resetRequired || !next.events.length)
+                            break;
+                        events.push(...next.events);
+                    }
+                    const history = items.map(row => events.filter(e => e.itemId === row.itemId));
+                    if (events.length !== goal.revision || history.some((list, i) => !list.length || list.length !== items[i].revision
+                        || list.some((e, j) => e.revision !== j + 1 || e.occurredAt > now))) {
+                        partial = true;
+                        continue;
+                    }
+                    for (const [i, row] of items.entries()) {
+                        const list = history[i], last = list.at(-1);
+                        const { hostId, sessionId, workspaceId, switchRevision } = row.auth;
+                        // Historical rows may have a local id but no observation key accepted by Bridge.
+                        const prepared = row.delivery === 'prepared';
+                        const observable = !prepared && row.route === 'ordinary' && !!parseDshObserveRequest({ sessionId, requestId: row.requestId });
+                        if (row.route === 'ordinary' && !observable && !prepared)
+                            partial = true;
+                        const grantEpoch = epoch(row);
+                        const observedAt = Math.max(row.updatedAt, row.observation?.verifiedAt ?? 0);
+                        const spaceId = this.dsh.resolveTimelineSpaceId?.(s);
+                        const attempt = !prepared && spaceId && sessionId && workspaceId && row.route === 'ordinary'
+                            ? this.ledger.getDshAttemptByRequest({ ...origin, spaceId, sessionId, workspaceId, hostId, grantEpoch, switchRevision, requestId: row.requestId }) : undefined;
+                        const message = row.sourceMessageId;
+                        const local = !across || need === 'pending' && origin.threadId === threadId;
+                        const human = local && message.startsWith('user:') && this.readOrigin?.(origin, message.slice(5), message);
+                        const original = human && human.sourceKind === 'user' && !human.hasAttachments && !human.isQuoteEnvelope ? human : undefined;
+                        const member = items.length > 1;
+                        const binding = { nodeId, botId, accountId, spaceId: access.spaceId, threadId: origin.threadId,
+                            authority: 'coord', originalId: member ? row.itemId : goal.goalId, hostId, grantEpoch, sessionId,
+                            requestId: row.requestId, runId: row.runId, requirement: original?.revision,
+                            attemptId: attempt?.attemptId ?? row.itemId, dispatchId: attempt?.taskId ?? row.sourceRef };
+                        const facts = [];
+                        const stamp = { binding, id: last.eventId, at: last.occurredAt, observedAt };
+                        const plan = db.planMeta(row.itemId);
+                        if (prepared) {
+                            if (plan && row.pending === 'none') {
+                                if (need === 'pending')
+                                    continue;
+                            }
+                            else {
+                                const card = last.kind === 'pending' && this.admission.coordEnabled(BOT_CAP_PENDING_DISPATCH)
+                                    && access.offered.includes(BOT_CAP_PENDING_DISPATCH) && pendingDispatch(this.ledger, this.dsh, s, row, now, !local, original);
+                                if (!card) {
+                                    partial = true;
+                                    continue;
+                                }
+                                facts.push({ ...stamp, kind: 'approval', cardId: card.confirmId, owner: accountId, revision: card.revision,
+                                    open: true, label: '普通派发', expiresAt: card.expiresAt,
+                                    entry: { kind: 'dispatch', threadId: origin.threadId, confirmId: card.confirmId, revision: card.revision } });
+                            }
+                        }
+                        else if (row.delivery === 'accepted') {
+                            const kind = row.observation?.kind;
+                            const state = kind === 'turn_end' && row.ended ? 'ended' : kind === row.execution &&
+                                (kind === 'running' || kind === 'cancelled' || kind === 'failed') ? kind : 'accepted';
+                            if (row.route === 'personal' && (row.ended || row.execution === 'running')) {
+                                facts.push({ ...stamp, kind: 'receipt', state: row.execution === 'interrupted' ? 'interrupted' : row.ended ? 'ended' : 'running' });
+                            }
+                            else {
+                                facts.push({ ...stamp, kind: 'run', state });
+                                if ((state === 'running' || state === 'failed') && (last.kind === 'progress' || last.kind === 'failure')
+                                    && row.observation && last.occurredAt <= row.observation.verifiedAt && last.summary && last.summary !== observedStatus[state]) {
+                                    facts.push({ ...stamp, id: `${last.eventId}.step`, kind: 'step', text: last.summary });
+                                }
+                            }
+                        }
+                        else if (row.delivery === 'queued' || row.delivery === 'unknown' || row.delivery === 'sending') {
+                            facts.push({ ...stamp, kind: 'receipt', state: row.delivery });
+                        }
+                        else if (row.route === 'personal' && row.delivery === 'denied')
+                            facts.push({ ...stamp, kind: 'receipt', state: 'removed' });
+                        else {
+                            partial = true;
+                            continue;
+                        }
+                        if (need === 'pending' && !prepared && (!observable || !original || !workspaceId || !spaceId))
+                            partial = true;
+                        const title = member ? `${(!across && plan?.label) || `事项 ${i + 1}`} · ${goal.title}`
+                            : prepared ? `普通派发 · ${goal.title}` : goal.title;
+                        rows.push({ binding, title, ...(member && { goalId: goal.goalId, attemptAt: list[0].occurredAt, relation: goal.goalId }),
+                            ...(row.pending !== 'none' && { pendingKind: row.pending }), searchText: original?.text,
+                            ...ordinaryChecks(row, binding, original?.text, member || !!plan),
+                            observation: observable ? spaceId && workspaceId ? 'checklist' : 'status' : undefined,
+                            assignedAt: events[0].occurredAt, activity: list.map(e => e.occurredAt), sequence: goal.revision, observedAt,
+                            events: facts, canonical: true, pending: row.pending !== 'none',
+                            freshness: !prepared && row.freshness === 'current' && now - observedAt > 60000 ? 'stale' : row.freshness });
+                    }
+                }
+                // Visible titles and registration times can be exhaustive even though the underlying chats are private.
+                return { rows, partial: across || partial, completeAssignments: across && !partial, nextCursor: page.nextCursor };
+            },
+            needsInspection: ({ binding, freshness, events, observation }, need) => !!observation
+                && need !== 'content' && (freshness !== 'current' || !binding.runId || need === 'readiness' || need === 'pending' || need === 'blocker'
+                || need === 'status' && observation === 'checklist' && events.some(e => e.kind === 'run' && e.state === 'running')
+                || need === 'artifact' || need === 'errors' || need === 'status' && observation === 'checklist' && events.some(e => e.kind === 'run' && e.state === 'ended')),
+            inspect: async (binding, need, signal, record) => {
+                const { sessionId, threadId, hostId, grantEpoch, requestId, runId } = binding;
+                if (!sessionId || threadId !== s.scope.threadId)
+                    throw deny();
+                const view = this.view(s, threadId), db = this.ledger.coord;
+                const current = () => {
+                    signal.throwIfAborted();
+                    const items = db.items(view, record.goalId ?? binding.originalId);
+                    const matches = items.filter(r => r.requestId === requestId && r.auth.hostId === hostId);
+                    const row = matches[0];
+                    if (matches.length !== 1 || !row || row.route !== 'ordinary' || row.configAttempt || row.auth.grantEpoch !== grantEpoch
+                        || row.delivery === 'prepared' || !binding.dispatchId && binding.attemptId !== row.itemId
+                        || (items.length > 1 ? row.itemId : row.goalId) !== binding.originalId || !isDeepStrictEqual(binding, record.binding)
+                        || row.auth.sessionId !== sessionId || row.runId !== runId || !this.admission.checkRuntimeAccess(s).allowed)
+                        throw deny();
+                    return row;
+                };
+                const row = current();
+                const target = { sessionId, hostId, grantEpoch, switchRevision: row.auth.switchRevision, requestId, workspaceId: row.auth.workspaceId };
+                const fact = await this.dsh.observeWork(s, target, signal);
+                if (!isDeepStrictEqual(row, current()))
+                    throw deny();
+                const prior = row.observation, observedAt = this.now();
+                if (!fact || fact.requestId !== requestId || runId && runId !== fact.runId || fact.at > observedAt
+                    || prior && (prior.sourceId !== fact.sourceId || prior.revision > fact.revision || prior.revision === fact.revision && prior.kind !== fact.kind)) {
+                    throw new BotError('dsh/result-unknown');
+                }
+                const state = fact.kind === 'bound' ? 'accepted' : fact.kind === 'turn_end' ? 'ended' : fact.kind;
+                const stamp = { binding: { ...binding, runId: fact.runId }, at: fact.at, observedAt };
+                const facts = [{ ...stamp, kind: 'run', state, id: `${fact.sourceId}.${fact.revision}` }];
+                if (fact.checklist)
+                    facts.push({ ...stamp, ...fact.checklist, kind: 'checklist', id: `${fact.sourceId}.${fact.revision}.list` });
+                if (need === 'pending' && fact.kind === 'running' && !fact.pending)
+                    throw new BotError('dsh/result-unknown');
+                if (record.observation === 'checklist')
+                    facts.push(...hostPending(stamp.binding, fact, observedAt));
+                facts.push(...ordinarySettlement(record, row, fact, observedAt));
+                return facts;
+            } };
+    }
     listTopics(s, includeArchived = false) {
         if (!this.topicsEnabled(s) || !this.admission.checkRuntimeAccess(s).allowed || !this.dsh.usable(s))
             return [];
@@ -216,10 +405,102 @@ export class CoordService {
             && turn.botId === s.botId && a.sourceMessageId === row.sourceMessageId && a.expiresAt > this.now()
             && a.authorization === dispatchAuthorization(s, this.dsh) && this.readText(s, row.threadId, a.sourceMessageId) === a.text;
     }
+    checkFollowSwitch() {
+        for (const bot of this.following)
+            if (!this.admission.workFollowEnabled?.(bot)) {
+                this.ledger.coord.stopFollowing(bot, this.now());
+                this.following.delete(bot);
+            }
+    }
+    follows(conn, s, thread) {
+        return !this.stop.signal.aborted && !conn.closed && conn.session === s && conn.coordWatch === thread
+            && conn.coordThread === thread && this.admission.workFollowEnabled?.(s.botId) && acceptsFollow(s)
+            && this.now() < Math.min(s.loginAbsoluteExpiresAt, s.context.leaseExpiresAt, s.context.policyExpiresAt)
+            && this.admission.checkRuntimeAccess(s).allowed && this.admission.workModel(s.scope)
+            && this.admission.workDispatchEnabled(s.scope)
+            && this.ledger.spaceScopeReady && !this.admission.managedSkillSpace(s.accountId, s.botId)
+            && !!this.ledger.threads.getThread(s.botId, s.accountId, thread);
+    }
+    /** Local, authenticated event adapter. A hint cannot address a different thread or supply an outcome. */
+    async workEvent(conn, s, hint, latest) {
+        const { threadId, originalId, nodeId, botId, accountId } = hint.binding;
+        const publisher = this.publisher();
+        if (!publisher || s.nodeId !== nodeId || s.accountId !== accountId || s.botId !== botId)
+            return;
+        const watch = conn.followWatch;
+        const db = this.ledger.coord;
+        let version;
+        const current = () => {
+            if (!watch || watch !== conn.followWatch || !this.follows(conn, s, threadId))
+                return;
+            const items = db.items(this.view(s, threadId), originalId);
+            const row = items[0];
+            if (items.length !== 1 || !row?.workFollow || row.workFollow === 'quiet' || row.route !== 'ordinary'
+                || row.configAttempt || row.requestId !== hint.binding.requestId || row.auth.hostId !== hint.binding.hostId
+                || row.auth.sessionId !== hint.binding.sessionId || row.runId !== hint.binding.runId)
+                return;
+            version ??= row.followRevision ?? 0;
+            if (version !== (row.followRevision ?? 0))
+                return;
+            const policyRevision = this.goalPolicy(row);
+            if (policyRevision !== s.context.policyRevision)
+                return;
+            const record = latest(row);
+            if (record)
+                return { row: { ...row, workSince: Math.max(watch.since, row.workSince ?? 0) }, record, policyRevision };
+        };
+        try {
+            await deliverWorkNotice(db, publisher, hint, current, this.now, AbortSignal.any([conn.closedSignal.signal, this.stop.signal]));
+        }
+        catch { /* A lost grant or deleted item cannot be recovered from the hint. */ }
+    }
     hooks(conn, session, thread, turnId, check, text) {
         const scope = this.scope(session, thread);
         const title = this.topicsEnabled(session) ? followUpTitle(text) : undefined;
+        const preference = () => {
+            if (!this.follows(conn, session, thread))
+                return;
+            this.following.add(session.botId);
+            return followPreference(text) ?? 'quiet';
+        };
+        const requested = this.admission.workFollowEnabled?.(session.botId) && acceptsFollow(session) && followCommand(text);
         const hooks = {
+            ...(requested && { workFollow: () => {
+                    check();
+                    const unavailable = '请回原任务卡核对，本次没有更改跟进设置。';
+                    if (!conn.followWatch || !this.follows(conn, session, thread)
+                        || this.ledger.dispatchConfig.listTasksForTopic(scope, { threadId: thread }, 1).length)
+                        return unavailable;
+                    const view = this.view(session, thread), db = this.ledger.coord;
+                    const page = db.list(view, { threadId: thread, limit: 2 }, this.now());
+                    if (!('goals' in page) || page.goals.length !== 1 || page.nextCursor)
+                        return unavailable;
+                    const items = db.items(view, page.goals[0].goalId), row = items[0];
+                    if (items.length !== 1 || !row || row.route !== 'ordinary' || row.configAttempt
+                        || requested !== 'quiet' && (row.ended || row.delivery !== 'accepted' || !row.auth.sessionId)
+                        || !db.setFollowPreference(row, requested, this.now()))
+                        return unavailable;
+                    if (requested === 'quiet')
+                        return '已取消这项工作的跟进提醒。任务和原待办保持不变。';
+                    this.following.add(session.botId);
+                    return requested === 'finish' ? '只在能核实结果或需要你处理时提醒。断线后请回原卡刷新。'
+                        : '有可核实的关键变化时提醒。断线后请回原卡刷新。';
+                } }),
+            verifyDelivery: async (row) => {
+                check();
+                const view = this.view(session, thread);
+                if (!view.visible(row))
+                    return;
+                if (row.delivery === "accepted" && row.recovered && row.observation && this.now() - row.observation.verifiedAt < 15000) {
+                    return row.observation.kind === "running" ? observedStatus.running : accepted;
+                }
+                if (row.delivery !== "unknown" && !row.recovered)
+                    return;
+                const status = await this.observe(conn, session, view, row, true);
+                check();
+                if (status && view.visible(row))
+                    return status;
+            },
             ...(session.context.coordView && { coordStatus: async () => {
                     check();
                     if (!this.dsh.usable(session))
@@ -257,37 +538,56 @@ export class CoordService {
                     const auth = this.binding(session, action.target);
                     const topic = action.text === text ? this.longTerm(conn, session, { ...scope, auth, route: "ordinary",
                         requestId: action.requestId, sourceMessageId: action.sourceMessageId }, title) : undefined;
-                    this.ledger.coord.detach(scope, auth, action, () => this.ledger.settleTurn(turnId, "completed", action.settlement, this.now()), topic);
+                    // History can have a later creation clock than the turn ledger. Pin the actual user message before detaching.
+                    let stored = action;
+                    try {
+                        const original = this.readOrigin?.(scope, turnId, action.sourceMessageId);
+                        if (original?.sourceKind === 'user' && !original.isQuoteEnvelope && !original.hasAttachments && original.text === action.text) {
+                            stored = { ...action, sourceMessageRevision: original.revision };
+                        }
+                    }
+                    catch { /* The original dispatch card remains available without the work projection. */ }
+                    this.ledger.coord.detach(scope, auth, stored, () => this.ledger.settleTurn(turnId, "completed", action.settlement, this.now()), topic, action.text === text ? preference() : undefined);
                 } }),
-            ...(session.context.coordView && { trackDispatch: (phase, requestId, target, receipt) => {
-                    const source = { ...scope, auth: this.binding(session, target), requestId, route: "ordinary", sourceMessageId: `user:${turnId}` };
-                    if (phase === "sending") {
+            trackDispatch: (phase, requestId, target, receipt) => {
+                const source = { ...scope, auth: this.binding(session, target), requestId, route: "ordinary", sourceMessageId: `user:${turnId}` };
+                if (!session.context.coordView) {
+                    if (phase === "sending")
                         check();
-                        const planned = this.ledger.coord.find(source);
-                        if (planned && this.ledger.coord.planMeta(planned.itemId)) {
-                            this.ledger.coord.claimPlanItem(this.view(session, thread), planned.goalId, planned.itemId, planned.revision, this.now(), this.admission.coordPlanOptions().maxConcurrent);
-                            this.ledger.coord.append(planned.itemId, { at: this.now(), revision: planned.sourceRevision + 1, kind: "progress", delivery: "sending", summary: "正在投递" });
-                        }
-                        else {
-                            this.ledger.coord.start(source, { at: this.now(), revision: 0, kind: "progress", delivery: "sending", summary: "正在投递" }, this.longTerm(conn, session, source, title));
-                        }
+                    this.ledger.coord.trackInline(scope, source.auth, requestId, phase, receipt?.sessionId);
+                    return;
+                }
+                if (phase === "sending") {
+                    check();
+                    const planned = this.ledger.coord.find(source);
+                    if (planned && this.ledger.coord.planMeta(planned.itemId)) {
+                        this.ledger.coord.claimPlanItem(this.view(session, thread), planned.goalId, planned.itemId, planned.revision, this.now(), this.admission.coordPlanOptions().maxConcurrent);
+                        this.ledger.coord.append(planned.itemId, { at: this.now(), revision: planned.sourceRevision + 1, kind: "progress", delivery: "sending", summary: "正在投递" });
                     }
                     else {
-                        const row = this.ledger.coord.find(source);
-                        if (row)
-                            this.ledger.coord.append(row.itemId, { at: this.now(), revision: row.sourceRevision + 1,
-                                kind: phase === "unknown" ? "failure" : "progress", delivery: phase === "created" ? "sending" : phase,
-                                summary: phase === "created" ? "会话已创建，等待发送结果" : phase === "unknown" ? unknown : accepted,
-                                ...(receipt && { sessionId: receipt.sessionId, receipt }) });
+                        this.ledger.coord.start({ ...source, workFollow: preference() }, { at: this.now(), revision: 0, kind: "progress", delivery: "sending", summary: "正在投递" }, this.longTerm(conn, session, source, title));
                     }
-                } }),
+                }
+                else {
+                    const row = this.ledger.coord.find(source);
+                    if (row)
+                        this.ledger.coord.append(row.itemId, { at: this.now(), revision: row.sourceRevision + 1,
+                            kind: phase === "unknown" ? "failure" : "progress", delivery: phase === "created" ? "sending" : phase,
+                            summary: phase === "created" ? "会话已创建，等待发送结果" : phase === "unknown" ? unknown : accepted,
+                            ...(receipt && { sessionId: receipt.sessionId, receipt }) });
+                }
+            },
         };
         return hooks;
     }
     decide(conn, s, view, args) {
         if (conn.coordThread !== args.threadId)
             throw deny();
-        const result = this.ledger.coord.decide(view, args, this.now(), (a, r) => this.valid(s, a, r));
+        const result = this.ledger.coord.decide(view, args, this.now(), (a, r) => {
+            if (args.approved && this.ledger.dispatchConfig.unsettled(s, { threadId: view.threadId }, r.auth))
+                throw new BotError("turn/busy");
+            return this.valid(s, a, r);
+        });
         if ("action" in result && result.action && result.row) {
             const { action, row } = result;
             const assertCurrent = () => {
@@ -295,11 +595,32 @@ export class CoordService {
                     || !this.ledger.coord.claimed(action.confirmId, row.requestId))
                     throw deny();
             };
+            let settlement, plan;
+            try {
+                const original = this.readOrigin?.(row, action.turnId, action.sourceMessageId);
+                settlement = ordinaryRequirement(action, row, original);
+                if (s.context.coordPlan && s.context.negotiatedCaps.includes(BOT_CAP_COORD_PLAN)
+                    && this.admission.coordEnabled(BOT_CAP_COORD_PLAN))
+                    plan = independentPlan(action, original);
+            }
+            catch { /* Missing work evidence must not change the original dispatch. */ }
             let created = false;
             const task = executePendingAction(action, s, this.dsh, row.requestId, assertCurrent, receipt => {
                 created = true;
                 this.ledger.coord.append(row.itemId, { revision: 2, at: this.now(), kind: "progress", sessionId: receipt.sessionId, receipt, summary: "会话已创建，等待发送结果" });
-            }).then(() => this.ledger.coord.finish(action.confirmId, "settled", this.now(), row.itemId), error => {
+            }).then(() => {
+                if (plan) {
+                    try {
+                        assertCurrent();
+                        if (!this.admission.coordEnabled(BOT_CAP_COORD_PLAN) || !this.admission.checkRuntimeAccess(s).allowed)
+                            plan = undefined;
+                    }
+                    catch {
+                        plan = undefined;
+                    }
+                }
+                this.ledger.coord.finish(action.confirmId, "settled", this.now(), row.itemId, settlement, plan);
+            }, error => {
                 const rejected = !created && error instanceof BotError && ["dsh/target-changed", "permission/denied", "confirm/mismatch", "confirm/expired"].includes(error.code);
                 this.ledger.coord.finish(action.confirmId, rejected ? "invalidated" : "unknown", this.now(), row.itemId);
             });
@@ -346,10 +667,12 @@ export class CoordService {
             if (args.enabled) {
                 conn.coordThread = args.threadId;
                 conn.coordWatch = args.threadId;
+                conn.followWatch = this.follows(conn, session, args.threadId) ? { since: now } : undefined;
             }
             else if (conn.coordWatch === args.threadId) {
                 delete conn.coordWatch;
                 delete conn.coordThread;
+                delete conn.followWatch;
             }
             value = { enabled: args.enabled };
         }
@@ -360,7 +683,7 @@ export class CoordService {
         else if ("goalId" in args) {
             const currentThread = conn.coordThread;
             for (const item of db.items(view, args.goalId))
-                await this.observe(conn, session, view, item, true);
+                await this.observe(conn, session, view, item, true, !across && item.workFollow && this.follows(conn, session, item.threadId) ? conn.followWatch : undefined);
             if (currentThread !== conn.coordThread || conn.session !== session)
                 throw deny();
             value = db.get(view, args.goalId, this.now());
@@ -377,9 +700,9 @@ export class CoordService {
             throw new BotError("internal/error");
         return parsed;
     }
-    async observe(conn, session, view, row, historical) {
+    async observe(conn, session, view, row, historical, watch) {
         const { sessionId, hostId, switchRevision, grantEpoch } = row.auth;
-        if (row.route !== "ordinary" || !sessionId || row.ended || !["unknown", "accepted"].includes(row.delivery)
+        if (row.route !== "ordinary" || !sessionId || row.configAttempt || row.ended || !["unknown", "accepted"].includes(row.delivery)
             || (this.checking.get(row.itemId) ?? 0) > this.now() || !view.visible(row))
             return;
         this.checking.set(row.itemId, this.now() + 15000);
@@ -390,7 +713,8 @@ export class CoordService {
                 this.ledger.coord.contact(row.itemId, row.revision, "stale");
                 return;
             }
-            if (fact.requestId !== row.requestId || !view.visible(row) || conn.closed || conn.session !== session)
+            if (fact.requestId !== row.requestId || !view.visible(row) || conn.closed || conn.session !== session
+                || watch && (watch !== conn.followWatch || !this.follows(conn, session, row.threadId)))
                 return;
             const previous = row.observation;
             if ((row.runId && row.runId !== fact.runId) || (previous && (previous.sourceId !== fact.sourceId
@@ -399,13 +723,42 @@ export class CoordService {
             const proof = { sourceId: fact.sourceId, revision: fact.revision, kind: fact.kind, verifiedAt: this.now() };
             if (previous?.revision === fact.revision) {
                 this.ledger.coord.contact(row.itemId, row.revision, "current", proof);
-                return;
+                return observedStatus[fact.kind];
             }
             const ended = !["bound", "running"].includes(fact.kind);
-            this.ledger.coord.append(row.itemId, { at: fact.at, runId: fact.runId, revision: 10 + fact.revision, snapshot: true, historical, observation: proof,
+            const summary = observedStatus[fact.kind];
+            const applied = this.ledger.coord.append(row.itemId, { at: fact.at, runId: fact.runId, revision: 10 + fact.revision, snapshot: true, historical, observation: proof,
                 kind: fact.kind === "failed" ? "failure" : ended ? "closed" : "progress", ended, delivery: "accepted",
                 execution: fact.kind === "running" || fact.kind === "failed" || fact.kind === "cancelled" ? fact.kind : "unknown",
-                summary: { bound: accepted, running: "原请求执行中", turn_end: turnEnd, failed: "本轮执行失败，请在原工作台核查", cancelled: "本轮已取消" }[fact.kind] });
+                summary });
+            if (applied && watch && fact.kind === 'failed' && fact.runId) {
+                const db = this.ledger.coord, item = db.row(row.itemId);
+                if (item?.workFollow && item.workFollow !== 'quiet' && item.followRevision === row.followRevision) {
+                    const { nodeId, botId, accountId, threadId, goalId, requestId } = item;
+                    const binding = { nodeId, botId, accountId, threadId, spaceId: null, authority: 'coord', originalId: goalId,
+                        requestId, hostId, grantEpoch, sessionId, runId: fact.runId };
+                    const sequence = db.get(view, goalId, this.now()).lastSeq;
+                    const first = db.events(view, { threadId, goalId, afterSeq: 0, limit: 1 }, this.now()).events[0];
+                    const latest = (live) => {
+                        if (first?.itemId !== live.itemId || live.execution !== 'failed' || !live.ended || !isDeepStrictEqual(live.observation, proof))
+                            return;
+                        const events = db.events(view, { threadId, goalId, afterSeq: sequence - 1 }, this.now());
+                        const event = events.events[0];
+                        if (events.resetRequired || events.nextSeq !== sequence || !event || event.kind !== 'failure'
+                            || event.itemId !== live.itemId || event.revision !== live.revision)
+                            return;
+                        const at = event.occurredAt, observedAt = proof.verifiedAt;
+                        return { binding, sequence, assignedAt: first.occurredAt, observedAt, canonical: true, freshness: live.freshness,
+                            title: '', activity: [at], pending: live.pending !== 'none',
+                            events: [{ binding, id: event.eventId, kind: 'run', state: 'failed', at, observedAt }] };
+                    };
+                    const event = latest(item)?.events[0];
+                    if (event)
+                        await this.workEvent(conn, session, { binding, sequence, eventId: event.id, historical: event.at < watch.since }, latest);
+                }
+            }
+            if (applied)
+                return summary;
         }
         catch (error) {
             if (!conn.closed && !this.stop.signal.aborted)
@@ -434,6 +787,7 @@ export class CoordService {
         if (this.nextCheck > now || this.stop.signal.aborted)
             return;
         this.nextCheck = now + 1000;
+        this.checkFollowSwitch();
         for (const [id, until] of this.checking)
             if (until <= now)
                 this.checking.delete(id);
@@ -444,6 +798,8 @@ export class CoordService {
         }
         for (const peer of peers) {
             const s = peer.session;
+            if (peer.followWatch && (!s || !peer.coordWatch || !this.admission.workFollowEnabled(s.botId)))
+                delete peer.followWatch;
             if (peer.closed || !s?.context.coordView || !this.admission.checkRuntimeAccess(s).allowed)
                 continue;
             if (fresh) {

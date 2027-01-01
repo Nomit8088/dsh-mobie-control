@@ -31,6 +31,7 @@ import type {
   BotScheduleUpdateArgs,
   BotThreadSuggestion,
   BotThreadSummary,
+  BotToolTraceAvailable,
   BotTurnSource,
   BotTurnTerminalStatus,
   BotTurnSpaceRoute,
@@ -151,9 +152,20 @@ export interface RouteChoice {
 }
 
 export interface BotSendTurnInput {
+  /** Trusted per-turn injection only. Never populated from a frame. */
+  readonly readTrial?: import("./read-directory.ts").ReadTrial | (() => import("./read-directory.ts").ReadTrial);
+  /** Authenticated connector reads are independent of the optional computer session. */
+  readonly readSession?: BotSessionActor;
+  readonly work?: import('../work-query.ts').WorkConnection;
+  /** Optional original business owner, never supplied by the model or the wire. */
+  readonly workHandoff?: import('./work-handoff.ts').WorkHandoff;
+  readonly workContext?: import('@dsh-mobile/protocol').BotWorkContext;
+  readonly workModel?: string;
   readonly replyActions?: boolean;
   readonly replyAction?: ReplyRead;
   readonly privateRecords?: boolean;
+  /** Only the negotiating private connection can retain this completed, redacted snapshot. */
+  readonly onToolTrace?: (turnId: string, trace: BotToolTraceAvailable) => void;
   readonly privateApproval?: boolean;
   /** Only the originating live socket can enable automatic decisions for a turn. */
   readonly autoReview?: { stage: "shadow" | "enforce"; disconnected: AbortSignal; routing?: boolean };
@@ -191,6 +203,10 @@ export interface BotSendTurnInput {
   readonly dshSession?: BotSessionActor;
   /** Read an authorized, sanitized task snapshot for this exact topic. */
   readonly coordStatus?: () => Promise<string | undefined>;
+  /** Explicit follow-up on the unique original in this conversation, never a scheduling tool. */
+  readonly workFollow?: () => string;
+  readonly verifyDelivery?: (row: import("../coord-ledger.ts").CoordProbe) => Promise<string | void>;
+  readonly verifyConfigDelivery?: (dispatchId: string, attemptId: string) => Promise<string | void>;
   /** Synchronously persist the private action and settle the chat turn in one transaction. */
   readonly detachDispatch?: (action: PendingAction) => void;
   readonly trackDispatch?: (phase: "sending" | "created" | "accepted" | "unknown", requestId: string,

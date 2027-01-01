@@ -1,4 +1,8 @@
 import { BotCoordStore } from "./bot-coord.ts";
+import { BotWork, managedDetailQuestion, supportsWorkEntry, workTimeZone } from "./bot-work.ts";
+import { decodeQuotes } from "../chat/quote-cards.ts";
+import type { WorkDisplay } from "../chat/work-progress.ts";
+import { workFile, workOrder } from "../chat/work-order.ts";
 import { BotCoordCenter, parseCoordQuestion, type CoordLookup } from "./bot-coord-topics.ts";
 import { botHomeKey, confirmationBinding, dispatchBinding, queryBotHome, type BotHomeTarget } from "./bot-home-tasks.ts";
 import type { HomeTask, HomeTaskSource } from "./home-tasks.ts";
@@ -69,6 +73,7 @@ import {
   type BotTaskView,
   type TaskRpcMethod,
   BOT_CAP_GITLAB_CONNECTION,
+  BOT_CAP_GITLAB_PROJECT_READ,
   BOT_CAP_CONNECTOR_ACCESS,
   BOT_CAP_GOOGLE_CONNECTION,
   parseBotConnectorAccessRequest,
@@ -95,6 +100,8 @@ import {
   BOT_PERSONAL_LEGACY_MAX_INSTRUCTIONS,
   BOT_REASONING_EFFORTS,
   BotError,
+  acceptsBotWork, isBotWorkThread, parseBotWorkEntryArgs,
+  acceptsBotToolTrace, BOT_TOOL_TRACE_TTL_MS, isBotInternalTool, type BotToolTraceResult,
   botAuthEpochsEqual,
   checkBotPersonalInstructions,
   parseBotCliConnectionRequest,
@@ -282,7 +289,8 @@ import {
   BotCache,
   botCacheOwnerKey,
   botCacheScopeKey,
-  extractBotPreviewText,
+  projectLatestMessagePreview,
+  recheckBotReply,
   type BotCacheRegistration,
   type BotCacheScopeTuple,
   type CachedBotSummary,
@@ -290,12 +298,13 @@ import {
 import { BotGroupStore } from "./bot-group-store.ts";
 import { SkillResourcesStore } from "./skill-resources.ts";
 import { BotSpacesStore, SPACES_DENIED_TEXT, type BotSpaceScopeInfo } from "./bot-spaces.ts";
-import { PRIVATE_CHAT_V2 } from "../chat/private-chat-variant.ts";
+import { PRIVATE_CHAT_V2, TOOL_TRACE, WORK_LOOKUP } from "../chat/private-chat-variant.ts";
 import { approvalOptions, sameApproval } from "../chat/private-approval.ts";
 import { PrivateStepStore } from "./private-steps.ts";
 import { ReplyActions } from "./reply-actions.ts";
 import { newer, privateTopic, readPrivateRecords } from "./private-records.ts";
-import { PrivateDispatchController, type PrivateDispatchOptions } from "./private-dispatch.ts";
+import { dispatchReceiptText, receiptLabels } from "./dispatch-receipt-text.ts";
+import { dispatchFiles, PrivateDispatchController, type PrivateDispatchOptions } from "./private-dispatch.ts";
 import { supportsBotDispatchConfig } from "../transport/bot-connection.ts";
 import { requestedConnector, type ConnectorRequest } from "./bot-connector-guide.ts";
 import { BotKnowledgeStore, withKnowledgeReference } from "./bot-knowledge.ts";
@@ -387,7 +396,7 @@ export interface BotChatMessage {
   readonly turnError?: { readonly code: string; readonly message: string };
 }
 
-// Only a terminal frame establishes this link. Never infer it from text or an ID prefix.
+// Only terminal and history frames establish this link. Never infer it from text or an ID prefix.
 const replyTurns = new WeakMap<BotChatMessage, string>();
 
 export function replyTurnId(message: BotChatMessage): string | undefined {
@@ -402,7 +411,7 @@ export interface BotStreamingTurn {
   readonly startedAt: number;
   readonly lastSeq: number;
   readonly text: string;
-  readonly reasoning: string;
+  readonly thinking: boolean;
   readonly tools: readonly BotToolActivity[];
 }
 
@@ -709,6 +718,9 @@ export type BotPushThreadOpenOutcome =
   | "dropped";
 
 export interface BotStoreOptions {
+  readonly workLookup?: boolean;
+  readonly toolTrace?: boolean;
+  readonly workTimer?: import('../chat/work-progress.ts').WorkTimer;
   readonly account: Pick<
     PlatformAccountClient,
     | "getAuthorizedSession"
@@ -792,8 +804,14 @@ function actionNotAdmitted(error: unknown): error is BotError {
   return error instanceof BotError && ["turn/quota-exceeded", "turn/busy", "turn/request-id-conflict"].includes(error.code);
 }
 
+const TURN_UNVERIFIED = "本次回复未完成，暂时无法核实结果。请到任务中心或原记录查看进展。";
+const BOT_ACCESS_LOST = "Bot 访问授权已失效，本地加密缓存已清理。请回到原入口重新核对权限。";
+const HAS_CHINESE_TEXT = /[\u3400-\u9fff]/u;
+
 export function humanizeBotRpcError(code: string, fallback: string): string {
   switch (code) {
+    case "turn/failed":
+      return HAS_CHINESE_TEXT.test(fallback) ? fallback : TURN_UNVERIFIED;
     case "turn/quota-exceeded":
       return "今日账号 Bot 交互额度已用完（UTC 00:00 重置），如需调整请联系管理员。";
     case "turn/model-not-allowed":
@@ -807,7 +825,7 @@ export function humanizeBotRpcError(code: string, fallback: string): string {
     case "capability/unavailable":
       return "管理员未对当前账号开放该能力，或节点尚未启用此能力。";
     case "permission/denied":
-      return "当前账号没有执行该操作的权限。";
+      return "当前账号未获授权或授权已失效，请回到原入口重新核对权限。";
     case "dsh/unavailable":
       return "DSH 派发服务暂不可用，请稍后重试。";
     case "dsh/host-offline":
@@ -885,6 +903,18 @@ export function humanizeBotRpcError(code: string, fallback: string): string {
   }
 }
 
+function botErrorMessage(error: { code?: string; message: string } | undefined, fallback: string): string {
+  if (error && HAS_CHINESE_TEXT.test(error.message)) return error.message;
+  return error?.code ? humanizeBotRpcError(error.code, fallback) : fallback;
+}
+
+function chatTurnError(error?: BotChatMessage["turnError"]) {
+  return {
+    code: (error?.code ?? "turn/failed").slice(0, 64),
+    message: botErrorMessage(error, TURN_UNVERIFIED).slice(0, 300),
+  };
+}
+
 function defaultSha256Hex(bytes: Uint8Array): string {
   return bytesToHex(sha256(bytes));
 }
@@ -903,20 +933,12 @@ function sameSession(a: PlatformSessionRecord | null, b: PlatformSessionRecord |
   );
 }
 
-const RECEIPT_MILESTONES: ReadonlySet<string> = new Set<BotDispatchReceiptMilestone>([
-  "needs_user",
-  "succeeded",
-  "turn_end",
-  "failed",
-  "interrupted",
-  "cancelled",
-]);
-
-function parseBotDispatchReceiptMeta(raw: unknown): BotDispatchReceiptMeta | undefined {
+function parseBotDispatchReceiptMeta(raw: unknown, messageId: string): BotDispatchReceiptMeta | undefined {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
   const r = raw as Record<string, unknown>;
   if (typeof r.dispatchId !== "string" || !r.dispatchId || typeof r.attemptId !== "string" || !r.attemptId) return undefined;
-  if (typeof r.milestone !== "string" || !RECEIPT_MILESTONES.has(r.milestone)) return undefined;
+  if (typeof r.milestone !== "string" || !Object.hasOwn(receiptLabels, r.milestone)
+    || messageId !== `drec:${r.attemptId}:${r.milestone}`) return undefined;
   if (typeof r.hostId !== "string" || !r.hostId || typeof r.hostName !== "string" || typeof r.workspaceName !== "string") return undefined;
   const files = Array.isArray(r.files)
     ? r.files.filter((f): f is { ref: string; name: string } =>
@@ -945,15 +967,15 @@ function mergeHistoryItems(
   for (const item of incoming) {
     if (item.role !== "user" && item.role !== "assistant") continue;
     const dshDispatches = parseBotDshDispatches(item.dshDispatches);
-    const dispatchReceipt = item.role === "assistant" ? parseBotDispatchReceiptMeta(item.dispatchReceipt) : undefined;
+    const dispatchReceipt = item.role === "assistant" ? parseBotDispatchReceiptMeta(item.dispatchReceipt, item.messageId) : undefined;
     const turnError = item.role === "user" && item.turnError && typeof item.turnError.code === "string"
       && typeof item.turnError.message === "string" && item.turnError.message.trim().length > 0
-      ? { code: item.turnError.code.slice(0, 64), message: item.turnError.message.slice(0, 300) }
+      ? chatTurnError(item.turnError)
       : undefined;
     const msg: BotChatMessage = {
       messageId: item.messageId,
       role: item.role,
-      text: item.text,
+      text: dispatchReceiptText(item.messageId.startsWith('read:') ? recheckBotReply(item) : item),
       createdAt: item.createdAt,
       ...(dshDispatches?.length ? { dshDispatches } : {}),
       ...(dispatchReceipt ? { dispatchReceipt } : {}),
@@ -1088,6 +1110,7 @@ function mergeTaskListPage(existing: readonly BotTaskView[], incoming: readonly 
 type PrivateDispatchHandlers = Pick<PrivateDispatchOptions, "onOpenFile" | "onOpenWorkbench" | "onError">;
 
 export class BotStore {
+  readonly work: BotWork;
   readonly groups: BotGroupStore;
   /** Gateway Skill resources of the current account, scoped to the same login and registration. */
   readonly skillResources: SkillResourcesStore;
@@ -1191,9 +1214,13 @@ export class BotStore {
 
   constructor(options: BotStoreOptions) {
     const taskFileBytes = options.taskFileCache ?? new TaskFileByteCache(createMemoryTaskFileCacheOps());
-    this.options = options.taskCache
-      ? { ...options, taskCache: withTaskFileRetirement(options.taskCache, taskFileBytes) }
-      : options;
+    this.options = {
+      ...options,
+      workLookup: WORK_LOOKUP && options.workLookup !== false,
+      toolTrace: TOOL_TRACE && options.toolTrace !== false,
+      ...(options.taskCache && { taskCache: withTaskFileRetirement(options.taskCache, taskFileBytes) }),
+    };
+    this.work = new BotWork(this.options, () => this.workPage());
     this.taskFiles = this.createTaskFilesController(taskFileBytes);
     this.taskQueue = this.createTaskQueueController();
     this.taskDispatch = new BotTaskDispatch({
@@ -1224,7 +1251,7 @@ export class BotStore {
         return this.replyTopic(this.currentThreadId(conn));
       },
       now: () => this.now(),
-      onOpenFile: (coord, retry) => this.privateDispatchHandlers.onOpenFile?.(coord, retry),
+      onOpenFile: (coord, retry, current) => this.privateDispatchHandlers.onOpenFile?.(coord, retry, current),
       onOpenWorkbench: coord => this.privateDispatchHandlers.onOpenWorkbench?.(coord),
       onError: message => this.privateDispatchHandlers.onError?.(message),
       onTaskUpdated: task => {
@@ -1252,6 +1279,8 @@ export class BotStore {
     this.skillResources = new SkillResourcesStore({ account: options.account, crypto: options.crypto, now: options.now });
     this.spaces = this.createSpacesStore();
     this.spaces.subscribe(() => {
+      this.work.check();
+      this.checkToolTrace?.();
       const reference = this.knowledge?.getSnapshot().reference;
       if (reference && !this.knowledge.referenceValid(reference)) this.knowledge.clearReference();
       if (supportsBotReplyActions(this.snapshot?.active?.context)) this.syncReplyScope();
@@ -1307,6 +1336,9 @@ export class BotStore {
   };
 
   private privateEpoch = 0;
+  private liveReadRequest?: string;
+  private closeToolTrace?: () => void;
+  private checkToolTrace?: () => void;
   readonly privateSteps = new PrivateStepStore();
   readonly replyActions = new ReplyActions();
   readonly privateDispatch: PrivateDispatchController;
@@ -1481,9 +1513,17 @@ export class BotStore {
     }
     if (next.active?.activeThreadId !== old?.activeThreadId || next.active?.context !== old?.context
       || next.active?.connectionState !== old?.connectionState) {
+      this.liveReadRequest = undefined;
+      if (next.active?.messages.some(m => recheckBotReply(m) !== m)) {
+        next = { ...next, active: { ...next.active, messages: next.active.messages.map(recheckBotReply) } };
+      }
+      if (old?.activeThreadId !== next.active?.activeThreadId || old?.botId !== next.active?.botId) this.work.clear();
+      else this.work.revoke();
       ++this.privateEpoch;
       const scope = PRIVATE_CHAT_V2 && next.active && next.active.connectionState !== "revoked" && this.activeCacheScope(next.active);
       this.privateSteps.reset(scope ? botCacheScopeKey(scope) : null);
+      this.privateDispatch.reset(!!scope && !!old?.context && !!next.active?.context && old.activeThreadId === next.active.activeThreadId
+        && old.context.bindingId === next.active.context.bindingId && botAuthEpochsEqual(old.context.authEpoch, next.active.context.authEpoch));
       if (next.active) {
         const pending = next.active.inFlightRequest;
         const switched = PRIVATE_CHAT_V2 && pending && pending.threadId !== (next.active.activeThreadId ?? next.active.context?.threadId);
@@ -1497,6 +1537,10 @@ export class BotStore {
         queueMicrotask(() => { if (epoch === this.privateEpoch) void this.refreshPrivateRecords(); });
       }
     }
+    if (next.active?.dshAccess && next.active.dshAccess.context === next.active.context
+      && (next.active.dshAccess !== old?.dshAccess || next.active.activeThreadId !== old?.activeThreadId)) {
+      this.privateDispatch.restrictHosts(next.active.dshAccess.hosts);
+    }
     if (old?.context?.coordTopics && (next.active?.context !== old.context || next.active.activeThreadId !== old.activeThreadId
       || next.active.connectionState !== "connected" || next.active.offlineReadOnly || !this.foreground
       || (old.dshAccess && old.dshAccess !== next.active.dshAccess && [...old.dshAccess.hosts].some(id => !next.active?.dshAccess?.hosts.has(id))))) {
@@ -1507,7 +1551,14 @@ export class BotStore {
       this.coordCenter.close();
       if (next.active) next = { ...next, active: { ...next.active, threads: next.active.threads.filter(t => !isBotCoordTopicId(t.threadId)) } };
     }
+    if (old?.dshAccess && old.dshAccess !== next.active?.dshAccess
+      && [...old.dshAccess.hosts].some(id => !next.active?.dshAccess?.hosts.has(id))) {
+      this.work.revokeLocal();
+      this.closeToolTrace?.();
+    }
     this.snapshot = next;
+    this.checkToolTrace?.();
+    this.work.check();
     if (supportsBotReplyActions(next.active?.context) && (next.active?.messages !== old?.messages
       || next.active?.privateOperations !== old?.privateOperations || next.active?.dshAccess !== old?.dshAccess
       || next.active?.inFlightRequest !== old?.inFlightRequest || next.active?.streaming?.turnId !== old?.streaming?.turnId)) {
@@ -1681,6 +1732,11 @@ export class BotStore {
     }
   }
 
+  private retireReadResults() {
+    this.liveReadRequest = undefined;
+    this.updateActive(a => a.messages.some(m => recheckBotReply(m) !== m) ? { ...a, messages: a.messages.map(recheckBotReply) } : a);
+  }
+
   /** Sync with the active platform login session (called on boot and login/logout/switch). */
   syncSession(): void {
     const session = this.options.account.getAuthorizedSession();
@@ -1694,6 +1750,9 @@ export class BotStore {
   setForeground(foreground: boolean): void {
     if (this.foreground === foreground) return;
     this.foreground = foreground;
+    if (!foreground) this.retireReadResults();
+    if (!foreground) this.closeToolTrace?.();
+    if (!foreground) this.work.revoke();
     if (!foreground) this.clearHomeTasks();
     if (foreground) this.syncSession();
     this.syncBotRecovery();
@@ -1726,6 +1785,9 @@ export class BotStore {
     // Android also reports a change of default network when both links are online.
     const changed = state !== this.network;
     this.network = state;
+    if (state === 'offline') this.retireReadResults();
+    if (state === "offline") this.closeToolTrace?.();
+    if (state === "offline") this.work.revoke();
     if (state === "offline") this.clearHomeTasks();
     this.groups.setNetworkState(state);
     if (changed || (state === "online" && this.connection)) this.syncBotRecovery(state === "online");
@@ -1993,6 +2055,7 @@ export class BotStore {
   }
 
   private resetSession(session: PlatformSessionRecord | null): void {
+    this.work.clear();
     this.clearHomeTasks();
     this.sessionGeneration++;
     this.spacesReconnectRun++;
@@ -2332,7 +2395,7 @@ export class BotStore {
           computerProfile: null,
           computerTurnRecords: [],
           revokedReason: "grant_revoked",
-          lastError: "该 Bot 的授权已撤销或变更，本地缓存已清理",
+          lastError: BOT_ACCESS_LOST,
         };
       } else if (match) {
         nextActive = {
@@ -2945,6 +3008,17 @@ export class BotStore {
         verify: this.options.verify,
         signal: controller.signal,
         heartbeatIntervalMs: this.options.heartbeatIntervalMs,
+        toolTrace: this.options.toolTrace,
+        onWorkView: this.options.workLookup ? frame => {
+          if (connected && isStillTarget() && currentGeneration()) {
+            this.work.frame(connected, frame);
+            // A device-only answer has no counterpart in ordinary history, including after reconnect.
+            const active = this.snapshot.active;
+            if (active?.inFlightRequest?.requestId === frame.requestId && active.inFlightRequest.threadId === frame.threadId) {
+              this.updateActive(a => ({ ...a, messages: a.messages.filter(m => m.messageId !== `local:${frame.requestId}`) }));
+            }
+          }
+        } : undefined,
         onPush: frame => {
           if (isStillTarget() && currentGeneration()) {
             this.handlePushFrame(nodeId, botId, gen, frame);
@@ -3144,9 +3218,7 @@ export class BotStore {
         const message =
           code === "auth/node-key-mismatch"
             ? "节点身份公钥校验失败，已拒绝连接"
-            : error instanceof Error
-              ? error.message
-              : "连接 Bot 失败";
+            : botErrorMessage(error instanceof Error ? error : undefined, "连接 Bot 失败，请核对原入口和连接状态。");
         this.fallbackToOffline(message, code === "auth/node-key-mismatch");
         if (isStillTarget()) this.connectionFailed(error, attempt, platformGeneration);
       }
@@ -3415,7 +3487,7 @@ export class BotStore {
         computerTurnRecords: a.computerTurnRecords.map(r => (r.live ? { ...r, live: false } : r)),
         inFlightRequest: nextInFlight,
         turnRecovery: nextInFlight && a.turnRecovery?.status === "checking" ? null : a.turnRecovery,
-        lastError: info.error?.message ?? "与 Bot 节点的连接已断开",
+        lastError: botErrorMessage(info.error, "与 Bot 节点的连接已断开"),
       };
     });
   }
@@ -3468,7 +3540,7 @@ export class BotStore {
             computerProfile: null,
             computerTurnRecords: [],
             revokedReason: reason,
-            lastError: `Bot 访问权限已撤销（${reason}），本地加密缓存已清理`,
+            lastError: BOT_ACCESS_LOST,
           }
         : active;
     const nextPreviews = { ...(this.snapshot.recentPreviews ?? {}) };
@@ -3553,6 +3625,11 @@ export class BotStore {
 
     if (frame.t === "bot/coord/changed") {
       const reset = frame.revision === 0 && frame.lastSeq === 0;
+      if (reset && frame.goalId !== BOT_COORD_TOPICS_CHANGED) {
+        this.retireReadResults();
+        this.closeToolTrace?.();
+        this.work.revokeLocal();
+      }
       if (reset && frame.goalId === BOT_COORD_TOPICS_RESET && active.context?.coordTopics
         && active.context.negotiatedCaps.includes(BOT_CAP_COORD_TOPICS)) {
         this.coord.changed(frame);
@@ -3565,6 +3642,11 @@ export class BotStore {
       }
       return;
     }
+    if (frame.t === 'bot/gitlab/project-changed') {
+      this.retireReadResults();
+      this.closeToolTrace?.();
+      return;
+    }
     if (frame.t === "bot/connector/changed") {
       const ctx = active.context;
       if (!ctx || !this.isCurrentConnectorAccess(ctx)) return;
@@ -3572,6 +3654,8 @@ export class BotStore {
       const prev = this.connectorSlotRevisions.get(slotId) ?? 0;
       if (frame.revision <= prev) return;
       this.connectorSlotRevisions.set(slotId, frame.revision);
+      this.retireReadResults();
+      this.closeToolTrace?.();
       if (supportsBotPrivateRecords(ctx) && this.connection && this.isCurrentAuthorizedConnection(this.connection)) {
         void this.refreshPrivateRecords();
       }
@@ -3598,6 +3682,7 @@ export class BotStore {
       }
       if (frame.threadId === this.currentThreadId(this.connection) && (frame.kind === "card" || frame.kind === "task" || frame.kind === "preview" || active.streaming === null)) {
         if (frame.kind === "action") {
+          if (frame.id === "retire") this.closeToolTrace?.();
           if (!this.replyActions.get().some(item => item.setRevision === frame.revision)) return;
           this.replyActions.clear();
         }
@@ -3684,7 +3769,7 @@ export class BotStore {
               startedAt: frame.startedAt,
               lastSeq: Math.max(sameTurn ? a.streaming!.lastSeq : 0, frame.seq),
               text: sameTurn ? a.streaming!.text : "",
-              reasoning: sameTurn ? a.streaming!.reasoning : "",
+              thinking: sameTurn && a.streaming!.thinking,
               tools: sameTurn ? a.streaming!.tools : [],
             },
             turnRecovery: a.inFlightRequest?.threadId === frame.threadId && a.inFlightRequest.requestId === frame.requestId && a.inFlightRequest.outcome === "unknown"
@@ -3714,7 +3799,7 @@ export class BotStore {
                   startedAt: frame.at,
                   lastSeq: 0,
                   text: "",
-                  reasoning: "",
+                  thinking: false,
                   tools: [],
                 };
           const live = frame.kind === "text" && frame.delta.trim() && this.liveBodyChange(frame.turnId, frame.seq);
@@ -3725,7 +3810,7 @@ export class BotStore {
               ...base,
               lastSeq: frame.seq,
               text: frame.kind === "text" ? base.text + frame.delta : base.text,
-              reasoning: frame.kind === "reasoning" ? base.reasoning + frame.delta : base.reasoning,
+              thinking: frame.kind === "reasoning" ? base.thinking || !!frame.delta.trim() : base.thinking && !frame.delta.trim(),
             },
           };
         });
@@ -3733,6 +3818,8 @@ export class BotStore {
       }
 
       case "bot/tool/progress": {
+        // Older nodes may replay discovery as a successful call. Keep the sequence watermark only.
+        if (isBotInternalTool(frame.toolName)) return;
         if (PRIVATE_CHAT_V2 && frame.threadId === (active.activeThreadId ?? active.context?.threadId)) {
           this.privateSteps.progress(frame, active.privateCards);
           // The computer preview and the execution-target picker also consume these legacy signals.
@@ -3756,7 +3843,7 @@ export class BotStore {
                   startedAt: frame.at,
                   lastSeq: 0,
                   text: "",
-                  reasoning: "",
+                  thinking: false,
                   tools: [],
                 };
           const idx = base.tools.findIndex(t => t.toolCallId === frame.toolCallId);
@@ -3858,6 +3945,7 @@ export class BotStore {
       }
 
       case "bot/turn/terminal": {
+        this.work.terminal(frame.requestId);
         const currentThreadId = active.activeThreadId ?? active.context?.threadId;
         const isCurrentThread = !currentThreadId || frame.threadId === currentThreadId;
         const replayForTurn = this.turnReplay?.turnId === frame.turnId ? this.turnReplay : null;
@@ -3904,6 +3992,10 @@ export class BotStore {
         }
         const pending = active.inFlightRequest?.requestId === frame.requestId && active.inFlightRequest.threadId === frame.threadId
           ? active.inFlightRequest : null;
+        const liveRead = this.liveReadRequest === frame.requestId && pending && pending.outcome !== 'unknown'
+          && (!pending.turnId || pending.turnId === frame.turnId) && !isReplayTerminal && this.foreground && this.network !== 'offline'
+          && !!this.connection && this.isCurrentAuthorizedConnection(this.connection);
+        if (this.liveReadRequest === frame.requestId) this.liveReadRequest = undefined;
         if (frame.status !== "unknown" && (pending || PRIVATE_CHAT_V2)) this.clearPendingTurn(frame.requestId, frame.threadId);
         if (!isCurrentThread) {
           this.threadStates.delete(frame.threadId);
@@ -3941,11 +4033,8 @@ export class BotStore {
           }
           let assistantMsgId: string | null = null;
           let liveBody = false;
-          if (frame.status === "failed") {
-            const turnError = {
-              code: (frame.error?.code ?? "turn/failed").slice(0, 64),
-              message: (frame.error?.message ?? "回合执行失败").slice(0, 300),
-            };
+          const turnError = frame.status === "failed" ? chatTurnError(frame.error) : undefined;
+          if (turnError) {
             const targetIdx = messages.findIndex(m => m.role === "user" && (m.messageId === `local:${frame.requestId}` || m.messageId === `user:${frame.turnId}`));
             if (targetIdx >= 0) {
               messages[targetIdx] = { ...messages[targetIdx]!, turnError };
@@ -3960,10 +4049,10 @@ export class BotStore {
             cards.threadSuggestion
           ) {
             assistantMsgId = frame.assistantMessageId ?? provisional?.messageId ?? `turn:${frame.turnId}`;
-            const assistantMsg: BotChatMessage = {
+            const message: BotChatMessage = {
               messageId: assistantMsgId,
               role: "assistant",
-              text: finalText,
+              text: dispatchReceiptText({ role: "assistant", messageId: assistantMsgId, text: finalText }),
               createdAt: frame.finishedAt,
               ...(cards.deliverables?.length ? { deliverables: cards.deliverables } : {}),
               ...(cards.sources?.length ? { sources: cards.sources } : {}),
@@ -3972,10 +4061,11 @@ export class BotStore {
               ...(!frame.threadSuggestion && provisional?.threadSuggestion ? { threadSuggestion: provisional.threadSuggestion } : {}),
               ...(frame.threadSuggestion ? { threadSuggestion: frame.threadSuggestion } : {}),
             };
+            const assistantMsg = assistantMsgId.startsWith('read:') && !liveRead ? recheckBotReply(message) : message;
             replyTurns.set(assistantMsg, frame.turnId);
             const existingIdx = messages.findIndex(m => m.messageId === assistantMsgId);
             const previous = accumulated ?? messages[existingIdx]?.text ?? "";
-            liveBody = !!finalText.trim() && finalText.trim() !== previous.trim()
+            liveBody = !!assistantMsg.text.trim() && assistantMsg.text.trim() !== previous.trim()
               && this.liveBodyChange(frame.turnId, frame.seq);
             if (existingIdx >= 0) messages[existingIdx] = assistantMsg;
             else if (provisionalIndex >= 0) messages.splice(provisionalIndex, 0, assistantMsg);
@@ -4040,12 +4130,9 @@ export class BotStore {
             pendingConfirmations: a.pendingConfirmations.filter(c => c.confirmation.turnId !== frame.turnId),
             deliverables: mergedDeliverables,
             computerTurnRecords: nextComputerTurnRecords,
-            lastError:
-              frame.status === "failed"
-                ? frame.error?.message ?? "回合执行失败"
-                : frame.status === "unknown"
-                  ? "回合执行结果未知，请检查发送状态"
-                  : recovered ? null : a.lastError,
+            lastError: turnError?.message ?? (frame.status === "unknown"
+              ? "回合执行结果未知，请检查发送状态"
+              : recovered ? null : a.lastError),
           };
         });
         if (nextMessagesForCache) {
@@ -4129,15 +4216,130 @@ export class BotStore {
       route?.spaceId, route?.contextId, target, revision]);
   }
 
+  private workThread(conn: BotConnectionHandle) {
+    const active = this.snapshot.active;
+    if (!this.options.workLookup || !active || !this.foreground || !this.isCurrentAuthorizedConnection(conn)
+      || this.network === 'offline' || active.revokedReason || active.offlineReadOnly || conn.context.managedSkillSpaceId
+      || !acceptsBotWork(conn.offeredCaps ?? [], conn.context)
+      || Math.min(conn.context.leaseExpiresAt, conn.context.policyExpiresAt) <= this.now()) return null;
+    const threadId = this.currentThreadId(conn);
+    if (!isBotWorkThread(threadId) || !isOwnedBotThreadId(threadId, conn.context.botId, conn.context.accountId)
+      || this.spaces.threadSpace(threadId) || this.spaces.sendTarget(threadId)
+      || this.spaces.getSnapshot().error === SPACES_DENIED_TEXT) return null;
+    return threadId;
+  }
+
+  private workPage() {
+    const conn = this.connection, active = this.snapshot.active;
+    if (!conn || !active || !this.owner || !this.registration || !this.isCurrentDshConnection(conn.context)
+      || !conn.context.coordView || active.dshAccess?.hosts.size === 0 && !this.work.hasRemote) return null;
+    const threadId = this.workThread(conn);
+    if (!threadId) return null;
+    return { conn, session: this.owner, registration: this.registration, threadId, serial: this.connectionSerial,
+      planSelection: (ordinal: number) => this.coord.planSelection(ordinal),
+      directory: this.snapshot.directoryStatus === 'ready' && !this.snapshot.directoryError ? this.homeBots() : [] };
+  }
+
+  private workRoute(text: string) {
+    const { active, bots, cachedBots } = this.snapshot;
+    const names = bots.map(b => ({ nodeId: b.nodeId, botId: b.bot.botId, name: b.bot.displayName,
+      nodeName: b.nodeDisplayName, grantEpoch: b.grantEpoch }));
+    // A cached name may prevent disclosure, but never authorizes a read.
+    for (const b of cachedBots) if (!names.some(s => s.nodeId === b.nodeId && s.botId === b.botId)) {
+      names.push({ nodeId: b.nodeId, botId: b.botId, name: b.displayName, nodeName: b.nodeDisplayName, grantEpoch: b.grantEpoch });
+    }
+    return this.work.route(text, names, active ?? { nodeId: '', botId: '' });
+  }
+
+  private workFileTask(ref: string) {
+    const page = this.workPage();
+    if (!page || !this.privateDispatchHandlers.onOpenFile) return;
+    const matches = Object.values(this.privateDispatch.getSnapshot().tasks).filter(task =>
+      task.source.threadId === page.threadId && !task.source.spaceId && dispatchFiles(task).some(file => file.ref === ref));
+    const task = matches.length === 1 && matches[0];
+    return task && this.snapshot.active?.dshAccess?.hosts.has(task.target.hostId) ? task : undefined;
+  }
+
+  canOpenWorkEntry(state: WorkDisplay, ordinal: number): boolean {
+    const view = state.view;
+    if (view?.outcome !== 'found' || state !== this.work.getSnapshot()) return false;
+    const row = workOrder(view)?.tasks[ordinal - 1], item = view.items[ordinal - 1];
+    if (!row?.entryRef || !item) return false;
+    if (row.entryRef.startsWith('we_')) {
+      const page = this.workPage();
+      return !state.source && !!page && supportsWorkEntry(page.conn) && !!parseBotWorkEntryArgs({ schemaVersion: 1,
+        threadId: page.threadId, viewRef: view.viewRef, entryRef: row.entryRef });
+    }
+    if (row.entryRef.startsWith('g_')) return !!state.source || this.supportsCoordTopics();
+    return !state.source && workFile(row, item) === 'viewable' && !!this.workFileTask(row.entryRef);
+  }
+
+  async openWorkEntry(state: WorkDisplay, ordinal: number, navigate: (nodeId: string, botId: string) => void,
+    openWorkbench?: (receipt: BotDshDispatchReceipt, options?: { interactionKey: string }) => void) {
+    await this.work.open(state, ordinal, async (target, remote, current) => {
+      const { origin, link } = target;
+      if (link.kind !== 'goal') return false;
+      if (remote) {
+        if (this.homeDestination) return false;
+        this.homeDestination = target;
+        navigate(origin.nodeId, origin.botId);
+        return true;
+      }
+      if (!this.supportsCoordTopics()) return false;
+      await this.openCoord({ kind: 'topic', threadId: origin.threadId, goalId: link.goalId, minRevision: link.revision }, false, current);
+      return this.coordCenter.getSnapshot()?.detail?.goal.goalId === link.goalId;
+    }, async (ref, current) => {
+      const task = this.workFileTask(ref);
+      if (!task || !current()) return false;
+      await this.privateDispatch.resolveFile(task.dispatchId, task.attemptId, ref, current);
+      return current();
+    }, source => navigate(source.nodeId, source.botId), async (entry, current, planOrdinal) => {
+      const page = this.workPage();
+      if (!page || !current()) return false;
+      const { conn } = page, { context } = conn;
+      if (entry.kind === 'workbench' || entry.kind === 'session') {
+        if (!openWorkbench) return false;
+        const view = await this.dshConnection(context, { action: 'list' });
+        const host = view.hosts.find(h => h.hostId === entry.hostId);
+        if (!current() || !view.botEnabled || !host || !this.snapshot.active?.dshAccess?.hosts.has(entry.hostId)) return false;
+        openWorkbench({ hostId: host.hostId, hostName: host.displayAlias ?? host.displayName,
+          sessionId: entry.sessionId, workspaceName: '' }, entry.kind === 'workbench' ? { interactionKey: entry.interactionKey } : undefined);
+        return true;
+      }
+      const { threadId } = entry;
+      if (!isBotWorkThread(threadId) || !isOwnedBotThreadId(threadId, context.botId, context.accountId)
+        || this.spaces.threadSpace(threadId) || this.spaces.sendTarget(threadId)) return false;
+      if (entry.kind === 'preview') {
+        if (threadId !== page.threadId || !supportsBotDispatchConfig(context)) return false;
+        await this.privateDispatch.openFromActionResult(entry, undefined, { autoOpen: true, expectedRevision: entry.revision, current });
+        const { sheet } = this.privateDispatch.getSnapshot();
+        return current() && sheet.open && !sheet.busy && !sheet.expired && !sheet.unverifiedOperationId && !sheet.error
+          && sheet.preview?.previewId === entry.previewId && sheet.preview.revision === entry.revision;
+      }
+      if (entry.kind === 'dispatch' && (this.snapshot.active?.privateChecking?.includes(entry.confirmId) || !context.pendingDispatch)) return false;
+      if (threadId === page.threadId) return this.coord.openOriginal(entry, current, planOrdinal);
+      // Only an explicit tap may leave this conversation. Switching it retires the temporary view immediately.
+      if (entry.kind !== 'dispatch' || !acceptsBotWork(conn.offeredCaps ?? [], context, 'visible')) return false;
+      const threads = await this.refreshThreads();
+      if (!current() || !threads.some(t => t.threadId === threadId && !t.archived) || this.spaces.threadSpace(threadId)
+        || this.spaces.sendTarget(threadId)) return false;
+      const epoch = this.privateEpoch + 1;
+      if (!await this.selectThread(threadId)) return false;
+      return this.coord.openOriginal(entry, () => this.privateEpoch === epoch && this.workPage()?.conn === conn
+        && this.currentThreadId(conn) === threadId && !this.snapshot.active?.privateChecking?.includes(entry.confirmId));
+    });
+  }
+
   /** Send a turn message. Never auto-replays a previous `unknown` turn. */
   async sendMessage(
     text: string,
-    options: { attachments?: readonly BotAttachmentRef[]; modelOverride?: string; expectedScope?: string; expectedConnectionSerial?: number } = {},
+    options: { attachments?: readonly BotAttachmentRef[]; modelOverride?: string; expectedScope?: string; expectedConnectionSerial?: number;
+      draftCurrent?: () => boolean } = {},
   ): Promise<{ ok: true; turnId?: string; status: string } | { ok: false; code: string; message: string }> {
     if (this.preparingTurn || this.invokingAction) return { ok: false, code: "turn/busy", message: "当前已有回合正在执行" };
     this.preparingTurn = true;
     try { return await this.sendFrozenMessage(text, options); }
-    finally { this.preparingTurn = false; }
+    finally { this.work.endPreparation(); this.preparingTurn = false; }
   }
 
   private async sendFrozenMessage(text: string, options: NonNullable<Parameters<BotStore["sendMessage"]>[1]>): ReturnType<BotStore["sendMessage"]> {
@@ -4195,11 +4397,28 @@ export class BotStore {
       || (options.expectedConnectionSerial !== undefined && active.connectionSerial !== options.expectedConnectionSerial)) {
       return { ok: false, code: "permission/denied", message: "会话授权或话题已变更" };
     }
+    const workRoute = this.workRoute(text);
+    const plain = !reference && !attachments.length && !modelOverride && !decodeQuotes(text).quotes.length;
+    if (plain && workRoute.kind === 'local' && !this.work.isolated && managedDetailQuestion(text)
+      && (conn.context.managedSkillSpaceId || this.work.enabled && supportsWorkEntry(conn))) {
+      const scope = botTaskScopeKey(conn.context, targetThreadId);
+      this.work.explainTaskAccess(active.tasks.degradedReason !== 'no_permission'
+        && this.isCurrentTaskScope(conn, conn.context, targetThreadId, scope));
+      return { ok: true, status: 'lookup' };
+    }
+    const work = workRoute.kind !== 'local' || this.work.enabled || this.work.isolated ? await this.work.beforeSend(text, workRoute, plain,
+      () => current() && (options.draftCurrent?.() ?? true)) : undefined;
+    if (work === 'blocked') return { ok: false, code: 'capability/unavailable', message: '未发送，请核对来源与当前授权。' };
+    if (work === 'handled') return { ok: true, status: 'lookup' };
     let requestId: string;
     try { requestId = `req_${b64urlEncode(await this.options.crypto.randomBytes(12))}`; }
     catch { return { ok: false, code: "transport/internal", message: "无法生成请求号，消息未发送" }; }
     if (!current()) return { ok: false, code: "transport/internal", message: "连接或话题已变更" };
-    const args = { requestId, text: original, threadId: targetThreadId,
+    // A connector-only turn needs the local time zone, never a computer lookup or view reference.
+    const workContext = work?.context ?? (plain && !this.work.enabled && this.workThread(conn) === targetThreadId
+      ? { timeZone: workTimeZone() } : undefined);
+    const args = { requestId, text: work ? text : original, threadId: targetThreadId,
+      ...(workContext && { workContext }),
       ...(attachments.length && { attachments }), ...(modelOverride && { modelOverride }),
       ...(spaceTarget !== undefined ? { spaceTarget } : {}) };
     try {
@@ -4223,7 +4442,8 @@ export class BotStore {
     const saved = await this.options.cache.requests.reserve(owner, { namespace: "turn", requestId,
       threadId: targetThreadId, spaceId: spaceTarget ?? route?.spaceId, contextId: route?.contextId, createdAt: pending.createdAt });
     if (!saved) return { ok: false, code: "storage/unavailable", message: "待核实记录未能保存，请先核实上次请求或检查本机存储" };
-    if (!current() || this.snapshot.active?.inFlightRequest || this.snapshot.active?.streaming) {
+    if (!current() || (work && !work.current()) || (workContext && !work && this.workThread(conn) !== targetThreadId)
+      || this.workRoute(text).kind !== 'local' || this.snapshot.active?.inFlightRequest || this.snapshot.active?.streaming) {
       void this.options.cache.requests.retire(row => row.scope === owner.scope && row.requestId === requestId).catch(() => {});
       return { ok: false, code: "turn/cancelled", message: "会话状态已变更，消息未发送" };
     }
@@ -4241,6 +4461,8 @@ export class BotStore {
     }));
     try {
       if (!current()) throw new BotError("turn/cancelled", "话题已变更，未发送");
+      if (work) this.work.track(requestId);
+      this.liveReadRequest = requestId;
       const res = (await conn.rpc("bot/turn/send", args)) as { turnId?: string; status?: string };
 
       if (this.connection !== conn) return unknownSendResult();
@@ -4256,17 +4478,18 @@ export class BotStore {
       }
 
       const running = status === "started" || status === "in_flight";
-      if (!running) this.clearPendingTurn(requestId);
+      if (!running) { this.clearPendingTurn(requestId); this.work.terminal(requestId); }
       this.updateActive(a => a.inFlightRequest?.requestId !== requestId ? a : {
         ...a,
         inFlightRequest: running
           ? { ...a.inFlightRequest, outcome: "dispatched", ...(res?.turnId ? { turnId: res.turnId } : {}) }
           : null,
       });
-      if (epoch === this.privateEpoch) this.syncRecentPreview(active.nodeId, active.botId, this.snapshot.active?.messages ?? [userMessage]);
+      if (!work && epoch === this.privateEpoch) this.syncRecentPreview(active.nodeId, active.botId, this.snapshot.active?.messages ?? [userMessage]);
       return { ok: true, ...(res?.turnId ? { turnId: res.turnId } : {}), status };
     } catch (error) {
       if (this.connection !== conn) return unknownSendResult();
+      this.work.terminal(requestId);
       const botErr = error instanceof BotError ? error : new BotError("turn/failed", error instanceof Error ? error.message : String(error));
       // A refused explicit space target means the space grant changed: drop every space cache of this connection.
       if (epoch === this.privateEpoch) {
@@ -4282,7 +4505,7 @@ export class BotStore {
       });
       return isUnknown
         ? unknownSendResult()
-        : { ok: false, code: botErr.code, message: humanizeBotRpcError(botErr.code, botErr.message) };
+        : { ok: false, ...chatTurnError(botErr) };
     }
   }
 
@@ -4437,7 +4660,9 @@ export class BotStore {
   }
 
   private dropPrivateRecords(): void {
+    this.retireReadResults();
     ++this.accessGeneration;
+    this.closeToolTrace?.();
     this.replyActions.clear(true);
     this.privateSteps.reset();
     this.privateDispatch.reset();
@@ -4467,6 +4692,70 @@ export class BotStore {
     const visible = (source: BotPrivateTopic) => source.threadId === threadId && (!source.spaceId ||
       (supportsBotSpaces(conn.context) && this.spaces.getSnapshot().items.some(item => item.spaceId === source.spaceId)));
     return { conn, owner, threadId, current, visible };
+  }
+
+  replyRecordTurn(message: BotChatMessage): string | undefined {
+    const active = this.snapshot.active;
+    if (message.role !== "assistant" || message.dispatchReceipt || !active?.messages.includes(message)) return;
+    const turn = replyTurnId(message);
+    const source = active.privateOperations?.find(op => op.source.threadId === (active.activeThreadId ?? active.context?.threadId)
+      && op.source.sourceKind === "assistant" && op.source.sourceMessageId === message.messageId)?.source;
+    if (turn && source && source.turnId !== turn) return;
+    return turn ?? source?.turnId;
+  }
+
+  private traceTarget(message: BotChatMessage) {
+    if (!this.options.toolTrace || this.network === "offline") return;
+    const session = this.privateSession(false), active = this.snapshot.active;
+    if (!session || !active?.privateOperations || active.revokedReason || active.offlineReadOnly) return;
+    const { conn, threadId } = session, { context } = conn;
+    if (!acceptsBotToolTrace(conn.offeredCaps ?? [], context) || !isBotWorkThread(threadId)
+      || !isOwnedBotThreadId(threadId, context.botId, context.accountId)) return;
+    const turnId = this.replyRecordTurn(message);
+    if (!turnId || this.spaces.threadSpace(threadId) || this.spaces.sendTarget(threadId)
+      || this.spaces.messageRoute(message.messageId) || this.spaces.getSnapshot().turnRoutes[turnId]
+      || active.privateOperations?.some(({ source }) => source.turnId === turnId
+        && (source.threadId !== threadId || source.spaceId || source.contextId))) return;
+    return { ...session, turnId };
+  }
+
+  canViewToolTrace(message: BotChatMessage) { return !!this.traceTarget(message); }
+
+  // The sheet owns the only copy. Closing it cancels the pending RPC and releases the expiry timer.
+  openToolTrace(message: BotChatMessage, show: (value: BotToolTraceResult) => void): () => void {
+    this.closeToolTrace?.();
+    const target = this.traceTarget(message);
+    const unavailable = () => show({ schemaVersion: 1, state: "unavailable" });
+    if (!target) { unavailable(); return () => {}; }
+    const { conn, threadId, turnId } = target;
+    const offset = this.snapshot.active?.privateServerOffset ?? 0;
+    const replyExpiry = message.createdAt - offset + BOT_TOOL_TRACE_TTL_MS;
+    let expires = Math.min(conn.context.leaseExpiresAt - offset, conn.context.policyExpiresAt - offset,
+      replyExpiry, this.now() + BOT_TOOL_TRACE_TTL_MS);
+    if (!(expires > this.now())) { unavailable(); return () => {}; }
+    const request = new AbortController();
+    const dispose = () => {
+      if (request.signal.aborted) return;
+      this.closeToolTrace = this.checkToolTrace = undefined;
+      clearTimeout(timer);
+      request.abort();
+    };
+    const close = () => { if (!request.signal.aborted) { dispose(); unavailable(); } };
+    let timer = setTimeout(close, expires - this.now());
+    this.closeToolTrace = close;
+    const current = () => this.now() < expires && target.current() && this.traceTarget(message)?.turnId === turnId;
+    this.checkToolTrace = () => { if (!current()) close(); };
+    void conn.rpc("bot/private/toolTrace", { schemaVersion: 1, threadId, turnId }, { signal: request.signal }).then(value => {
+      if (request.signal.aborted) return;
+      const result = value as BotToolTraceResult;
+      if (result.state !== "available") return close();
+      expires = Math.min(expires, replyExpiry - result.elapsedMs);
+      if (!current()) return close();
+      clearTimeout(timer);
+      timer = setTimeout(close, expires - this.now());
+      show(result);
+    }, close);
+    return dispose;
   }
 
   private syncReplyScope() {
@@ -4661,7 +4950,7 @@ export class BotStore {
       });
       for (const op of privateOperations) this.privateSteps.restore(op, privateCards);
       if (page.tasks.length && supportsBotDispatchConfig(conn.context)) {
-        this.privateDispatch.ingestTasks(page.tasks);
+        this.privateDispatch.ingestTasks(page.tasks.filter(task => visible(task.source)));
       }
       const privateChecking = pending.flatMap(row => row.namespace === "decide" ? [row.confirmId] : []);
       const same = <T>(before: readonly T[] | undefined, after: readonly T[]) => before?.length === after.length && after.every((v, i) => before[i] === v);
@@ -4876,7 +5165,7 @@ export class BotStore {
           ? a.pendingConfirmations.filter(c => c.confirmation.confirmId !== confirmId)
           : a.pendingConfirmations.map(c =>
               c.confirmation.confirmId === confirmId
-                ? { ...c, submitting: false, error: botErr.message }
+                ? { ...c, submitting: false, error: botErrorMessage(botErr, "无法核实确认结果，请查看原记录。") }
                 : c,
             ),
       }));
@@ -5001,7 +5290,7 @@ export class BotStore {
       this.updateActive(a => ({
         ...a,
         loadingHistory: false,
-        lastError: error instanceof Error ? error.message : "加载历史记录失败",
+        lastError: botErrorMessage(error instanceof Error ? error : undefined, "加载历史记录失败"),
       }));
     }
   }
@@ -5079,6 +5368,7 @@ export class BotStore {
     const assertCurrent = () => {
       if (signal?.aborted || !current()) throw new BotError("turn/cancelled", "Connector connection changed");
     };
+    if (parsed.action === 'apply') this.retireReadResults();
     assertCurrent();
     let raw: unknown;
     try {
@@ -7115,6 +7405,9 @@ export class BotStore {
     } catch (error) {
       if (revision === this.dshViewRevision && this.connection === conn && (!signal?.aborted || input.action === "toggle")) {
         if (this.routeRequest) this.clearRoutes();
+        if (input.action === "list" && error instanceof BotError && error.code === "permission/denied") {
+          this.privateDispatch.restrictHosts(new Set());
+        }
         if (!closingTopics) this.updateActive(a => ({ ...a, dshAccess: null }));
       }
       throw error;
@@ -7422,10 +7715,17 @@ export class BotStore {
     request: BotGitLabConnectionRequest,
     signal?: AbortSignal,
   ): Promise<BotGitLabConnectionResponse> {
+    const { action } = request;
+    const instanceId = 'instanceId' in request ? request.instanceId : undefined;
+    const project = action === 'get_project_scope' || action === 'set_project_scope';
+    const supportsProject = () => context.negotiatedCaps.includes(BOT_CAP_GITLAB_PROJECT_READ)
+      && !!this.connection?.offeredCaps?.includes(BOT_CAP_GITLAB_PROJECT_READ);
+    if (project && !supportsProject()) throw new BotError('capability/unavailable');
     const result = await this.appConnectionRpc("gitlab", context,
       parseBotGitLabConnectionRequest(request), parseBotGitLabConnectionResponse, signal);
-    if ("instanceId" in request && "connection" in result && result.connection
-      && result.connection.instanceId !== request.instanceId) {
+    if (project && !supportsProject()) throw new BotError('capability/unavailable');
+    if (result.action !== action || project && (!('instanceId' in result) || result.instanceId !== instanceId)
+      || instanceId && 'connection' in result && result.connection && result.connection.instanceId !== instanceId) {
       throw new Error("Invalid GitLab connection instance");
     }
     return result;
@@ -7458,6 +7758,7 @@ export class BotStore {
     const assertCurrent = () => {
       if (signal?.aborted || !current()) throw new BotError("turn/cancelled", "Connector connection changed");
     };
+    if (['connect', 'disconnect', 'set_project_scope'].includes(request.action)) this.retireReadResults();
     assertCurrent();
     let raw: unknown;
     try {
@@ -7587,14 +7888,14 @@ export class BotStore {
     } catch { /* Stay denied on this thread. Never retry in response to a state publication. */ }
   }
 
-  private openCoord(lookup: CoordLookup, background = false) {
+  private openCoord(lookup: CoordLookup, background = false, current?: () => boolean) {
     const conn = this.connection, hosts = this.snapshot.active?.dshAccess?.hosts;
     if (!conn || !hosts || !this.supportsCoordTopics()) return Promise.resolve();
     const epoch = this.topicEpoch, threadId = this.currentThreadId(conn);
     const { botId, accountId } = conn.context;
     return this.coordCenter.open({
       conn, hosts, threadId, now: this.now(),
-      current: () => this.topicEpoch === epoch && this.connection === conn && this.supportsCoordTopics(),
+      current: () => this.topicEpoch === epoch && this.connection === conn && this.supportsCoordTopics() && (!current || current()),
       allowedOrigin: id => (id === conn.context.threadId || isOwnedBotThreadId(id, botId, accountId))
         && !isBotCoordTopicId(id) && !this.spaces.threadSpace(id),
       discardSummaries: () => this.discardCoordSummaries(),
@@ -7613,9 +7914,13 @@ export class BotStore {
   }
   closeCoordCenter() { this.coordCenter.close(); }
   tryCoordQuery(text: string): boolean {
+    if (this.workRoute(text).kind !== 'local') return false;
     if (this.knowledge.getSnapshot().reference) return false;
     const query = parseCoordQuestion(text);
-    if (!query || !this.coordTopicScope()) return false;
+    if (!query) return false;
+    const page = this.workPage();
+    if (page && (query.kind !== 'pending' || supportsWorkEntry(page.conn))) return false;
+    if (!this.coordTopicScope()) return false;
     if (!this.snapshot.active?.dshAccess) {
       this.coordCenter.checkingAccess(false);
       return true;
@@ -7820,7 +8125,7 @@ export class BotStore {
 
     // Save current thread state in memory before switching.
     this.threadStates.set(currentId, {
-      messages: active.messages,
+      messages: active.messages.map(recheckBotReply),
       historyCursor: active.historyCursor,
       hasMoreHistory: active.hasMoreHistory,
       historyLoaded: active.historyLoaded,
@@ -7868,7 +8173,7 @@ export class BotStore {
       const updated = this.snapshot.active;
       if (updated && updated.activeThreadId === threadId) {
         this.threadStates.set(threadId, {
-          messages: updated.messages,
+          messages: updated.messages.map(recheckBotReply),
           historyCursor: updated.historyCursor,
           hasMoreHistory: updated.hasMoreHistory,
           historyLoaded: true,
@@ -7917,7 +8222,7 @@ export class BotStore {
       if (currentActive) {
         const prevId = currentActive.activeThreadId ?? conn.context.threadId;
         this.threadStates.set(prevId, {
-          messages: currentActive.messages,
+          messages: currentActive.messages.map(recheckBotReply),
           historyCursor: currentActive.historyCursor,
           hasMoreHistory: currentActive.hasMoreHistory,
           historyLoaded: currentActive.historyLoaded,
@@ -8011,6 +8316,8 @@ export class BotStore {
   }
 
   async clearThread(threadId?: string, signal?: AbortSignal): Promise<BotThreadClearResponse> {
+    this.closeToolTrace?.();
+    this.work.revoke();
     const conn = this.connection;
     if (!conn || !this.isCurrentCapabilityConnection(BOT_CAP_THREADS, conn)) {
       throw new BotError("capability/unavailable", "当前 Bot 节点未启用清空话题上下文能力");
@@ -8100,6 +8407,8 @@ export class BotStore {
   }
 
   async deleteThread(threadId: string, signal?: AbortSignal): Promise<BotThreadDeleteResponse> {
+    this.closeToolTrace?.();
+    this.work.revoke();
     const conn = this.connection;
     const topic = isBotCoordTopicId(threadId), epoch = this.topicEpoch;
     if (!conn || !this.isCurrentCapabilityConnection(BOT_CAP_THREADS, conn) || (topic && !this.canEditTopic(threadId))) {
@@ -8619,6 +8928,7 @@ export class BotStore {
       if (signal?.aborted || !this.isCurrentComputerConnection(conn)) {
         throw new BotError("turn/cancelled", "Bot 连接已变更");
       }
+      this.closeToolTrace?.();
       if (!result.enabled) {
         this.stopComputerStreamsBestEffort();
       }
@@ -9114,25 +9424,16 @@ export class BotStore {
   }
 
   private syncRecentPreview(nodeId: string, botId: string, messages: readonly BotChatMessage[]): void {
-    let latest: BotMessagePreview | null = null;
-    for (let i = messages.length - 1; i >= 0; i--) {
-      const msg = messages[i]!;
-      if (msg.role !== "user" && msg.role !== "assistant") continue;
-      const preview = extractBotPreviewText(msg.text);
-      if (preview) {
-        latest = { text: preview, at: msg.createdAt };
-        break;
-      }
-    }
-    if (!latest) return;
+    const { lastMessagePreview: text, lastMessageAt: at } = projectLatestMessagePreview(messages);
+    if (!text || at === undefined) return;
     const key = botPrefKey(nodeId, botId);
     const prev = this.snapshot.recentPreviews?.[key];
-    if (prev && prev.text === latest.text && prev.at === latest.at) return;
+    if (prev?.text === text && prev.at === at) return;
     this.publish({
       ...this.snapshot,
       recentPreviews: {
         ...(this.snapshot.recentPreviews ?? {}),
-        [key]: latest,
+        [key]: { text, at },
       },
     });
   }
@@ -9171,6 +9472,8 @@ export class BotStore {
   }
 
   private teardownConnection(reason: string): void {
+    this.closeToolTrace?.();
+    this.work.revoke();
     clearTimeout(this.retry?.timer);
     this.retry = null;
     this.bumpAllTaskEpochs();

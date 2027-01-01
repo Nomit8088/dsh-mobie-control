@@ -2,7 +2,7 @@
 import { BOT_SHARED_GROUP_ANCHOR, BOT_CAP_MULTI_USER_GROUPS, BOT_ALLOWED_ATTACHMENT_MIME_TYPES, BOT_CAPABILITY_PACKS, BOT_CAP_AGENT_PROFILE, BOT_CAP_CHAT_FEATURES, BOT_CAP_MODEL_OPTIONS, BOT_CAP_RECENT_HISTORY, BOT_CAP_TURN_STATUS, BOT_CHAT_ATTACHMENT_MIME_TYPES, BOT_DEFAULT_LIMITS, BOT_ERROR_DEFINITIONS, BOT_HANDSHAKE_REJECT_CODES, BOT_MAX_MODELS_PER_NODE, BOT_PROTOCOL_PATH, BOT_PROTOCOL_VERSION, BOT_REASONING_EFFORTS, BotError, botCanonicalJson, botSigningBytes, checkArray, checkBotAuthEpoch, checkBotBinding, checkBotCapabilityPack, checkBotSigned, isAccountId, isBotBindingId, isBotId, isBotNodeId, isCapName, isDeviceId, isLeaseId, isModelId, isPlainRecord, isRegistrationId, isSha256Hex, literal, nullable, oneOf, parseBotBinding, parseBotHandshakeChallenge, parseBotSigned, positiveInt, sameBotAudience, } from "./bot-contracts.js";
 import { parseBotPersonalSettingsSetArgs, } from "./bot-personal.js";
 import { BOT_CAP_MEMORY, isBotMemoryChangeEvents, isBotMemoryContext, parseBotMemoryClearArgs, parseBotMemoryDeleteArgs, parseBotMemoryListArgs, parseBotMemorySearchArgs, parseBotMemoryUpsertArgs, } from "./bot-memory.js";
-import { BOT_CAP_THREADS, isBotCoordTopicId, isBotThreadSuggestion, isBotThreadsContext, parseBotThreadClearArgs, parseBotThreadCreateArgs, parseBotThreadDeleteArgs, parseBotThreadListArgs, parseBotThreadUpdateArgs, } from "./bot-threads.js";
+import { BOT_CAP_THREADS, isBotCoordTopicId, isOwnedBotThreadId, isBotThreadSuggestion, isBotThreadsContext, parseBotThreadClearArgs, parseBotThreadCreateArgs, parseBotThreadDeleteArgs, parseBotThreadListArgs, parseBotThreadUpdateArgs, } from "./bot-threads.js";
 import { BOT_CAP_SKILLS, isBotSkillsContext, parseBotSkillDeleteArgs, parseBotSkillGetArgs, parseBotSkillListArgs, parseBotSkillUpsertArgs, } from "./bot-skills.js";
 import { BOT_CAP_MANAGED_SKILLS, parseBotManagedSkillListArgs, parseBotManagedSkillSetArgs, } from "./bot-managed-skills.js";
 import { isSkillResourceId } from "./skill-resources.js";
@@ -27,6 +27,9 @@ import { BOT_CAP_ROUTE_OPTIONS, BOT_ROUTE_RPC_METHODS, isBotRouteRpcMethod, pars
 import { BOT_CAP_PRIVATE_RECORDS, BOT_CAP_PRIVATE_APPROVAL, BOT_CAP_PRIVATE_LEGACY_LIVE, BOT_PRIVATE_RPC_METHODS, isBotPrivateChanged, BOT_CAP_REPLY_ACTIONS, isBotPrivateMethod, parseBotPrivateRpcArgs } from "./bot-private.js";
 import { BOT_CAP_DISPATCH_CONFIG, BOT_DISPATCH_CONFIG_RPC_METHODS, isBotDispatchConfigMethod, isBotDispatchLookupArgs, isBotDispatchPreviewChanged, isBotDispatchTaskChanged, parseBotDispatchConfigRpcArgs, parseBotDispatchLookupArgs, } from "./bot-dispatch-config.js";
 import { BOT_CAP_COORD_PLAN, BOT_CAP_COORD_TOPICS, BOT_CAP_COORD_VIEW, BOT_CAP_PENDING_DISPATCH, BOT_CAP_TASK_PUSH, BOT_COORD_RPC_METHODS, isBotCoordChanged, isBotCoordMethod, parseBotCoordRpcArgs } from "./bot-coord.js";
+import { ID_TOKEN_RE } from "./bot-fields.js";
+import { acceptsBotToolTrace, parseBotToolTraceArgs } from "./bot-tool-trace.js";
+import { BOT_CAP_WORK_LOOKUP, isBotWorkThread, parseBotWorkContext, parseBotWorkLookupArgs, parseBotWorkViewFrame, parseBotWorkEntryArgs } from "./bot-work.js";
 import { BOT_CAP_SPACES, BOT_SPACE_RPC_METHODS, isBotSpaceId, isBotSpaceRpcMethod, isBotTurnSpaceRoute, parseBotSpaceRpcArgs } from "./bot-spaces.js";
 import { BOT_CAP_KNOWLEDGE, BOT_CAP_KNOWLEDGE_HUB, BOT_KNOWLEDGE_RPC_METHODS, isBotKnowledgeRpcMethod, parseBotKnowledgeRpcArgs } from "./bot-knowledge.js";
 import { BOT_CAP_TASKS, BOT_CAP_TASKS_VIEW, BOT_CAP_TASK_INTERACTIONS, BOT_CAP_TASK_FILES, BOT_CAP_TASK_FILE_REFS, BOT_CAP_TASK_QUEUE, BOT_CAP_TASKS_EXECUTE, BOT_CAP_TASK_ANCHORS, BOT_CAP_TASK_COMMAND_READ, TASK_RPC_METHODS, isTaskRpcMethod, checkTaskArgs } from "./bot-tasks.js";
@@ -36,6 +39,9 @@ export const BOT_RPC_METHODS = [
     ...BOT_COORD_RPC_METHODS,
     ...BOT_PRIVATE_RPC_METHODS,
     ...BOT_DISPATCH_CONFIG_RPC_METHODS,
+    "bot/private/toolTrace",
+    "bot/work/lookup",
+    "bot/work/entry",
     "bot/turn/send",
     "bot/turn/cancel",
     "bot/turn/subscribe",
@@ -354,7 +360,7 @@ const checkBotChatFeatures = v => platformExact(v, {
 const checkBotContextV1 = v => {
     if (!isPlainRecord(v))
         return false;
-    const { modelEfforts, selectedReasoningEffort, modelOptions, connectorAccess, accountConnectors, googleConnection, cliConnectors, mcpConnections, mailConnection, gitlabConnection, cteamConnection, obsidianConnection, pendingDispatch, coordView, coordTopics, coordPlan, taskPush, dshDispatch, routeOptions, personal, tasks, tasksView, taskInteractions, taskFiles, taskFileRefs, taskQueue, tasksExecute, taskAnchors, taskCommandRead, spaces, knowledge, knowledgeHub, computer, chatFeatures, turnStatus, recentHistory, turnSources, memory, threadsSummary, privateRecords, privateApproval, autoReview, reviewRouting, replyActions, dispatchConfig, agentProfile, skills, managedSkillSpaceId, groups, groupSenderName, multiUserGroups, ...rest } = v;
+    const { modelEfforts, selectedReasoningEffort, modelOptions, connectorAccess, accountConnectors, googleConnection, cliConnectors, mcpConnections, mailConnection, gitlabConnection, cteamConnection, obsidianConnection, pendingDispatch, coordView, coordTopics, coordPlan, taskPush, workLookup, dshDispatch, routeOptions, personal, tasks, tasksView, taskInteractions, taskFiles, taskFileRefs, taskQueue, tasksExecute, taskAnchors, taskCommandRead, spaces, knowledge, knowledgeHub, computer, chatFeatures, turnStatus, recentHistory, turnSources, memory, threadsSummary, privateRecords, toolTrace, privateApproval, autoReview, reviewRouting, replyActions, dispatchConfig, agentProfile, skills, managedSkillSpaceId, groups, groupSenderName, multiUserGroups, ...rest } = v;
     if (!checkBotContextBase(rest))
         return false;
     const context = rest;
@@ -412,6 +418,10 @@ const checkBotContextV1 = v => {
     if (Object.hasOwn(v, "coordTopics") && (coordTopics !== true || coordView !== true || !threadsSummary
         || !context.negotiatedCaps.includes(BOT_CAP_COORD_TOPICS)))
         return false;
+    if (Object.hasOwn(v, "workLookup") && (workLookup !== true || !isBotThreadsContext(threadsSummary)
+        || !context.negotiatedCaps.includes(BOT_CAP_WORK_LOOKUP)
+        || ![context.threadId, threadsSummary.activeThreadId].every(id => isBotWorkThread(id) && isOwnedBotThreadId(id, context.botId, context.accountId))))
+        return false;
     if (Object.hasOwn(v, "coordPlan") && (coordPlan !== true || coordView !== true || !dshDispatch
         || !context.negotiatedCaps.includes(BOT_CAP_COORD_PLAN)))
         return false;
@@ -439,6 +449,8 @@ const checkBotContextV1 = v => {
         return false;
     if (Object.hasOwn(v, "privateRecords") && (privateRecords !== true || !threadsSummary || context.botId === BOT_SHARED_GROUP_ANCHOR
         || context.threadId.startsWith("group:") || !context.negotiatedCaps.includes(BOT_CAP_PRIVATE_RECORDS)))
+        return false;
+    if (Object.hasOwn(v, "toolTrace") && (toolTrace !== true || !acceptsBotToolTrace(context.negotiatedCaps, v)))
         return false;
     if (Object.hasOwn(v, "privateApproval") && (privateApproval !== true || privateRecords !== true
         || !context.negotiatedCaps.includes(BOT_CAP_PRIVATE_APPROVAL)))
@@ -600,7 +612,6 @@ export function parseBotHandshakeFrame(value) {
 // ---------------------------------------------------------------------------
 // Business RPC argument parsers & wire frame codecs
 // ---------------------------------------------------------------------------
-const ID_TOKEN_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 function checkOptionalKeys(obj, allowed) {
     return Object.keys(obj).every(k => allowed.includes(k));
 }
@@ -691,10 +702,31 @@ export function parseBotRpcArgs(method, rawArgs) {
         return parsed;
     }
     switch (method) {
+        case "bot/private/toolTrace": {
+            const parsed = parseBotToolTraceArgs(args);
+            if (!parsed)
+                throw new BotError("protocol/args-invalid");
+            return parsed;
+        }
+        case 'bot/work/entry': {
+            const parsed = parseBotWorkEntryArgs(args);
+            if (!parsed)
+                throw new BotError('protocol/args-invalid');
+            return parsed;
+        }
+        case "bot/work/lookup": {
+            const parsed = parseBotWorkLookupArgs(args);
+            if (!parsed)
+                throw new BotError("protocol/args-invalid");
+            return parsed;
+        }
         case "bot/turn/send": {
-            if (!checkOptionalKeys(args, ["requestId", "text", "threadId", "attachments", "modelOverride", "spaceTarget"])) {
+            if (!checkOptionalKeys(args, ["requestId", "text", "threadId", "attachments", "modelOverride", "spaceTarget", "workContext"])) {
                 throw new BotError("protocol/args-invalid", "unexpected field in bot/turn/send");
             }
+            if (Object.hasOwn(args, "workContext") && (!isBotWorkThread(args.threadId) || args.spaceTarget !== undefined
+                || !parseBotWorkContext(args.workContext)))
+                throw new BotError("protocol/args-invalid", "invalid workContext");
             if (typeof args.requestId !== "string" || !ID_TOKEN_RE.test(args.requestId)) {
                 throw new BotError("protocol/args-invalid", "invalid requestId");
             }
@@ -1297,6 +1329,16 @@ export function parseBotServerFrame(rawText, maxBytes = BOT_DEFAULT_LIMITS.maxFr
         throw new BotError("protocol/bad-frame", "frame must be an object with string field t");
     }
     switch (snap.t) {
+        case "bot/work/view": {
+            const parsed = parseBotWorkViewFrame(snap);
+            if (!parsed)
+                throw new BotError("protocol/bad-frame");
+            return parsed;
+        }
+        case 'bot/gitlab/project-changed':
+            if (!platformExact(snap, { t: literal('bot/gitlab/project-changed') }))
+                throw new BotError('protocol/bad-frame');
+            return { t: 'bot/gitlab/project-changed' };
         case "bot/connector/changed":
             if (!isBotConnectorChangedFrame(snap))
                 throw new BotError("protocol/bad-frame");

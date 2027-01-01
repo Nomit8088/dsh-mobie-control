@@ -5,6 +5,9 @@ import { setImmediate as tick } from "node:timers/promises";
 import { compileFunction } from "node:vm";
 import * as jsx from "react/jsx-runtime";
 import ts from "typescript";
+import * as p from "@dsh-mobile/protocol";
+import { DISPATCH_CONFIG } from "../src/chat/private-chat-variant.ts";
+import { readBotHomeSource } from "../src/store/bot-home-tasks.ts";
 import { homeTaskSnapshot, taskPercent } from "../src/store/home-tasks.ts";
 import { codexColors, metrics } from "../src/ui/codex/palette.ts";
 import * as gesture from "../src/ui/codex/sheet-gesture.ts";
@@ -157,6 +160,34 @@ test("CET-031 首屏两笔独立审批、三项并行与真实权重，点整卡
   assert.equal(taskPercent({ bucket: "running", progressBps: 9999 }), 99);
   assert.equal(taskPercent({ bucket: "running", progressBps: 10000 }), 99);
   for (const progressBps of [undefined, null, NaN, -1, 1.3, 10001]) assert.equal(taskPercent({ progressBps }), undefined);
+});
+
+test("B04 首页和抽屉只汇总有依据的完成项，普通派发本轮成功在待核实区展示和朗读", { skip: !DISPATCH_CONFIG }, async () => {
+  const threadId = "thr_main";
+  const context = { nodeId: "n", botId: "b", accountId: "me", authEpoch: { botGrant: 1 }, threadId, leaseExpiresAt: 1000, policyExpiresAt: 1000,
+    negotiatedCaps: [p.BOT_CAP_CORE, p.BOT_CAP_PRIVATE_RECORDS, p.BOT_CAP_PRIVATE_APPROVAL, p.BOT_CAP_THREADS, p.BOT_CAP_DSH_DISPATCH, p.BOT_CAP_DISPATCH_CONFIG],
+    threadsSummary: { activeThreadId: threadId, totalCount: 1 }, privateRecords: true, privateApproval: true, dshDispatch: true, dispatchConfig: true };
+  const task = { dispatchId: "dp", attemptId: "att", sendRequestId: `bot_${"0".repeat(32)}`, runId: "run", revision: 1, verifiedAt: 1,
+    source: { threadId, turnId: "t", sourceKind: "user", sourceMessageId: "m", sourceRevision: 1, requestId: "r" },
+    target: { hostId: `h_${"a".repeat(32)}`, workspaceId: "w", route: "ordinary", mode: "continue", sessionId: "s" }, boundSessionId: "s",
+    title: "生成报表", hostName: "Mac", workspaceName: "项目", origin: "session", statusText: "电脑任务已完成（证据已核实）", actualTruncated: false,
+    requested: { provider: "openai", model: "model", effortMode: "explicit", reasoningEffort: "high" }, delivery: "accepted", result: "succeeded",
+    verification: "matched", freshness: "current", evidenceRef: "ev", updatedAt: 1, files: [], canOpenWorkbench: true };
+  const { result } = await readBotHomeSource({ conn: { context, rpc: () => ({ schemaVersion: 1, serverTime: 1, cards: [], operations: [],
+    tasks: [task], snapshotRevision: 1 }) }, now: () => 2, signal: new AbortController().signal, current: () => true, checking: new Set(),
+    entry: { nodeId: "n", bot: { botId: "b", displayName: "助手" }, grantEpoch: 1 } });
+  const host = sample(0, 0).sources[1];
+  const snapshot = homeTaskSnapshot([result, { ...host, items: host.items.filter(i => i.bucket === "done") }], 2);
+  for (const view of ["home", "drawer"]) {
+    const f = harness();
+    f.props.snapshot = snapshot;
+    const rendered = view === "home" ? f.home() : f.drawer().visible;
+    assert.match(text(rendered), /生成报表.*本轮执行成功.*待核实/);
+    assert.doesNotMatch(text(rendered), /电脑任务已完成|证据已核实|已完成 2/);
+    assert.ok(button(rendered, /已完成，至少 1 项/));
+    button(rendered, /助手，生成报表，本轮执行成功.*待核实，打开原始请求/).onPress();
+    assert.equal(f.calls.at(-1)[1], result.items[0]);
+  }
 });
 
 test("CET-031 单项执行卡仅展示标题和来源，读屏及详情保留当前步骤", () => {

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { BOT_CAP_CORE, BOT_CAP_THREADS, BOT_CAP_DSH_DISPATCH, BOT_CAP_PENDING_DISPATCH,
-  BOT_CAP_COORD_VIEW, BOT_CAP_TASK_PUSH, BotError, parseBotCoordResult } from '@dsh-mobile/protocol';
+  BOT_CAP_BROWSER, BOT_CAP_PRIVATE_RECORDS, BOT_CAP_PRIVATE_APPROVAL,
+  BOT_CAP_COORD_VIEW, BOT_CAP_COORD_PLAN, BOT_CAP_TASK_PUSH, BotError, parseBotCoordResult } from '@dsh-mobile/protocol';
 import { MastraEngine } from '../lib/index.js';
 import { createTaskServerFixture, appClientFor, connectWs } from './p456-transport-fixture.mjs';
 import { scriptedModel } from './p2-engine-fixture.mjs';
@@ -17,10 +18,10 @@ export function decision(threadId, card, approved, operationId = 'op_approve_1')
   return { threadId, confirmId, turnId, toolCallId, argsDigest, approved, operationId, expectedRevision: revision };
 }
 
-export async function setup(t, { enabled = true, p2 } = {}) {
-  const f = await createTaskServerFixture(t);
+export async function setup(t, { enabled = true, p2, coordPublisher, browserTools, installDispatch, identity, secondHost } = {}) {
+  const f = await createTaskServerFixture(t, { coordPublisher, browser: !!browserTools, installDispatch, identity, secondHost });
   const { config, ledger, hostId, threadId, dshDispatch } = f;
-  if (enabled) Object.assign(config.dshDispatch, { pendingDispatch: true, coordView: true, taskPush: true });
+  Object.assign(config.dshDispatch, { pendingDispatch: enabled, coordView: enabled, taskPush: enabled });
   const model = scriptedModel();
   const creates = [];
   const sends = [];
@@ -30,7 +31,7 @@ export async function setup(t, { enabled = true, p2 } = {}) {
   // Keep real discovery, binding checks, dispatch and observation. Only the Bridge replies are scripted.
   dshDispatch.withHost = async (_, target, revision, signal, run) => {
     signal.throwIfAborted();
-    assert.equal(target.hostId, hostId);
+    assert.ok(target.hostId === hostId || secondHost && target.hostId === f.secondHostId);
     return run({ observe: true, async request(method, args) {
       switch (method) {
         case 'workspace/list': return { items: [{ workspaceId: 'ws', title: 'Cetus', path: '/private/demo' }] };
@@ -49,6 +50,7 @@ export async function setup(t, { enabled = true, p2 } = {}) {
           return { accepted: true };
         case 'coord/observe':
           reads.push(args);
+          if (host.holdObserve) await host.holdObserve(args, target.hostId);
           if (host.offline) throw new BotError('dsh/host-offline');
           return { records: [{ sourceId: 'a'.repeat(64), runId: 'b'.repeat(64), at: f.now,
             revision: host.revision, kind: host.kind, requestId: host.requestId ?? args.requestId }], resetRequired: false };
@@ -57,21 +59,27 @@ export async function setup(t, { enabled = true, p2 } = {}) {
     } });
   };
   if (p2?.dynamic) config.providers = { ...(config.providers ?? {}), mock: { api: 'chat' } };
-  const engine = new MastraEngine({ config, ledger, dshDispatch, modelResolver: () => model, ...(p2 ? { p2 } : {}) });
+  // Preview, coordinator and scripted host share the signed fixture's trusted time.
+  const engine = new MastraEngine({ config, ledger, dshDispatch, now: () => f.now, modelResolver: () => model, ...(p2 ? { p2 } : {}),
+    ...(browserTools && { sandbox: f.sandbox, browserToolsProvider: browserTools(f) }) });
   f.cleanup.defer(() => engine.stop());
   await engine.start();
-  for (const method of ['sendTurnStream', 'respondConfirmation', 'createThread', 'clearThread', 'deleteThread', 'listHistory', 'readTaskText']) {
+  for (const method of ['sendTurnStream', 'respondConfirmation', 'createThread', 'clearThread', 'deleteThread', 'listHistory', 'readTaskText', 'readDispatchOriginMessage',
+    ...(browserTools || installDispatch ? ['privateDetails', 'decidePrivate'] : [])]) {
     f.engine[method] = engine[method].bind(engine);
   }
-  async function connect(modern = true) {
+  async function connect(modern = true, plan = false) {
     const client = connectWs(f.url);
     f.cleanup.defer(() => client.close());
     await client.waitOpen();
     const frames = [];
     client.ws.on('message', raw => frames.push(JSON.parse(raw.toString())));
     const accepted = await client.handshake(appClientFor(f), [BOT_CAP_CORE, BOT_CAP_THREADS, BOT_CAP_DSH_DISPATCH,
-      ...(modern ? [BOT_CAP_PENDING_DISPATCH, BOT_CAP_COORD_VIEW, BOT_CAP_TASK_PUSH] : [])]);
+      ...(browserTools ? [BOT_CAP_BROWSER, BOT_CAP_PRIVATE_RECORDS, BOT_CAP_PRIVATE_APPROVAL] : []),
+      ...(modern ? [BOT_CAP_PENDING_DISPATCH, BOT_CAP_COORD_VIEW, BOT_CAP_TASK_PUSH] : []),
+      ...(plan ? [BOT_CAP_COORD_PLAN] : [])]);
     assert.equal(accepted.t, 'bot/accepted', JSON.stringify(accepted.error));
+    if (plan) assert.equal(accepted.context.coordPlan, true);
     for (const flag of ['pendingDispatch', 'coordView', 'taskPush']) {
       assert.equal(accepted.context[flag], modern && enabled ? true : undefined, flag);
     }

@@ -76,7 +76,6 @@ export const PrivateApprovalHistory = memo(function PrivateApprovalHistory({ sto
   const IssueIcon = uncertain ? QuestionCircleIcon : problem?.decision === "declined" ? CloseIcon : AlertCircleIcon;
   const open = sameTurn && group.steps.length ? !!group.expanded : expanded;
   const toggle = () => sameTurn && group.steps.length ? source.toggle(turnId) : expand(!open);
-  const inProgress = calls.findLast(c => !c.cards.length && (c.step?.state === "running" || c.step?.state === "preparing"))?.step;
   const singlePending = current && cards.length === 1 && total === 1 && !host && !onOpenComputer && !streaming;
   return <View style={active ? [styles.card, { backgroundColor: colors.bg, borderColor: colors.border }]
     : { borderColor: colors.hairline, borderTopWidth: 1, borderBottomWidth: 1 }}>
@@ -123,7 +122,7 @@ export const PrivateApprovalHistory = memo(function PrivateApprovalHistory({ sto
     {current ? <PrivateApprovalCard key={current.confirmId} inline store={store} confirmId={current.confirmId}
       focusPulse={focusPulse} onDetailChange={onDetailChange} /> : !open && running
         ? <RecordRow card={running} checking={!!checking?.includes(running.confirmId)} open={() => showDetail(running.confirmId)} />
-        : !open && streaming && inProgress && <Step store={store} step={inProgress} turnId={turnId} />}
+        : null}
     {streaming && !open && !current && !running && latest.review && !uncertain
       && <RecordRow card={latest} checking={false} open={() => showDetail(latest.confirmId)} />}
     {uncertain && !current && <Pressable style={styles.row} accessibilityRole="button" onPress={() => showDetail(uncertain.confirmId)}>

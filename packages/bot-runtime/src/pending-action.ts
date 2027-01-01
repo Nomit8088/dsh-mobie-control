@@ -11,6 +11,7 @@ export interface PendingAction extends Omit<BotDispatchPending, "revision"> {
   threadId: string;
   requestId: string;
   sourceMessageId: string;
+  sourceMessageRevision?: number;
   text: string;
   createdAt: number;
   title: string;

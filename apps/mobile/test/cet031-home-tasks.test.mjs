@@ -42,6 +42,27 @@ test("CET-031 授权变化或成员已移除时丢弃旧进度，相同修订保
   }
 });
 
+test("W0 S065 两台电脑在模拟 1 秒和 8 秒分别返回结果及超时，部分覆盖不转成离线", async () => {
+  const calls = new Map(), pages = [];
+  let ms = 0;
+  const reader = new HomeHostReads(id => new Promise((resolve, reject) => calls.set(id, { resolve, reject })),
+    (rows, busy) => pages.push({ ms, busy, rows }));
+  reader.sync([host("mac"), host("win")]);
+  ms = 1000;
+  calls.get("mac").resolve({ checkedAt: ms, recentTurns: ["a", "b"].map(sessionId => ({ sessionId, at: 1, seq: 2, outcome: "succeeded" })) });
+  await setImmediate();
+  assert.equal(pages.at(-1).busy, true);
+  assert.equal(pages.at(-1).rows.get("win"), "loading");
+  ms = 8000;
+  calls.get("win").reject(new Error("timeout"));
+  await setImmediate();
+  assert.deepEqual(pages.map(p => p.ms), [0, 1000, 8000]);
+  assert.equal(pages.at(-1).busy, false);
+  assert.equal(pages.at(-1).rows.get("win"), "unavailable");
+  assert.equal(pages.at(-1).rows.get("mac").recentTurns.length, 2);
+  reader.stop();
+});
+
 test("CET-031 有界并发、刷新合并、单机失败、撤权及退后台拒收迟到包", async () => {
   const requests = [], pages = [];
   const reader = new HomeHostReads((id, signal) => new Promise((resolve, reject) => requests.push({ id, signal, resolve, reject })),

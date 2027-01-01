@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { Alert, Text, TextInput, View } from "react-native";
 import {
-  BOT_MAX_GITLAB_INSTANCES,
+  BOT_MAX_GITLAB_INSTANCES, BOT_CAP_GITLAB_PROJECT_READ, isBotGitLabProjectScope,
+  type BotGitLabProjectScope,
   BotError,
   type BotContextV1,
   type BotCTeamConnection,
@@ -74,6 +75,7 @@ function GitLabScreen(props: ConnectedProps) {
   const { busy, notice, current, perform } = useConnectionAction("gitlab", props);
   const [connections, setConnections] = useState<readonly BotGitLabConnection[] | null>(null);
   const [editing, setEditing] = useState<BotGitLabConnection | "new" | null>(null);
+  const [selection, setSelection] = useState<{ instanceId: string; revision: number; scope: BotGitLabProjectScope | null }>();
   const readConnections = useCallback(async (signal: AbortSignal) => {
     try {
       const result = await store.gitlabConnection(context, { action: "list" }, signal);
@@ -84,6 +86,7 @@ function GitLabScreen(props: ConnectedProps) {
     }
   }, [context, current, store]);
   const refresh = useCallback(() => {
+    setSelection(undefined);
     perform("无法读取 GitLab 实例。", readConnections);
   }, [perform, readConnections]);
 
@@ -130,23 +133,65 @@ function GitLabScreen(props: ConnectedProps) {
           key={connection.instanceId}
           title={connection.alias ?? connection.baseUrl}
           subtitle={connection.alias ? connection.baseUrl : undefined}
-          connection={connection} busy={busy || editing !== null}
+          connection={connection} busy={busy || editing !== null || !!selection}
           onTest={() => change(connection, "test")}
           onReconnect={() => setEditing(connection)}
           onDisconnect={() => confirmDisconnect("gitlab", () => change(connection, "disconnect"))}
-        />
+        >
+          {connection.state === 'connected' && context.workLookup && context.negotiatedCaps.includes(BOT_CAP_GITLAB_PROJECT_READ) && (
+            selection?.instanceId === connection.instanceId && selection.revision === connection.revision
+              ? <GitLabProjectForm initial={selection.scope} busy={busy} onCancel={() => setSelection(undefined)} onSave={scope => {
+                if (!current()) return;
+                perform('未能核实项目，请检查项目 ID、路径和当前授权。', async signal => {
+                  const result = await store.gitlabConnection(context, { action: 'set_project_scope',
+                    instanceId: selection.instanceId, revision: selection.revision, scope }, signal);
+                  if (signal.aborted || !current() || result.action !== 'set_project_scope') return;
+                  setSelection(undefined);
+                  return refreshAfterChange(signal, scope ? '已核实并限定只读项目。' : '已撤销项目查证范围。');
+                });
+              }} />
+              : <ActionButton label="私聊查证范围" disabled={busy || editing !== null || !!selection} onPress={() => {
+                perform('无法读取项目范围。', async signal => {
+                  const result = await store.gitlabConnection(context, { action: 'get_project_scope', instanceId: connection.instanceId }, signal);
+                  if (signal.aborted || !current() || result.action !== 'get_project_scope') return;
+                  if (result.revision !== connection.revision) return refreshAfterChange(signal, '连接已更新，请重新选择。');
+                  setSelection(result);
+                });
+              }} />
+          )}
+        </ConnectionCard>
       ))}
       {editing ? (
         <GitLabForm connection={editing === "new" ? null : editing} busy={busy} onSubmit={save} onCancel={() => setEditing(null)} />
       ) : connections ? (
         <>
-          <ActionButton label="添加 GitLab 实例" variant="primary" disabled={busy || connections.length >= BOT_MAX_GITLAB_INSTANCES}
+          <ActionButton label="添加 GitLab 实例" variant="primary" disabled={busy || !!selection || connections.length >= BOT_MAX_GITLAB_INSTANCES}
             onPress={() => setEditing("new")} />
           <Hint>{`已配置 ${connections.length} 个实例。`}</Hint>
         </>
       ) : null}
     </ConnectionPage>
   );
+}
+
+function GitLabProjectForm({ initial, busy, onSave, onCancel }: {
+  initial: BotGitLabProjectScope | null; busy: boolean; onSave: (scope: BotGitLabProjectScope | null) => void; onCancel: () => void;
+}) {
+  const [id, setId] = useState(String(initial?.projectId ?? ''));
+  const [path, setPath] = useState(initial?.path ?? '');
+  const [label, setLabel] = useState(initial?.bugLabel ?? '');
+  const scope = { projectId: Number(id), path, ...(label && { bugLabel: label }) };
+  return <View style={{ gap: metrics.space.md, padding: metrics.space.md }}>
+    <Hint>本账号在此节点的托管 Bot 共享这个实例的私聊查证范围。每个实例限一个项目。留空标签时只查项目资料。</Hint>
+    <ConnectionInput label="项目 ID（数字）" value={id} onChangeText={setId} disabled={busy} maxLength={16} />
+    <ConnectionInput label="完整项目路径（组名/项目名）" value={path} onChangeText={setPath} disabled={busy} maxLength={255} />
+    <ConnectionInput label="用于统计未关闭缺陷的标签（可选）" value={label} onChangeText={setLabel} disabled={busy} maxLength={80} />
+    <ActionButton label="核对并允许查证" variant="primary" disabled={busy || !/^[1-9]\d*$/.test(id) || !isBotGitLabProjectScope(scope)}
+      onPress={() => Alert.alert('允许查证这个项目？', `将向 GitLab 核对 ${path}（ID ${id}）。核实后替换当前范围。${label ? `可统计带有「${label}」标签的未关闭议题。` : ''}`,
+        [{ text: '取消', style: 'cancel' }, { text: '核对并允许', onPress: () => onSave(scope) }])} />
+    {initial && <ActionButton label="撤销项目范围" variant="danger" disabled={busy} onPress={() => onSave(null)} />}
+    <ActionButton label="取消" disabled={busy} onPress={onCancel} />
+  </View>;
 }
 
 function GitLabForm({ connection, busy, onSubmit, onCancel }: {

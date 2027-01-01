@@ -75,6 +75,14 @@ export declare class BotSandboxFs {
         ref: BotAttachmentRef;
         data: Buffer;
     }>;
+    /** Only a file created by this execution can back its result, even for concurrent calls in one turn. */
+    captureDeliverable<T>(scope: BotSandboxScope, execute: () => T): Promise<{
+        result: Awaited<T>;
+        file?: BotDeliverableSummary;
+        relPath?: string;
+    }>;
+    /** Work inspections never create directories or accept a path from the metadata or client. */
+    readVerifiedDeliverable(scope: BotSandboxScope, file: BotDeliverableSummary, download: boolean): Promise<Buffer>;
     registerDeliverable(scope: BotSandboxScope, input: {
         fileName: string;
         mimeType: string;

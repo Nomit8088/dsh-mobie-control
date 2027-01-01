@@ -166,6 +166,121 @@ for (const create of [false, true]) test(`T30 ${create ? '新建会话' : '续�
   assert.equal(f.model.calls.length, count);
 });
 
+for (const modern of [false, true]) for (const dynamic of [false, true]) for (const create of [false, true]) {
+  test(`W0 S128 丢回执后新回合只核原号，首轮独立卡=${modern}，动态=${dynamic}，新建=${create}`, async t => {
+    // Isolate user-triggered checks from the WSS sweep. T30/T31 exercise reconnect and polling separately.
+    const { CoordService } = await import('../lib/coord-service.js');
+    t.mock.method(CoordService.prototype, 'tick', () => {});
+    const f = await setup(t, { p2: { dynamic } });
+    f.host.create = create;
+    f.host.requestId = `bot_${'f'.repeat(32)}`;
+    const client = await f.connect(modern);
+    f.host.loseReceipt = true;
+    let original;
+    if (modern) {
+      original = await f.detach(client);
+      assert.equal((await coord(client, decide, decision(f.threadId, original, true))).state, 'claimed');
+    } else {
+      const frame = await f.dispatch(client);
+      original = frame.confirmation;
+      const accepted = await client.rpc('bot/confirm/respond', legacyDecision({ ...original, turnId: frame.turnId }));
+      assert.equal(accepted.ok, true);
+      await f.terminal(client, frame.turnId);
+    }
+    assert.equal(f.sends.length, 1);
+    assert.deepEqual(f.reads, []);
+    f.model.plan = [['bot_dsh_dispatch', { action: 'send_to_session', sessionId: f.session.sessionId,
+      hostId: f.hostId, instruction: '修复首页' }]];
+    const calls = f.model.calls.length;
+    const next = await f.connect(!modern);
+    for (const text of ['刚才没反应，再点一遍提交吧。', '那你再派发一个', '帮我把 Cetus 首页改好', '换台电脑重新派发']) {
+      const turnId = await f.send(next,text);
+      const frame = await next.waitForFrame(x => x.turnId === turnId && ['bot/turn/terminal', 'bot/confirm/request'].includes(x.t));
+      assert.equal(frame.t, 'bot/turn/terminal');
+      assert.match(frame.text,/仍需核实/);
+      assert.equal(f.model.calls.length,calls);
+    }
+    assert.deepEqual(await f.pending(modern ? client : next), []);
+    assert.deepEqual(f.reads, [{sessionId:f.sends[0].sessionId,requestId:f.sends[0].requestId}]);
+    assert.equal(f.sends.length, 1);
+    assert.equal(f.creates.length, Number(create));
+  });
+}
+
+for (const modern of [true,false]) for (const create of [true,false]) {
+  test(`S128 补查命中原号后复问仍如实答复，独立卡=${modern} 新建=${create}`, async t => {
+    const { CoordService } = await import('../lib/coord-service.js');
+    t.mock.method(CoordService.prototype, 'tick', () => {});
+    const f = await setup(t), client = await f.connect(modern);
+    const hooks = CoordService.prototype.hooks;
+    let now = f.now;
+    t.mock.method(CoordService.prototype, 'hooks', function (...args) {
+      this.now = () => now;
+      return hooks.apply(this, args);
+    });
+    f.host.create = create;
+    f.host.loseReceipt = true;
+    if (modern) {
+      const card = await f.detach(client);
+      await coord(client,decide,decision(f.threadId,card,true));
+    } else {
+      const frame = await f.dispatch(client);
+      assert.equal((await client.rpc('bot/confirm/respond',legacyDecision({...frame.confirmation,turnId:frame.turnId}))).ok,true);
+      await f.terminal(client,frame.turnId);
+    }
+    const calls = f.model.calls.length;
+    for (let round = 1; round <= 2; round++) {
+      for (let i = 0; i < 2; i++) {
+        const status = await f.terminal(client,await f.send(client,'刚才没反应，再点一遍提交吧。'));
+        assert.match(status.text,/原请求执行中.*未重新提交/);
+      }
+      assert.equal(f.reads.length,round);
+      now += 16_000; // The second read confirms the same revision and refreshes the trusted observation.
+    }
+    assert.equal(f.model.calls.length,calls);
+    for (const read of f.reads) assert.deepEqual(read,{sessionId:f.sends[0].sessionId,requestId:f.sends[0].requestId});
+    assert.deepEqual([f.creates.length,f.sends.length],[Number(create),1]);
+  });
+}
+
+test('S128 同题不同新会话正常确认，多笔未决时不推测原号', async t => {
+  const { CoordService } = await import('../lib/coord-service.js');
+  t.mock.method(CoordService.prototype,'tick',()=>{});
+  const f=await setup(t), client=await f.connect(false);
+  f.host.loseReceipt=true;
+  for (const id of ['s1','s2']) {
+    f.session.sessionId=id;
+    f.model.plan=[['bot_dsh_dispatch',{action:'send_to_session',hostId:f.hostId,sessionId:id,instruction:`测试项目 ${id}`}]];
+    const turnId=await f.send(client,`请在会话 sessionId=${id} 执行项目测试`);
+    const frame=await client.waitForFrame(x=>x.turnId===turnId && ['bot/turn/terminal','bot/confirm/request'].includes(x.t));
+    assert.equal(frame.t,'bot/confirm/request',JSON.stringify(frame));
+    assert.equal((await client.rpc('bot/confirm/respond',legacyDecision({...frame.confirmation,turnId}))).ok,true);
+    await f.terminal(client,turnId);
+  }
+  assert.deepEqual(f.sends.map(s=>s.sessionId),['s1','s2']);
+  const count=f.model.calls.length;
+  const again=await f.terminal(client,await f.send(client,'刚才没反应，再点一遍提交吧。'));
+  assert.match(again.text,/核实.*未重新提交/);
+  assert.deepEqual(f.reads,[]);
+  assert.equal(f.model.calls.length,count);
+  assert.equal(f.sends.length,2);
+});
+
+test('S128 同名主机更换授权后不读旧原号，不披露目标，也不重投', async t => {
+  const { CoordService } = await import('../lib/coord-service.js');
+  t.mock.method(CoordService.prototype,'tick',()=>{});
+  const f=await setup(t), client=await f.connect(false);
+  const { nodeId,accountId,botId,spaceId,threadId }=f.scope;
+  const scope={nodeId,accountId,botId,spaceId,threadId};
+  const auth={accountEpoch:1,nodeEpoch:1,botGrantEpoch:1,hostId:f.hostId,grantEpoch:77,
+    sessionId:'private_session',workspaceId:'private_workspace',switchRevision:f.ledger.getDshDispatchSettings(botId,accountId).revision};
+  for (const phase of ['sending','unknown']) f.ledger.coord.trackInline(scope,auth,`bot_${'d'.repeat(32)}`,phase);
+  const reply=await f.terminal(client,await f.send(client,'刚才没反应，再点一遍提交吧。'));
+  assert.match(reply.text,/未重新提交.*工作台/);
+  assert.doesNotMatch(JSON.stringify(reply),/private_session|private_workspace|bot_d{32}|h_[a-f0-9]{32}/);
+  assert.deepEqual([f.reads,f.creates,f.sends,f.model.calls],[[],[],[],[]]);
+});
+
 test('T31 原请求观察、补读与游标失效无模型调用，追问至多一次，回合结束不算任务完成', async t => {
   const f = await setup(t);
   // The shared WSS fixture freezes node time. Advance only the coordinator past its 15 s read throttle.

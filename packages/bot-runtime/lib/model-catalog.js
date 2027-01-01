@@ -103,6 +103,7 @@ function modelsEndpointForProvider(provider, baseUrl) {
 function staticModelsById(models) {
     return new Map(normalizeStaticModelEntries(models).map((model, index) => [model.id, {
             model,
+            supportsTools: models?.[index]?.supportsTools,
             overridesInputModalities: models?.[index]?.inputModalities !== undefined,
             overridesProviderId: models?.[index]?.providerId !== undefined,
         }]));
@@ -151,6 +152,10 @@ export class BotModelCatalogManager {
     }
     supportsImages(modelId) {
         return this.#byId.get(modelId)?.inputModalities.includes("image") === true;
+    }
+    /** Undefined preserves the existing tool path for a configured chat or responses adapter. */
+    supportsTools(modelId) {
+        return this.#staticById.get(modelId)?.supportsTools;
     }
     getReasoningEfforts(modelId) {
         return this.#byId.get(modelId)?.reasoningEfforts;

@@ -1,11 +1,11 @@
 import { createHmac, randomBytes } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import {
-  BOT_PRIVATE_DEFAULT_LIMIT, BOT_PRIVATE_MAX_STEPS, BOT_PRIVATE_PAGE_BYTES, BotError, parseBotPrivateResult,
+  BOT_PRIVATE_DEFAULT_LIMIT, BOT_PRIVATE_MAX_STEPS, BOT_PRIVATE_PAGE_BYTES, BotError, isBotInternalTool, parseBotPrivateResult,
   type BotPrivateCard, type BotPrivateDecideArgs, type BotPrivateDecision, type BotPrivateExecution,
   type BotPrivateLookupArgs, type BotPrivateLookupResult, type BotPrivateOperation, type BotPrivateRecordsArgs,
   type BotPrivateRecordsResult, type BotPrivateRetryReadArgs, type BotPrivateSource, type BotPrivateStep,
-  type BotPrivateTopic, type BotTurnSpaceRoute, type BotTurnTerminalStatus, type BotTurnUsage,
+  type BotAuthEpoch, type BotDeliverableSummary, type BotPrivateTopic, type BotTurnSpaceRoute, type BotTurnTerminalStatus, type BotTurnUsage,
 } from "@dsh-mobile/protocol";
 import { digestApproval } from "./pending-action.ts";
 import type { Retirement } from "./engine/approval-retirement.ts";
@@ -26,7 +26,7 @@ export interface ApprovalTransfer {
 }
 type Visible = (turnId: string, confirmId?: string) => boolean;
 type StepState = BotPrivateStep["state"];
-type Stored = { card: BotPrivateCard; toolName: string; instanceId?: string; connectorRevision?: number;
+type Stored = { card: BotPrivateCard; toolName: string; instanceId?: string; connectorRevision?: number; succeededAt?: number;
   textDigest?: string; sealed?: string; receipt?: string; connectorBinding?: string; reconcileData?: string };
 type Retry = { owner: PrivateVisibility; operationId: string; toolCallId: string; args: { query: string; maxResults?: number }; expiresAt: number };
 const id = () => randomBytes(16).toString("base64url");
@@ -34,8 +34,38 @@ const validId = (s: string) => /^[A-Za-z0-9._:-]{1,128}$/.test(s);
 export const sameTopic = (a: BotPrivateTopic, b: BotPrivateTopic) => a.threadId === b.threadId && a.spaceId === b.spaceId && a.contextId === b.contextId;
 const owns = (s: BotActorScope, v: PrivateVisibility) => s.accountId === v.accountId && s.nodeId === v.nodeId && s.botId === v.botId
   && s.botGrantEpoch === v.grantEpoch && s.threadId === v.threadId;
+// The same read-only scope for native operation receipts and their files. Never sweep or reconcile here.
+const workOperations = `JOIN turn_intents t ON t.turn_id=o.turn_id AND t.bot_id=o.bot_id AND t.account_id=o.account_id AND t.thread_id=o.thread_id
+  JOIN bot_grants g ON g.bot_id=o.bot_id AND g.account_id=o.account_id AND g.status='enabled'
+  JOIN bot_threads h ON h.thread_id=o.thread_id AND h.account_id=o.account_id AND h.bot_id=o.bot_id
+  WHERE o.bot_id=? AND o.account_id=? AND o.thread_id=? AND g.grant_epoch=? AND json_extract(o.owner,'$.nodeId')=?
+  AND json_extract(o.owner,'$.accountId')=o.account_id AND json_extract(o.owner,'$.botId')=o.bot_id
+  AND json_extract(o.owner,'$.threadId')=o.thread_id AND json_extract(o.owner,'$.grantEpoch')=g.grant_epoch
+  AND json_extract(o.body,'$.operationId')=o.operation_id AND json_extract(o.body,'$.source.threadId')=o.thread_id
+  AND json_extract(o.body,'$.source.turnId')=o.turn_id AND json_extract(o.body,'$.source.requestId')=t.request_id
+  AND json_extract(o.owner,'$.space') IS NULL AND json_extract(o.body,'$.source.spaceId') IS NULL
+  AND json_extract(o.body,'$.source.contextId') IS NULL
+  AND NOT EXISTS (SELECT 1 FROM space_thread_scopes WHERE thread_id=o.thread_id)
+  AND NOT EXISTS (SELECT 1 FROM coord_erasing WHERE botId=o.bot_id AND accountId=o.account_id AND threadId=o.thread_id)`;
+const workScope = (s: BotActorScope) => [s.botId, s.accountId, s.threadId, s.botGrantEpoch, s.nodeId];
+const approvedCard = `a.phase=-1 AND json_extract(a.body,'$.card.decision')='approved'
+  AND json_extract(a.body,'$.card.confirmId')=a.confirm_id AND json_extract(a.body,'$.card.toolCallId')=a.tool_call_id
+  AND json_extract(a.body,'$.card.turnId')=o.turn_id AND json_extract(a.body,'$.card.source.turnId')=o.turn_id
+  AND json_extract(a.body,'$.card.source.requestId')=t.request_id AND json_extract(a.body,'$.card.source.threadId')=o.thread_id
+  AND json_extract(a.body,'$.card.source.spaceId') IS NULL AND json_extract(a.body,'$.card.source.contextId') IS NULL`;
+const workDelivery = `c.account_epoch=? AND c.node_epoch=? AND c.turn_id=o.turn_id
+  AND c.tool_call_id=json_extract(step.value,'$.toolCallId') AND json_extract(c.file,'$.deliverableId')=c.deliverable_id
+  AND (c.tool_name='bot_browser_screenshot' OR (c.tool_name='bot_browser_download' AND EXISTS (
+    SELECT 1 FROM private_cards a JOIN confirmations k USING(confirm_id,turn_id,tool_call_id)
+    WHERE a.turn_id=c.turn_id AND a.tool_call_id=c.tool_call_id AND ${approvedCard}
+    AND k.bot_id=o.bot_id AND k.account_id=o.account_id AND k.node_id=json_extract(o.owner,'$.nodeId')
+    AND k.status='approved' AND k.tool_name=c.tool_name AND k.args_digest=json_extract(a.body,'$.card.argsDigest')
+    AND json_extract(a.body,'$.toolName')=c.tool_name AND json_extract(a.body,'$.card.mode')='live'
+    AND json_extract(a.body,'$.card.execution')='succeeded')))`;
 const retryKey = (operationId: string, call: string) => `${operationId}/${call}`;
 function stepLabel(tool: string) {
+  if (tool === "bot_work_read") return "工作查询";
+  if (tool === "bot_service_read") return "服务查询";
   if (tool === "bot_reply_issue_check") return "核对查询条件";
   if (tool === "bot_web_search") return "搜索公开网页";
   if (tool === "bot_read_public_url") return "读取公开网页";
@@ -50,7 +80,7 @@ function stepLabel(tool: string) {
   if (tool.startsWith("bot_schedule_")) return "处理定时任务";
   if (tool === "bot_dsh_read") return "查询电脑与工作区";
   if (tool === "bot_dsh_dispatch") return "准备电脑任务配置";
-  if (tool === "bot_dsh_stop") return "停止电脑任务";
+  if (tool === "bot_dsh_stop") return "提交会话停止请求";
   if (tool === "bot_dsh_personal") return "查询个人队列";
   if (tool.startsWith("bot_dsh_")) return "处理电脑任务";
   if (tool.startsWith("bot_computer_")) return "操作电脑";
@@ -77,6 +107,12 @@ export class PrivateLedger {
         thread_id TEXT NOT NULL, created_at INTEGER NOT NULL, owner TEXT NOT NULL, body TEXT NOT NULL
       ) STRICT;
       CREATE INDEX IF NOT EXISTS private_topic ON private_operations(bot_id,account_id,thread_id,created_at);
+      CREATE TABLE IF NOT EXISTS private_deliveries(
+        turn_id TEXT NOT NULL REFERENCES private_operations(turn_id) ON DELETE CASCADE,
+        tool_call_id TEXT NOT NULL, tool_name TEXT NOT NULL, deliverable_id TEXT NOT NULL UNIQUE,
+        account_epoch INTEGER NOT NULL, node_epoch INTEGER NOT NULL, file TEXT NOT NULL, created_at INTEGER NOT NULL,
+        PRIMARY KEY(turn_id,tool_call_id)
+      ) STRICT;
       CREATE TABLE IF NOT EXISTS private_cards(
         confirm_id TEXT PRIMARY KEY, turn_id TEXT NOT NULL REFERENCES private_operations(turn_id) ON DELETE CASCADE,
         tool_call_id TEXT NOT NULL, body TEXT NOT NULL, created_at INTEGER NOT NULL,
@@ -194,7 +230,7 @@ export class PrivateLedger {
     });
   }
   step(turnId: string, call: string, tool: string, state: StepState, now: number, read?: { query: string; maxResults?: number }) {
-    if (!validId(call)) return;
+    if (!validId(call) || isBotInternalTool(tool)) return;
     this.#atomic(() => {
       const op = this.operation(turnId);
       if (!op) return;
@@ -246,6 +282,47 @@ export class PrivateLedger {
   }
   private erasing(scope: BotActorScope, thread: string) {
     return this.#db.prepare('SELECT 1 FROM coord_erasing WHERE botId=? AND accountId=? AND threadId=?').get(scope.botId, scope.accountId, thread);
+  }
+  workReceipts(scope: BotActorScope, offset: number) {
+    if (!Number.isSafeInteger(offset) || offset < 0) throw new BotError('protocol/args-invalid');
+    if (!this.#db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='space_thread_scopes'").get()) return [];
+    const rows = this.#db.prepare(`SELECT json_extract(a.body,'$.card') card, json_extract(a.body,'$.toolName') tool,
+      o.body, a.created_at, json_extract(a.body,'$.succeededAt') succeededAt FROM private_cards a JOIN private_operations o USING(turn_id) ${workOperations}
+      AND ${approvedCard} ORDER BY a.created_at DESC,a.confirm_id LIMIT 100 OFFSET ?`).all(...workScope(scope), offset);
+    return rows.map(row => ({ card: JSON.parse(String(row.card)) as BotPrivateCard, toolName: String(row.tool),
+      operation: JSON.parse(String(row.body)) as BotPrivateOperation, createdAt: Number(row.created_at),
+      succeededAt: typeof row.succeededAt === 'number' ? row.succeededAt : undefined }));
+  }
+  recordDelivery(scope: BotActorScope, epoch: BotAuthEpoch, turnId: string, call: string, tool: string, file: BotDeliverableSummary, at: number) {
+    const owner = this.visibility(turnId);
+    if (!owner || !owns(scope, owner) || owner.space || epoch.botGrant !== scope.botGrantEpoch || !scope.permissions.browser
+      || this.erasing(scope, scope.threadId) || !validId(call)) return;
+    this.#db.prepare(`INSERT INTO private_deliveries SELECT turn_id,?,?,?,?,?,?,? FROM turn_intents
+      WHERE turn_id=? AND bot_id=? AND account_id=? AND thread_id=? AND status='dispatched' AND created_at<=?
+      ON CONFLICT(turn_id,tool_call_id) DO UPDATE SET file='null'`)
+      .run(call, tool, file.deliverableId, epoch.account, epoch.node, JSON.stringify(file), at,
+        turnId, scope.botId, scope.accountId, scope.threadId, file.createdAt);
+  }
+  hasDeliveryGaps(scope: BotActorScope, epoch: BotAuthEpoch) {
+    // Older private steps kept only a generic label. They cannot prove absence of a delivery.
+    return !!this.#db.prepare(`SELECT 1 FROM private_operations o ${workOperations}
+      AND t.status='completed' AND (json_extract(o.body,'$.truncated') OR EXISTS (
+        SELECT 1 FROM json_each(o.body,'$.steps') step WHERE json_extract(step.value,'$.label')=?
+        AND json_extract(step.value,'$.state')='succeeded' AND NOT EXISTS (
+          SELECT 1 FROM private_deliveries c WHERE ${workDelivery}))) LIMIT 1`)
+      .get(...workScope(scope), stepLabel('bot_browser_download'), epoch.account, epoch.node);
+  }
+  workDeliveries(scope: BotActorScope, epoch: BotAuthEpoch, offset: number, id?: string) {
+    const rows = this.#db.prepare(`SELECT c.*, t.request_id,t.created_at assigned,t.updated_at observed,
+      json_extract(step.value,'$.order') seq FROM private_deliveries c
+      JOIN private_operations o USING(turn_id) JOIN json_each(o.body,'$.steps') step
+      ${workOperations} AND ${workDelivery} AND t.status='completed' AND json_extract(step.value,'$.state')='succeeded'
+      AND (? IS NULL OR c.deliverable_id=?)
+      ORDER BY c.created_at DESC,c.deliverable_id LIMIT 100 OFFSET ?`)
+      .all(...workScope(scope), epoch.account, epoch.node, id ?? null, id ?? null, offset);
+    return rows.map(r => ({ file: JSON.parse(String(r.file)) as BotDeliverableSummary, tool: String(r.tool_name),
+      requestId: String(r.request_id), turnId: String(r.turn_id), call: String(r.tool_call_id),
+      seq: Number(r.seq), assigned: Number(r.assigned), observed: Number(r.observed), at: Number(r.created_at) }));
   }
   material(scope: BotActorScope, confirmId: string) {
     if (!this.card(scope, confirmId)) throw new BotError("confirm/not-found");
@@ -356,6 +433,8 @@ export class PrivateLedger {
       if (next === "running" && (card.execution !== "waiting" || (card.mode === "detached" && card.expiresAt <= now))) throw new BotError("private/stale");
       if (card.execution !== "running" && !(card.execution === "waiting" && ["not_executed", "running", "unknown"].includes(next))
         && !(card.execution === "unknown" && next === "succeeded" && (data.receipt || data.reconcileData || data.connectorBinding))) throw new BotError("private/conflict");
+      // Success after an unknown result proves the outcome, not the day it happened.
+      if (card.execution === 'running' && next === 'succeeded') data.succeededAt = now;
       card.execution = next;
       if (reasonCode) card.reasonCode = reasonCode;
       else delete card.reasonCode;
@@ -598,6 +677,7 @@ export class PrivateLedger {
           || !visible(op.source.turnId, card?.confirmId)) { index++; continue; }
         const include = !pending && !page.operations.some(item => item.operationId === op.operationId);
         if (include) for (const step of op.steps) {
+          if (step.label === "停止电脑任务") step.label = stepLabel("bot_dsh_stop");
           if (scope.permissions.search && ["failed", "stopped"].includes(step.state) && this.#reads.has(retryKey(op.operationId, step.toolCallId))) step.retryable = true;
         }
         bytes += Buffer.byteLength(JSON.stringify([include ? op : null, card]));

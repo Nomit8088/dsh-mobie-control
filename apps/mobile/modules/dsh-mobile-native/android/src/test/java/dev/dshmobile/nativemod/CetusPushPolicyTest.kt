@@ -174,6 +174,9 @@ object CetusPushPolicyTest {
     check(CetusPushPolicy.resolveUnlockedNotificationContent("source", "bad\nline", "bot/group-mention") == ("Cetus 有新提醒" to null))
     check(CetusPushPolicy.resolveUnlockedNotificationContent("source", "研发协作群", "bot/group-mention") == ("研发协作群 · 有人 @ 你" to null))
     check(CetusPushPolicy.resolveUnlockedNotificationContent("source", "助手", "bot/confirm-request") == ("助手 · 等待确认" to null))
+    check(CetusPushPolicy.resolveUnlockedNotificationContent("source", "助手", "bot/task-result") == ("助手 · 任务有新结果" to null))
+    check(CetusPushPolicy.resolveUnlockedNotificationContent("source", "助手", "bot/task-attention") == ("助手 · 任务需要关注" to null))
+    check(CetusPushPolicy.resolveUnlockedNotificationContent("hidden", "助手", "bot/task-result") == (CetusPushPolicy.LOCKSCREEN_TEXT to null))
     val overlong = "名".repeat(100)
     val sanitized = CetusPushPolicy.sanitizeTargetLabels(mapOf(
       sharedTarget to overlong,

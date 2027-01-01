@@ -15,6 +15,7 @@ export function mount({ store, active, account, variant, renderer }) {
   let dismissals = 0;
   const showToast = () => {};
   const colors = {};
+  const reading = { capture: () => ({}), restore() {} };
   const modules = {
     'private-chat-variant.ts': { PRIVATE_CHAT_V2: variant === true },
     'react/jsx-runtime': { jsx, jsxs: jsx, Fragment: 'Fragment' },
@@ -28,7 +29,7 @@ export function mount({ store, active, account, variant, renderer }) {
     'ThemeProvider.tsx': { useTheme: () => ({ settings: {} }) },
     'AppStoreProvider.tsx': { useAppStore: select => select({ showToast, deps: { botStore: store, platformAccount: account } }) },
     'ChatEffects.tsx': { useLiveEdge: () => ({}) }, 'Motion.tsx': { useHaptics: () => () => {}, BusyIndicator: 'ActivityIndicator' },
-    'BotReading.tsx': { useBotReading: () => ({}) },
+    'BotReading.tsx': { useBotReading: () => reading },
     'PrivateComposer.tsx': { PrivateComposer: 'PrivateComposer', usePrivateDrafts: () => ({ subscribe() {}, hasContent: () => false, cancel() {} }) },
     'PrivateApproval.tsx': { usePendingApprovalIds: () => [] },
     'PrivateApprovalLocation.tsx': { usePrivateApprovalLocation: () => ({ focus: {} }) },

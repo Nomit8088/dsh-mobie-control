@@ -457,6 +457,7 @@ test("Round 4 Issues 3 & 4: cross-page target revision & ordinary <-> personal r
     readUserMessage: () => liveHumanOk ? { text: "Check", hasAttachments: false, isQuoteEnvelope: false, sourceKind: "user", revision: 1 } : null,
     readPendingDispatch: () => ({
       confirmId: "cfm_pend_1",
+      auth: { hostId: HOST_1, workspaceId: "ws_1", grantEpoch: 1, switchRevision: 1, accountEpoch: 1, nodeEpoch: 1, botGrantEpoch: 1 },
       source: { threadId: THREAD, requestId: "req_1", turnId: "t_1", sourceMessageId: "assistant:t_1", sourceKind: "assistant", sourceRevision: 1 },
       target: { hostId: HOST_1, workspaceId: "ws_1", route: "ordinary", mode: "create" },
       hostName: "Mac", workspaceName: "Work", instruction: "Assistant pending", expiresAt: 500_000,

@@ -66,6 +66,11 @@ export interface GoogleItem {
 export interface GoogleSearchResult extends GoogleItem {
     id: string;
 }
+export type GoogleCalendarRange = {
+    timeMin: string;
+    timeMax: string;
+    timeZone: string;
+};
 declare const ERROR_MESSAGES: {
     readonly unauthorized: "Google authorization is invalid or expired.";
     readonly forbidden: "Google denied access to the requested resource.";
@@ -106,9 +111,13 @@ export declare class GoogleApi {
     }>;
     search(accessToken: string, service: BotGoogleService, query: string, signal?: AbortSignal, options?: {
         readonly driveAllowedIds?: readonly string[];
+        range?: GoogleCalendarRange;
+        requireComplete?: boolean;
+        checkAccess?: () => void;
     }): Promise<GoogleSearchResult[]>;
     read(accessToken: string, service: BotGoogleService, id: string, signal?: AbortSignal, options?: {
         readonly driveAllowedIds?: readonly string[];
+        requireBody?: boolean;
     }): Promise<GoogleItem | null>;
     sendMail(accessToken: string, input: {
         readonly to: string;

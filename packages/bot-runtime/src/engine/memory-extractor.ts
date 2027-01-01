@@ -6,6 +6,7 @@ import {
 import { detectMemoryInjection, detectMemorySecret } from "../memory-guard.ts";
 import type { BotMemoryStore } from "../memory-store.ts";
 import type { BotSpaceMemory, SpaceMemoryView } from "../space-memory.ts";
+import { memoryDirectives } from "./turn-intent.ts";
 
 export interface ExtractedMemoryCandidate {
   readonly scope: BotMemoryScope;
@@ -25,9 +26,11 @@ export function extractDurableMemoryCandidates(
   userText: string,
   inheritAccountMemory: boolean,
 ): ExtractedMemoryCandidate[] {
-  const trimmed = userText.trim();
-  if (trimmed.length < 4 || trimmed.length > 4_000) return [];
-  if (detectMemorySecret(trimmed).rejected || detectMemoryInjection(trimmed)) return [];
+  const raw = userText.trim();
+  if (raw.length < 4 || raw.length > 4_000) return [];
+  if (detectMemorySecret(raw).rejected || detectMemoryInjection(raw)) return [];
+  const trimmed = memoryDirectives(raw).filter(m => m.tool === "bot_memory_save").map(m => m.clause).join("\n");
+  if (!trimmed) return [];
 
   const out: ExtractedMemoryCandidate[] = [];
   const seenKeys = new Set<string>();

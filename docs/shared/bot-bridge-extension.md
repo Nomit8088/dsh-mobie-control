@@ -89,10 +89,11 @@
 
 ### 6.1 DSH 能力
 
-- `bot_dsh_read` 只读 `list_hosts`、`list_workspaces`、`list_sessions` 和 `get_session_summary`。它只读取授权主机和有限摘要，免确认。
+- `bot_dsh_read` 在授权范围内免确认读取主机、工作区、会话和有限摘要。按[工具定义](../../packages/bot-runtime/src/capabilities/dsh-dispatch.ts)还可读取 Timeline 摘要、模型目录或执行派发预检。预检不授予写入权限。
 - `bot_dsh_environments` 只返回已授权环境摘要，不申请 DSH 租约，不连接电脑，不回落到旧派发通道。群聊和无人值守任务不装配它。
-- `bot_dsh_dispatch` 负责 `create_and_send` 和 `send_to_session`，必须 `requireApproval`。确认前连接目标并生成预览，执行前再次核对目标和授权，结果未知不得重放。
-- `bot_dsh_stop` 只停止指定会话当前回合，必须 `requireApproval`。它不能证明历史回合已停止，也不能释放外部资源。
+- `bot_dsh_dispatch` 负责 `create_and_send` 和 `send_to_session`，必须 `requireApproval`。确认前连接目标并生成预览，执行前再次核对目标和授权。结果未知时只查原请求，不得重放。单轮成功和文件声明的含义见[工作查证的证据边界](../bot/architecture.md#工作查证的证据边界)。
+- `coord/observe` 只读已登记的普通请求。附带[同轮清单](protocol.md#工作查证只读契约)需单独发现扩展并同时验证两个签名范围。另行协商[原轮明细](protocol.md#本人待办和原入口)后可核本人待办或文本创建与读回。文件核验使用独立配置派发租约，原号观察不授予文件或写权限。
+- `bot_dsh_stop` 必须 `requireApproval`。它只能请求停止执行时指定会话的当前回合，不能锁定预览时的运行。按次停止应回工作台核对。受理不证明已停止，也不能释放外部资源。
 - `bot_dsh_personal` 是个人工作区队列的独立工具，仍需本人原文、目标核对和确认。它不能作为普通调度工具的静默回退。
 - `bot_resolve_execution_target` 只用于已协商的目标选择。模型提供的标签不能扩大授权，改选会使旧确认失效。
 

@@ -1,5 +1,4 @@
-import { useCallback, useSyncExternalStore, type ComponentProps } from "react";
-import type { PrivateStepStore } from "../../store/private-steps.ts";
+import type { ComponentProps } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { ChatAvatar } from "../brand/ChatAvatar.tsx";
 import { BotAvatar } from "./BotAvatar.tsx";
@@ -14,8 +13,6 @@ type Props = Pick<ComponentProps<typeof BotAvatar>, "avatar" | "accessory" | "na
   pending: number;
   status: string;
   busy: boolean;
-  steps: PrivateStepStore;
-  turnId: string | undefined;
   tasks: string | undefined;
   uncertain: boolean;
   onBack: () => void;
@@ -27,13 +24,11 @@ type Props = Pick<ComponentProps<typeof BotAvatar>, "avatar" | "accessory" | "na
 };
 
 export function PrivateChatHeader(props: Props) {
-  const { name, online, pending, status, busy, uncertain, tasks, onTasks, steps, turnId } = props;
-  const operation = useSyncExternalStore(useCallback(notify => turnId ? steps.subscribe(turnId, notify) : () => {}, [steps, turnId]),
-    () => turnId ? steps.get(turnId)?.steps.find(step => step.state === "running" || step.state === "preparing")?.label : undefined);
+  const { name, online, pending, status, busy, uncertain, tasks, onTasks } = props;
   const colors = useCodexColors();
   const fonts = useCodexFonts();
   const waiting = online && pending > 0;
-  const subtitle = !online ? status : waiting ? `${pending} 项待确认` : busy ? operation ? `正在${operation}…` : status
+  const subtitle = !online ? status : waiting ? `${pending} 项待确认` : busy ? status
     : tasks ?? (uncertain ? "结果待核实" : "在线");
   const action = props.onThreads;
   return <View style={{ backgroundColor: colors.bg, borderBottomWidth: StyleSheet.hairlineWidth,

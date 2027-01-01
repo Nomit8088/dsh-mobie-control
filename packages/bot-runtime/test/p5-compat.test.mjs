@@ -64,7 +64,7 @@ test('T09 旧端与未命中的进度问句含动作动词也不能生成免确�
     assert.equal((await dyn.pending(dynClient)).length, 0, text);
     assert.equal(dyn.creates.length + dyn.sends.length, 0);
   }
-  // Default static mode mounts approval-gated bot_dsh_dispatch by authorization facts; without explicit approval, zero writes occur.
+  // The static path also withholds dispatch on progress questions.
   const f = await setup(t);
   const client = await f.connect();
   for (const text of queries) {
@@ -72,6 +72,7 @@ test('T09 旧端与未命中的进度问句含动作动词也不能生成免确�
     const turn = await f.send(client, text);
     const end = await client.waitForFrame(x => x.turnId === turn && ['bot/turn/terminal', 'bot/confirm/request'].includes(x.t));
     assert.equal(end.t, 'bot/turn/terminal', text);
+    assert.equal((await f.pending(client)).length, 0, text);
     assert.equal(f.creates.length + f.sends.length, 0, text);
   }
 });

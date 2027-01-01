@@ -61,7 +61,7 @@ import {
   verifyBotAppProof,
 } from "@dsh-mobile/protocol";
 import { platformEd25519Verify } from "../src/agent/platform-verify.ts";
-import { BotCache } from "../src/store/bot-cache.ts";
+import { BOT_CACHE_STORAGE_KEY, BotCache } from "../src/store/bot-cache.ts";
 import { canCancelGroupChain } from "../src/store/bot-group-store.ts";
 import { BotStore, humanizeBotRpcError } from "../src/store/bot-store.ts";
 import { BOT_CLIENT_CAPS } from "../src/transport/bot-connection.ts";
@@ -69,6 +69,7 @@ import { visibleBotAppConnectors } from "../src/screens/bot-app-connector-catalo
 import { getBotConfirmationActions, formatBotConfirmation } from "../src/ui/codex/bot-ui-helpers.ts";
 import { createNodePublicWssTransport } from "../src/transport/public-wss-node.ts";
 import { createNodeDeviceCrypto } from "./support/node.ts";
+import { mount } from "./p5-loop-ui.mjs";
 
 function rawPublicKey(keyObject) {
   const der = keyObject.export({ type: "spki", format: "der" });
@@ -134,6 +135,7 @@ async function createBotTestHarness(t, options = {}) {
   let selectedModel = "deepseek-chat";
   // `reasoning: { cap, fields }` makes the runtime echo the cap and/or send the effort fields in the context.
   const reasoning = options.reasoning ?? { cap: false, fields: false };
+  const recentHistory = options.historyPages && !options.legacyHistory;
   const google = options.google ?? { cap: false, marker: false };
   let handleGoogle = ({ action }, reply) => reply({ action, connection: null });
   const modelEfforts = { "deepseek-reasoner": ["low", "medium", "high"] };
@@ -277,12 +279,12 @@ async function createBotTestHarness(t, options = {}) {
               ...(options.chatFeatures ? [BOT_CAP_CHAT_FEATURES] : []),
               ...(options.modelOptions ? [BOT_CAP_MODEL_OPTIONS] : []),
                ...(options.turnStatus ? [BOT_CAP_TURN_STATUS] : []),
-               ...(options.historyPages ? [BOT_CAP_RECENT_HISTORY] : []), ...(options.appConnections?.caps ?? []),
+               ...(recentHistory ? [BOT_CAP_RECENT_HISTORY] : []), ...(options.appConnections?.caps ?? []),
                 ...(groups ? [BOT_CAP_GROUPS] : [])],
               ...(groups ? { groups } : {}),
                ...(shared && options.shared.marker !== false ? { multiUserGroups: true } : {}),
              ...options.appConnections?.markers,
-             ...(options.historyPages ? { recentHistory: true } : {}),
+             ...(recentHistory ? { recentHistory: true } : {}),
              ...(options.turnStatus === "supported" ? { turnStatus: true } : {}),
             ...(google.marker ? { googleConnection: true } : {}),
             ...(options.modelOptions?.marker ? { modelOptions: true } : {}),
@@ -1215,6 +1217,84 @@ test("BotStore prepends recent history and preserves the loaded prefix on reconn
   await h.store.reconnectActive();
   assert.deepEqual(ids(), ["msg1", "msg2", "msg3", "msg4", "msg5"]);
   assert.equal(h.store.getSnapshot().active.hasMoreHistory, false);
+});
+
+const oldReceipt = "电脑任务已完成（已核实执行证据）：旧主机 · 旧工作区，已核实交付文件：旧文件.md。";
+const receipt = (milestone, createdAt) => ({ messageId: `drec:att_${createdAt}:${milestone}`, role: "assistant", text: oldReceipt, createdAt });
+const safeReceipt = (message, expected) => {
+  assert.match(message, expected);
+  assert.doesNotMatch(message, /已完成|已核实|已可读|旧主机|旧工作区|旧文件/);
+};
+
+for (const legacyHistory of [false, true]) test(`B04 ${legacyHistory ? "旧" : "新"}分页和重连只投影受控助手回执，保留同文对话与合法入口`, async t => {
+  const ordinary = [
+    { ...receipt("succeeded", 1), role: "user" },
+    ...["reply", "drec::succeeded", "drec:att:x:turn_end", "drec:a:constructor", "drec:a:succeeded:extra"].map((messageId, i) =>
+      ({ ...receipt("succeeded", i + 2), messageId })),
+  ];
+  const meta = { dispatchId: "dp", attemptId: "att_8", milestone: "succeeded", hostId: "h_" + "a".repeat(32),
+    hostName: "电脑", workspaceName: "项目", sessionId: "session", files: [{ ref: "ref", name: "report.md" }] };
+  const before = [...ordinary, receipt("turn_end", 7)];
+  const after = [{ ...receipt("succeeded", 8), dispatchReceipt: meta }, receipt("succeeded", 9)];
+  const h = await createBotTestHarness(t, { legacyHistory, historyPages: args => {
+    assert.equal(args.order, legacyHistory ? undefined : "recent");
+    return { threadId: "thr_main", items: Boolean(args.cursor) === legacyHistory ? after : before,
+      hasMore: !args.cursor, nextCursor: args.cursor ? null : "page2" };
+  } });
+  const messages = () => h.store.getSnapshot().active.messages;
+  await h.store.openBot(h.nodeId, h.botId);
+  safeReceipt(messages().at(-1).text, legacyHistory ? /本轮已结束/ : /本轮执行成功/);
+  await h.store.loadMoreHistory();
+  assert.deepEqual(messages().slice(0, ordinary.length), ordinary);
+  safeReceipt(messages().at(-3).text, /本轮已结束.*待核实/);
+  safeReceipt(messages().at(-2).text, /本轮执行成功.*待核实/);
+  assert.deepEqual(messages().at(-2).dispatchReceipt, meta);
+  assert.equal(messages().at(-1).dispatchReceipt, undefined);
+  delete after[0].dispatchReceipt;
+  await h.store.reconnectActive();
+  if (legacyHistory) await h.store.loadMoreHistory();
+  assert.equal(messages().at(-2).dispatchReceipt, undefined);
+  assert.equal(messages().length, 9);
+  safeReceipt(messages().at(-1).text, /本轮执行成功.*待核实/);
+  assert.ok(h.rpcCalls.every(c => c.method !== "bot/turn/send"));
+});
+
+test("B04 旧缓存离线冷启与会话列表不复述回执坐标，不为展示改写存储，重连后只用新授权", async t => {
+  const milestones = ["needs_user", "failed", "interrupted", "cancelled", "turn_end", "succeeded"];
+  const items = milestones.map((milestone, i) => receipt(milestone, i + 1));
+  const h = await createBotTestHarness(t, { historyPages: () => ({ threadId: "thr_main", items, nextCursor: null, hasMore: false }) });
+  const { resolveDisplayBots } = mount({ renderer: { configure() {}, react() {}, load: component => component("ui/codex/BotHomeSection") } });
+  const list = store => resolveDisplayBots(store.getSnapshot()).find(row => row.botId === h.botId);
+  await h.store.openBot(h.nodeId, h.botId);
+  await h.cache.flush();
+  safeReceipt(list(h.store).lastMessagePreview, /本轮执行成功/);
+  const record = JSON.parse(h.storedValues.get(BOT_CACHE_STORAGE_KEY));
+  assert.doesNotMatch(JSON.stringify(record.bots[0].history), /旧主机|旧工作区|旧文件/);
+  h.store.closeBot();
+  h.store.setForeground(false);
+  for (const [i, expected] of [/审批或提问/, /本轮执行失败/, /本轮已中断/, /已受理.*本轮已取消/, /本轮已结束/, /本轮执行成功/].entries()) {
+    record.bots[0].history.messages = [{ ...items[i], role: "user", messageId: "drec:user:succeeded" },
+      { ...items[i], messageId: "regular" }, items[i]];
+    const saved = JSON.stringify(record);
+    h.storedValues.set(BOT_CACHE_STORAGE_KEY, saved);
+    const cold = await h.coldStart();
+    safeReceipt(list(cold).lastMessagePreview, expected);
+    await cold.openBot(h.nodeId, h.botId);
+    const { messages, offlineReadOnly } = cold.getSnapshot().active;
+    assert.equal(offlineReadOnly, true);
+    assert.deepEqual(messages.slice(0, 2).map(m => m.text), [oldReceipt, oldReceipt]);
+    safeReceipt(messages.at(-1).text, expected);
+    assert.equal(h.storedValues.get(BOT_CACHE_STORAGE_KEY), saved);
+    if (i < items.length - 1) { cold.closeBot(); continue; }
+    cold.confirmRegistration({ registrationId: h.registrationId, epoch: 1 });
+    await cold.reconnectActive();
+    assert.equal(cold.getSnapshot().active.offlineReadOnly, false);
+    safeReceipt(list(cold).lastMessagePreview, /本轮执行成功/);
+    assert.equal(cold.getSnapshot().active.messages.length, items.length);
+    cold.confirmRegistration(null);
+    assert.deepEqual(cold.getSnapshot().active.messages, []);
+    assert.equal(list(cold), undefined);
+  }
 });
 
 test("BotStore cold start shows scoped history before dialing and refreshes it in place", async t => {

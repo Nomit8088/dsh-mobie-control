@@ -208,6 +208,8 @@ export declare class Bridge {
     private observationHost;
     personalAuthorized(scope: string, botId: string): boolean;
     private timelineBindingAllowed;
+    private timelineOwnerAllowed;
+    private workObservationScope;
     private get dispatchConfigRoute();
     private checkDispatchRoute;
     private dispatchHostDeps;

@@ -1,7 +1,9 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomBytes, type Hash } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, mkdir, open, readdir, realpath, rename, rm, unlink } from "node:fs/promises";
 import { basename, isAbsolute, join, relative } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import {
   BOT_ALLOWED_ATTACHMENT_MIME_TYPES,
   BOT_DEFAULT_LIMITS,
@@ -21,6 +23,7 @@ import {
 const SAFE_SCOPE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const SAFE_ARTIFACT_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
 const NO_FOLLOW = typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0;
+const downloadPath = (id: string, name: string) => `downloads/${`${id}_${name}`.slice(0, 220)}`;
 
 export interface BotSandboxScope {
   readonly botId: string;
@@ -286,6 +289,7 @@ export class BotSandboxFs {
   readonly #dataDir: string;
   readonly #limits: BotSandboxLimits;
   readonly #staging = new Map<string, StagingSession>();
+  readonly #registration = new AsyncLocalStorage<(meta: StoredArtifactMeta) => void>();
 
   constructor(dataDir: string, limits: Partial<BotSandboxLimits> = {}) {
     this.#dataDir = dataDir;
@@ -715,6 +719,43 @@ export class BotSandboxFs {
   // Deliverables (write inside user sandbox + authenticated chunked read)
   // -------------------------------------------------------------------------
 
+  /** Only a file created by this execution can back its result, even for concurrent calls in one turn. */
+  async captureDeliverable<T>(scope: BotSandboxScope, execute: () => T): Promise<{
+    result: Awaited<T>; file?: BotDeliverableSummary; relPath?: string;
+  }> {
+    const created: StoredArtifactMeta[] = [];
+    const result = await this.#registration.run(meta => created.push(meta), execute);
+    const meta = created[0];
+    if (created.length !== 1 || !meta || meta.botId !== scope.botId || meta.accountId !== scope.accountId) return { result };
+    const { id, fileName, bytes, mimeType, sha256, createdAt, relPath } = meta;
+    return { result, file: { deliverableId: id, fileName, bytes, mimeType, sha256, createdAt }, relPath };
+  }
+
+  /** Work inspections never create directories or accept a path from the metadata or client. */
+  async readVerifiedDeliverable(scope: BotSandboxScope, file: BotDeliverableSummary, download: boolean): Promise<Buffer> {
+    assertSafeScopeId(scope.botId, "botId");
+    assertSafeScopeId(scope.accountId, "accountId");
+    const { deliverableId: id, fileName, mimeType, bytes, sha256, createdAt } = file;
+    if (!/^dlv_[\w-]{16}$/.test(id) || sanitizeFileName(fileName) !== fileName || !Number.isSafeInteger(bytes)
+      || bytes <= 0 || bytes > this.#limits.maxAttachmentBytes) throw new BotError("deliverable/forbidden");
+    const root = await realpath(this.#dataDir);
+    const base = `bots/${scope.botId}/users/${scope.accountId}/`;
+    const read = async (path: string, max: number) => {
+      const { absPath, stats } = await resolveConfinedSandboxPath(root, base + path);
+      if (!stats?.isFile() || stats.nlink !== 1 || stats.size > max) throw new BotError("deliverable/forbidden");
+      const data = await readConfinedFileSlice(absPath, 0, max, max);
+      if (data.slice.length !== data.totalBytes || data.totalBytes !== stats.size) throw new BotError("deliverable/forbidden");
+      return data.slice;
+    };
+    const relPath = download ? downloadPath(id, fileName) : undefined;
+    const meta = JSON.parse((await read(`deliverables/${id}.meta.json`, 64 * 1024)).toString("utf8"));
+    if (!isDeepStrictEqual(meta, { id, botId: scope.botId, accountId: scope.accountId, fileName, mimeType, bytes, sha256,
+      createdAt, ...(relPath && { relPath }) })) throw new BotError("deliverable/forbidden");
+    const data = await read(relPath ?? `deliverables/${id}.bin`, bytes);
+    if (data.length !== bytes || createHash("sha256").update(data).digest("hex") !== sha256) throw new BotError("deliverable/forbidden");
+    return data;
+  }
+
   async registerDeliverable(
     scope: BotSandboxScope,
     input: { fileName: string; mimeType: string; data: Uint8Array | Buffer; now?: number },
@@ -753,6 +794,7 @@ export class BotSandboxFs {
 
     await writeConfinedExclusive(binTarget.absPath, buf);
     await writeConfinedExclusive(metaTarget.absPath, JSON.stringify(meta));
+    this.#registration.getStore()?.(meta);
 
     return {
       deliverableId,
@@ -812,8 +854,7 @@ export class BotSandboxFs {
 
     const deliverableId = `dlv_${randomBytes(12).toString("base64url")}`;
     const sha256 = createHash("sha256").update(buf).digest("hex");
-    const safeStoredFile = `${deliverableId}_${fileName}`.slice(0, 220);
-    const savedRelPath = `downloads/${safeStoredFile}`;
+    const savedRelPath = downloadPath(deliverableId, fileName);
 
     const dlTarget = await resolveConfinedSandboxPath(userRoot, savedRelPath, {
       allowMissingLeaf: true,
@@ -836,6 +877,7 @@ export class BotSandboxFs {
 
     await writeConfinedExclusive(dlTarget.absPath, buf);
     await writeConfinedExclusive(metaTarget.absPath, JSON.stringify(meta));
+    this.#registration.getStore()?.(meta);
 
     return {
       summary: {

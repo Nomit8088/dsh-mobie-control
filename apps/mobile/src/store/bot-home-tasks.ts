@@ -11,13 +11,14 @@ import type { PlatformSessionRecord } from "../contracts/platform-session.ts";
 import { platformGenerationMatches } from "../contracts/platform-transport.ts";
 import {
   connectBotSession, supportsBotDispatchConfig, supportsBotPrivateApproval, supportsBotSpaces,
-  supportsBotTasksExecute, supportsBotTasksView, type BotConnectionHandle,
+  supportsBotTasksExecute, supportsBotTasksView, type BotConnectionHandle, type BotConnectSessionOptions,
 } from "../transport/bot-connection.ts";
 import { botCacheScopeKey, type BotCacheRegistration } from "./bot-cache.ts";
 import { botDshApprovalTarget, isBotDshTool } from "./bot-dsh-view.ts";
 import type { BotStoreOptions } from "./bot-store.ts";
 import { hasTaskBindRefusal, hasTaskRefusal } from "./bot-tasks.ts";
 import type { HomeTask, HomeTaskSource } from "./home-tasks.ts";
+import { dispatchTaskStatus } from "./private-dispatch.ts";
 
 type BotOrigin = Extract<HomeTask["origin"], { kind: "bot" }>;
 type Approval = Pick<BotPendingConfirmation, "turnId" | "toolCallId" | "argsDigest" | "confirmId">;
@@ -76,13 +77,12 @@ function managedPhase(task: BotTaskView): Phase | undefined {
 function dispatchPhase(task: DispatchWireTask): Phase {
   if (task.freshness !== "current" || task.delivery === "unknown") return check("状态待核实");
   switch (task.result) {
-    case "succeeded": return { bucket: "done", state: "已完成" }; // The wire parser requires run, match and evidence.
     case "running": return task.delivery === "accepted" ? { bucket: "running", state: "执行中" } : check("执行待核实");
     case "paused": return { bucket: "paused", state: "已暂停" };
-    case "pending": return task.delivery === "denied" ? check("派发被拒绝") : { bucket: "waiting", state: task.statusText };
+    case "pending": return task.delivery === "denied" ? check("派发被拒绝") : { bucket: "waiting", state: dispatchTaskStatus(task).liveLabel };
     case "needs_user": return { bucket: "waiting", state: "等待原工作台处理" };
-    case "turn_end": case "unknown": return check("结果待核实");
-    default: return check(task.statusText);
+    // A matched dispatch only proves one run. Older nodes overstate this in statusText.
+    default: return check(dispatchTaskStatus(task).liveLabel);
   }
 }
 
@@ -228,7 +228,7 @@ export async function readBotHomeSource({ entry, conn, signal, current, now, che
         add({ threadId, taskId: task.dispatchId, attemptId: task.attemptId },
           { kind: "dispatch", dispatchId: task.dispatchId, attemptId: task.attemptId, binding: dispatchBinding(task),
             hostId: task.target.hostId, revision: task.revision },
-          { ...phase, title: task.title, updatedAt: task.updatedAt, step: progress?.stage ?? task.statusText,
+          { ...phase, title: task.title, updatedAt: task.updatedAt, step: progress?.stage,
             ...(progress?.leaves && { completed: progress.leaves.done, total: progress.leaves.total,
               progressBps: progress.weightedProgress === undefined ? undefined : Math.min(9999, progress.weightedProgress) }) });
       }
@@ -289,6 +289,30 @@ export async function readBotHomeSource({ entry, conn, signal, current, now, che
   return { result, targets };
 }
 
+/** Independent lease for one explicitly selected directory entry. Never borrow the chat connection. */
+export async function connectBotRead(options: BotStoreOptions, session: PlatformSessionRecord, registration: BotCacheRegistration,
+  entry: AppBotDirectoryItem, signal: AbortSignal, isCurrent: () => boolean,
+  handlers: Pick<BotConnectSessionOptions, 'onClosed' | 'onRevoked' | 'onPush' | 'onWorkView'>) {
+  const { account } = options;
+  const generation = account.currentGeneration();
+  const { nodeId, bot: { botId }, grantEpoch } = entry;
+  const { registrationId, epoch } = registration;
+  const current = () => !signal.aborted && isCurrent() && platformGenerationMatches(generation, account.currentGeneration());
+  if (!session.platformId || !current()) throw new BotError("turn/cancelled");
+  const result = await account.connectBot({ nodeId, botId, registrationId, signal });
+  if (!result.ok || !current()) throw new BotError("authority/unavailable");
+  const { binding, lease } = result.value;
+  if (binding.botId !== botId || binding.nodeId !== nodeId || binding.accountId !== session.accountId
+    || binding.platformId !== session.platformId || binding.platformOrigin !== session.platformOrigin
+    || binding.deviceId !== session.deviceId || binding.deviceKeyFingerprint !== session.deviceKeyFingerprint
+    || binding.registrationId !== registrationId || binding.grantEpoch !== grantEpoch || binding.groupScope
+    || lease.payload.loginSessionId !== session.loginSessionId || lease.payload.authEpoch.registration !== epoch
+    || lease.payload.authEpoch.botGrant !== grantEpoch) throw new BotError("permission/denied");
+  return connectBotSession({ ...result.value, publicTransport: options.publicTransport, pinnedTransport: options.pinnedTransport,
+    crypto: options.crypto, verify: options.verify, sha256Hex: options.sha256Hex, generation, signal,
+    time: () => account.sampleTrustedTime(), isCurrent: current, ...handlers });
+}
+
 export async function queryBotHome(options: BotStoreOptions, session: PlatformSessionRecord, registration: BotCacheRegistration,
   entry: AppBotDirectoryItem, signal: AbortSignal, isCurrent: () => boolean) {
   const { account } = options;
@@ -304,18 +328,8 @@ export async function queryBotHome(options: BotStoreOptions, session: PlatformSe
     && platformGenerationMatches(generation, account.currentGeneration());
   try {
     if (!session.platformId || !current()) throw new BotError("turn/cancelled");
-    const result = await account.connectBot({ nodeId, botId, registrationId, signal: controller.signal });
-    if (!result.ok || !current()) throw new BotError("authority/unavailable");
-    const { binding, lease } = result.value;
-    if (binding.botId !== botId || binding.nodeId !== nodeId || binding.accountId !== session.accountId
-      || binding.platformId !== session.platformId || binding.platformOrigin !== session.platformOrigin
-      || binding.deviceId !== session.deviceId || binding.deviceKeyFingerprint !== session.deviceKeyFingerprint
-      || binding.registrationId !== registrationId || binding.grantEpoch !== grantEpoch || binding.groupScope
-      || lease.payload.loginSessionId !== session.loginSessionId || lease.payload.authEpoch.registration !== epoch
-      || lease.payload.authEpoch.botGrant !== grantEpoch) throw new BotError("permission/denied");
-    conn = await connectBotSession({ ...result.value, publicTransport: options.publicTransport, pinnedTransport: options.pinnedTransport,
-      crypto: options.crypto, verify: options.verify, sha256Hex: options.sha256Hex, generation, signal: controller.signal,
-      time: () => account.sampleTrustedTime(), isCurrent: current, onRevoked: cancel, onClosed: cancel,
+    conn = await connectBotRead(options, session, registration, entry, controller.signal, current, {
+      onRevoked: cancel, onClosed: cancel,
       onPush(frame) {
         if (frame.t === "bot/confirm/closed" || frame.t === "bot/turn/terminal" || frame.t === "bot/coord/changed"
           || (frame.t === "bot/private/changed" && frame.kind !== "preview")) cancel();

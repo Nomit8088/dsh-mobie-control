@@ -1,4 +1,4 @@
-import type { BotAttachmentRef, BotCliConnector, BotConnectorHint, BotConfirmClosedReason, BotConfirmDecision, BotDeliverableSummary, BotDshDispatchReceipt, BotGoogleService, BotGroupMemoryItem, BotGroupMessage, BotGroupQuotaMode, BotGroupVisibilityMode, BotMailProvider, BotMemoryChangeEvent, BotHistoryArgs, BotHistoryPage, BotPendingConfirmation, BotPrivateCard, BotPrivateSource, BotPrivateCardArgs, BotPrivateCardResult, BotPrivateDecideArgs, BotPrivateDecideResult, BotPrivateTrustArgs, BotPrivateTrustResult, BotPrivateRetryReadArgs, BotPersonaPreset, BotSchedule, BotScheduleCreateArgs, BotScheduleUpdateArgs, BotThreadSuggestion, BotThreadSummary, BotTurnSource, BotTurnTerminalStatus, BotTurnSpaceRoute, BotTurnUsage, BotWireError } from "@dsh-mobile/protocol";
+import type { BotAttachmentRef, BotCliConnector, BotConnectorHint, BotConfirmClosedReason, BotConfirmDecision, BotDeliverableSummary, BotDshDispatchReceipt, BotGoogleService, BotGroupMemoryItem, BotGroupMessage, BotGroupQuotaMode, BotGroupVisibilityMode, BotMailProvider, BotMemoryChangeEvent, BotHistoryArgs, BotHistoryPage, BotPendingConfirmation, BotPrivateCard, BotPrivateSource, BotPrivateCardArgs, BotPrivateCardResult, BotPrivateDecideArgs, BotPrivateDecideResult, BotPrivateTrustArgs, BotPrivateTrustResult, BotPrivateRetryReadArgs, BotPersonaPreset, BotSchedule, BotScheduleCreateArgs, BotScheduleUpdateArgs, BotThreadSuggestion, BotThreadSummary, BotToolTraceAvailable, BotTurnSource, BotTurnTerminalStatus, BotTurnSpaceRoute, BotTurnUsage, BotWireError } from "@dsh-mobile/protocol";
 import type { AppConnectorAccess } from "../app-connector-access.ts";
 import type { ReplyIssue, ReplyRead } from "../reply-action-read.ts";
 import type { BotSessionActor } from "../admission.ts";
@@ -108,9 +108,20 @@ export interface RouteChoice {
     newest?(): RouteChoice | undefined;
 }
 export interface BotSendTurnInput {
+    /** Trusted per-turn injection only. Never populated from a frame. */
+    readonly readTrial?: import("./read-directory.ts").ReadTrial | (() => import("./read-directory.ts").ReadTrial);
+    /** Authenticated connector reads are independent of the optional computer session. */
+    readonly readSession?: BotSessionActor;
+    readonly work?: import('../work-query.ts').WorkConnection;
+    /** Optional original business owner, never supplied by the model or the wire. */
+    readonly workHandoff?: import('./work-handoff.ts').WorkHandoff;
+    readonly workContext?: import('@dsh-mobile/protocol').BotWorkContext;
+    readonly workModel?: string;
     readonly replyActions?: boolean;
     readonly replyAction?: ReplyRead;
     readonly privateRecords?: boolean;
+    /** Only the negotiating private connection can retain this completed, redacted snapshot. */
+    readonly onToolTrace?: (turnId: string, trace: BotToolTraceAvailable) => void;
     readonly privateApproval?: boolean;
     /** Only the originating live socket can enable automatic decisions for a turn. */
     readonly autoReview?: {
@@ -152,6 +163,10 @@ export interface BotSendTurnInput {
     readonly dshSession?: BotSessionActor;
     /** Read an authorized, sanitized task snapshot for this exact topic. */
     readonly coordStatus?: () => Promise<string | undefined>;
+    /** Explicit follow-up on the unique original in this conversation, never a scheduling tool. */
+    readonly workFollow?: () => string;
+    readonly verifyDelivery?: (row: import("../coord-ledger.ts").CoordProbe) => Promise<string | void>;
+    readonly verifyConfigDelivery?: (dispatchId: string, attemptId: string) => Promise<string | void>;
     /** Synchronously persist the private action and settle the chat turn in one transaction. */
     readonly detachDispatch?: (action: PendingAction) => void;
     readonly trackDispatch?: (phase: "sending" | "created" | "accepted" | "unknown", requestId: string, target: DshPreparedTarget, receipt?: BotDshDispatchReceipt) => void;

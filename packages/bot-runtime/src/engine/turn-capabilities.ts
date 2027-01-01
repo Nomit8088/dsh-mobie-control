@@ -5,7 +5,7 @@ import type { BotToolMap } from "../capabilities/registry.ts";
 import type { LoadedUserMcpTools, UserMcpServerSummary } from "../mcp-connections.ts";
 import type { BotSendTurnInput } from "./types.ts";
 import type { ActionTools } from "./action-tools.ts";
-import { instructionOf, negated, readRequest, turnIntent } from "./turn-intent.ts";
+import { instructionOf, negated, readRequest, turnIntent, withheld, pendingConsent } from "./turn-intent.ts";
 
 export function mcpReadRequest(text: string) {
   const request = instructionOf(text).trim();
@@ -17,7 +17,7 @@ export function mcpReadRequest(text: string) {
 }
 
 export function selectWriteServer(servers: readonly UserMcpServerSummary[], text: string) {
-  if (instructionOf(text) !== text || negated.test(text) || readRequest.test(text) || /[?？]/u.test(text)) return;
+  if (instructionOf(text) !== text || negated.test(text) || withheld(text) || pendingConsent(text) || readRequest.test(text) || /[?？]/u.test(text)) return;
   const matches = servers.filter(s => s.writeCommands?.includes(text.trim()));
   return matches.length === 1 ? matches[0] : undefined;
 }
@@ -32,7 +32,7 @@ export function projectMcp(loaded: LoadedUserMcpTools, text: string, ids: readon
     const action = loaded.actions?.[name];
     if (!name.startsWith("mcp_") || !action || !ids.includes(action.serverId) || !loaded.serverIds?.includes(action.serverId)
       || (loaded.toolServerIds && loaded.toolServerIds[name] !== action.serverId)) continue;
-    if (action.kind === "read" ? !read : action.kind !== "write" || read || discovery || negated.test(text)
+    if (action.kind === "read" ? !read : action.kind !== "write" || read || discovery || negated.test(text) || withheld(text) || pendingConsent(text)
       || !action.command || action.command !== text.trim() || instructionOf(text) !== text) continue;
     tools[name] = tool;
     sources.add(action.serverId);
@@ -75,7 +75,7 @@ const summaries: Record<string, string> = {
 
 /** The index is local. Only the next step can load the chosen service. */
 export function discovery(actions: ActionTools, candidates: BotToolMap, input: BotSendTurnInput, scope: string,
-  servers: readonly UserMcpServerSummary[], check: () => void, hosts: ReadonlySet<string>) {
+  servers: readonly UserMcpServerSummary[], check: () => void, hosts: ReadonlySet<string>, onDiscover?: () => void) {
   let pending: { tools: BotToolMap; server?: UserMcpServerSummary } | undefined;
   let cached: { query: string; capabilities: {id:string; description:string; actions:string[]}[] } | undefined;
   const tool = createTool({ id: "bot_discover_capabilities", requireApproval: false, inputSchema: schema,
@@ -84,6 +84,7 @@ export function discovery(actions: ActionTools, candidates: BotToolMap, input: B
       check();
       const parsed = schema.safeParse(raw);
       if (!parsed.success) throw new BotError("protocol/args-invalid");
+      onDiscover?.();
       const { query } = parsed.data;
       if (cached) return { capabilities: cached.query === query ? cached.capabilities : [] };
       const server = readSources(readSources(servers, input.text).candidates, query).selected;
@@ -108,16 +109,20 @@ export function stableTools(tools: BotToolMap) {
 }
 
 /** Wrap beforeApproval as well as execute: resolving a target may itself contact a host. */
-export function guardTools(tools: BotToolMap, check: () => void): BotToolMap {
+export function guardTools(tools: BotToolMap, check: () => void, allow?: (id: string, args?: unknown) => boolean,
+  onExecuted?: (name: string, result: unknown) => void): BotToolMap {
   const guarded: BotToolMap = {};
   for (const [name, tool] of Object.entries(tools)) {
+    if (allow && !allow(name)) continue;
     const copy = Object.assign(Object.create(Object.getPrototypeOf(tool)), tool);
     for (const key of ["beforeApproval", "execute"] as const) {
       const run = (tool as any)[key];
       if (run) copy[key] = async (...args: unknown[]) => {
         check();
+        if (allow && !allow(name, args[0])) throw new BotError("permission/denied");
         const result = await run.apply(tool, args);
         check();
+        if (key === 'execute') onExecuted?.(name, result);
         return result;
       };
     }

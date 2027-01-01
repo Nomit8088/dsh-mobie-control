@@ -307,11 +307,11 @@ test('T09 关闭话题能力保留原卡和本人确认，查看和补读不调�
 for (const dynamic of [false, true]) test(`T09 单有长期跟进措辞而无派发委托，不登记也不建话题（${dynamic ? '动态' : '静态'}）`, async t => {
   const f = await fixture(t, dynamic ? { p2: { dynamic: true } } : undefined);
   const p = await phone(t, f);
+  f.model.plan = [['bot_dsh_dispatch', { action: 'create_and_send', hostId: f.hostId, workspaceId: 'ws', instruction: '修复表格适配' }]];
   mount(p).send('请长期跟进表格适配，分阶段汇报');
-  await waitFor(() => f.model.calls.length === 1 && !p.active().streaming && !p.active().inFlightRequest);
+  await waitFor(() => f.model.calls.length > 0 && !p.active().streaming && !p.active().inFlightRequest);
   await p.store.coord.refresh();
-  // Match the Runtime P5 contract. Static tools are offered by grant, dynamic tools by intent.
-  assert.equal(f.model.calls[0].tools.includes('bot_dsh_dispatch'), !dynamic);
+  assert.equal(f.model.calls.some(call => call.tools.includes('bot_dsh_dispatch')), false);
   assert.deepEqual(p.active().pendingConfirmations, []);
   assert.equal(p.calls.filter(c => c.method === 'bot/confirm/respond').length, 0);
   assert.deepEqual(p.snapshot().goals, []);

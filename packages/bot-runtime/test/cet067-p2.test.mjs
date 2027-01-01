@@ -84,9 +84,12 @@ for (const [adapter, allowed, dynamic] of [["", "chat", true], ["", "responses",
   assert.equal(calls[0].tools.includes("bot_schedule_list"), !dynamic);
 });
 
-test("verified terminal ledger directs a tool-free status answer but permits live log requests", () => {
+test("verified turn permits direct status answers and distinguishes file declarations from delivery", () => {
   assert.match(DISPATCH_CONTEXT_RULES, /result=succeeded and verification=matched.*failed\/cancelled\/interrupted.*without calling `bot_dsh_read`/);
   assert.match(DISPATCH_CONTEXT_RULES, /running or unverified.*live session details or logs/);
+  assert.match(DISPATCH_CONTEXT_RULES, /only this run.*Never infer overall task completion, delivery or readability.*declarations only/);
+  assert.match(DISPATCH_CONTEXT_RULES, /unknown file list, stale or offline/);
+  assert.doesNotMatch(DISPATCH_CONTEXT_RULES, /complete unless|verified terminal task/);
 });
 
 const mac = `h_${"a".repeat(32)}`, office = `h_${"b".repeat(32)}`, denied = `h_${"c".repeat(32)}`;

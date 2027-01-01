@@ -1,6 +1,7 @@
 import { platformExact } from "./platform.js";
 import { actionOf, bool, connectionState, literal, revision } from "./bot-fields.js";
 export const BOT_CAP_GITLAB_CONNECTION = "bot/v1/gitlab-connection";
+export const BOT_CAP_GITLAB_PROJECT_READ = 'bot/v1/gitlab-project-read';
 export const BOT_CAP_CTEAM_CONNECTION = "bot/v1/cteam-connection";
 export const BOT_CAP_OBSIDIAN_CONNECTION = "bot/v1/obsidian-connection";
 export const BOT_MAX_GITLAB_INSTANCES = 16;
@@ -33,10 +34,22 @@ function branch(value) {
 function has(value, key) {
     return typeof value === "object" && value !== null && Object.hasOwn(value, key);
 }
+export function isBotGitLabProjectScope(value) {
+    return platformExact(value, {
+        projectId: (id) => typeof id === 'number' && Number.isSafeInteger(id) && id > 0,
+        path: (path) => typeof path === 'string' && path.length <= 255
+            && /^[A-Za-z0-9_][A-Za-z0-9_.-]*(?:\/[A-Za-z0-9_][A-Za-z0-9_.-]*)+$/u.test(path),
+        ...(has(value, 'bugLabel') && { bugLabel: (label) => alias(label)
+                && !/^(?:any|none)$/iu.test(label) && !/[,，]/u.test(label) }),
+    });
+}
 export function parseBotGitLabConnectionRequest(value) {
     const action = actionOf(value);
     switch (action) {
         case "list": return platformExact(value, { action: literal(action) }) ? { action } : null;
+        case 'get_project_scope': return platformExact(value, { action: literal(action), instanceId }) ? value : null;
+        case 'set_project_scope': return platformExact(value, { action: literal(action), instanceId, revision,
+            scope: nullable(isBotGitLabProjectScope) }) ? value : null;
         case "view":
         case "test": return platformExact(value, { action: literal(action), instanceId }) ? value : null;
         case "disconnect": return platformExact(value, { action: literal(action), instanceId, revision }) ? value : null;
@@ -87,6 +100,9 @@ const syncStatus = (value) => value === "synced" || value === "unchanged" || val
 export function parseBotGitLabConnectionResponse(value) {
     const action = actionOf(value);
     switch (action) {
+        case 'get_project_scope':
+        case 'set_project_scope': return platformExact(value, { action: literal(action), instanceId, revision,
+            scope: nullable(isBotGitLabProjectScope) }) ? value : null;
         case "list": return platformExact(value, {
             action: literal(action),
             connections: (items) => Array.isArray(items)

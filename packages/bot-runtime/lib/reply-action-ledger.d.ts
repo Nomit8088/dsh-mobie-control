@@ -31,7 +31,7 @@ export declare class ReplyActionLedger {
     retire(connection: string, generation: number): boolean;
     list(scope: BotActorScope, args: BotActionListArgs, connection: string, material: ReplyMaterial | undefined, candidates: readonly ReplyCandidate[], now: number): BotActionListResult;
     private offer;
-    peek(scope: BotActorScope, args: BotActionInvokeArgs, connection: string, now: number): "dispatch" | "plan" | "save" | "query" | "retryRead" | "brief" | "locateApproval" | "locateTask" | "refreshTask" | "viewFile" | "openWorkbench";
+    peek(scope: BotActorScope, args: BotActionInvokeArgs, connection: string, now: number): "dispatch" | "plan" | "save" | "query" | "brief" | "retryRead" | "locateApproval" | "locateTask" | "refreshTask" | "viewFile" | "openWorkbench";
     /** A list started before another peer observed a change must not publish its old snapshot. */
     checkingSave(connection: string, turnId: string): (snapshot?: string) => number;
     /** Only the snapshot prefix is shared. The rest of the revision remains login and policy bound. */

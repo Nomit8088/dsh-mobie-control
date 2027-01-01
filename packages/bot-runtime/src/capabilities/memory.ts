@@ -77,6 +77,7 @@ function savedMemoryProjection(result: MemoryUpsertResult, access: ContextAccess
 export interface CreateMemoryAndSkillToolsOptions {
   readonly scope: BotActorScope;
   readonly threadId: string;
+  readonly allowTool?: (name: string) => boolean;
   readonly memoryStore?: BotMemoryStore;
   readonly threadStore?: BotThreadStore;
   readonly contextAccess?: ContextAccess;
@@ -192,6 +193,9 @@ export function createPersonalAgentTools(options: CreateMemoryAndSkillToolsOptio
   }
 
   if (memoryStore && !unattended && memoryEnabled && !space) {
+    const check = (name: string) => {
+      if (options.allowTool && !options.allowTool(name)) throw new BotError("permission/denied");
+    };
     tools.bot_memory_save = createTool({
       id: "bot_memory_save",
       description:
@@ -211,6 +215,7 @@ export function createPersonalAgentTools(options: CreateMemoryAndSkillToolsOptio
         const targetScope =
           input.scope === "account" && inheritAccountMemory ? "account" : "bot";
         try {
+          check("bot_memory_save");
           const res = memoryStore.upsert({
             scope: targetScope,
             accountId: scope.accountId,
@@ -277,6 +282,7 @@ export function createPersonalAgentTools(options: CreateMemoryAndSkillToolsOptio
           return { error: true, code: "memory/not-found", message: "memory item not found" };
         }
         try {
+          check("bot_memory_update");
           const res = memoryStore.upsert({
             scope: input.scope,
             accountId: scope.accountId,
@@ -330,6 +336,7 @@ export function createPersonalAgentTools(options: CreateMemoryAndSkillToolsOptio
           return { error: true, code: "permission/denied", message: "Account memory inheritance is disabled for this Bot." };
         }
         try {
+          check("bot_memory_delete");
           const res = memoryStore.delete({
             scope: input.scope,
             accountId: scope.accountId,

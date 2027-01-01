@@ -918,7 +918,7 @@ describe("Phase 1: Personal Agent memory, threads, skills, prompt & backward com
       // 3. Explicit tool `bot_memory_save` emits `memoryEvents` on terminal + persists in history
       const sendMem = await modernWs.rpc("bot/turn/send", {
         requestId: "req_mem_tool_1",
-        text: "SAVE_MEMORY_TOOL 我喜欢喝乌龙茶",
+        text: "请记住我喜欢喝乌龙茶 SAVE_MEMORY_TOOL",
       });
       assert.equal(sendMem.ok, true);
       const termMem = await modernWs.waitForFrame(f => f.t === "bot/turn/terminal" && f.requestId === "req_mem_tool_1");

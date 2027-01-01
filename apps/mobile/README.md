@@ -1,5 +1,7 @@
 # Android App / Cetus
 
+[新版私聊](../../docs/app/usage.md#新版私聊)在原回复菜单提供操作记录。[技术详情](../../docs/app/development.md#新版私聊开关)默认单独协商，仅从当前获权连接按需读取。
+
 开发树在工作台和 Bots 增加[首页任务中心](../../docs/app/usage.md#首页任务中心)，并按电脑能力提供[工作区管理](../../docs/app/usage.md#工作区管理)。宿主限制和设备验证见[现状表](../../docs/shared/feature-matrix.md#cet-031-和-cet-084)。
 
 开发中的[个人接入](../../docs/app/usage.md#扫码连接自己的电脑)在启动时先核对原有登录和活动环境。个人方式可[手动查看发行页](../../docs/app/usage.md#个人方式手动更新-app)，托管方式保留原更新源。[通用包构建说明](../../docs/app/development.md#通用包预设与隔离测试)列出空预设与托管预设的区别。实际发布及设备验证见[现状表](../../docs/shared/feature-matrix.md#cet-078-个人直连)。
@@ -65,6 +67,7 @@
 - [手机控制与本地助手](../../docs/app/device-control.md)
 - [视觉规范](../../docs/app/ui-style.md)
 - [App 文档入口](../../docs/app/README.md)
+- [私聊工作查证、切换来源与 GitLab 项目范围](../../docs/app/usage.md#私聊工作查证)默认与托管节点协商，按来源核权。
 
 ## 代码结构
 

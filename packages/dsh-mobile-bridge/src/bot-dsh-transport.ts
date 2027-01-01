@@ -8,6 +8,7 @@ import {
   BOT_DSH_DISPATCH_WATCH, BOT_DSH_DISPATCH_WATCH_HEADER,
   BOT_DSH_KNOWLEDGE, BOT_DSH_KNOWLEDGE_HEADER,
   BOT_DSH_OBSERVE, BOT_DSH_OBSERVE_HEADER, BOT_DSH_TIMELINE_HEADER,
+  BOT_DSH_WORK_OBSERVE, BOT_DSH_WORK_OBSERVE_HEADER, BOT_DSH_WORK_DETAIL, BOT_DSH_WORK_DETAIL_HEADER,
   botDshConfigConnectionScopeDigest, botDshConfigScopeDigest, botDshTimelineConnectionScopeDigest,
   BOT_DSH_PATH, botTaskProofSigningBytes, parseBotTaskOffer, parseBotTaskHello, type BotTaskSignedLease, type BotTaskChallenge, BridgeError, CLOSE_CODES, DEFAULT_LIMITS, MAX_INBOUND_FRAME_BYTES, OUTBOUND_BUFFER_MAX_BYTES,
   botDshProofSigningBytes, isTailnetHost, makeResError, parseBotDshEndpoint, parseBotDshHello, parseBotDshOffer,
@@ -202,6 +203,8 @@ export class BotDshHandshake {
 
 export interface BotDshRequestScope {
   readonly observeScope?: string;
+  readonly workObserveClient?: boolean;
+  readonly workDetailClient?: boolean;
   readonly timelineScope?: string;
   readonly knowledgeScope?: string;
   readonly configScope?: string;
@@ -258,9 +261,13 @@ export class BotDshTransport {
     this.options = options;
     if (options.allowObserve || options.allowConfig) {
       this.wss.on('headers', headers => {
+        headers.push(`${BOT_DSH_WORK_DETAIL_HEADER}: ${BOT_DSH_WORK_DETAIL}`);
         if (options.allowObserve) {
           headers.push(`${BOT_DSH_OBSERVE_HEADER}: ${BOT_DSH_OBSERVE}`);
-          if (options.timelineAvailable?.()) headers.push(`${BOT_DSH_TIMELINE_HEADER}: ${BOT_CAP_DSH_TIMELINE_READ}`);
+          if (options.timelineAvailable?.()) {
+            headers.push(`${BOT_DSH_TIMELINE_HEADER}: ${BOT_CAP_DSH_TIMELINE_READ}`);
+            headers.push(`${BOT_DSH_WORK_OBSERVE_HEADER}: ${BOT_DSH_WORK_OBSERVE}`);
+          }
         }
         if (options.allowConfig) {
           headers.push(`${BOT_DSH_CONFIG_HEADER}: ${BOT_DSH_CONFIG}`);
@@ -285,7 +292,9 @@ export class BotDshTransport {
       const dispatchWatchClient = this.options.allowConfig === true
         && this.options.allowDispatchWatch === true
         && request.headers[BOT_DSH_DISPATCH_WATCH_HEADER] === BOT_DSH_DISPATCH_WATCH;
-      this.connections.add(new BotDshConnection(this, ws, dispatchWatchClient));
+      const workObserveClient = request.headers[BOT_DSH_WORK_OBSERVE_HEADER] === BOT_DSH_WORK_OBSERVE;
+      const detail = request.headers[BOT_DSH_WORK_DETAIL_HEADER] === BOT_DSH_WORK_DETAIL;
+      this.connections.add(new BotDshConnection(this, ws, dispatchWatchClient, workObserveClient, detail));
     });
   }
 
@@ -357,11 +366,16 @@ class BotDshConnection {
   private readonly transport: BotDshTransport;
   private readonly socket: WebSocket;
   private readonly dispatchWatchClient: boolean;
+  private readonly workObserveClient: boolean;
+  private readonly workDetailClient: boolean;
 
-  constructor(transport: BotDshTransport, socket: WebSocket, dispatchWatchClient = false) {
+  constructor(transport: BotDshTransport, socket: WebSocket, dispatchWatchClient = false, workObserveClient = false,
+    workDetailClient = false) {
     this.transport = transport;
     this.socket = socket;
     this.dispatchWatchClient = dispatchWatchClient;
+    this.workObserveClient = workObserveClient;
+    this.workDetailClient = workDetailClient;
     this.handshake = transport.options.createHandshake();
     socket.on("message", (data, binary) => void this.handleMessage(data, binary));
     socket.on("error", () => this.close(1002, "socket error"));
@@ -528,7 +542,9 @@ class BotDshConnection {
     this.inFlight.add(frame.id);
     const scope: BotDshRequestScope = {
       taskWrites: this.handshake.taskWrites,
+      ...(this.workDetailClient && { workDetailClient: true }),
       ...(this.handshake.observeScope ? {observeScope:this.handshake.observeScope} : {}),
+      ...(this.workObserveClient && this.handshake.observeScope && this.handshake.timelineScope ? { workObserveClient: true } : {}),
       ...(this.handshake.timelineScope ? {timelineScope:this.handshake.timelineScope} : {}),
       ...(this.handshake.knowledgeScope ? { knowledgeScope: this.handshake.knowledgeScope } : {}),
       ...(this.handshake.configScope && this.handshake.configLease ? {

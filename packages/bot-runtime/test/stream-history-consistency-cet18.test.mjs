@@ -312,7 +312,7 @@ test("CET-18: approval-resumed turn preserves combined text across persisted ass
     scope,
     turnId: "cet18_approve",
     requestId: "req_cet18_approve",
-    text: "创建任务",
+    text: "创建定时任务",
     signal: new AbortController().signal,
   })) {
     if (ev.type === "delta" && ev.kind === "text") joined += ev.delta;

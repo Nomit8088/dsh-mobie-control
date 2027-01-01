@@ -143,9 +143,20 @@ test('storage failure and a switch during reservation prevent dispatch; no execu
     if (key === ACTION_REQUESTS_KEY) { entered.resolve(value); await barrier.promise; }
     await write(key, value);
   };
+  // Random base64url IDs can contain "m1". Check the complete journal against the live coordinates.
+  const owner = h.store.requestOwner();
+  const collision = Buffer.from(`m1${'A'.repeat(20)}`, 'base64url');
+  t.mock.method(h.crypto, 'randomBytes', async () => collision, { times: 1 });
   const call = h.store.invokeReplyAction(h.actions()[0]);
   const raw = await entered.promise;
-  assert.doesNotMatch(raw, /actionId|m1|draft|query|text|attachment/);
+  const rows = JSON.parse(raw);
+  const [{ createdAt }] = rows;
+  const { requestId } = h.store.invokingAction;
+  assert.equal(requestId, `req_${collision.toString('base64url')}`);
+  assert.ok(Number.isSafeInteger(createdAt) && createdAt > 0);
+  const { scope, login, nodeId, botId, registrationEpoch, registrationId, grant } = owner;
+  assert.deepEqual(rows, [{ scope, login, nodeId, botId, registrationEpoch, registrationId, grant,
+    threadId, namespace: 'action', requestId, createdAt }]);
   await h.store.selectThread('thr_second');
   barrier.resolve();
   assert.equal(await call, null);

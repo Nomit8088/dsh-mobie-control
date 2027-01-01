@@ -543,6 +543,7 @@ export function createBotRuntimeServer(options) {
         schedulerTickIntervalMs: options.schedulerTickIntervalMs,
         confirmationTtlMs: options.confirmationTtlMs,
         now: () => getTime().now,
+        onTurnDiagnostics: options.onTurnDiagnostics,
         onSchedulePrepareDecision: options.onSchedulePrepareDecision,
         onScheduleFinish: evt => {
             if (evt.botId && evt.accountId && evt.threadId && evt.outcome !== "skipped") {

@@ -5,6 +5,7 @@ import {
   type BotTurnUsage, type PersonalContext,
 } from "@dsh-mobile/protocol";
 import type { PersonalClient } from "../access.ts";
+import { personalWorkQuestion } from "../../chat/work-source.ts";
 import { createPersonalAlerts } from "../alerts.ts";
 import { blocksWrite, BotJournal, pending, type BotRecord, type BotWrite } from "./journal.ts";
 export { pendingBotCount, pending as pendingBotOperation } from "./journal.ts";
@@ -210,6 +211,7 @@ export class PersonalBot {
   }
 
   send(text: string, onReserved?: (id: string) => void) {
+    if (personalWorkQuestion(text, true)) return Promise.reject(new Error('work/independent'));
     return this.write("bot/turn/send", { threadId: this.state.threadId, text }, onReserved);
   }
   createThread(title: string, onReserved?: (id: string) => void) {

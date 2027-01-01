@@ -58,7 +58,8 @@ test("P3 GitLab, dispatch and terminal followup reuse the same definitions witho
   const second = project("刚才派发到 Mac mini 的任务现在是什么状态？交付了什么文件？", { dispatchContextSummary: "terminal" });
   assert.deepEqual(Object.keys(first.tools), ["bot_dsh_dispatch", "bot_dsh_read", "bot_gitlab_read"]);
   const definitions = result => Object.entries(result.tools).map(([id, t]) => [id, t.description, t.inputSchema && z.toJSONSchema(t.inputSchema, { io: "input" })]);
-  assert.deepEqual(definitions(second), definitions(first));
+  assert.deepEqual(definitions(second), definitions(first).filter(([id]) => id !== "bot_dsh_dispatch"));
+  assert.equal(second.tools.bot_dsh_dispatch, undefined);
   for (const action of ["get_session_summary", "get_timeline_summary"]) {
     assert.ok(second.tools.bot_dsh_read.inputSchema.safeParse({ action, hostId, sessionId: "abc" }).success);
   }

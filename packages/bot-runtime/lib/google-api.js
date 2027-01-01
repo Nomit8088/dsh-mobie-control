@@ -331,22 +331,46 @@ function mimeHeader(part, name) {
     const value = object(header)?.value;
     return typeof value === "string" ? value : "";
 }
-function gmailPlainText(value, depth = 0) {
+function gmailPlainText(value, depth = 0, requireBody = false) {
     const part = object(value);
+    if (requireBody && (!part || depth > 6))
+        throw new GoogleApiError('invalid-response');
     if (!part || depth > 6 || part.filename || /^\s*attachment\b/i.test(mimeHeader(part, "content-disposition")))
         return "";
     if (part.mimeType === "text/plain") {
-        const data = object(part.body)?.data;
-        if (typeof data !== "string" || !/^[A-Za-z0-9_-]+={0,2}$/.test(data))
-            return "";
+        const body = object(part.body);
+        const data = body?.data;
+        if (typeof data !== "string" || !/^[A-Za-z0-9_-]+={0,2}$/.test(data)) {
+            if (requireBody)
+                throw new GoogleApiError('invalid-response');
+            return '';
+        }
+        if (requireBody) {
+            const bytes = Buffer.from(data, 'base64url');
+            const text = bytes.toString('utf8');
+            if (bytes.toString('base64url') !== data.replace(/=+$/, '') || text.includes('\uFFFD')
+                || body?.size !== undefined && body.size !== bytes.length || text.length > MAX_EXCERPT_LENGTH) {
+                throw new GoogleApiError('invalid-response');
+            }
+            return text;
+        }
         return Buffer.from(data.slice(0, Math.ceil(MAX_TEXT_BYTES / 3) * 4), "base64url").toString("utf8", 0, MAX_TEXT_BYTES);
     }
     if (typeof part.mimeType === "string" && part.mimeType.startsWith("multipart/") && Array.isArray(part.parts)) {
+        if (requireBody && part.parts.length > 24)
+            throw new GoogleApiError('invalid-response');
+        let body = '';
         for (const child of part.parts.slice(0, 24)) {
-            const text = gmailPlainText(child, depth + 1);
-            if (text.trim())
+            const text = gmailPlainText(child, depth + 1, requireBody);
+            if (!text.trim())
+                continue;
+            if (!requireBody)
                 return text;
+            if (body)
+                throw new GoogleApiError('invalid-response');
+            body = text;
         }
+        return body;
     }
     return "";
 }
@@ -533,8 +557,8 @@ export class GoogleApi {
                 throw new GoogleApiError("invalid-input");
             const phrase = query.trim();
             switch (service) {
-                case "gmail": return this.#searchGmail(accessToken, phrase, deadline);
-                case "calendar": return this.#searchCalendar(accessToken, phrase, deadline);
+                case "gmail": return this.#searchGmail(accessToken, phrase, deadline, options?.requireComplete, options?.checkAccess);
+                case "calendar": return this.#searchCalendar(accessToken, phrase, deadline, options?.range, options?.requireComplete);
                 case "drive": return this.#searchDrive(accessToken, phrase, deadline, options?.driveAllowedIds);
                 default: throw new GoogleApiError("invalid-input");
             }
@@ -551,11 +575,17 @@ export class GoogleApi {
                         message = await this.#gmailMessage(accessToken, id, deadline, true);
                     }
                     catch (error) {
-                        if (!(error instanceof GoogleApiError) || error.code !== "response-too-large")
+                        if (options?.requireBody || !(error instanceof GoogleApiError) || error.code !== "response-too-large")
                             throw error;
                         message = await this.#gmailMessage(accessToken, id, deadline);
                     }
-                    return message ? gmailItem(id, message, gmailPlainText(message.payload)) : null;
+                    if (!message)
+                        return null;
+                    const plain = gmailPlainText(message.payload, 0, options?.requireBody);
+                    if (options?.requireBody && !plain.trim())
+                        throw new GoogleApiError('invalid-response');
+                    const item = gmailItem(id, message, plain);
+                    return options?.requireBody ? { ...item, excerpt: plain } : item;
                 }
                 case "calendar": {
                     const url = withParams(`${CALENDAR_EVENTS}/${id}`, { fields: EVENT_FIELDS });
@@ -971,26 +1001,48 @@ export class GoogleApi {
             throw new GoogleApiError("invalid-response");
         return message;
     }
-    async #searchGmail(token, query, signal) {
-        const url = withParams(GMAIL_MESSAGES, { q: query, maxResults: String(MAX_RESULTS), fields: "messages(id)" });
+    async #searchGmail(token, query, signal, requireComplete = false, checkAccess) {
+        const fields = requireComplete ? 'messages(id),nextPageToken,resultSizeEstimate' : 'messages(id)';
+        const url = withParams(GMAIL_MESSAGES, { q: query, maxResults: String(MAX_RESULTS), fields });
         const payload = await jsonBody(await this.#get(url, token, signal), MAX_JSON_BYTES);
         const ids = new Set(entries(payload.messages).map(item => item.id).filter(itemId));
+        if (requireComplete) {
+            if (payload.nextPageToken !== undefined || (Array.isArray(payload.messages)
+                ? ids.size !== payload.messages.length : payload.resultSizeEstimate !== 0))
+                throw new GoogleApiError('invalid-response');
+            const results = [];
+            for (const id of ids) {
+                signal.throwIfAborted();
+                checkAccess?.();
+                const message = await this.#gmailMessage(token, id, signal);
+                if (!message)
+                    throw new GoogleApiError('invalid-response');
+                results.push({ id, ...gmailItem(id, message) });
+            }
+            return results;
+        }
         const results = await Promise.all([...ids].map(async (id) => {
             const message = await this.#gmailMessage(token, id, signal);
             return message ? { id, ...gmailItem(id, message) } : null;
         }));
         return results.filter(result => result !== null);
     }
-    async #searchCalendar(token, query, signal) {
+    async #searchCalendar(token, query, signal, range, requireComplete = false) {
         const url = withParams(CALENDAR_EVENTS, {
             singleEvents: "true",
             showDeleted: "false",
             maxResults: String(MAX_RESULTS),
-            fields: `items(${EVENT_FIELDS})`,
-            ...(query ? { q: query } : { timeMin: new Date().toISOString(), orderBy: "startTime" }),
+            fields: `items(${EVENT_FIELDS})${requireComplete ? ',nextPageToken' : ''}`,
+            ...(query ? { q: query } : {}),
+            ...(range ? { timeMin: range.timeMin, timeMax: range.timeMax, timeZone: range.timeZone, orderBy: 'startTime' }
+                : !query ? { timeMin: new Date().toISOString(), orderBy: "startTime" } : {}),
         });
         const payload = await jsonBody(await this.#get(url, token, signal), MAX_JSON_BYTES);
-        return entries(payload.items).flatMap(event => itemId(event.id) && event.status !== "cancelled"
+        const events = entries(payload.items);
+        if (requireComplete && (payload.nextPageToken !== undefined || !Array.isArray(payload.items)
+            || events.length !== payload.items.length || events.some(event => !itemId(event.id))))
+            throw new GoogleApiError('invalid-response');
+        return events.flatMap(event => itemId(event.id) && event.status !== "cancelled"
             ? [{ id: event.id, ...calendarItem(event) }]
             : []);
     }

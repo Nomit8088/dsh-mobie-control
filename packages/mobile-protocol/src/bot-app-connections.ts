@@ -2,6 +2,7 @@ import { platformExact } from "./platform.ts";
 import { actionOf, bool, connectionState, literal, revision } from "./bot-fields.ts";
 
 export const BOT_CAP_GITLAB_CONNECTION = "bot/v1/gitlab-connection" as const;
+export const BOT_CAP_GITLAB_PROJECT_READ = 'bot/v1/gitlab-project-read' as const;
 export const BOT_CAP_CTEAM_CONNECTION = "bot/v1/cteam-connection" as const;
 export const BOT_CAP_OBSIDIAN_CONNECTION = "bot/v1/obsidian-connection" as const;
 export const BOT_MAX_GITLAB_INSTANCES = 16;
@@ -36,7 +37,15 @@ type Toggle = { readonly action: "toggle"; readonly botEnabled: boolean; readonl
 type Disconnect = { readonly action: "disconnect"; readonly revision: number };
 type SingletonLookup = { readonly action: "view" | "test" };
 
+export interface BotGitLabProjectScope {
+  readonly projectId: number;
+  readonly path: string;
+  readonly bugLabel?: string;
+}
+
 export type BotGitLabConnectionRequest =
+  | { readonly action: 'get_project_scope'; readonly instanceId: string }
+  | { readonly action: 'set_project_scope'; readonly instanceId: string; readonly revision: number; readonly scope: BotGitLabProjectScope | null }
   | { readonly action: "list" }
   | ({ readonly instanceId: string } & (SingletonLookup | Toggle | Disconnect))
   | { readonly action: "connect"; readonly baseUrl: string; readonly accessToken: string; readonly alias?: string };
@@ -51,7 +60,8 @@ export type BotObsidianConnectionRequest = SingletonLookup | Toggle | Disconnect
       readonly notesSubdir?: string; readonly skillsSubdir?: string; readonly writePolicy?: BotObsidianWritePolicy };
 
 type ViewResponse<A, T> = { readonly action: A; readonly connection: T | null };
-export type BotGitLabConnectionResponse = ViewResponse<Exclude<BotGitLabConnectionRequest["action"], "list">, BotGitLabConnection>
+export type BotGitLabConnectionResponse = ViewResponse<Exclude<BotGitLabConnectionRequest["action"], "list" | 'get_project_scope' | 'set_project_scope'>, BotGitLabConnection>
+  | { readonly action: 'get_project_scope' | 'set_project_scope'; readonly instanceId: string; readonly revision: number; readonly scope: BotGitLabProjectScope | null }
   | { readonly action: "list"; readonly connections: readonly BotGitLabConnection[] };
 export type BotCTeamConnectionResponse = ViewResponse<BotCTeamConnectionRequest["action"], BotCTeamConnection>;
 export type BotObsidianConnectionResponse = ViewResponse<Exclude<BotObsidianConnectionRequest["action"], "sync">, BotObsidianConnection>
@@ -93,10 +103,23 @@ function has(value: unknown, key: string): boolean {
   return typeof value === "object" && value !== null && Object.hasOwn(value, key);
 }
 
+export function isBotGitLabProjectScope(value: unknown): value is BotGitLabProjectScope {
+  return platformExact(value, {
+    projectId: (id): id is number => typeof id === 'number' && Number.isSafeInteger(id) && id > 0,
+    path: (path): path is string => typeof path === 'string' && path.length <= 255
+      && /^[A-Za-z0-9_][A-Za-z0-9_.-]*(?:\/[A-Za-z0-9_][A-Za-z0-9_.-]*)+$/u.test(path),
+    ...(has(value, 'bugLabel') && { bugLabel: (label: unknown): label is string => alias(label)
+      && !/^(?:any|none)$/iu.test(label) && !/[,，]/u.test(label) }),
+  });
+}
+
 export function parseBotGitLabConnectionRequest(value: unknown): BotGitLabConnectionRequest | null {
   const action = actionOf(value);
   switch (action) {
     case "list": return platformExact(value, { action: literal(action) }) ? { action } : null;
+    case 'get_project_scope': return platformExact(value, { action: literal(action), instanceId }) ? value as BotGitLabConnectionRequest : null;
+    case 'set_project_scope': return platformExact(value, { action: literal(action), instanceId, revision,
+      scope: nullable(isBotGitLabProjectScope) }) ? value as BotGitLabConnectionRequest : null;
     case "view":
     case "test": return platformExact(value, { action: literal(action), instanceId }) ? value as BotGitLabConnectionRequest : null;
     case "disconnect": return platformExact(value, { action: literal(action), instanceId, revision }) ? value as BotGitLabConnectionRequest : null;
@@ -154,6 +177,9 @@ const syncStatus = (value: unknown): value is "synced" | "unchanged" | "conflict
 export function parseBotGitLabConnectionResponse(value: unknown): BotGitLabConnectionResponse | null {
   const action = actionOf(value);
   switch (action) {
+    case 'get_project_scope':
+    case 'set_project_scope': return platformExact(value, { action: literal(action), instanceId, revision,
+      scope: nullable(isBotGitLabProjectScope) }) ? value as BotGitLabConnectionResponse : null;
     case "list": return platformExact(value, {
       action: literal(action),
       connections: (items): items is readonly BotGitLabConnection[] => Array.isArray(items)

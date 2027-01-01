@@ -2,14 +2,14 @@
  * CET-055 V2 delegation receipt card matching Cetus-Chat-V2.html Scenario 06 & 07:
  *  - Active / running tasks render as a calm, compact card (tile + title/host + spec line + session/progress + collapsible live step row)
  *  - Collapsed by default (never dumps raw debug lines like 请求配置/已写回读/证据不足 on a running card)
- *  - Completed verified tasks collapse into a sleek green-check receipt bar with quick action pills (查看文件 / 打开工作台)
+ *  - Successful runs collapse into a receipt bar with quick actions for file declarations and the workbench
  *  - Never fakes completion from acceptance alone or replaces real DSH evidence with prose
  *  - Preserves manual expansion, paginated call evidence, real deliverable file links, workbench jump, and failure recovery
  */
 import { useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import type { DispatchActualCall, DispatchModelChoice, DispatchWireTask } from "@dsh-mobile/protocol";
-import { dispatchTaskStatus, type PrivateDispatchController } from "../../store/private-dispatch.ts";
+import { dispatchFiles, dispatchTaskStatus, type PrivateDispatchController } from "../../store/private-dispatch.ts";
 import { BusyIndicator } from "./Motion.tsx";
 import {
   AlertCircleIcon,
@@ -122,7 +122,7 @@ export function TaskReceipt({
 
   const visual = dispatchTaskStatus(task);
   const { leaves } = visual;
-  const observed = task.verifiedAt ? `最近核实 ${new Date(task.verifiedAt).toLocaleString()}` : `更新于 ${new Date(task.updatedAt).toLocaleString()}`;
+  const observed = task.verifiedAt ? `执行记录核实于 ${new Date(task.verifiedAt).toLocaleString()}` : `更新于 ${new Date(task.updatedAt).toLocaleString()}`;
   const current = task.freshness === "current" && task.delivery !== "unknown" && task.result !== "unknown";
   const StatusIcon = !current ? QuestionCircleIcon : task.result === "paused" ? PauseIcon
     : task.result === "needs_user" || task.delivery === "prepared" ? ShieldIcon
@@ -151,15 +151,16 @@ export function TaskReceipt({
     || task.result === "not_sent");
   const canRemove = current && task.delivery === "queued" && (task.result === "pending" || task.result === "paused");
   const isAccepted = task.delivery === "accepted";
+  const files = dispatchFiles(task);
 
-  // Scenario 07: Completed & verified compact green-check receipt bar + quick action pills
+  // Scenario 07: Keep the run outcome visible even when a long workspace name is truncated.
   if (!expanded && visual.tone === "ok") {
     return (
       <View style={{ gap: 6, marginTop: 6 }}>
         <Pressable
           accessibilityRole="button"
           accessibilityState={{ expanded: false }}
-          accessibilityLabel={`查看任务记录，${titleText}，${task.hostName}，已完成`}
+          accessibilityLabel={`查看任务记录，${titleText}，${task.hostName}，${visual.liveLabel}`}
           onPress={() => controller.toggleTaskExpanded(task.attemptId)}
           style={({ pressed }) => ({
             backgroundColor: softBg,
@@ -178,21 +179,22 @@ export function TaskReceipt({
               {titleText}
             </Text>
             <Text numberOfLines={1} style={text(fonts.tiny, { color: colors.textSecondary })}>
-              {task.hostName} · {task.workspaceName} · 已完成
+              {task.hostName} · {task.workspaceName}
             </Text>
+            <Text style={text(fonts.tiny, { color: colors.textSecondary })}>{visual.liveLabel}</Text>
           </View>
           <ChevronRightIcon size={13} color={colors.textSecondary} />
         </Pressable>
 
-        {(task.files.length > 0 || (task.canOpenWorkbench && task.workbenchRef)) ? (
+        {(files.length > 0 || (task.canOpenWorkbench && task.workbenchRef)) ? (
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-            {task.files.length > 0 ? (
+            {files.length > 0 ? (
               <Pressable
                 accessibilityRole="button"
-                accessibilityLabel={task.files.length === 1 ? `查看文件 ${task.files[0]!.name}` : "查看交付文件"}
+                accessibilityLabel={files.length === 1 ? `尝试打开已声明的文件 ${files[0]!.name}` : `查看 ${files.length} 个文件声明`}
                 onPress={() => {
-                  if (task.files.length === 1) {
-                    void controller.openFile(task.dispatchId, task.attemptId, task.files[0]!.ref);
+                  if (files.length === 1) {
+                    void controller.openFile(task.dispatchId, task.attemptId, files[0]!.ref);
                   } else {
                     controller.toggleTaskExpanded(task.attemptId);
                   }
@@ -210,7 +212,7 @@ export function TaskReceipt({
               >
                 <FileIcon size={15} color={accentInk} />
                 <Text style={text(fonts.tiny, { color: accentInk, weight: "600" })}>
-                  {task.files.length === 1 ? "查看文件" : `查看文件 (${task.files.length})`}
+                  {files.length === 1 ? "尝试打开声明文件" : `文件声明 (${files.length})`}
                 </Text>
               </Pressable>
             ) : null}
@@ -466,11 +468,11 @@ export function TaskReceipt({
           ) : null}
 
           {/* Deliverable files */}
-          {task.files.length > 0 ? (
+          {files.length > 0 ? (
             <View style={{ gap: 6 }}>
-              <Text style={text(fonts.tiny, { color: colors.textSecondary, weight: "600" })}>交付文件</Text>
+              <Text style={text(fonts.tiny, { color: colors.textSecondary, weight: "600" })}>文件声明 · 打开时核对版本和读取权限</Text>
               <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-                {task.files.map(file => (
+                {files.map(file => (
                   <ActionButton
                     key={file.ref}
                     label={`查看 · ${file.name}`}

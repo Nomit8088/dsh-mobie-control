@@ -470,19 +470,24 @@ test("Round 2 E2E: PrivateDispatchController -> DispatchConfigService across two
     assert.equal(clientA.openedFiles[0].seq, 11);
     assert.equal(clientA.openedWorkbenches.length, 1);
     assert.equal(clientA.openedWorkbenches[0].hostId, HOST_1);
-    dsh.setInspectReply(() => ({ delivery: "accepted", sessionId: task1.boundSessionId, revision: 9, verification: "pending", observedAt: 25_000 }));
+    dsh.setInspectReply(() => ({ delivery: "accepted", sessionId: task1.boundSessionId, revision: 2, verification: "pending", observedAt: 15_000 }));
     const afterLate = await clientA.ctrl.inspectTask(task1.dispatchId, task1.attemptId);
     assert.equal(afterLate.result, "succeeded");
-    dsh.revokeHost(HOST_1);
     const ref = inspected1.files[0].ref;
+    assert.equal(afterLate.files[0].ref,ref);
+    await clientA.retryFile(); // The original viewer has been superseded by a refreshed task.
+    assert.equal(clientA.openedFiles.length,1);
+    await clientA.ctrl.resolveFile(task1.dispatchId,task1.attemptId,ref);
+    assert.equal(clientA.openedFiles.length,2);
+    dsh.revokeHost(HOST_1);
     await assert.rejects(service.rpc(clientA.session, "bot/private/resolve", {
       schemaVersion: 1, threadId: THREAD, kind: "file", ref, dispatchId: task1.dispatchId, attemptId: task1.attemptId,
     }, new AbortController().signal), { code: "permission/denied" });
-    await assert.rejects(clientA.ctrl.resolveFile(task1.dispatchId, task1.attemptId, ref), { code: "permission/denied" });
     await clientA.retryFile();
-    assert.equal(clientA.openedFiles.length, 1);
+    assert.equal(clientA.openedFiles.length, 2);
     assert.equal(clientA.errors.length, 1);
     assert.match(clientA.errors[0], /授权/);
+    await assert.rejects(clientA.ctrl.resolveFile(task1.dispatchId, task1.attemptId, ref), { code: "private/stale" });
     // HOST_2 is still available. It cannot make HOST_1's old receipt actionable.
     const receipt = () => service.tasksForRecords(clientB.session, { threadId: THREAD }).find(t => t.attemptId === task1.attemptId);
     assert.deepEqual(receipt().files, []);
@@ -495,6 +500,11 @@ test("Round 2 E2E: PrivateDispatchController -> DispatchConfigService across two
     assert.equal(receipt().files[0].ref, ref);
     await clientA.retryFile();
     assert.equal(clientA.openedFiles.length, 2);
+    clientA.ctrl.ingestTasks([receipt()]);
+    await clientA.retryFile();
+    assert.equal(clientA.openedFiles.length, 2);
+    await clientA.ctrl.resolveFile(task1.dispatchId,task1.attemptId,ref);
+    assert.equal(clientA.openedFiles.length, 3);
   } else {
     // Default-off client fails closed without calling server.
     await clientA.ctrl.openFromOrigin({ kind: "message", turnId: "t1", userMessageId: "user:t1" });
@@ -519,7 +529,7 @@ test("Round 2 E2E: PrivateDispatchController -> DispatchConfigService across two
     assert.equal(fileCoord.seq, 11);
     const wbCoord = await service.rpc(clientA.session, "bot/private/resolve", { schemaVersion: 1, threadId: THREAD, kind: "workbench", ref: inspOrd.task.workbenchRef, attemptId: cOrd.attemptId }, new AbortController().signal);
     assert.equal(wbCoord.hostId, HOST_1);
-    dsh.setInspectReply(() => ({ delivery: "accepted", sessionId: cOrd.task.boundSessionId, revision: 9, verification: "pending", observedAt: 25_000 }));
+    dsh.setInspectReply(() => ({ delivery: "accepted", sessionId: cOrd.task.boundSessionId, revision: 2, verification: "pending", observedAt: 15_000 }));
     const lateOrd = await service.rpc(clientA.session, "bot/dispatch/inspect", { schemaVersion: 1, threadId: THREAD, dispatchId: cOrd.dispatchId, attemptId: cOrd.attemptId }, new AbortController().signal);
     assert.equal(lateOrd.task.result, "succeeded");
     dsh.revokeHost(HOST_1);
@@ -531,6 +541,7 @@ test("Round 2 E2E: PrivateDispatchController -> DispatchConfigService across two
   const confirmId = "cfm_race_1";
   const pendingRow = {
     confirmId,
+    auth: { hostId: HOST_2, workspaceId: "ws_1", grantEpoch: 1, switchRevision: 1, accountEpoch: 1, nodeEpoch: 1, botGrantEpoch: 1 },
     source: { threadId: THREAD, requestId: "req_p", turnId: "t_p", sourceMessageId: "user:t_p", sourceKind: "user", sourceRevision: 1 },
     target: { hostId: HOST_2, workspaceId: "ws_1", route: "ordinary", mode: "create" },
     hostName: "Linux Box",

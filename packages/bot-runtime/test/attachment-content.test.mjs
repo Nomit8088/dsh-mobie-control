@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
+import { BOT_ALLOWED_ATTACHMENT_MIME_TYPES, BOT_CHAT_ATTACHMENT_MIME_TYPES } from "@dsh-mobile/protocol";
 import { prepareTurnAttachmentContent } from "../lib/engine/attachment-content.js";
 
 function attachment(mimeType, data) {
@@ -45,6 +46,24 @@ function makePdf(pageStream) {
 }
 
 const hasCode = code => error => error.code === code;
+
+test("W0 S033–040 committed bytes, model access and complete extraction are independent", async () => {
+  for (const suffix of ["spreadsheetml.sheet", "wordprocessingml.document"]) {
+    const mime = `application/vnd.openxmlformats-officedocument.${suffix}`;
+    assert.ok(BOT_ALLOWED_ATTACHMENT_MIME_TYPES.includes(mime));
+    assert.ok(!BOT_CHAT_ATTACHMENT_MIME_TYPES.includes(mime));
+    await assert.rejects(prepare([attachment(mime, Buffer.from("PK"))]), hasCode("attachment/mime-not-allowed"));
+  }
+  const text = "区域,销售额(万元)\n华东,128\n华南,98\n", csv = attachment("text/csv", Buffer.from(text));
+  const { parts } = await prepare([csv]);
+  assert.equal(JSON.parse(parts[0].text.split("\n")[1]).text, text);
+  const replacement = attachment("text/csv", Buffer.from("区域,销售额(万元)\n华东,0\n"));
+  await assert.rejects(prepare([csv], { sandbox: { readAttachment: async () => replacement } }), hasCode("attachment/invalid-chunk"));
+  let allowed = true;
+  await assert.rejects(prepare([csv], { sandbox: { readAttachment: async () => { allowed = false; return csv; } },
+    assertAccess() { if (!allowed) throw Error("revoked"); } }), /revoked/);
+  await assert.rejects(prepare([attachment("text/csv", Buffer.alloc(32 * 1024 + 1, 65))]), hasCode("attachment/too-large"));
+});
 
 test("reads a real PDF text layer and reports a PDF with no extractable text", async () => {
   const pdf = makePdf("BT /F1 14 Tf 15 50 Td (The vault word is JAGUAR-361.) Tj ET");

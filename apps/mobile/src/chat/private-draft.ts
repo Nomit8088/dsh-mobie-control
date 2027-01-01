@@ -249,6 +249,7 @@ export class PrivateDrafts {
   }
 
   quote(scope: string | null, quote: SourceQuote) {
+    if (quote.kind === 'assistant' && quote.messageId?.startsWith('read:')) return 'invalid';
     const start = quote.start ?? 0, end = quote.end ?? start + quote.text.length;
     if (!this.live(scope) || !quote.messageId || !quote.text.trim() || !Number.isSafeInteger(start) || start < 0 ||
         !Number.isSafeInteger(end) || end - start !== quote.text.length) return "invalid";
@@ -393,6 +394,8 @@ export class PrivateDrafts {
     const entry = this.entries.get(scope);
     if (!entry?.draft.sending || !this.live(scope, generation)) return;
     const result = await store.sendMessage(text, { attachments, ...(modelOverride ? { modelOverride } : {}),
+      ...(store.work?.enabled && { draftCurrent: () => this.live(scope, generation) && this.entries.get(scope) === entry
+        && entry.draft.textRevision === before.textRevision && entry.draft.quotes === before.quotes }),
       expectedScope: scope, expectedConnectionSerial: this.serial }).catch(() => ({ ok: false as const,
         code: "turn/result-unknown", message: "消息状态待核实，请先检查原请求" }));
     // A deleted draft must stay deleted. Preserve edits, including edits back to the same string.

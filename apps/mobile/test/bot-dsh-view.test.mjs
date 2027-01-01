@@ -59,8 +59,12 @@ test("DSH dispatch and stop confirmations show exact target fields and never off
     receipt.sessionId, "Release tests", "Run the test suite\nRecord the result"]);
   assert.equal(getBotConfirmationActions(confirmation).allowTurnGrant, false);
   const stop = { toolName: "bot_dsh_stop", allowTurnGrant: true, argsPreview: { ...receipt, action: "stop" } };
-  assert.equal(formatBotConfirmation(stop).title, "停止 DSH 回合");
-  assert.equal(getBotConfirmationActions(stop).turnGrantLabel, undefined);
+  const preview = formatBotConfirmation(stop);
+  assert.equal(preview.title, "请求停止指定 DSH 会话的当前回合");
+  assert.match(preview.summary, /会话尾号 ssion-42。.*执行时.*当前回合.*可能与预览时不同.*工作台核对/);
+  assert.deepEqual(preview.rows.map(row => row.value), [receipt.hostName, hostId, receipt.workspaceName, receipt.sessionId]);
+  assert.deepEqual(getBotConfirmationActions(stop), { allowTurnGrant: false, approveOnceLabel: "允许停止",
+    confirmOnceAgainLabel: "再次点击 · 确认停止", rejectLabel: "拒绝" });
   assert.equal(formatBotConfirmation({ ...stop, argsPreview: { ...stop.argsPreview, sessionId: undefined } }).approvalDisabled, true);
   assert.equal(formatBotConfirmation({ ...confirmation, argsPreview: { ...confirmation.argsPreview, action: "create_and_send", sessionId: undefined } }).title,
     "新建 DSH 会话并派发");

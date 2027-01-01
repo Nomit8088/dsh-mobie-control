@@ -308,10 +308,81 @@ test('T05 creation evidence precedes the only send even if the response is lost'
   assert.deepEqual(f.calls.filter(m => m !== 'workspace/list'), ['session/create', 'session/send']);
 });
 
+test('W0 S124 a specific run cannot get a session stop preview or consume an earlier preview', async () => {
+  const f = fixture();
+  const request = { action: 'stop', sessionId: 's', hostId };
+  for (const text of [undefined, '停掉正在跑的这一次打包，后面的计划别动。', '停止会话 sessionId=s 的运行 K1',
+    '停止会话 sessionId=other', `停止会话 h_${'b'.repeat(32)} sessionId=s`]) {
+    await assert.rejects(f.service.prepare(actor, request, signal, undefined, text), { code: 'capability/unavailable', message: /工作台/ });
+  }
+  await assert.rejects(f.service.prepare(actor, { ...request, runId: 'K1' }, signal, undefined, '停止会话 sessionId=s'),
+    { code: 'capability/unavailable' });
+  assert.equal(f.connections(), 0);
+  const preview = await f.service.prepare(actor, request, signal, undefined, '停止会话 sessionId=s');
+  await assert.rejects(f.service.execute(actor, request, structuredClone(preview), signal, assert.fail), { code: 'permission/denied' });
+  await assert.rejects(f.service.execute({ ...actor }, request, preview, signal, assert.fail), { code: 'permission/denied' });
+  await assert.rejects(f.service.execute(actor, request, preview, new AbortController().signal, assert.fail), { code: 'permission/denied' });
+  assert.equal(f.calls.includes('session/stop'), false);
+});
+
+test('W0 S124 a K1 session preview is invalid when K2 is observed before approval consumption', async () => {
+  const observed = [], stops = [];
+  let active = 'K1', consumed = 0;
+  const f = fixture({
+    'session/list/page': () => {
+      observed.push(active);
+      return { items: [{ ...session, runId: active }], hasMore: false, total: 1 };
+    },
+    'session/stop': args => { stops.push({ active, args }); return { accepted: true }; },
+  });
+  const request = { action: 'stop', sessionId: 's', hostId };
+  const preview = await f.service.prepare(actor, request, signal, undefined, '停止会话 sessionId=s 当前运行');
+  assert.deepEqual(stops, []);
+  active = 'K2';
+  await assert.rejects(f.service.execute(actor, request, preview, signal, () => { consumed++; }), changed);
+  assert.deepEqual(observed, ['K1', 'K2']);
+  assert.equal(consumed, 0);
+  assert.deepEqual(stops, []);
+});
+
+test('停止确认时没有运行号且会话已更新，旧预览不能停止新回合', async () => {
+  let updatedAt = 1000;
+  const f = fixture({ 'session/list/page': () => ({ items: [{ ...session, updatedAt }], hasMore: false, total: 1 }) });
+  const request = { action: 'stop', sessionId: 's', hostId };
+  const preview = await f.service.prepare(actor, request, signal, undefined, '请停止会话 sessionId=s 的当前回合');
+  updatedAt++;
+  await assert.rejects(f.service.execute(actor, request, preview, signal, assert.fail), changed);
+  assert.ok(!f.calls.includes('session/stop'));
+});
+
+test('W0 an explicit current-session stop is approved once and acceptance does not prove termination', async () => {
+  const stops = [];
+  const f = fixture({ 'session/stop': args => { stops.push(args); return { accepted: true, stopped: true }; } });
+  const request = { action: 'stop', sessionId: 's', hostId };
+  const preview = await f.service.prepare(actor, request, signal, undefined, '请停止会话 sessionId=s 的当前回合');
+  assert.deepEqual(stops, []);
+  let consumed = 0;
+  const execute = () => f.service.execute(actor, request, preview, signal, () => { consumed++; });
+  const first = execute();
+  await assert.rejects(execute(), { code: 'permission/denied' });
+  assert.deepEqual(await first, { accepted: true, sessionId: 's' });
+  assert.equal(consumed, 1);
+  assert.deepEqual(stops, [{ sessionId: 's' }]);
+});
+
+test('W0 a lost session stop receipt is unknown and never replayed', async () => {
+  const f = fixture({ 'session/stop': () => { throw new Error('lost response'); } });
+  const request = { action: 'stop', sessionId: 's', hostId };
+  const preview = await f.service.prepare(actor, request, signal, undefined, '请停止会话 sessionId=s');
+  await assert.rejects(f.service.execute(actor, request, preview, signal, () => {}), { code: 'dsh/result-unknown' });
+  await assert.rejects(f.service.execute(actor, request, preview, signal, assert.fail), { code: 'permission/denied' });
+  assert.equal(f.calls.filter(method => method === 'session/stop').length, 1);
+});
+
 test('T05 wrong workspace on create never receives content, and stop needs positive acceptance', async () => {
   const f = fixture({ 'session/create': () => ({ sessionId: 'created', workspaceId: 'other' }), 'session/stop': () => ({ accepted: false }) });
   for (const request of [create, { action: 'stop', sessionId: 's', hostId }]) {
-    const target = await f.service.prepare(actor, request, signal);
+    const target = await f.service.prepare(actor, request, signal, undefined, request.action === 'stop' ? '停止会话 sessionId=s' : undefined);
     await assert.rejects(f.service.execute(actor, request, target, signal, () => {}), { code: 'dsh/result-unknown' });
   }
   assert.ok(!f.calls.includes('session/send'));
@@ -467,6 +538,7 @@ test('A2A Timeline production wiring records independent task/attempt, locates r
   const obs = await service.read(timelineActor, { action: 'get_timeline_summary', hostId, sessionId: 's_real' }, signal);
   assert.equal(obs.taskId, second.taskId);
   assert.equal(obs.attemptId, second.attemptId);
+  assert.equal(ledger.findTimelineProjectionForAttempt(first), null, 'S097 latest tree cannot establish the earlier attempt');
   assert.equal(obs.summary.treeId, 'tree_dsh_real_1');
   assert.equal(obs.summary.status, 'active');
   assert.equal(obs.freshness, 'fresh');

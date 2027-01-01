@@ -68,29 +68,32 @@ test("私聊草稿保留引文和正文，拒绝重复、超长、换话题和�
   assert.deepEqual(decodeQuotes(drafts.get('A')), { text: '追问', quotes: [{ kind: 'assistant', text: '片段', truncated: true }] });
 });
 test("T19 routed private chat never probes account hosts, including missing and empty space grants", async () => {
-  const body = compile(`${section("const canManageDsh =", "const taskCenterOpen =")} exports.hosts = dshHosts;`);
+  const body = compile(`${section("const canManageDsh =", "const taskCenterOpen =")} exports.hosts = dshHosts; exports.sheet = dispatchSheet;`);
   const context = { threadId: "t", registrationId: "r" };
   let state = null, lists = 0, reads = 0;
   const hosts = new Set(["host", "other"]);
   const env = { exports: {}, PRIVATE_CHAT_V2: true, AbortController, useMemo: f => f(), useState: () => [state, value => { state = value; }], useEffect: f => f(),
     noSubscription: () => {}, useSyncExternalStore: (_, read) => read(), revoked: false,
+    privateDispatchSnap: { sheet: { preview: { target: { hostId: "host" } } } },
     appForeground: true, active: { context, tasks: { items: [], summaryItems: [] }, messages: [], pendingConfirmations: [], dshAccess: { context, hosts } },
     botStore: { isCurrentDshConnection: () => true, spaces: { sendTarget() {} }, dshConnection: async () => { lists++; } },
     spacesSnapshot: { threadRoutes: {}, turnRoutes: {}, items: [] }, detailsOpen: false, taskCenterRequested: false, botId: "A", nodeId: "N", scopedDshHosts,
     platformAccount: { async listBotSpacePolicies() { reads++; return { ok: true, value: { items: [] } }; } } };
   const render = () => runInNewContext(body, { ...env });
   render();
+  assert.equal(env.exports.sheet, env.privateDispatchSnap.sheet);
   assert.equal(lists, 0);
-  env.detailsOpen = true;
   env.spacesSnapshot.threadRoutes.t = { spaceId: "s" };
   render();
   assert.equal(env.exports.hosts, null);
+  assert.equal(env.exports.sheet, undefined);
   env.spacesSnapshot.items.push({ spaceId: "s", revision: 3 });
   render();
   await tick();
   assert.equal(state.hosts.size, 0);
   assert.equal(reads, 1);
   assert.equal(lists, 0);
+  env.detailsOpen = true;
   env.spacesSnapshot.threadRoutes = {};
   render();
   assert.equal(lists, 1);

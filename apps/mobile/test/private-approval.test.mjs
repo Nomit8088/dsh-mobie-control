@@ -81,7 +81,7 @@ const compiled = new Map();
 const nodes = root => Array.isArray(root) ? root.flatMap(nodes) : root?.props ? [root, ...nodes(root.props.children)] : [];
 const jsx = (type, props, key) => ({ type, props, key });
 const stub = new Proxy({}, { get: (_, name) => name });
-function mount(t, file, name, modules = {}) {
+function mount(t, file, name, modules = {}, onStoreChange) {
   if (!compiled.has(file)) {
     const source = readFileSync(new URL(`../src/${file}.tsx`, import.meta.url), "utf8");
     const { outputText } = ts.transpileModule(source, { compilerOptions: {
@@ -111,7 +111,10 @@ function mount(t, file, name, modules = {}) {
   }
   const imports = {
     react: { memo: f => f, useState, useRef: current => useState({ current })[0], useMemo, useCallback: (fn, deps) => useMemo(() => fn, deps),
-      useEffect, useLayoutEffect: useEffect, useSyncExternalStore: (_, read) => read() },
+      useEffect, useLayoutEffect: useEffect, useSyncExternalStore: (subscribe, read) => {
+        if (onStoreChange) useEffect(() => typeof subscribe === "function" ? subscribe(onStoreChange) : undefined, [subscribe]);
+        return read();
+      } },
     "react/jsx-runtime": { jsx, jsxs: jsx, Fragment: "Fragment" },
     "react-native": { Text: "Text", View: "View", TextInput: "Input", AppState: { currentState: "active" },
       StyleSheet: { create: style => style }, BackHandler: { addEventListener: () => ({ remove: noop }) } },
@@ -247,14 +250,22 @@ test("CET-070 交付文件重试须重新解析，失权关闭预览并拒绝旧
   const registration = { registrationId: "reg" };
   const coord = { hostId: "h1", sessionId: "s1", name: "report.md", seq: 11, index: 0 };
   let granted = true, reads = 0, retries = 0, closed = 0;
+  const listeners = new Set();
+  const dispatch = { subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); } };
+  const pending = Promise.withResolvers();
+  let visible;
   const business = {
     getSnapshot: () => ({ active: { hostId: "h1" }, sessionId: "s1", caps: ["file/resource"], preview: { name: "report.md" } }),
-    readFile: async () => { if (++reads === 1) throw new Error("offline"); },
+    readFile: async ({ seq }) => {
+      if (++reads === 1) throw new Error("offline");
+      if (seq === 12) await pending.promise;
+    },
     readPreviewResources: async () => assert.fail("revoked preview must not request linked files"),
     closeFile: () => closed++,
   };
   const state = { routes: [{ name: "bot_chat", ...target }], deps: {
-    botStore: { getSnapshot: () => ({ active, personal: {} }), isCurrentDshConnection: ctx => ctx === active.context },
+    botStore: { getSnapshot: () => ({ active, personal: {} }), isCurrentDshConnection: ctx => ctx === active.context,
+      subscribe: () => noop, spaces: { subscribe: () => noop }, privateDispatch: dispatch },
     platformAccount: { getAuthorizedSession: noop, currentGeneration: () => 1 },
     platformOverlay: { getApprovedRegistration: () => registration, getReadyRegistrationId: () => registration.registrationId },
     platformBusiness: business,
@@ -265,7 +276,7 @@ test("CET-070 交付文件重试须重新解析，失权关闭预览并拒绝旧
     "platform-computers.ts": { computerPresentation: () => ({ title: "电脑" }), emptyComputers: noop },
     "platform-transport.ts": { platformGenerationMatches: (a, b) => a === b },
     "bot-dsh-view.ts": { openBotDshReceipt: async () => "opened" },
-  });
+  }, () => { visible = preview(); });
   const open = render().find(row => row.type === "BotChatScreen").props.onOpenDshFile;
   const preview = () => render().find(row => row.type === "DeliverablePreviewModal")?.props;
   const retry = async () => { retries++; };
@@ -273,6 +284,7 @@ test("CET-070 交付文件重试须重新解析，失权关闭预览并拒绝旧
   await new Promise(resolve => setImmediate(resolve));
   const failed = preview();
   assert.equal(failed.error.message, "offline");
+  assert.equal(failed.subtitle, "文件声明");
   assert.equal(failed.textPreview, null);
   failed.onRetry();
   assert.equal(retries, 1);
@@ -282,12 +294,39 @@ test("CET-070 交付文件重试须重新解析，失权关闭预览并拒绝旧
   await new Promise(resolve => setImmediate(resolve));
   const shown = preview();
   assert.equal(shown.textPreview.name, "report.md");
+  assert.equal(shown.subtitle, "交付文件");
+  assert.equal(listeners.size, 1);
+  visible = shown;
   granted = false;
+  for (const notify of [...listeners]) notify();
+  assert.equal(visible, undefined);
   assert.deepEqual(await shown.loadResources(["image.png"]), {});
   assert.equal(preview(), undefined);
+  assert.equal(listeners.size, 0);
   assert.equal(closed, 2);
   shown.onRetry();
   assert.equal(retries, 1);
+
+  granted = true;
+  open({ ...coord, seq: 12 }, () => granted, retry);
+  await new Promise(resolve => setImmediate(resolve));
+  visible = preview();
+  assert.equal(visible.loading, true);
+  assert.equal(visible.subtitle, "文件声明");
+  granted = false;
+  for (const notify of [...listeners]) notify();
+  assert.equal(visible, undefined);
+  assert.equal(closed, 3);
+  open({ ...coord, seq: 13 }, () => true, retry);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(preview().textPreview.name, "report.md");
+  pending.resolve();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(preview().textPreview.name, "report.md");
+  assert.equal(closed, 3, "the old read must not close the new authorized preview");
+  preview().onClose();
+  assert.equal(preview(), undefined);
+  assert.equal(listeners.size, 0);
 });
 
 function fixture(t, cold = false, hint = false) {

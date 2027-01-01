@@ -7,7 +7,7 @@ import type { BotToolMap } from "./registry.ts";
 import { type ExecutionTargets } from "../execution-target.ts";
 import type { BotSendTurnInput } from "../engine/types.ts";
 import type { PendingAction } from "../pending-action.ts";
-export declare const isDshWriteTool: (tool: string) => tool is "bot_dsh_dispatch" | "bot_dsh_stop" | "bot_dsh_personal";
+export declare const isDshWriteTool: (tool: string) => tool is "bot_dsh_dispatch" | "bot_dsh_personal" | "bot_dsh_stop";
 export declare function getDshActionBranches(schema: z.ZodType): readonly z.ZodObject[];
 /**
  * Compiles per-action strict object branches into a single flat `z.strictObject` for compact
@@ -42,6 +42,13 @@ export declare function createDshDispatchTools(options: {
     routeChoice?: BotSendTurnInput["routeChoice"];
     presentDispatchSheet?: BotSendTurnInput["presentDispatchSheet"];
     trackDispatch?: BotSendTurnInput["trackDispatch"];
+    onStopAccepted?: (message: string) => void;
+    stopText?: string;
+    checkDispatch?: (target?: {
+        hostId: string;
+        workspaceId?: string;
+        sessionId?: string;
+    }) => void;
     consumeApproval: (tool: string, callId: string | undefined, args: unknown, binding: Record<string, unknown>) => void;
     original?: {
         ledger: BotLedger;

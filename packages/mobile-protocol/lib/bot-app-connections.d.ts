@@ -1,4 +1,5 @@
 export declare const BOT_CAP_GITLAB_CONNECTION: "bot/v1/gitlab-connection";
+export declare const BOT_CAP_GITLAB_PROJECT_READ: "bot/v1/gitlab-project-read";
 export declare const BOT_CAP_CTEAM_CONNECTION: "bot/v1/cteam-connection";
 export declare const BOT_CAP_OBSIDIAN_CONNECTION: "bot/v1/obsidian-connection";
 export declare const BOT_MAX_GITLAB_INSTANCES = 16;
@@ -35,7 +36,20 @@ type Disconnect = {
 type SingletonLookup = {
     readonly action: "view" | "test";
 };
+export interface BotGitLabProjectScope {
+    readonly projectId: number;
+    readonly path: string;
+    readonly bugLabel?: string;
+}
 export type BotGitLabConnectionRequest = {
+    readonly action: 'get_project_scope';
+    readonly instanceId: string;
+} | {
+    readonly action: 'set_project_scope';
+    readonly instanceId: string;
+    readonly revision: number;
+    readonly scope: BotGitLabProjectScope | null;
+} | {
     readonly action: "list";
 } | ({
     readonly instanceId: string;
@@ -69,7 +83,12 @@ type ViewResponse<A, T> = {
     readonly action: A;
     readonly connection: T | null;
 };
-export type BotGitLabConnectionResponse = ViewResponse<Exclude<BotGitLabConnectionRequest["action"], "list">, BotGitLabConnection> | {
+export type BotGitLabConnectionResponse = ViewResponse<Exclude<BotGitLabConnectionRequest["action"], "list" | 'get_project_scope' | 'set_project_scope'>, BotGitLabConnection> | {
+    readonly action: 'get_project_scope' | 'set_project_scope';
+    readonly instanceId: string;
+    readonly revision: number;
+    readonly scope: BotGitLabProjectScope | null;
+} | {
     readonly action: "list";
     readonly connections: readonly BotGitLabConnection[];
 };
@@ -78,6 +97,7 @@ export type BotObsidianConnectionResponse = ViewResponse<Exclude<BotObsidianConn
     readonly status: "synced" | "unchanged" | "conflict";
 });
 export declare function isBotVaultPath(value: unknown): value is string;
+export declare function isBotGitLabProjectScope(value: unknown): value is BotGitLabProjectScope;
 export declare function parseBotGitLabConnectionRequest(value: unknown): BotGitLabConnectionRequest | null;
 export declare function parseBotCTeamConnectionRequest(value: unknown): BotCTeamConnectionRequest | null;
 export declare function parseBotObsidianConnectionRequest(value: unknown): BotObsidianConnectionRequest | null;

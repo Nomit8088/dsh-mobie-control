@@ -375,8 +375,16 @@ test("humanizeBotTool gives Chinese labels to connector and DSH tools", () => {
   assert.equal(humanizeBotTool({ toolName: "bot_gitlab_read", phase: "started" }).label, "正在读取 GitLab");
   assert.equal(humanizeBotTool({ toolName: "bot_gitlab_write", phase: "awaiting_confirmation" }).label, "等待确认写入 GitLab");
   assert.equal(humanizeBotTool({ toolName: "bot_cteam_read", phase: "completed" }).label, "已查询 CTeam 工作项");
-  assert.equal(humanizeBotTool({ toolName: "bot_dsh_dispatch", phase: "completed" }).label, "已向 DSH 主机派发任务");
-  assert.equal(humanizeBotTool({ toolName: "bot_dsh_stop", phase: "failed", summary: "permission forbidden" }).label, "已被安全策略拦截");
+  const dispatch = summary => humanizeBotTool({ toolName: "bot_dsh_dispatch", phase: "completed", summary });
+  assert.equal(dispatch().label, "已处理 DSH 派发请求");
+  assert.equal(dispatch("已准备派发配置，等待确认").detail, "已准备派发配置，等待确认");
+  assert.doesNotMatch(JSON.stringify(dispatch("已向 DSH 主机派发任务")), /已派发|已向 DSH|已受理/);
+  const stop = (phase, summary) => humanizeBotTool({ toolName: "bot_dsh_stop", phase, summary });
+  assert.equal(stop("awaiting_confirmation").label, "等待确认请求停止指定会话的当前回合");
+  assert.equal(stop("completed").label, "已处理停止请求，是否停止待核实");
+  assert.doesNotMatch(JSON.stringify(stop("completed", "已停止 DSH 会话回合")), /已停止/);
+  assert.equal(stop("failed", "permission forbidden").label, "已被安全策略拦截");
+  assert.equal(stop("failed", "已拒绝").detail, "已拒绝");
   assert.equal(humanizeBotTool({ toolName: "bot_thread_suggest_new", phase: "completed" }).label, "已建议另开话题");
   assert.equal(humanizeBotTool({ toolName: "constructor", phase: "started" }).label, "constructor · 正在处理");
 });

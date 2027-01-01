@@ -6,7 +6,14 @@ const states: Record<Progress["phase"], State> = {
   started: "preparing", progress: "running", completed: "succeeded", failed: "failed", awaiting_confirmation: "waiting",
 };
 
-function label(name: string) {
+export const STOP_REQUEST_STEP = "提交会话停止请求";
+export const DISPATCH_PREVIEW_STEP = "已准备派发配置，等待确认";
+
+function label(name: string, summary?: string) {
+  if (name === "bot_work_read") return "工作查询";
+  if (name === "bot_service_read") return "服务查询";
+  if (name === "bot_dsh_stop") return STOP_REQUEST_STEP;
+  if (name === "bot_dsh_dispatch" && summary === DISPATCH_PREVIEW_STEP) return DISPATCH_PREVIEW_STEP;
   if (name === "bot_web_search") return "搜索公开资料";
   if (name === "bot_read_public_url") return "阅读网页";
   if (name.startsWith("bot_computer_")) return "操作电脑";
@@ -74,7 +81,7 @@ export class PrivateStepStore {
     if (state === "waiting" && old?.operation && dispatched(old.operation, toolCallId, cards)) return;
     if (current && (current.state === state || state === "preparing" || (!pending(current)
       && !(current.state === "unknown" && state === "succeeded")))) return;
-    const step = { toolCallId, label: label(toolName), order: current?.order ?? seq, state, revision: seq };
+    const step = { toolCallId, label: label(toolName, frame.summary), order: current?.order ?? seq, state, revision: seq };
     this.live.add(step);
     steps[index < 0 ? steps.length : index] = step;
     this.put(turnId, { ...old, threadId: frame.threadId, steps, total: Math.max(steps.length, old?.total ?? 0) });
@@ -98,7 +105,8 @@ export class PrivateStepStore {
     const resumed = old?.steps.filter(s => s.state === "waiting" && dispatched(operation, s.toolCallId, cards));
     if (old?.operation === operation && !resumed?.length) return;
     const remaining = new Map(old?.steps.map(s => [s.toolCallId, s]));
-    const steps = operation.steps.map(s => {
+    const steps = operation.steps.map(raw => {
+      const s = raw.label === "停止电脑任务" ? { ...raw, label: STOP_REQUEST_STEP } : raw;
       const before = remaining.get(s.toolCallId);
       remaining.delete(s.toolCallId);
       if (before && pending(s) && (this.live.has(before) || !pending(before)) && !resumed?.includes(before)) return before;

@@ -180,6 +180,39 @@ test("CET-030 进度只使用已核实分母，步骤展开与只读刷新各自
   assert.deepEqual(actions, [["expand", "a"], ["inspect", "d", "a"]]);
 });
 
+test("B04 普通派发折叠、详情和朗读只报本轮成功，文件仅为声明，保留打开与核对入口", () => {
+  const draw = screen("TaskReceipt"), opened = [];
+  const controller = { openFile: (...args) => opened.push(args), resolveWorkbench: (...args) => opened.push(args),
+    toggleTaskExpanded: id => opened.push([id]) };
+  const success = { ...task, statusText: "已完成（证据已核实）", result: "succeeded", verification: "matched", runId: "run",
+    boundSessionId: "s1", evidenceRef: "ev", progress: { leaves: { done: 5, total: 5 } }, canOpenWorkbench: true,
+    workbenchRef: "wb_a", files: [{ name: "report.md", ref: "f1" }] };
+  const render = (expanded, fields = {}) => draw({ task: { ...success, ...fields }, expanded, controller });
+  const spoken = tree => tree.map(n => n.props.accessibilityLabel).join(" ");
+  for (const expanded of [false, true]) {
+    const tree = render(expanded);
+    assert.match(label(tree), /本轮执行成功.*整项任务待核实/);
+    assert.match(label(tree), /声明/);
+    assert.doesNotMatch(label(tree) + spoken(tree), /已完成|已核实交付|已可读|已交付/);
+    const live = tree.find(n => n.props.accessibilityLiveRegion === "polite");
+    assert.match(expanded ? live.props.children : spoken(tree), /本轮执行成功.*待核实/);
+  }
+  const compact = render(false);
+  compact.find(n => n.props.accessibilityLabel?.includes("report.md")).props.onPress();
+  compact.find(n => n.props.accessibilityLabel === "打开工作台").props.onPress();
+  const many = render(false, { files: [...success.files, { name: "draft", ref: "f2" }] });
+  many.find(n => n.props.accessibilityLabel === "查看 2 个文件声明").props.onPress();
+  assert.deepEqual(opened, [["d", "a", "f1"], ["a", "wb_a"], ["a"]]);
+  for (const patch of [{ files: [] }, { freshness: "offline" }, { freshness: "stale" }, { canOpenWorkbench: false }, { runId: undefined }]) {
+    assert.doesNotMatch(JSON.stringify(render(true, patch)), /report.md|文件声明/);
+  }
+  for (const delivery of ["accepted", "queued"]) {
+    const tree = render(true, { delivery, result: "cancelled", statusText: delivery === "accepted" ? "未投递" : "排队中" });
+    assert.match(label(tree), delivery === "accepted" ? /已受理.*已取消/ : /已取消/);
+    assert.doesNotMatch(label(tree) + spoken(tree), /未投递|排队|等待电脑受理/);
+  }
+});
+
 test("CET-029 群聊仅当前请求显示忙碌，其他卡保留待确认状态", () => {
   const card = screen("BotConfirmationCard");
   const props = { answerable: true, confirmation: { confirmId: "one", toolName: "bot_dsh_dispatch", argsDigest: "first",

@@ -1,7 +1,7 @@
 import { createTool } from "@mastra/core/tools";
 import { BotError } from "@dsh-mobile/protocol";
 import { z } from "zod";
-import { instructionOf, negated, readRequest, turnIntent } from "./turn-intent.js";
+import { instructionOf, negated, readRequest, turnIntent, withheld, pendingConsent } from "./turn-intent.js";
 export function mcpReadRequest(text) {
     const request = instructionOf(text).trim();
     const head = request.split(/[，,。；;\n]/u)[0];
@@ -13,7 +13,7 @@ export function mcpReadRequest(text) {
     return readRequest.test(head) || /\b(?:query|lookup|view)\b/iu.test(head);
 }
 export function selectWriteServer(servers, text) {
-    if (instructionOf(text) !== text || negated.test(text) || readRequest.test(text) || /[?？]/u.test(text))
+    if (instructionOf(text) !== text || negated.test(text) || withheld(text) || pendingConsent(text) || readRequest.test(text) || /[?？]/u.test(text))
         return;
     const matches = servers.filter(s => s.writeCommands?.includes(text.trim()));
     return matches.length === 1 ? matches[0] : undefined;
@@ -29,7 +29,7 @@ export function projectMcp(loaded, text, ids, discovery, stickyRead = false) {
         if (!name.startsWith("mcp_") || !action || !ids.includes(action.serverId) || !loaded.serverIds?.includes(action.serverId)
             || (loaded.toolServerIds && loaded.toolServerIds[name] !== action.serverId))
             continue;
-        if (action.kind === "read" ? !read : action.kind !== "write" || read || discovery || negated.test(text)
+        if (action.kind === "read" ? !read : action.kind !== "write" || read || discovery || negated.test(text) || withheld(text) || pendingConsent(text)
             || !action.command || action.command !== text.trim() || instructionOf(text) !== text)
             continue;
         tools[name] = tool;
@@ -74,7 +74,7 @@ const summaries = {
     history_search: "回查对话原文", memory_search: "查找相关记忆", web_search: "检索公开网页", schedule_list: "读取定时任务",
 };
 /** The index is local. Only the next step can load the chosen service. */
-export function discovery(actions, candidates, input, scope, servers, check, hosts) {
+export function discovery(actions, candidates, input, scope, servers, check, hosts, onDiscover) {
     let pending;
     let cached;
     const tool = createTool({ id: "bot_discover_capabilities", requireApproval: false, inputSchema: schema,
@@ -84,6 +84,7 @@ export function discovery(actions, candidates, input, scope, servers, check, hos
             const parsed = schema.safeParse(raw);
             if (!parsed.success)
                 throw new BotError("protocol/args-invalid");
+            onDiscover?.();
             const { query } = parsed.data;
             if (cached)
                 return { capabilities: cached.query === query ? cached.capabilities : [] };
@@ -108,17 +109,23 @@ export function stableTools(tools) {
     return Object.fromEntries(Object.keys(tools).sort().map(name => [name, tools[name]]));
 }
 /** Wrap beforeApproval as well as execute: resolving a target may itself contact a host. */
-export function guardTools(tools, check) {
+export function guardTools(tools, check, allow, onExecuted) {
     const guarded = {};
     for (const [name, tool] of Object.entries(tools)) {
+        if (allow && !allow(name))
+            continue;
         const copy = Object.assign(Object.create(Object.getPrototypeOf(tool)), tool);
         for (const key of ["beforeApproval", "execute"]) {
             const run = tool[key];
             if (run)
                 copy[key] = async (...args) => {
                     check();
+                    if (allow && !allow(name, args[0]))
+                        throw new BotError("permission/denied");
                     const result = await run.apply(tool, args);
                     check();
+                    if (key === 'execute')
+                        onExecuted?.(name, result);
                     return result;
                 };
         }

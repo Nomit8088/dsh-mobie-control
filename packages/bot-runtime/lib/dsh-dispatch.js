@@ -1,8 +1,9 @@
 import { createHash, randomBytes, sign } from "node:crypto";
-import { BOT_CAP_DSH_TIMELINE_READ, BOT_DSH_CONFIG, BOT_DSH_CONFIG_METHODS, BOT_DSH_OBSERVE, BOT_DSH_TIMELINE_ERROR_CODES, BOT_DSH_TIMELINE_LOCATE_METHOD, BOT_DSH_TIMELINE_METHOD, botDshConfigScopeDigest, botDshTimelineScopeDigest, isBotDshAccepted, isBotDshConfigMethod, parseDshConfigCatalogArgs, parseDshConfigInspectArgs, parseDshConfigInspectReply, parseDshConfigOpenArgs, parseDshConfigOpenReply, parseDshConfigSendArgs, parseDshConfigSendReply, parseDshDispatchChangedEvent, parseDshDispatchUnwatchReply, parseDshDispatchWatchReply, parseDshObserveRequest, parseDshObserveReply, parseDshTimelineLocateReply, parseDshTimelineSummary, BOT_CAP_PERSONAL, parsePersonalHostRequest, parsePersonalHostReply, BOT_CAP_DSH_DISPATCH, BOT_CAP_KNOWLEDGE_HUB, BOT_CAP_KNOWLEDGE, BOT_CAP_SPACES, BOT_DSH_KNOWLEDGE, BOT_DSH_KNOWLEDGE_METHOD, knowledgeHostLeaseMethod, parseKnowledgeHostReply, parseKnowledgeHostRequest, BotError, botDshProofSigningBytes, parseBotDshChallenge, platformCanonicalJson, b64urlDecode, } from "@dsh-mobile/protocol";
+import { BOT_CAP_DSH_TIMELINE_READ, BOT_DSH_CONFIG, BOT_DSH_CONFIG_METHODS, BOT_DSH_OBSERVE, BOT_DSH_TIMELINE_ERROR_CODES, BOT_DSH_TIMELINE_LOCATE_METHOD, BOT_DSH_TIMELINE_METHOD, botDshConfigScopeDigest, botDshTimelineScopeDigest, isBotDshAccepted, isBotDshConfigMethod, parseDshConfigCatalogArgs, parseDshConfigInspectArgs, parseDshConfigInspectReply, parseDshConfigOpenArgs, parseDshConfigOpenReply, parseDshConfigSendArgs, parseDshConfigSendReply, parseDshDispatchChangedEvent, parseDshDispatchUnwatchReply, parseDshDispatchWatchReply, parseDshObserveRequest, parseDshObserveReply, parseDshTimelineLocateReply, parseDshTimelineSummary, parseDshWorkObserveRequest, parseDshWorkObserveReply, parseDshOriginalFilesArgs, parseDshOriginalFilesReply, BOT_CAP_PERSONAL, parsePersonalHostRequest, parsePersonalHostReply, BOT_CAP_DSH_DISPATCH, BOT_CAP_KNOWLEDGE_HUB, BOT_CAP_KNOWLEDGE, BOT_CAP_SPACES, BOT_DSH_KNOWLEDGE, BOT_DSH_KNOWLEDGE_METHOD, knowledgeHostLeaseMethod, parseKnowledgeHostReply, parseKnowledgeHostRequest, BotError, botDshProofSigningBytes, parseBotDshChallenge, platformCanonicalJson, b64urlDecode, } from "@dsh-mobile/protocol";
 import { isPersonalQueueActor } from "./personal-queue.js";
 import { nodeSha256Hex, nodeVerifyEd25519 } from "./admission.js";
 import { requestDshTask } from "./dsh-task-client.js";
+import { ordinaryStopIntent, RUN_STOP_UNAVAILABLE } from "./engine/stop-policy.js";
 import { candidateSchema, taskAction } from "./task-context.js";
 import { taskHash } from "@dsh-mobile/protocol/task-journal";
 const sha256Hex = (value) => createHash("sha256").update(value).digest("hex");
@@ -98,6 +99,7 @@ export function enforceableTaskActions(enabled, capabilities, reported, allowed 
 export class BotDshDispatch {
     options;
     #active = new Set();
+    #sessionStops = new WeakMap();
     get hasActiveOperation() { return this.#active.size > 0; }
     #probes = new Map();
     constructor(options) {
@@ -577,6 +579,21 @@ export class BotDshDispatch {
             return reply;
         }, queue, undefined, false, false, { route: parsed.bound.target.route, requestedCaps: ["dispatch/send"] });
     }
+    async originalFiles(session, hostId, args, signal) {
+        const files = parseDshOriginalFilesArgs(args);
+        if (!files || session.groupScope || !session.context.workLookup)
+            throw new BotError('permission/denied');
+        const revision = this.settings(session).revision;
+        const host = this.target(session, hostId, revision);
+        return this.withHost(session, host, revision, signal, async (client) => {
+            if (!client.config || !client.workDetail || client.configRoute !== 'ordinary')
+                throw new BotError('capability/unavailable');
+            const reply = parseDshOriginalFilesReply(await client.request('dispatch/inspect', { files }));
+            if (!reply)
+                throw new BotError('dsh/result-unknown');
+            return reply;
+        }, false, undefined, false, false, { route: 'ordinary', requestedCaps: ['dispatch/inspect'] });
+    }
     /** Pure read-only inspection & evidence pagination over `dispatch/config-v1`. */
     async configInspect(session, hostId, route, args, signal, queue = false) {
         const parsed = parseDshConfigInspectArgs(args);
@@ -691,7 +708,8 @@ export class BotDshDispatch {
                 }
                 observe = wantObserve && ws.observeAdvertised === true && !session.groupScope && !!session.scope.threadId;
                 const timelineSpaceId = wantTimeline ? this.resolveTimelineSpaceId(session) : undefined;
-                timeline = wantTimeline && ws.timelineAdvertised === true && typeof lease.payload.policyRevision === "number"
+                timeline = wantTimeline && (!wantObserve || (observe && ws.workObserveAdvertised === true))
+                    && ws.timelineAdvertised === true && typeof lease.payload.policyRevision === "number"
                     && !session.groupScope && !!session.scope.threadId && !!timelineSpaceId;
                 const configScopeDigest = configNegotiated && configLease ? botDshConfigScopeDigest({
                     leaseId: configLease.payload.leaseId,
@@ -769,12 +787,13 @@ export class BotDshDispatch {
             }
             const socket = ws;
             const timelinePolicyRevision = timeline && typeof lease.payload.policyRevision === "number" ? lease.payload.policyRevision : undefined;
-            return await run({ observe, timeline, config: configNegotiated,
+            const workObserve = observe && timeline && socket.workObserveAdvertised === true;
+            return await run({ observe, timeline, workObserve, workDetail: socket.workDetailAdvertised === true, config: configNegotiated,
                 ...(pair ? { configRoute: pair.configLease.payload.route } : {}),
                 ...(timelinePolicyRevision !== undefined ? { timelinePolicyRevision } : {}),
                 ...(configPolicyRevision !== undefined ? { configPolicyRevision } : {}),
                 request: async (method, args) => {
-                    if (method === 'coord/observe' && !observe)
+                    if (method === 'coord/observe' && (!observe || Object.hasOwn(args, 'work') && !workObserve))
                         throw new BotError('capability/unavailable');
                     if ((method === BOT_DSH_KNOWLEDGE_METHOD) !== !!knowledge)
                         throw new BotError("capability/unavailable");
@@ -1026,20 +1045,33 @@ export class BotDshDispatch {
         }
     }
     async observe(session, target, signal, allowed) {
+        return this.observeRequest(session, target, signal, allowed);
+    }
+    /** Upgrade only a read of an existing ordinary dispatch. Never retry after a denial. */
+    async observeWork(session, target, signal, allowed) {
+        return this.observeRequest(session, target, signal, allowed, target.workspaceId);
+    }
+    async observeRequest(session, target, signal, allowed, workspaceId) {
         const args = parseDshObserveRequest({ sessionId: target.sessionId, requestId: target.requestId });
         if (!args || session.groupScope || !Number.isSafeInteger(target.switchRevision))
             throw new BotError('permission/denied');
         const host = this.target(session, target.hostId, target.switchRevision);
         if (host.grantEpoch !== target.grantEpoch)
             throw new BotError('dsh/target-changed');
+        const spaceId = workspaceId && this.resolveTimelineSpaceId(session);
+        const extended = spaceId && parseDshWorkObserveRequest({ ...args, work: { workspaceId, spaceId,
+                botId: session.botId, threadId: session.scope.threadId, botGrantEpoch: session.scope.botGrantEpoch, switchRevision: target.switchRevision } });
         return this.withHost(session, host, target.switchRevision, signal, async (client) => {
             if (!client.observe)
                 return null;
-            const record = parseDshObserveReply(await client.request('coord/observe', { ...args }))?.records[0];
+            const record = client.workObserve && extended
+                ? parseDshWorkObserveReply(await client.request('coord/observe', client.workDetail
+                    ? { ...extended, work: { ...extended.work, detail: true } } : { ...extended }), client.workDetail)?.records[0]
+                : parseDshObserveReply(await client.request('coord/observe', { ...args }))?.records[0];
             if (!record || record.requestId !== args.requestId)
                 throw new BotError('dsh/result-unknown');
             return record;
-        }, false, allowed, true);
+        }, false, allowed, true, !!extended);
     }
     async readTimelineSummary(session, request, signal) {
         const timelineSpaceId = this.resolveTimelineSpaceId(session);
@@ -1476,21 +1508,39 @@ export class BotDshDispatch {
         const workspace = matches[0];
         if (request.action === "stop" && session?.running !== true)
             throw new BotError("dsh/target-changed", "The DSH session has no active turn");
+        // Bridge summaries may omit the run ID. A changed timestamp then invalidates the
+        // preview conservatively. An unchanged one still cannot prove atomic run identity.
+        const run = request.action === "stop" ? [session?.runId ?? null, session?.runId == null ? session?.updatedAt ?? null : null] : [];
         return { host, switchRevision, workspaceId: workspace?.workspaceId ?? null, workspaceName: workspace?.title ?? "Ungrouped",
-            targetDigest: taskHash([request, workspace?.path ?? null, workspace?.rawTitle ?? null, session?.title ?? null, session?.archived ?? false]),
+            targetDigest: taskHash([request, workspace?.path ?? null, workspace?.rawTitle ?? null, session?.title ?? null, session?.archived ?? false, ...run]),
             sessionId: session ? request.action === "create_and_send" ? null : request.sessionId : null,
             sessionName: session ? redactDshText(session.title, 160) || String(session.sessionId) : null };
     }
-    async prepare(session, request, signal, allowed) {
+    async prepare(session, request, signal, allowed, stopText) {
+        const stop = request.action === "stop";
+        if (stop && (ordinaryStopIntent(stopText ?? "", request) !== "session"
+            || Object.keys(request).some(key => !["action", "hostId", "sessionId"].includes(key)))) {
+            throw new BotError("capability/unavailable", RUN_STOP_UNAVAILABLE);
+        }
         const { revision } = this.settings(session);
         const host = this.target(session, request.hostId, revision);
-        return this.withHost(session, host, revision, signal, client => this.resolveTarget(client, request, host, revision), false, allowed);
+        const target = await this.withHost(session, host, revision, signal, client => this.resolveTarget(client, request, host, revision), false, allowed);
+        if (stop)
+            this.#sessionStops.set(target, { session, signal });
+        return target;
     }
     async execute(session, request, target, signal, consumeApproval, allowed, onCreated, sendRequestId) {
         if (sendRequestId !== undefined && !/^bot_[0-9a-f]{32}$/.test(sendRequestId))
             throw new BotError("protocol/args-invalid");
         if (target.host.hostId !== request.hostId)
             throw new BotError("dsh/target-changed");
+        // Only the in-turn preview bound to the user's words may reach the session-only Bridge method.
+        if (request.action === "stop") {
+            const preview = this.#sessionStops.get(target);
+            if (!preview || preview.session !== session || preview.signal !== signal)
+                throw new BotError("permission/denied");
+            this.#sessionStops.delete(target);
+        }
         return this.withHost(session, target.host, target.switchRevision, signal, async (client) => {
             const live = await this.resolveTarget(client, request, target.host, target.switchRevision);
             if (live.targetDigest !== target.targetDigest || live.workspaceId !== target.workspaceId || live.workspaceName !== target.workspaceName
@@ -1503,7 +1553,7 @@ export class BotDshDispatch {
                 const result = row(await client.request("session/stop", { sessionId: request.sessionId }));
                 if (result.accepted !== true)
                     throw new BotError("dsh/result-unknown");
-                return { stopped: true, sessionId: request.sessionId };
+                return { accepted: true, sessionId: request.sessionId };
             }
             const association = (sessionId) => ({ hostId: target.host.hostId,
                 hostName: redactDshText(target.host.displayAlias ?? target.host.displayName, 160) || target.host.hostId,

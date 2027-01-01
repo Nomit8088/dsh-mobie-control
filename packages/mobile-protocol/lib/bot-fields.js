@@ -10,6 +10,7 @@ export function actionOf(value) {
     const field = Object.getOwnPropertyDescriptor(value, "action");
     return field?.enumerable ? field.value : undefined;
 }
+export const ID_TOKEN_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 export const literal = (expected) => (value) => value === expected;
 export const bool = (value) => typeof value === "boolean";
 export const positiveInt = (value) => typeof value === "number" && platformInteger(value) && value > 0;

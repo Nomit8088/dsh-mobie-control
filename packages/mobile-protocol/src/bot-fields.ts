@@ -12,6 +12,7 @@ export function actionOf(value: unknown): unknown {
   return field?.enumerable ? field.value : undefined;
 }
 
+export const ID_TOKEN_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 export const literal = <T extends string | number | boolean>(expected: T) => (value: unknown): value is T => value === expected;
 export const bool = (value: unknown): value is boolean => typeof value === "boolean";
 export const positiveInt = (value: unknown): value is number => typeof value === "number" && platformInteger(value) && value > 0;

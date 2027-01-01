@@ -6,11 +6,11 @@ export declare const gitlabReadActionSchema: z.ZodDiscriminatedUnion<readonly [z
     limit: z.ZodOptional<z.ZodNumber>;
     action: z.ZodLiteral<"search">;
     scope: z.ZodEnum<{
-        blobs: "blobs";
         issues: "issues";
         projects: "projects";
         merge_requests: "merge_requests";
         commits: "commits";
+        blobs: "blobs";
     }>;
     query: z.ZodString;
     projectId: z.ZodOptional<z.ZodUnion<readonly [z.ZodNumber, z.ZodString, z.ZodString]>>;
@@ -174,11 +174,11 @@ export declare const gitlabActionSchema: z.ZodDiscriminatedUnion<[z.ZodObject<{
     limit: z.ZodOptional<z.ZodNumber>;
     action: z.ZodLiteral<"search">;
     scope: z.ZodEnum<{
-        blobs: "blobs";
         issues: "issues";
         projects: "projects";
         merge_requests: "merge_requests";
         commits: "commits";
+        blobs: "blobs";
     }>;
     query: z.ZodString;
     projectId: z.ZodOptional<z.ZodUnion<readonly [z.ZodNumber, z.ZodString, z.ZodString]>>;
@@ -345,11 +345,11 @@ export declare const gitlabReadToolInputSchema: z.ZodObject<{
         limit: z.ZodOptional<z.ZodNumber>;
         action: z.ZodLiteral<"search">;
         scope: z.ZodEnum<{
-            blobs: "blobs";
             issues: "issues";
             projects: "projects";
             merge_requests: "merge_requests";
             commits: "commits";
+            blobs: "blobs";
         }>;
         query: z.ZodString;
         projectId: z.ZodOptional<z.ZodUnion<readonly [z.ZodNumber, z.ZodString, z.ZodString]>>;
@@ -545,11 +545,11 @@ export declare function createGitLabReadModelInputSchema(instanceIds: readonly [
         }>>;
         projectId: z.ZodOptional<z.ZodUnion<readonly [z.ZodNumber, z.ZodString]>>;
         scope: z.ZodOptional<z.ZodEnum<{
-            blobs: "blobs";
             issues: "issues";
             projects: "projects";
             merge_requests: "merge_requests";
             commits: "commits";
+            blobs: "blobs";
         }>>;
         query: z.ZodOptional<z.ZodString>;
         path: z.ZodOptional<z.ZodString>;
@@ -610,9 +610,9 @@ export declare const gitlabResultSchema: z.ZodObject<{
             file: "file";
             commit: "commit";
             branch: "branch";
+            merge_request: "merge_request";
             issue: "issue";
             tree_entry: "tree_entry";
-            merge_request: "merge_request";
             pipeline: "pipeline";
             job: "job";
             note: "note";

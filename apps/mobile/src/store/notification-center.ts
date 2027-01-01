@@ -185,7 +185,7 @@ const KIND_LABELS: Readonly<Record<NotificationKind, string>> = Object.freeze({
   "bot/schedule-fired": "定时简报",
   "bot/task-milestone": "任务进展",
   "bot/task-attention": "任务需要关注",
-  "bot/task-result": "任务已完成",
+  "bot/task-result": "任务有新结果",
   "bot/group-message": "群聊新消息",
   "bot/group-mention": "有人 @ 了你",
   "bot/group-confirm-request": "待确认操作",

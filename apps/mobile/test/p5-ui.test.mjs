@@ -119,6 +119,7 @@ test("T09/T13 只有已协商且无空间路由的新连接首次加载主机授
   const active = { context, connectionState: "connected", tasks: createEmptyBotTasksState(), messages: [], pendingConfirmations: [] };
   const spacesSnapshot = { items: [], turnRoutes: {}, threadRoutes: {} };
   const gate = mount("Gate", `export function Gate() { ${body} return { coordTopics, currentTopics }; }`, {
+    privateDispatchSnap: null,
     useSyncExternalStore: (_, get) => get(), useMemo: fn => fn(), useEffect: fn => fn(), useState: () => [null],
     botStore: { getSnapshot: () => ({ active }), spaces: { sendTarget: noop }, coordCenter: { getSnapshot: () => null },
       isCurrentDshConnection: () => true, supportsCoordTopics: () => !!active.dshAccess?.hosts.size,

@@ -105,6 +105,25 @@ function makeService(files, events, options = {}) {
 
 const SCOPE = { deviceId: "d1", bindingId: "b1" };
 
+test("W0 S009/S011/S018/S038/S039 identical declarations on two hosts do not pin bytes or permission", async () => {
+  const log = [presentedEvent(3, [{ path: "sales.csv" }])];
+  const a = { version: "v1", bytes: Buffer.from("east") }, b = { version: "v1", bytes: Buffer.from("all") };
+  const host = file => makeService(new Map([[`${WORKSPACE}\\sales.csv`, file]]), log);
+  const mac = host(a), win = host(b), args = { sessionId: "s_1", target: { seq: 3, index: 0 }, expectedVersion: "v1" };
+  for (const [service, expected] of [[mac, "east"], [win, "all"]]) {
+    const read = await service.read(SCOPE, "conn", args);
+    assert.equal(Buffer.from(read.data, "base64").toString(), expected);
+    assert.equal(read.eof, true);
+  }
+  Object.assign(a, { version: "v2", bytes: Buffer.from("new") });
+  assert.equal((await mac.stat(SCOPE, args)).modified, true);
+  await assert.rejects(mac.read(SCOPE, "conn", args), { code: "file/conflict" });
+  const readBytes = win.fs.readByteRange;
+  let allowed = true;
+  win.fs.readByteRange = async (...input) => { const bytes = await readBytes(...input); allowed = false; return bytes; };
+  await assert.rejects(win.read({ ...SCOPE, authorize() { if (!allowed) throw Error("revoked"); } }, "conn", args), /revoked/);
+});
+
 test("stat uses the exact history cut and original file index", async () => {
   const pageRequests = [];
   const service = makeService(

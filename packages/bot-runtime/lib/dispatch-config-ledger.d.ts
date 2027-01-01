@@ -1,5 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
-import { type BotDispatchReceiptMeta, type BotDispatchReceiptMilestone, type BotPrivateSource, type BotPrivateTopic, type DispatchActualCall, type DispatchDelivery, type DispatchHumanSource, type DispatchModelChoice, type DispatchOptionPage, type DispatchPreview, type DispatchTarget, type DispatchTaskResult, type DispatchWireProgress, type DispatchWireTask } from "@dsh-mobile/protocol";
+import { type BotAuthEpoch, type BotDispatchReceiptMeta, type BotDispatchReceiptMilestone, type BotPrivateSource, type BotPrivateTopic, type DispatchActualCall, type DispatchDelivery, type DispatchHumanSource, type DispatchModelChoice, type DispatchOptionPage, type DispatchPreview, type DispatchTarget, type DispatchTaskResult, type DispatchWireProgress, type DispatchWireTask } from "@dsh-mobile/protocol";
+import type { CoordBinding } from "./coord-ledger.ts";
 declare const randomSendReqId: () => string;
 declare const randomId: (prefix: string) => string;
 export interface DispatchOwner {
@@ -15,12 +16,21 @@ export interface StoredOrigin {
     originRef: string;
     owner: string;
     topic: BotPrivateTopic;
-    kind: "message" | "pending" | "direct" | "recheck";
+    kind: "message" | "pending" | "direct" | "recheck" | "work";
+    /** Original authorization remains required even after this preview is claimed. */
+    workSource?: {
+        dispatchId: string;
+        attemptId: string;
+        bindingDigest: string;
+    };
     source: BotPrivateSource;
     humanSource?: DispatchHumanSource;
     instruction: string;
     instructionDigest: string;
     pendingConfirmId?: string;
+    pendingBindingDigest?: string;
+    /** Local only. Claiming consumes the pending row, but its grant still protects the instruction. */
+    pendingGrant?: CoordBinding;
     replaceItemId?: string;
     replaceQueueRevision?: number;
     recheckDispatchId?: string;
@@ -37,8 +47,13 @@ export interface StoredOrigin {
 }
 export interface StoredPreview {
     preview: DispatchPreview;
+    /** A restricted original-operation card cannot be converted to an adjustable dispatch. */
+    originalWork?: true;
+    /** Local integrity check for presentation fields outside the protocol binding. */
+    previewDigest?: string;
     owner: string;
     topic: BotPrivateTopic;
+    authEpoch?: Pick<BotAuthEpoch, "account" | "node" | "botGrant">;
     grantEpoch: number;
     policyRevision: number;
     switchRevision: number;
@@ -82,6 +97,7 @@ export interface StoredIntent {
     actualTruncated: boolean;
     verification: "pending" | "matched" | "mismatch" | "unknown";
     delivery: DispatchDelivery;
+    recoveredDelivery?: boolean;
     result: DispatchTaskResult;
     taskId?: string;
     runId?: string;
@@ -96,8 +112,11 @@ export interface StoredIntent {
     sourceRevision: number;
     revision: number;
     freshness: "current" | "stale" | "offline";
+    inspectRevision?: number;
+    inspectObservedAt?: number;
     verifiedAt?: number;
     progress?: DispatchWireProgress;
+    filesReported?: boolean;
     files: StoredFileCoord[];
     humanSource?: DispatchHumanSource;
     queueRevision?: number;
@@ -122,6 +141,7 @@ export type StoredLookupRef = {
     originRef: string;
     previewId?: string;
 };
+export declare function currentDispatchFiles(intent: StoredIntent): StoredFileCoord[];
 export declare class DispatchConfigLedger {
     private readonly db;
     private readonly runInTx?;
@@ -159,7 +179,8 @@ export declare class DispatchConfigLedger {
     getPreview(owner: DispatchOwner, previewId: string): StoredPreview | null;
     getPreviewByConfirmId(owner: DispatchOwner, confirmId: string): StoredPreview | null;
     getLatestPendingPreview(owner: DispatchOwner, topic: BotPrivateTopic, now: number): StoredPreview | null;
-    cancelPendingPreviewsForTopic(owner: DispatchOwner, topic: BotPrivateTopic, now: number): number;
+    pendingWorkPreviews(owner: DispatchOwner, threadId: string, now: number, previewId?: string): StoredPreview[];
+    cancelPendingPreviewsForTopic(owner: DispatchOwner, topic: BotPrivateTopic, now: number, canReplace: (entry: StoredPreview) => boolean): number;
     revisePreview(owner: DispatchOwner, topic: BotPrivateTopic, previewId: string, operationId: string, argsDigest: string, expectedRevision: number, now: number, updater: (current: StoredPreview) => StoredPreview): StoredPreview;
     /**
      * Single atomic claim transaction shared across ordinary, plan, detached, and personal entries.
@@ -200,10 +221,32 @@ export declare class DispatchConfigLedger {
         attemptId?: string;
     };
     bindSessionAtomic(owner: DispatchOwner, dispatchId: string, sessionId: string, boundConfigRevision: string, now: number): StoredIntent;
-    updateIntentPhase(owner: DispatchOwner, dispatchId: string, patch: Partial<Pick<StoredIntent, "delivery" | "result" | "applied" | "actual" | "actualTruncated" | "verification" | "runId" | "taskId" | "evidenceRef" | "reasonCode" | "freshness" | "verifiedAt" | "progress" | "files" | "queueItemId" | "queueRevision" | "boundSessionId" | "boundConfigRevision">>, now: number): StoredIntent;
+    updateIntentPhase(owner: DispatchOwner, dispatchId: string, patch: Partial<Pick<StoredIntent, "delivery" | "result" | "applied" | "actual" | "actualTruncated" | "verification" | "runId" | "taskId" | "evidenceRef" | "reasonCode" | "freshness" | "inspectRevision" | "verifiedAt" | "progress" | "filesReported" | "files" | "queueItemId" | "queueRevision" | "boundSessionId" | "boundConfigRevision">>, now: number): StoredIntent;
     getIntentByDispatch(owner: DispatchOwner, dispatchId: string): StoredIntent | null;
     getIntentByIds(owner: DispatchOwner, dispatchId: string, attemptId: string): StoredIntent | null;
     listTasksForTopic(owner: DispatchOwner, topic: BotPrivateTopic, limit?: number): StoredIntent[];
+    hasTopicIntents(owner: DispatchOwner, threadId: string): boolean;
+    /** A later send on the same session invalidates the selected edition even if it already finished. */
+    superseded(intent: StoredIntent, exceptDispatchId?: string): boolean;
+    /** A purged topic can retain occupancy for recovery. Only a claimed original and preview make it visible. */
+    workPage(owner: DispatchOwner, threadId: string, cursor?: string, dispatchId?: string): {
+        nextCursor?: string | undefined;
+        partial: boolean;
+        entries: {
+            intent: StoredIntent;
+            entry: StoredPreview;
+            origin: StoredOrigin;
+        }[];
+    };
+    /** An operational guard must not page through the presentation history. */
+    unsettled(owner: DispatchOwner, topic: BotPrivateTopic, target?: Pick<DispatchTarget, "hostId"> & {
+        workspaceId?: string;
+        sessionId?: string;
+    }): StoredIntent | undefined;
+    unsettledForTopic(owner: DispatchOwner, topic: BotPrivateTopic, target?: Pick<DispatchTarget, "hostId"> & {
+        workspaceId?: string;
+        sessionId?: string;
+    }, includeRecovered?: boolean): StoredIntent[];
     isOccupiedForPlan(planItemId: string): boolean;
     isSessionOccupiedByOther(hostId: string, sessionId: string, dispatchId?: string): boolean;
     acquireExecutionOccupancy(owner: DispatchOwner, dispatchId: string, attemptId: string, hostId: string, workspaceId: string, sessionId: string, phase: string, now: number): boolean;
@@ -212,7 +255,7 @@ export declare class DispatchConfigLedger {
     hasPreviewForConfirm(confirmId: string): boolean;
     purge(botId: string | null, accountId: string, nodeId?: string, threadId?: string): void;
     /** Atomically claim a follow-up receipt milestone so watch + poll + restart never duplicate messages/pushes. */
-    claimReceiptMilestoneAtomic(owner: DispatchOwner, dispatchId: string, milestone: BotDispatchReceiptMilestone, messageId: string, meta: BotDispatchReceiptMeta, now: number): {
+    claimReceiptMilestoneAtomic(owner: DispatchOwner, dispatchId: string, milestone: BotDispatchReceiptMilestone, messageId: string, meta: BotDispatchReceiptMeta, now: number, expectedRevision: number): {
         claimed: boolean;
         intent: StoredIntent;
     } | null;

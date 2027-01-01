@@ -35,6 +35,7 @@ export interface MailFolderInfo {
 
 export interface MailMessageSummary {
   readonly uid: number;
+  readonly uidValidity?: number;
   readonly folder: string;
   readonly subject: string;
   readonly from: string;
@@ -45,7 +46,6 @@ export interface MailMessageSummary {
 }
 
 export interface MailMessageDetail extends MailMessageSummary {
-  readonly uidValidity?: number;
   readonly cc: string;
   readonly messageId: string;
   readonly body: string;
@@ -328,7 +328,7 @@ function splitHeaderAndBody(raw: Buffer): { headers: Map<string, string>; body: 
   };
 }
 
-export function extractMimeContent(raw: Buffer): {
+export function extractMimeContent(raw: Buffer, requireComplete = false): {
   headers: Map<string, string>;
   text: string;
   attachments: string[];
@@ -338,6 +338,7 @@ export function extractMimeContent(raw: Buffer): {
   let htmlText = "";
 
   function walk(partBuf: Buffer, depth: number) {
+    if (requireComplete && depth > 6) throw new MailClientError('protocol', 'Incomplete MIME body');
     if (depth > 6) return;
     const { headers, body } = splitHeaderAndBody(partBuf);
     const contentType = headers.get("content-type") ?? "text/plain; charset=utf-8";
@@ -355,6 +356,7 @@ export function extractMimeContent(raw: Buffer): {
 
     if (mimeType.startsWith("multipart/")) {
       const boundary = headerParam(contentType, "boundary");
+      if (requireComplete && !boundary) throw new MailClientError('protocol', 'Missing MIME boundary');
       if (!boundary) return;
       const delim = Buffer.from(`--${boundary}`, "latin1");
       let offset = body.indexOf(delim);
@@ -376,11 +378,17 @@ export function extractMimeContent(raw: Buffer): {
         }
         offset = nextOffset;
       }
+      if (requireComplete && (offset < 0 || !body.subarray(offset + delim.length, offset + delim.length + 2).equals(Buffer.from('--')))) {
+        throw new MailClientError('protocol', 'Incomplete MIME body');
+      }
       return;
     }
 
     const charset = headerParam(contentType, "charset");
     const transferEncoding = headers.get("content-transfer-encoding");
+    if (requireComplete && (mimeType === 'text/plain' && plainText || mimeType === 'text/html' && htmlText)) {
+      throw new MailClientError('protocol', 'Ambiguous MIME body');
+    }
     if (mimeType === "text/plain" && !plainText) {
       plainText = decodePartBody(body, transferEncoding, charset).trim();
     } else if (mimeType === "text/html" && !htmlText) {
@@ -650,17 +658,26 @@ function parseListResponse(untagged: readonly ImapLineRecord[]): MailFolderInfo[
   return folders;
 }
 
-function parseSearchUids(untagged: readonly ImapLineRecord[]): number[] {
+function parseSearchUids(untagged: readonly ImapLineRecord[], strict = false): number[] {
   const uids: number[] = [];
+  let seen = false;
   for (const rec of untagged) {
     const m = /^\*\s+SEARCH(?:\s+(.*))?$/iu.exec(rec.line);
+    if (m) seen = true;
     if (!m?.[1]) continue;
     for (const part of m[1].trim().split(/\s+/u)) {
       const n = Number.parseInt(part, 10);
+      if (strict && (!/^[1-9]\d*$/u.test(part) || n > 0xffffffff)) throw new MailClientError('protocol', 'Invalid search result');
       if (Number.isSafeInteger(n) && n > 0) uids.push(n);
     }
   }
+  if (strict && !seen) throw new MailClientError('protocol', 'Missing search result');
   return uids;
+}
+
+function folderVersion(records: readonly ImapLineRecord[]) {
+  const match = records.map(u => /\[UIDVALIDITY\s+(\d+)\]/iu.exec(u.line)).find(Boolean);
+  return match ? Number.parseInt(match[1]!, 10) : undefined;
 }
 
 function parseFetchHeaderRecord(rec: ImapLineRecord, folder: string): MailMessageSummary | null {
@@ -817,12 +834,13 @@ export class BotMailClient {
     }
   }
 
-  async #resolveRawFolder(imap: ImapSession, folder: string | undefined, deadlineMs: number): Promise<{ rawName: string; displayName: string }> {
+  async #resolveRawFolder(imap: ImapSession, folder: string | undefined, deadlineMs: number, exact = false): Promise<{ rawName: string; displayName: string }> {
     const requested = (folder ?? "INBOX").trim();
     if (!requested || /^inbox$/iu.test(requested)) return { rawName: "INBOX", displayName: "INBOX" };
     if (/[\r\n\0]/u.test(requested) || requested.length > 128) {
       throw new MailClientError("invalid-input", "Invalid mailbox folder name");
     }
+    if (exact) return { rawName: encodeImapUtf7(requested), displayName: requested };
     const listRes = await imap.command('LIST "" "*"', deadlineMs);
     if (listRes.status === "OK") {
       const folders = parseListResponse(listRes.untagged);
@@ -865,7 +883,7 @@ export class BotMailClient {
 
   async searchMessages(
     creds: MailCredentials,
-    params: { readonly query: string; readonly folder?: string; readonly limit?: number },
+    params: { readonly query: string; readonly folder?: string; readonly limit?: number; verifyComplete?: () => void },
     signal?: AbortSignal,
   ): Promise<readonly MailMessageSummary[]> {
     const query = params.query.trim();
@@ -874,28 +892,44 @@ export class BotMailClient {
     }
     const limit = Math.min(Math.max(1, params.limit ?? 10), 20);
     return this.#withImap(creds, signal, async (imap, deadlineMs) => {
-      const folder = await this.#resolveRawFolder(imap, params.folder, deadlineMs);
+      const strict = !!params.verifyComplete;
+      const folder = await this.#resolveRawFolder(imap, params.folder, deadlineMs, strict);
+      params.verifyComplete?.();
       const sel = await imap.command(`EXAMINE ${imapQuote(folder.rawName)}`, deadlineMs);
       if (sel.status !== "OK") throw new MailClientError("protocol", `Unable to open folder ${folder.displayName}`);
 
+      params.verifyComplete?.();
       let matchedUids: number[] = [];
       const isAscii = /^[\x20-\x7e]+$/u.test(query);
       if (isAscii) {
         const q = imapQuote(query);
         let searchRes = await imap.command(`UID SEARCH OR OR SUBJECT ${q} FROM ${q} TEXT ${q}`, deadlineMs);
-        if (searchRes.status !== "OK") {
+        if (!strict && searchRes.status !== "OK") {
           searchRes = await imap.command(`UID SEARCH TEXT ${q}`, deadlineMs);
         }
+        if (strict && searchRes.status !== 'OK') throw new MailClientError('protocol', 'Search unavailable');
         if (searchRes.status === "OK") {
-          matchedUids = parseSearchUids(searchRes.untagged);
+          matchedUids = parseSearchUids(searchRes.untagged, strict);
         }
       } else {
         // Try UTF-8 literal search first; Chinese IMAP servers often fall back to header scan.
         const qBuf = Buffer.from(query, "utf8");
         const searchRes = await imap.commandWithLiteral("UID SEARCH CHARSET UTF-8 SUBJECT", qBuf, "", deadlineMs);
+        if (strict && searchRes.status !== 'OK') throw new MailClientError('protocol', 'Search unavailable');
         if (searchRes.status === "OK") {
-          matchedUids = parseSearchUids(searchRes.untagged);
+          matchedUids = parseSearchUids(searchRes.untagged, strict);
         }
+      }
+
+      // A partial header scan or a vanished UID must never make a search look unique.
+      if (strict) {
+        if (!matchedUids.length) return [];
+        const uidValidity = folderVersion(sel.untagged);
+        if (!uidValidity || matchedUids.length > limit) throw new MailClientError('protocol', 'Incomplete search result');
+        params.verifyComplete?.();
+        const messages = await this.#fetchSummaries(imap, matchedUids, folder.displayName, deadlineMs);
+        if (messages.length !== matchedUids.length) throw new MailClientError('protocol', 'Missing search result');
+        return messages.map(message => ({ ...message, uidValidity }));
       }
 
       if (matchedUids.length > 0) {
@@ -938,20 +972,22 @@ export class BotMailClient {
 
   async readMessage(
     creds: MailCredentials,
-    params: { readonly uid: number; readonly folder?: string },
+    params: { readonly uid: number; readonly folder?: string; expectedUidValidity?: number; verifyComplete?: () => void },
     signal?: AbortSignal,
   ): Promise<MailMessageDetail> {
     if (!Number.isSafeInteger(params.uid) || params.uid <= 0) {
       throw new MailClientError("invalid-input", "Invalid email UID");
     }
     return this.#withImap(creds, signal, async (imap, deadlineMs) => {
-      const folder = await this.#resolveRawFolder(imap, params.folder, deadlineMs);
+      const folder = await this.#resolveRawFolder(imap, params.folder, deadlineMs, !!params.verifyComplete);
+      params.verifyComplete?.();
       const sel = await imap.command(`EXAMINE ${imapQuote(folder.rawName)}`, deadlineMs);
       if (sel.status !== "OK") throw new MailClientError("protocol", `Unable to open folder ${folder.displayName}`);
-      const uidValMatch = sel.untagged
-        .map(u => /\[UIDVALIDITY\s+(\d+)\]/iu.exec(u.line))
-        .find(Boolean);
-      const uidValidity = uidValMatch ? Number.parseInt(uidValMatch[1]!, 10) : undefined;
+      const uidValidity = folderVersion(sel.untagged);
+      if (params.verifyComplete && (!uidValidity || params.expectedUidValidity !== undefined && params.expectedUidValidity !== uidValidity)) {
+        throw new MailClientError('protocol', 'Mailbox version unavailable or changed');
+      }
+      params.verifyComplete?.();
       const fetchRes = await imap.command(
         `UID FETCH ${params.uid} (UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[]<0.${MAX_FETCH_BODY_BYTES}>)`,
         deadlineMs,
@@ -966,7 +1002,10 @@ export class BotMailClient {
       const size = sizeMatch ? Number.parseInt(sizeMatch[1]!, 10) : 0;
       const dateMatch = /\bINTERNALDATE\s+"([^"]*)"/iu.exec(rec.line);
       const rawBody = rec.literals[0] ?? Buffer.alloc(0);
-      const parsed = extractMimeContent(rawBody);
+      if (params.verifyComplete && (Number(/\bUID\s+(\d+)\b/iu.exec(rec.line)?.[1]) !== params.uid || size !== rawBody.length)) {
+        throw new MailClientError('protocol', 'Incomplete or mismatched email');
+      }
+      const parsed = extractMimeContent(rawBody, !!params.verifyComplete);
       const truncated = parsed.text.length > MAX_BODY_CHARS || size > MAX_FETCH_BODY_BYTES;
       const body = parsed.text.slice(0, MAX_BODY_CHARS);
 

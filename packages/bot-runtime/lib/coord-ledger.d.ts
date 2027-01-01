@@ -1,6 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { type BotCoordEvent, type BotCoordGoal, type BotCoordItem, type BotCoordPlanItem, type BotCoordRpcArgsMap, type BotDispatchDecision, type BotDispatchPending, type BotTaskPushKind } from "@dsh-mobile/protocol";
 import type { PendingAction } from "./pending-action.ts";
+import type { WorkNoticePreference } from "./work-notice.ts";
 import { CoordTopics, type TopicIntent } from "./coord-topics.ts";
 export interface CoordScope {
     nodeId: string;
@@ -16,6 +17,7 @@ export interface CoordBinding {
     accountEpoch: number;
     nodeEpoch: number;
     botGrantEpoch: number;
+    workspaceId?: string;
     personalEpoch?: string;
     sessionId?: string;
     loginSessionId?: string;
@@ -27,12 +29,18 @@ export interface CoordSource extends CoordScope {
     sourceMessageId: string;
     auth: CoordBinding;
     sourceRef?: string;
+    settlement?: import('./work-settlement.ts').OrdinaryRequirement;
+    workFollow?: WorkNoticePreference | 'quiet';
+    workSince?: number;
+    followRevision?: number;
 }
 export interface CoordRow extends CoordSource, BotCoordItem {
     goalId: string;
     sourceRevision: number;
     runId?: string;
     ended?: boolean;
+    configAttempt?: string;
+    recovered?: boolean;
     observation?: {
         sourceId: string;
         revision: number;
@@ -40,12 +48,13 @@ export interface CoordRow extends CoordSource, BotCoordItem {
         verifiedAt: number;
     };
 }
-export type CoordProbe = Pick<CoordRow, keyof CoordScope | 'itemId' | 'requestId' | 'auth' | 'route' | 'delivery' | 'revision' | 'sourceRevision' | 'runId' | 'observation' | 'ended'>;
+export type CoordProbe = Pick<CoordRow, keyof CoordScope | 'itemId' | 'requestId' | 'auth' | 'route' | 'delivery' | 'revision' | 'sourceRevision' | 'runId' | 'observation' | 'ended' | 'configAttempt' | 'recovered'>;
 export type CoordView = CoordScope & {
     visible: (row: CoordProbe) => boolean;
 };
 export interface CoordFact {
     observation?: CoordRow['observation'];
+    settlement?: CoordRow['settlement'];
     receipt?: BotCoordItem["receipt"];
     revision: number;
     kind: BotCoordEvent["kind"];
@@ -114,9 +123,28 @@ export declare class CoordLedger {
     claimed(confirmId: string, requestId: string): boolean;
     detached(turnId: string): boolean;
     isPendingReport(eventId: string): boolean;
+    claimWorkReport(report: Omit<Report, 'attempts' | 'status'>, silent?: boolean): boolean;
+    workReportCurrent(eventId: string): boolean;
+    settleWorkReport(eventId: string, status: 'work-sent' | 'suppressed' | 'revoke'): void;
+    stopFollowing(botId: string, now: number): void;
+    followedBots(): string[];
+    setFollowPreference(row: CoordRow, preference: NonNullable<CoordRow['workFollow']>, now: number): boolean;
     private readonly cursors;
     following(s: Pick<CoordScope, 'accountId' | 'botId'>): CoordProbe[];
     find(source: CoordSource): CoordRow | undefined;
+    trackInline(scope: CoordScope, auth: CoordBinding, requestId: string, phase: "sending" | "created" | "accepted" | "unknown", sessionId?: string): void;
+    unsettled(scope: Omit<CoordScope, "spaceId">, target?: {
+        hostId: string;
+        workspaceId?: string;
+        sessionId?: string;
+    }): CoordProbe | undefined;
+    /** Two matches are sufficient to require the user to disambiguate. */
+    unsettledForTopic(scope: Omit<CoordScope, "spaceId">, target?: {
+        hostId: string;
+        workspaceId?: string;
+        sessionId?: string;
+    }, includeRecovered?: boolean): CoordProbe[];
+    bindConfigAttempt(confirmId: string, attemptId: string, requestId: string): void;
     /** Only a pre-write intent may establish provenance. Never infer a new association from a later receipt. */
     start(source: CoordSource, fact: CoordFact, longTerm?: TopicIntent): string;
     /** Create one goal with several independent source requests. A cycle or duplicate dependency is rejected atomically. */
@@ -149,6 +177,8 @@ export declare class CoordLedger {
         sourceRevision: number;
         runId?: string;
         ended?: boolean;
+        configAttempt?: string;
+        recovered?: boolean;
         observation?: {
             sourceId: string;
             revision: number;
@@ -160,6 +190,10 @@ export declare class CoordLedger {
         sourceMessageId: string;
         auth: CoordBinding;
         sourceRef?: string;
+        settlement?: import("./work-settlement.ts").OrdinaryRequirement;
+        workFollow?: WorkNoticePreference | "quiet";
+        workSince?: number;
+        followRevision?: number;
         nodeId: string;
         botId: string;
         accountId: string;
@@ -199,8 +233,14 @@ export declare class CoordLedger {
     due(now: number): Report[];
     report(r: Report, status: string, nextAt: number): boolean;
     revalidate(now: number, allowed: (row: CoordRow) => boolean): void;
-    detach(scope: CoordScope, auth: CoordBinding, action: PendingAction, settle: () => void, longTerm?: TopicIntent): void;
+    detach(scope: CoordScope, auth: CoordBinding, action: PendingAction, settle: () => void, longTerm?: TopicIntent, workFollow?: CoordSource['workFollow']): void;
     private pending;
+    /** Read only the original, unclaimed dispatch. Never sweep, claim or project the stored instructions. */
+    workPending(row: CoordRow, now: number, verify: (action: PendingAction) => boolean): {
+        confirmId: string;
+        revision: number;
+        expiresAt: number;
+    } | undefined;
     private change;
     sweep(now: number, restart?: boolean): void;
     invalidate(itemId: string, now: number): void;
@@ -216,7 +256,8 @@ export declare class CoordLedger {
             state: "claimed" | "denied";
         };
     };
-    finish(confirmId: string, state: "unknown" | "settled" | "invalidated", now: number, itemId?: string): void;
+    finish(confirmId: string, state: "unknown" | "settled" | "invalidated", now: number, itemId?: string, settlement?: CoordRow['settlement'], plan?: readonly [string, string]): void;
+    private registerIndependentItem;
     /**
      * Read an active pending coord dispatch (ordinary or plan item) for CET-055 preview creation.
      * Strictly checks scope ownership, checksum integrity, pending state, and expiry.
@@ -228,6 +269,7 @@ export declare class CoordLedger {
         threadId: string;
     }, confirmId: string, now: number): {
         confirmId: string;
+        auth: CoordBinding;
         source: {
             threadId: string;
             requestId: string;
@@ -263,7 +305,7 @@ export declare class CoordLedger {
     get(view: CoordView, goalId: string, now: number): {
         goal: BotCoordGoal;
         items: {
-            freshness: "offline" | "current" | "stale";
+            freshness: "offline" | "stale" | "current";
             revision: number;
             updatedAt: number;
             receipt?: import("@dsh-mobile/protocol").BotDshDispatchReceipt | undefined;

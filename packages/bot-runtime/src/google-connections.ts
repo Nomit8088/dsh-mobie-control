@@ -32,6 +32,7 @@ import {
   googleScopeLabels,
   googleScopesForPolicy,
   type GoogleCalendarEventMeta,
+  type GoogleCalendarRange,
   type GoogleDriveFileMeta,
   type GoogleOAuthTokens,
 } from "./google-api.ts";
@@ -833,7 +834,7 @@ export class BotGoogleConnections {
     actor: BotConnectorActor,
     input: BotGoogleToolRequest,
     assertAccess: () => void,
-    options: BotConnectorExecutionOptions = {},
+    options: BotConnectorExecutionOptions & { range?: GoogleCalendarRange; requireComplete?: boolean } = {},
   ) {
     const request = { ...input };
     const readOnly = isReadAction(request.action);
@@ -924,14 +925,14 @@ export class BotGoogleConnections {
           request.service,
           request.query,
           signal,
-          driveAllowedIds ? { driveAllowedIds } : undefined,
+          { driveAllowedIds, range: options.range, requireComplete: options.requireComplete, checkAccess: checkGrant },
         );
         case "read": return this.#api.read(
           record.accessToken,
           request.service,
           request.id,
           signal,
-          driveAllowedIds ? { driveAllowedIds } : undefined,
+          { driveAllowedIds, requireBody: options.requireComplete },
         );
         case "send": return this.#api.sendMail(record.accessToken, request, signal);
         case "create_draft": return this.#api.createDraft(record.accessToken, request, signal);

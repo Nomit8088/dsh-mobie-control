@@ -22,6 +22,7 @@ export interface ConnectorDestination {
     readonly intranet: boolean;
 }
 export interface ConnectorHttpInput {
+    readonly onPage?: (headers: Readonly<Record<string, string | string[] | undefined>>) => void;
     readonly method?: "GET" | "POST" | "PUT";
     readonly segments: readonly string[];
     readonly query?: Readonly<Record<string, string | number | boolean>>;

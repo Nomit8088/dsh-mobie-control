@@ -93,6 +93,7 @@ import {
   type BotThreadSuggestion,
   type BotThreadUpdateArgs,
   isBotCoordTopicId,
+  isOwnedBotThreadId,
   isBotThreadSuggestion,
   isBotThreadsContext,
   parseBotThreadClearArgs,
@@ -258,6 +259,7 @@ export interface BotTurnSendArgs {
   readonly requestId: string;
   readonly text: string;
   readonly threadId?: string;
+  readonly workContext?: BotWorkContext;
   readonly attachments?: readonly BotAttachmentRef[];
   readonly modelOverride?: string;
   /**
@@ -396,12 +398,19 @@ import {
 } from "./bot-dispatch-config.ts";
 import { BOT_CAP_COORD_PLAN, BOT_CAP_COORD_TOPICS, BOT_CAP_COORD_VIEW, BOT_CAP_PENDING_DISPATCH, BOT_CAP_TASK_PUSH, BOT_COORD_RPC_METHODS, isBotCoordChanged,
   isBotCoordMethod, parseBotCoordRpcArgs, type BotCoordChanged, type BotCoordRpcArgsMap } from "./bot-coord.ts";
+import { ID_TOKEN_RE } from "./bot-fields.ts";
+import { acceptsBotToolTrace, parseBotToolTraceArgs, type BotToolTraceArgs } from "./bot-tool-trace.ts";
+import { BOT_CAP_WORK_LOOKUP, isBotWorkThread, parseBotWorkContext, parseBotWorkLookupArgs, parseBotWorkViewFrame, parseBotWorkEntryArgs, type BotWorkEntryArgs,
+  type BotWorkContext, type BotWorkLookupArgs, type BotWorkViewFrame } from "./bot-work.ts";
 import { BOT_CAP_SPACES, BOT_SPACE_RPC_METHODS, isBotSpaceId, isBotSpaceRpcMethod, isBotTurnSpaceRoute, parseBotSpaceRpcArgs, type BotSpaceRpcArgsMap, type BotTurnSpaceRoute } from "./bot-spaces.ts";
 import { BOT_CAP_KNOWLEDGE, BOT_CAP_KNOWLEDGE_HUB, BOT_KNOWLEDGE_RPC_METHODS, isBotKnowledgeRpcMethod, parseBotKnowledgeRpcArgs, type BotKnowledgeRpcArgsMap } from "./bot-knowledge.ts";
 import { BOT_CAP_TASKS, BOT_CAP_TASKS_VIEW, BOT_CAP_TASK_INTERACTIONS, BOT_CAP_TASK_FILES, BOT_CAP_TASK_FILE_REFS, BOT_CAP_TASK_QUEUE, BOT_CAP_TASKS_EXECUTE, BOT_CAP_TASK_ANCHORS, BOT_CAP_TASK_COMMAND_READ, TASK_RPC_METHODS, isTaskRpcMethod, checkTaskArgs, type TaskRpcArgsMap } from "./bot-tasks.ts";
 
 export interface BotRpcArgsMap extends BotGroupRpcArgsMap, TaskRpcArgsMap, BotRouteRpcArgsMap, BotCoordRpcArgsMap, BotSpaceRpcArgsMap, BotKnowledgeRpcArgsMap, Omit<BotPrivateRpcArgsMap, "bot/private/lookup">, BotDispatchConfigRpcArgsMap {
   "bot/private/lookup": BotPrivateLookupArgs | BotDispatchLookupArgs;
+  "bot/private/toolTrace": BotToolTraceArgs;
+  "bot/work/lookup": BotWorkLookupArgs;
+  "bot/work/entry": BotWorkEntryArgs;
   "bot/turn/send": BotTurnSendArgs;
   "bot/turn/cancel": BotTurnCancelArgs;
   "bot/turn/subscribe": BotTurnSubscribeArgs;
@@ -464,6 +473,9 @@ export const BOT_RPC_METHODS: readonly BotRpcMethod[] = [
   ...BOT_COORD_RPC_METHODS,
   ...BOT_PRIVATE_RPC_METHODS,
   ...BOT_DISPATCH_CONFIG_RPC_METHODS,
+  "bot/private/toolTrace",
+  "bot/work/lookup",
+  "bot/work/entry",
   "bot/turn/send",
   "bot/turn/cancel",
   "bot/turn/subscribe",
@@ -643,6 +655,7 @@ export type BotPushFrame =
   | BotCoordChanged
   | BotPrivateChanged
   | BotConnectorChangedFrame
+  | { readonly t: 'bot/gitlab/project-changed' }
   | BotDispatchTaskChanged
   | BotDispatchPreviewChanged
   | BotTurnStartedFrame
@@ -667,6 +680,7 @@ export type BotServerFrame =
   | BotAcceptedFrame
   | BotRejectedFrame
   | BotResFrame
+  | BotWorkViewFrame // Connection-local only. Never a replayable BotPushFrame.
   | BotPushFrame
   | BotPongFrame
   | BotByeFrame
@@ -1000,7 +1014,7 @@ const checkBotContextV1: Check = v => {
     gitlabConnection,
     cteamConnection,
     obsidianConnection,
-    pendingDispatch, coordView, coordTopics, coordPlan, taskPush,
+    pendingDispatch, coordView, coordTopics, coordPlan, taskPush, workLookup,
     dshDispatch, routeOptions, personal, tasks, tasksView, taskInteractions, taskFiles, taskFileRefs, taskQueue, tasksExecute, taskAnchors, taskCommandRead,
     spaces, knowledge, knowledgeHub,
     computer,
@@ -1010,7 +1024,7 @@ const checkBotContextV1: Check = v => {
     turnSources,
     memory,
     threadsSummary,
-    privateRecords, privateApproval, autoReview, reviewRouting, replyActions, dispatchConfig,
+    privateRecords, toolTrace, privateApproval, autoReview, reviewRouting, replyActions, dispatchConfig,
     agentProfile,
     skills,
     managedSkillSpaceId,
@@ -1052,6 +1066,9 @@ const checkBotContextV1: Check = v => {
   }
   if (Object.hasOwn(v, "coordTopics") && (coordTopics !== true || coordView !== true || !threadsSummary
     || !context.negotiatedCaps.includes(BOT_CAP_COORD_TOPICS))) return false;
+  if (Object.hasOwn(v, "workLookup") && (workLookup !== true || !isBotThreadsContext(threadsSummary)
+    || !context.negotiatedCaps.includes(BOT_CAP_WORK_LOOKUP)
+    || ![context.threadId, threadsSummary.activeThreadId].every(id => isBotWorkThread(id) && isOwnedBotThreadId(id, context.botId, context.accountId)))) return false;
   if (Object.hasOwn(v, "coordPlan") && (coordPlan !== true || coordView !== true || !dshDispatch
     || !context.negotiatedCaps.includes(BOT_CAP_COORD_PLAN))) return false;
   if (Object.hasOwn(v, "routeOptions") && (routeOptions !== true || dshDispatch !== true
@@ -1068,6 +1085,7 @@ const checkBotContextV1: Check = v => {
   if (Object.hasOwn(v, "threadsSummary") && (!context.negotiatedCaps.includes(BOT_CAP_THREADS) || !isBotThreadsContext(threadsSummary))) return false;
   if (Object.hasOwn(v, "privateRecords") && (privateRecords !== true || !threadsSummary || context.botId === BOT_SHARED_GROUP_ANCHOR
     || context.threadId.startsWith("group:") || !context.negotiatedCaps.includes(BOT_CAP_PRIVATE_RECORDS))) return false;
+  if (Object.hasOwn(v, "toolTrace") && (toolTrace !== true || !acceptsBotToolTrace(context.negotiatedCaps, v as unknown as BotContextV1))) return false;
   if (Object.hasOwn(v, "privateApproval") && (privateApproval !== true || privateRecords !== true
     || !context.negotiatedCaps.includes(BOT_CAP_PRIVATE_APPROVAL))) return false;
   if (Object.hasOwn(v, "autoReview") && ((autoReview !== "shadow" && autoReview !== "enforce")
@@ -1227,8 +1245,6 @@ export function parseBotHandshakeFrame(value: unknown): BotHandshakeFrame | null
 // Business RPC argument parsers & wire frame codecs
 // ---------------------------------------------------------------------------
 
-const ID_TOKEN_RE = /^[A-Za-z0-9._:-]{1,128}$/;
-
 function checkOptionalKeys(obj: Record<string, unknown>, allowed: readonly string[]): boolean {
   return Object.keys(obj).every(k => allowed.includes(k));
 }
@@ -1315,10 +1331,27 @@ export function parseBotRpcArgs(method: BotRpcMethod, rawArgs: unknown): unknown
   }
 
   switch (method) {
+    case "bot/private/toolTrace": {
+      const parsed = parseBotToolTraceArgs(args);
+      if (!parsed) throw new BotError("protocol/args-invalid");
+      return parsed;
+    }
+    case 'bot/work/entry': {
+      const parsed = parseBotWorkEntryArgs(args);
+      if (!parsed) throw new BotError('protocol/args-invalid');
+      return parsed;
+    }
+    case "bot/work/lookup": {
+      const parsed = parseBotWorkLookupArgs(args);
+      if (!parsed) throw new BotError("protocol/args-invalid");
+      return parsed;
+    }
     case "bot/turn/send": {
-      if (!checkOptionalKeys(args, ["requestId", "text", "threadId", "attachments", "modelOverride", "spaceTarget"])) {
+      if (!checkOptionalKeys(args, ["requestId", "text", "threadId", "attachments", "modelOverride", "spaceTarget", "workContext"])) {
         throw new BotError("protocol/args-invalid", "unexpected field in bot/turn/send");
       }
+      if (Object.hasOwn(args, "workContext") && (!isBotWorkThread(args.threadId) || args.spaceTarget !== undefined
+        || !parseBotWorkContext(args.workContext))) throw new BotError("protocol/args-invalid", "invalid workContext");
       if (typeof args.requestId !== "string" || !ID_TOKEN_RE.test(args.requestId)) {
         throw new BotError("protocol/args-invalid", "invalid requestId");
       }
@@ -1970,6 +2003,14 @@ export function parseBotServerFrame(
   }
 
   switch (snap.t) {
+    case "bot/work/view": {
+      const parsed = parseBotWorkViewFrame(snap);
+      if (!parsed) throw new BotError("protocol/bad-frame");
+      return parsed;
+    }
+    case 'bot/gitlab/project-changed':
+      if (!platformExact(snap, { t: literal('bot/gitlab/project-changed') })) throw new BotError('protocol/bad-frame');
+      return { t: 'bot/gitlab/project-changed' };
     case "bot/connector/changed":
       if (!isBotConnectorChangedFrame(snap)) throw new BotError("protocol/bad-frame");
       return snap;

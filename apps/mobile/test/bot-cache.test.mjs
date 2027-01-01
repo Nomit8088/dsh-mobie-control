@@ -99,6 +99,22 @@ test("BotCache scope key separates every single dimension of the isolation tuple
   }
 });
 
+test("B04 直接写入有界缓存也不持久化受控回执旧坐标，同文普通消息原样保留", async () => {
+  const storage = createMemoryStore(), session = makeSession(), cache = new BotCache(storage);
+  await cache.init(session);
+  cache.confirmRegistration({ registrationId: "reg_1", epoch: 4 });
+  const scope = { ...session, registrationId: "reg_1", registrationEpoch: 4, nodeId: NODE_ALPHA, botId: "research", botGrantEpoch: 1 };
+  const ordinary = { messageId: "normal", role: "assistant", text: "已核实交付文件：旧报告.md", createdAt: 1 };
+  cache.recordHistory(scope, [ordinary, { ...ordinary, messageId: "drec:a:turn_end", createdAt: 2 }], false);
+  await cache.flush();
+  const { messages } = JSON.parse(storage.map.get(BOT_CACHE_STORAGE_KEY)).bots[0].history;
+  assert.deepEqual(messages[0], ordinary);
+  assert.match(messages[1].text, /本轮已结束.*待核实/);
+  assert.doesNotMatch(messages[1].text, /旧报告|已核实/);
+  assert.deepEqual(cache.getHistory(scope).messages, messages);
+  assert.equal(cache.getSnapshot().bots[0].lastMessagePreview, messages[1].text);
+});
+
 test("BotCache persists and restores offline history only for exact matching tuple and drops non-text roles", async () => {
   const store = createMemoryStore();
   const session = makeSession();

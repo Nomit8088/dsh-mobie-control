@@ -52,7 +52,7 @@ Bot 在 `/bot/v1` 分别建立各自的授权读取，按能力使用私聊记�
 
 ## 私聊记录与审批
 
-`/bot/v1` 保持现有协议版本。[契约与边界校验](../../packages/mobile-protocol/src/bot-private.ts)要求 `schemaVersion: 1`。`bot/v1/private-records` 依赖线程协商、`threadsSummary` 和 `privateRecords: true`。`bot/v1/private-approval` 还需要前者与 `privateApproval: true`。按当前连接实际发出的 offer、accepted、节点试用名单和权限交集判断。群聊、共享群锚点、任务话题及未协商端不使用这些方法。
+`/bot/v1` 保持现有协议版本。[契约与边界校验](../../packages/mobile-protocol/src/bot-private.ts)要求 `schemaVersion: 1`。`bot/v1/private-records` 依赖线程协商、`threadsSummary` 和 `privateRecords: true`。`bot/v1/private-approval` 还需要前者与 `privateApproval: true`。按当前连接实际发出的 offer、accepted、节点 `privateChat.accountIds` 限制和权限交集判断。群聊、共享群锚点、任务话题及未协商端不使用这些方法。
 
 | 方法或帧 | 行为 |
 | --- | --- |
@@ -66,6 +66,17 @@ Bot 在 `/bot/v1` 分别建立各自的授权读取，按能力使用私聊记�
 `bot/v1/private-legacy-live` 依赖 `bot/v1/private-approval`。只有协商此能力的接收端才可收到 `legacyLive: true`。由节点根据发起回合是否采用旧现场确认标注，适用于握手、续订和实时确认。启用逐卡审批的 App 仅凭此证据识别旧现场项。新卡缺页、查证失败、无权读取或标记缺失均不可转用旧响应。未协商的接收端保持原帧结构。
 
 发送和只读重查继续使用 `bot/turn/status` 核对原话题和请求号，停止按原回合及话题校验。旧端沿用原现场协议，独立审批不可由旧决定方法代办。浏览器预览的可核验条件见[共用校验](../../packages/mobile-protocol/src/bot-private.ts)。
+
+### 按需技术详情
+
+新版托管普通私聊默认单独协商 `bot/v1/tool-trace`。[共享校验](../../packages/mobile-protocol/src/bot-tool-trace.ts)核对原连接实际提议和接受的 `bot/v1/threads`、`bot/v1/private-records`、`bot/v1/tool-trace`，以及接受上下文中的本人话题、`threadsSummary`、`privateRecords: true` 和 `toolTrace: true`。只有能力名回显时不启用。详情不增加推送、订阅、发送参数、历史或终帧字段。
+
+本人点开原回复菜单后才发 `bot/private/toolTrace`，参数仅有 `schemaVersion: 1`、原普通私聊 `threadId`（最长 256 字符）与 `turnId`（沿用私聊的 1～128 字符标识）。返回以下两种形状。
+
+- `schemaVersion: 1, state: "available"` 带 `modelRequests`、`discoveries`、`businessCalls`、`elapsedMs`、`events` 和布尔 `truncated`。可得时附 `inputTokens`、`outputTokens`、`cachedInputTokens`。次数、用量和毫秒数为非负安全整数。缺失的用量省略。
+- `schemaVersion: 1, state: "unavailable"` 无其他字段。没有可见记录、未结束、错题、过期或已清理均相同。未协商返回 `capability/unavailable`。连接失权按原认证流程拒绝。
+
+事件含递增正整数 `seq`、正整数 `step`、本地白名单 `label` 和 `kind`。装卸为 `add`、`remove`。实际业务调用为 `read`、`write`，必带 `status`，取 `ok`、`failed`、`cancelled` 或 `unknown`。有耗时才带 `elapsedMs`。按调用顺序最多返回 64 项，截断不改合计，不分页。权限与留存见[安全边界](security.md#私聊技术详情)。
 
 ### 浏览器审批与任务信任
 
@@ -108,6 +119,47 @@ Bot 在 `/bot/v1` 分别建立各自的授权读取，按能力使用私聊记�
 
 该能力只读，不开放 Timeline 编辑、暂停、继续、审批回答、提问回答或任意宿主 RPC。旧 Bridge 或旧 Runtime 缺少 capability 时，继续使用现有 `bot_dsh_read` 和工作台入口，并明确提示 Timeline 摘要不可用。第一期的 `taskId`、`attemptId`、`sourceRef` 只代表 Runtime 已登记的 session/tree projection 坐标，不宣称它们是独立 DSH ledger 任务。未登记坐标、跨 task/attempt/session/tree 拼接和错误 sourceRef 均拒绝。结果未知时只能按原 task、attempt、session 和 request 坐标查证，不得自动重发写操作。
 
+## 工作查证只读契约
+
+`bot/v1/gitlab-project-read` 是工作查证与 GitLab 连接的可选扩展。须有双方能力、有效工作上下文和本人连接授权。[原连接 RPC](../../packages/mobile-protocol/src/bot-app-connections.ts) 的 `get_project_scope` 带 `instanceId`，`set_project_scope` 再带 `revision` 及 `scope`。范围为正安全整数 `projectId`、完整 `path` 和可选单一 `bugLabel`，显式 `null` 撤销。响应含动作、实例、修订和范围。旧请求和响应格式不变。节点仅向已协商的同账号、同节点私聊推送 `bot/gitlab/project-changed`，仅含帧类型，通知撤下临时结果。此扩展不传令牌或原文。
+
+只读服务的发现、加载、释放、在途查询票据和收取均在节点的主模型循环内处理。`read:` 前缀的助手消息仅在发起连接本轮终帧携带临时答复，历史、缓存、其他订阅和重放只给重查提示。跨题 `bot/work/view` 继续独立传递。
+
+CET-080 在 `/bot/v1` 使用[可选契约及校验](../../packages/mobile-protocol/src/bot-work.ts)。[手机私聊](../app/development.md#原话题与跨话题跟进)默认提供临时接收器并提议工作查证。节点按[模型和来源权限](../../deploy/bot-runtime/README.md#托管私聊的只读调度)决定接受范围。仅有服务授权时可以接受 `workLookup: true`，无需 `dshDispatch` 或 `coordView`，不授予 `bot/v1/work-entry`。查询电脑工作还需实际协商派发和协调视图，并逐机核权。没有新增写方法或 HTTP 接口。
+
+普通 `/mobile/bot-v1` 查原号时可另行协商 `x-cetus-work-observe: coord/work-observe-v1`。手机不参与这层协商。原观察及 Timeline 两个签名范围须在同一连接生效。`coord/observe` 除原 `sessionId`、`requestId` 外，可带 `work`，精确字段为 `workspaceId`、`spaceId`、`botId`、`threadId`、`botGrantEpoch`、`switchRevision`。仅原 `turn_end` 可带 `checklist`，要求 `truncated:false`，`passed` 等于正整数 `total`。不返回树内容、审批或文件。旧请求沿用[严格旧格式](../../packages/mobile-protocol/src/bot-dsh.ts)，拒绝混入扩展字段。缺协商只查原状态，明确拒绝后不扩大重试。
+
+双方同时提出和接受 `bot/v1/threads`、`bot/v1/work-lookup`，且 accepted 含合法 `threadsSummary` 和 `workLookup: true`，才能使用。`acceptsBotWork` 核对本次实际 offer 和已验证上下文。`visible` 另需下节的跨话题协商与逐源权限。`checkBotWorkAccess` 比对发起和当前登录、节点、账号、Bot、设备登记、绑定、租约、策略、连接、原题、空间、代次及授权，区分离线、到期、缺权和能力不足。调用方提供经核验的连接快照，不能使用模型或 RPC 自报身份。
+
+| 入口 | 允许的输入和输出 |
+| --- | --- |
+| `bot_work_read` | Runtime 内部只读工具契约。`need` 为 `status`、`blocker`、`errors`、`changes`、`pending`、`artifact`、`content`、`readiness` 或 `recap`。可带 `scope`（默认 `current`，或 `visible`）、`hint`（256 字）、本轮 `targetRef`、`period`、`cursor`。主模型结果由 `parseBotWorkReadResult` 校验，无原卡入口。仅手机可见时只给 `{outcome:"shown_in_app"}` 并结束补查 |
+| `bot/work/lookup` | 手机传 `schemaVersion:1`、本人私聊 `threadId`、`requestId`、IANA `timeZone` 和 `query`。条件同上，禁止 `targetRef`。可附 `viewRef` 和从 1 开始的 `ordinal`。`parseBotWorkLookupResult` 只接受首份视图或 `{schemaVersion:1,requestId,outcome:"needs_context"}`。同号异参拒绝，同参仍须核权 |
+| `bot/turn/send` | 可选 `workContext` 含时区和可选原序引用及序号，要求明确原题且无 `spaceTarget`。仅有服务时，本题普通纯文本可随原消息带时区。电脑快查明确要求上下文、还没有展示或提交时，才用新回合号交接原文一次。断线不补发，回合结果不明沿原号查证 |
+| `bot/work/view` | 与快查首份视图共用版本、原题、原请求号、`seq`、`phase` 及可见结果。快查从响应开始，普通回合从已受理的原号开始，序号从 1 递增。`partial` 和 `final` 带 `viewRef`，整份替换。结束仍可只覆盖部分来源。结束后只收无数据的 `clear`。独立于 `BotPushFrame`，不订阅、不重放 |
+
+`period.basis` 取 `assigned`、`activity` 或 `finished`。`day` 取 `today`、`yesterday` 或实际存在的 `YYYY-MM-DD`，与成对的明确 `fromDay`、`untilDay` 互斥，区间左闭右开且非空。时区最长 64 字符，原题最长 256 字符，排除群和任务话题。请求号沿用 1～128 字符标识。未知字段和无效参数返回 `protocol/args-invalid`。缺协商为 `capability/unavailable`，连接失权为 `permission/denied`。
+
+可见结果只含 `found`、`choose` 或 `unavailable`，覆盖为 `complete`、`partial` 或 `unknown`。集合与消歧分开。`found` 单页最多 20 项、32 KiB，部分页可带最长 256 字符的 `nextCursor`，只有完整且可靠去重才能给总数。空列表须完整且 `count:0`。`choose` 提供至少两个标签可区分的选项或单独的澄清提示。无权、无记录、已删除而无法核实时统一用 `unavailable`，不含对象信息。
+
+同一请求从部分视图到终帧沿用 `viewRef`，只更新已发布位置或在末尾追加。终帧之后只允许清除。设备用新请求号和原条件携带 `nextCursor` 续页，重验原连接和来源快照。模型不能使用设备游标。W3 在同一连接记录最多 512 个快查号和参数摘要，满额返回 `turn/busy`。只有仍可核验的最近一次完整首答可沿原号取回。清除后同号同参返回 `turn/result-unknown`，改参或拿快查号发送普通回合返回 `turn/request-id-conflict`。清除和切题均不释放防重记录。
+
+原文生成的设备列表续页只传 `need: recap` 和 `cursor`，由节点恢复原查询、筛选、时区和参考时间。游标单次使用，条件或快照变化后须主动重新查询。已实读的文件结果不支持同号取回。
+
+每项含短引用 `ref`、`observedAt`（Unix 毫秒）和 1～16 个证据引用。可附 80 字内的 `label`、运行 `run`、目标 `goal`、文件 `artifact` 及带证据的 `facts`（每条 512 字内）。`entryRef` 仅供 App 重验原卡。目标、原序和证据引用最长 128 字符，互不替代。线格式通过后仍须由来源绑定对象、版本、原请求、尝试、运行和事实，见[证据边界](../bot/architecture.md#工作查证的证据边界)及[隔离要求](security.md#工作查证的临时结果)。
+
+手机快查同时携带原 `viewRef` 和有效 `ordinal`，且省略 `scope`、没有游标时，节点按该连接已展示的原位置核对范围。原跨题位置仍需当前跨题授权，仅返回设备视图。显式 `current`、工具读取和无原位置的查询不继承跨题范围。协调来源可在设备专属 `entryRef` 中给出原目标号。App 用 `bot/coord/topic` 再核对目标和原题，不能凭短引用授权。
+
+### 本人待办和原入口
+
+`bot/v1/work-entry` 依赖工作查证，手机和节点都须实际协商。`bot/work/entry` 仅收 `schemaVersion:1`、当前 `threadId`、`viewRef` 与 `we_` 加 UUID v4 的 `entryRef`。返回同版 `entry`。普通卡给原题、确认号和修订，配置卡给原题、预览号、来源号和两者修订，计划给原题、目标、事项和修订，工作台只给主机、会话与 `interactionKey`。每次都从原连接临时视图重新核对，方法不接收决定、答案或新参数。详情见[严格校验](../../packages/mobile-protocol/src/work-pending.ts)。
+
+无法精确停止指定运行时，`session` 只给原主机与会话，不含操作号。仅在同题直接委托唯一匹配、原运行仍可核对时显示。点击再次按原号核实，打开工作台，不调用停止方法。
+
+节点与 Bridge 另用 `x-cetus-work-detail: work/detail-v1` 协商。双签名原号观察可在 `work` 加 `detail:true`。仅 `running` 可含最多 20 个不重复的本人待办，只有类型、关联键、修订、创建和到期时间。仅 `turn_end` 可含限于文本创建和读回的 `settlement`，与 `checklist` 互斥。未提供待办字段表示证据不足。旧观察响应拒绝额外字段。
+
+配置派发通过只允许 `dispatch/inspect` 的普通路由租约读取[原件核验](../../packages/mobile-protocol/src/work-original-files.ts)。单独的 `files` 参数绑定派发、尝试、原发送、会话、运行、修订、指令摘要和用途。回包复述绑定，提供按原顺序的声明、大小、版本和内容摘要，以及该用途允许的核验结果。禁止自选路径、通用文件读取和正文回传。
+
 ## 任务话题与跨话题只读查询
 
 个人 Bot 双方在 `bot/v1/threads`、`bot/v1/dsh-dispatch` 和 `bot/v1/coord-view` 之上协商 `bot/v1/coord-topics`。必须同时有 accepted 上下文的 `threadsSummary`、`dshDispatch: true`、`coordView: true` 和 `coordTopics: true`。仅回显能力名时不发送扩展请求。账号、Bot、节点和许可空间由服务端确定。
@@ -122,6 +174,8 @@ Bot 在 `/bot/v1` 分别建立各自的授权读取，按能力使用私聊记�
 用获准的 `originThreadId` 和 `goalId` 读取原 `get`、`events`，继续按原授权复核。读取不移动 `watch` 或领取待办。仅在协商任务话题并观察时，`bot/coord/changed` 用双零修订和序号通知补读。`goalId` 为 `topics` 表示跨话题缓存失效，须重新核权，为 `topics_changed` 表示其他话题有可见更新。这两种通知均不携带目标标识或正文。普通推送仍回原入口。
 
 ## 原话题异步跟进
+
+[工作跟进](../bot/architecture.md#工作跟进与恢复)复用原话题的协调视图、有效订阅和任务推送，另需[工作查证](#工作查证只读契约)的实际提议和接受标记。提醒偏好、撤回代次和认领状态只留节点。没有新增帧或审批方法，原订阅断开后靠原号核实。仅 `bot/coord/changed` 或推送提示无法证明完成或失败。
 
 私聊双方在话题和 DSH 派发能力之上协商 `bot/v1/coord-view`。`bot/v1/pending-dispatch` 和 `bot/v1/task-push` 分别协商，均依赖视图。只有 accepted 确认后才发送对应帧。[严格契约](../../packages/mobile-protocol/src/bot-coord.ts)拒绝额外字段。
 
@@ -2103,7 +2157,7 @@ Bridge 按连接类型硬编码方法白名单（`BOT_DSH_METHODS`），白名�
 | 类别 | 方法 | 限制 |
 | --- | --- | --- |
 | 只读观测 | `workspace/list`、`session/list`、`session/list/page`、`session/search`、`session/history`、`session/activity`、`session/settings/get`、`pending/snapshot` | `session/history` 可省略 `throughSeq` 以读取最新消息。`pending/snapshot` 只返回 `{items:[{sessionId, kind}]}`，不含审批或提问内容。 |
-| 调度控制 | `session/create`、`session/send`、`session/stop` | `create` 必须指定且只能指定一个已登记的 `workspaceId` 或 `cwd`，可选 `title`。此通道只允许将 `cwd` 唯一解析成已登记的本机单目录工作区。会话已创建但标题未确认时返回 `operation/unknown`，并在详情中附带 `sessionId`。`send` 只接受 `mode:"queue"` 的纯文本，不支持附件或文件引用。`stop` 只接受 `{sessionId}`，停止当前回合。 |
+| 调度控制 | `session/create`、`session/send`、`session/stop` | `create` 必须指定且只能指定一个已登记的 `workspaceId` 或 `cwd`，可选 `title`。此通道只允许将 `cwd` 唯一解析成已登记的本机单目录工作区。会话已创建但标题未确认时返回 `operation/unknown`，并在详情中附带 `sessionId`。`send` 只接受 `mode:"queue"` 的纯文本，不支持附件或文件引用。`stop` 只接受 `{sessionId}`，请求停止调用时该会话的当前回合。`accepted: true` 仅表示受理，不能绑定预览时的运行号或证明已终止。 |
 
 永久禁止的方法包括 `dev-preview/*`、`device/*`、`session/access/*`、`session/settings/update`、`approval/respond`、`question/respond`、`workspace/create|rename|remove`、`file/*`、`workspace/file/read`、`workspace/tree`、`workspace/git-diff/*`、`session/turn-diff/*` 和 `session/job/kill`。宿主机权限审批只能由用户在工作台确认。每次写入前、异步结果返回后，Bridge 都重新检查授权。[Bot 准入](../../packages/dsh-mobile-bridge/src/bot-dsh-transport.ts) · [白名单测试](../../packages/dsh-mobile-bridge/test/bot-dsh.test.mjs)
 
@@ -2602,7 +2656,9 @@ P8 [共享类型、配方目录和严格校验](../../packages/mobile-protocol/s
 
 ## CET-055 派发前模型与思考强度（`bot/v1/dispatch-config` & `dispatch/config-v1`）
 
-节点按原目标电脑的当前授权生成派发回执。不可见时 `files` 为空，`canOpenWorkbench` 为 `false` 且省略 `workbenchRef`。授权变化可以不改变任务修订号。查看文件和重试均经 `bot/private/resolve` 校验，具体边界见[安全模型](security.md)。
+节点按原目标电脑的当前授权生成派发回执。不可见时 `files` 为空，`canOpenWorkbench` 为 `false` 且省略 `workbenchRef`，目标和模型字段只返回受限占位值。授权变化可以不改变任务修订号。普通待办改选后仍核原待办授权。查看文件和重试均经 `bot/private/resolve` 校验，具体边界见[安全模型](security.md#cet-055-派发前配置安全与隔离边界)。
+
+`succeeded` 只说明该轮执行成功。Runtime 从本次匹配的实际调用记录生成 `evidenceRef`，运行号变化后清除旧证据。`files` 中的名称和引用表示本次声明，不能证明文件内容、版本、可读性或整项交付。空数组也可能是缺少清单、状态过期或失权。节点提示中的 `fileList` 和原授权校验信息均为内部数据，不扩展线协议。旧端无回执元数据时，[受控历史正文](../bot/architecture.md#工作查证的证据边界)仍按原里程碑展示。
 
 两段独立协商、默认启用并可分别关闭，契约见 [bot-dispatch-config.ts](../../packages/mobile-protocol/src/bot-dispatch-config.ts)：
 

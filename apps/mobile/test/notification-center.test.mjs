@@ -107,7 +107,9 @@ test("formatDesensitizedNotification enforces hidden/source privacy modes and ze
   assert.equal(formatDesensitizedNotification("source", "Bot", "bot/confirm-request").kindLabel, "待确认操作");
   assert.equal(formatDesensitizedNotification("source", "Bot", "bot/schedule-fired").kindLabel, "定时简报");
   assert.equal(formatDesensitizedNotification("source", "Bot", "bot/task-attention").kindLabel, "任务需要关注");
-  assert.equal(formatDesensitizedNotification("source", "Bot", "bot/task-result").kindLabel, "任务已完成");
+  assert.equal(formatDesensitizedNotification("source", "Bot", "bot/task-result").kindLabel, "任务有新结果");
+  assert.deepEqual(formatDesensitizedNotification("hidden", "Bot", "bot/task-result"),
+    { title: "Cetus", body: "有一条新通知", kindLabel: "新通知", conceal: true });
   assert.equal(formatDesensitizedNotification("source", "群", "bot/group-message").kindLabel, "群聊新消息");
   assert.equal(formatDesensitizedNotification("source", "群", "bot/group-mention").kindLabel, "有人 @ 了你");
   assert.equal(formatDesensitizedNotification("source", "群", "bot/group-confirm-request").kindLabel, "待确认操作");

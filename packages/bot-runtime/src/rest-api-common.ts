@@ -1,6 +1,7 @@
 import { BotError, type BotErrorCode } from "@dsh-mobile/protocol";
 
 export interface BotConnectorApiInput {
+  onPage?: import('./connector-http.ts').ConnectorHttpInput['onPage'];
   method?: "GET" | "POST" | "PUT";
   segments: readonly string[];
   query?: Record<string, string | number | boolean>;
