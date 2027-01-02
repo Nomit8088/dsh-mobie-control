@@ -16,6 +16,8 @@ interface NativeIrohModuleLike {
   irohSendText?: (connId: number, text: string) => Promise<void>;
   irohCloseConnection?: (connId: number, code: number, reason: string) => Promise<void>;
   irohProbePath?: (connId: number) => Promise<IrohPathInfo>;
+  irohNetworkChanged?: () => Promise<void>;
+  irohEndpointId?: () => string | null;
   addListener?: (eventName: string, listener: (event: Record<string, unknown>) => void) => { remove(): void };
 }
 
@@ -28,6 +30,12 @@ export function createNativeIrohAdapter(nativeModule: unknown): IrohTransportAda
     async start(relayUrl?: string) {
       if (typeof mod.irohStart !== "function") throw new Error("ERR_IROH_UNAVAILABLE");
       return mod.irohStart(relayUrl ?? null);
+    },
+    currentEndpointId() {
+      return typeof mod.irohEndpointId === "function" ? mod.irohEndpointId() : null;
+    },
+    networkChanged() {
+      return mod.irohNetworkChanged?.();
     },
     async connect(remoteEndpointId, alpn, relayUrl, directAddrs) {
       return mod.irohConnect!(remoteEndpointId, alpn, relayUrl ?? null, directAddrs ? [...directAddrs] : null);

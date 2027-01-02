@@ -88,12 +88,16 @@ pub extern "system" fn Java_dev_dshmobile_nativemod_CetusIrohNative_nativeStart(
         };
         if let Ok(mut guard) = vm.attach_current_thread() {
             if let Ok(jstr) = guard.new_string(&json) {
-                let _ = guard.call_method(
+                if let Err(err) = guard.call_method(
                     global_listener.as_obj(),
                     "onIrohEvent",
                     "(Ljava/lang/String;)V",
                     &[JValue::Object(&jstr)],
-                );
+                ) {
+                    let _ = guard.exception_describe();
+                    let _ = guard.exception_clear();
+                    eprintln!("cetus-iroh-android: onIrohEvent callback failed: {err:?}");
+                }
             }
         }
     });

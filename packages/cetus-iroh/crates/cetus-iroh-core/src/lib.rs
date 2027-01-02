@@ -47,6 +47,7 @@ pub const DEFAULT_MAX_FRAME_BYTES: usize = 2 * 1024 * 1024;
 const OUTBOUND_QUEUE_CAPACITY: usize = 256;
 const DEFAULT_KEEPALIVE_SECS: u64 = 15;
 const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 300;
+const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 10;
 const DEFAULT_QAD_PORT: u16 = 7842;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -68,6 +69,8 @@ pub struct NodeConfig {
     pub keepalive_secs: Option<u64>,
     /// QUIC idle timeout in seconds (default 300s).
     pub idle_timeout_secs: Option<u64>,
+    /// QUIC outbound connect + control bi-stream open timeout in seconds (default 10s).
+    pub connect_timeout_secs: Option<u64>,
     /// Maximum single frame bytes (default 2 MiB).
     pub max_frame_bytes: Option<usize>,
     /// Local tests only: skip TLS certificate verification for self-signed test relays.
@@ -140,6 +143,7 @@ pub type EventCallback = Arc<dyn Fn(IrohEvent) + Send + Sync + 'static>;
 pub struct CetusIrohNode {
     endpoint: Endpoint,
     relay_url: Option<RelayUrl>,
+    connect_timeout: Duration,
     max_frame_bytes: usize,
     next_conn_id: AtomicU64,
     conns: Arc<Mutex<HashMap<u64, LiveConn>>>,
@@ -184,10 +188,17 @@ impl CetusIrohNode {
         builder = builder.transport_config(transport);
 
         let endpoint = builder.bind().await.context("failed to bind iroh endpoint")?;
+        let connect_timeout = Duration::from_secs(
+            config
+                .connect_timeout_secs
+                .unwrap_or(DEFAULT_CONNECT_TIMEOUT_SECS)
+                .max(1),
+        );
         let max_frame_bytes = config.max_frame_bytes.unwrap_or(DEFAULT_MAX_FRAME_BYTES);
         let node = Arc::new(Self {
             endpoint,
             relay_url: parsed_relay_url,
+            connect_timeout,
             max_frame_bytes,
             next_conn_id: AtomicU64::new(1),
             conns: Arc::new(Mutex::new(HashMap::new())),
@@ -253,16 +264,21 @@ impl CetusIrohNode {
             }
         }
 
-        let conn = self
-            .endpoint
-            .connect(addr, alpn.as_bytes())
-            .await
-            .context("iroh QUIC connect failed")?;
-
-        let (send, recv) = conn
-            .open_bi()
-            .await
-            .context("failed to open QUIC control bi-stream")?;
+        let timeout = self.connect_timeout;
+        let (conn, send, recv) = tokio::time::timeout(timeout, async {
+            let conn = self
+                .endpoint
+                .connect(addr, alpn.as_bytes())
+                .await
+                .context("iroh QUIC connect failed")?;
+            let (send, recv) = conn
+                .open_bi()
+                .await
+                .context("failed to open QUIC control bi-stream")?;
+            Ok::<_, anyhow::Error>((conn, send, recv))
+        })
+        .await
+        .map_err(|_| anyhow!("iroh QUIC connect timed out after {}ms", timeout.as_millis()))??;
 
         self.register_connection(conn, send, recv, alpn.to_string(), false)
     }
@@ -623,6 +639,7 @@ mod tests {
                 alpns: vec![String::from_utf8_lossy(ALPN_MOBILE_V4).to_string()],
                 keepalive_secs: Some(5),
                 idle_timeout_secs: Some(30),
+                connect_timeout_secs: Some(5),
                 max_frame_bytes: None,
                 insecure_skip_relay_cert_verify: false,
             },
@@ -641,6 +658,7 @@ mod tests {
                 alpns: vec![],
                 keepalive_secs: Some(5),
                 idle_timeout_secs: Some(30),
+                connect_timeout_secs: Some(5),
                 max_frame_bytes: None,
                 insecure_skip_relay_cert_verify: false,
             },
@@ -715,6 +733,43 @@ mod tests {
 
         client.shutdown().await;
         server.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn connect_times_out_for_unreachable_peer() -> Result<()> {
+        let client = CetusIrohNode::start(
+            NodeConfig {
+                state_dir: None,
+                secret_key_hex: None,
+                relay_url: None,
+                relay_quic_port: None,
+                alpns: vec![],
+                keepalive_secs: Some(5),
+                idle_timeout_secs: Some(30),
+                connect_timeout_secs: Some(1),
+                max_frame_bytes: None,
+                insecure_skip_relay_cert_verify: false,
+            },
+            Arc::new(|_| {}),
+        )
+        .await?;
+
+        let unreachable = SecretKey::generate().public().to_string();
+        let err = client
+            .connect(
+                &unreachable,
+                std::str::from_utf8(ALPN_MOBILE_V4)?,
+                None,
+                vec!["127.0.0.1:9".into()],
+            )
+            .await
+            .expect_err("unreachable peer must time out");
+        assert!(
+            err.to_string().contains("timed out") || err.to_string().contains("connect failed"),
+            "unexpected error: {err:#}"
+        );
+        client.shutdown().await;
         Ok(())
     }
 }

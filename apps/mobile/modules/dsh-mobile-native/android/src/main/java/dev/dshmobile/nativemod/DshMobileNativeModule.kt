@@ -46,6 +46,9 @@ class DshMobileNativeModule : Module() {
   private val networkWorkers = java.util.concurrent.Executors.newFixedThreadPool(4) { task ->
     Thread(task, "cetus-native-network").apply { isDaemon = true }
   }
+  private val irohWorkers = java.util.concurrent.Executors.newFixedThreadPool(4) { task ->
+    Thread(task, "cetus-native-iroh").apply { isDaemon = true }
+  }
   private val accessLock = Any()
   private val access = AccessOwner { platformSecureStore }
   private var alertRequest = 0L
@@ -603,38 +606,51 @@ class DshMobileNativeModule : Module() {
     }
 
     // Native iroh QUIC P2P + domestic relay transport (`cetus/mobile/v4`).
+    // Runs on dedicated `irohWorkers` so QUIC connect attempts can never starve HTTPS/recovery on `networkWorkers`.
     AsyncFunction("irohStart") { relayUrl: String?, promise: Promise ->
-      networkWorkers.execute {
+      irohWorkers.execute {
         try { promise.resolve(iroh.start(relayUrl)) }
-        catch (error: Throwable) { promise.reject("ERR_IROH_START", error.message ?: "iroh start failed", error) }
+        catch (error: Throwable) {
+          android.util.Log.w("CetusIroh", "irohStart failed: ${error.message}")
+          promise.reject("ERR_IROH_START", error.message ?: "iroh start failed", error)
+        }
       }
     }
     Function("irohEndpointId") { iroh.currentEndpointId() }
     AsyncFunction("irohConnect") { remoteEndpointId: String, alpn: String, relayUrl: String?, directAddrs: List<String>?, promise: Promise ->
-      networkWorkers.execute {
+      irohWorkers.execute {
         try { promise.resolve(iroh.connect(remoteEndpointId, alpn, relayUrl, directAddrs)) }
-        catch (error: Throwable) { promise.reject("ERR_IROH_CONNECT", error.message ?: "iroh connect failed", error) }
+        catch (error: Throwable) {
+          android.util.Log.w("CetusIroh", "irohConnect failed: ${error.message}")
+          promise.reject("ERR_IROH_CONNECT", error.message ?: "iroh connect failed", error)
+        }
       }
     }
     AsyncFunction("irohSendText") { connId: Double, text: String, promise: Promise ->
-      networkWorkers.execute {
+      irohWorkers.execute {
         try { iroh.sendText(connId.toLong(), text); promise.resolve(null) }
         catch (error: Throwable) { promise.reject("ERR_IROH_SEND", error.message ?: "iroh send failed", error) }
       }
     }
     AsyncFunction("irohCloseConnection") { connId: Double, code: Int, reason: String, promise: Promise ->
-      networkWorkers.execute {
+      irohWorkers.execute {
         runCatching { iroh.closeConnection(connId.toLong(), code, reason) }
         promise.resolve(null)
       }
     }
     AsyncFunction("irohProbePath") { connId: Double, promise: Promise ->
-      networkWorkers.execute {
+      irohWorkers.execute {
         promise.resolve(runCatching { iroh.probePath(connId.toLong()) }.getOrDefault(mapOf("path" to "unknown")))
       }
     }
+    AsyncFunction("irohNetworkChanged") { promise: Promise ->
+      irohWorkers.execute {
+        runCatching { iroh.networkChanged() }
+        promise.resolve(null)
+      }
+    }
     AsyncFunction("irohStop") { promise: Promise ->
-      networkWorkers.execute {
+      irohWorkers.execute {
         runCatching { iroh.stop() }
         promise.resolve(null)
       }

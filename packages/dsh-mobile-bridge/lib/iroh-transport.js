@@ -108,6 +108,7 @@ export class IrohMobileTransport {
                     this.node?.closeConnection(ev.connId, CLOSE_CODES.rateLimited, "rate_limited");
                     return;
                 }
+                this.deps.log?.("info", `iroh v4 incoming connId=${ev.connId} remote=${ev.remoteEndpointId.slice(0, 12)}`);
                 this.registerIncoming(ev.connId, ev.remoteEndpointId, ev.tlsBinding);
                 return;
             }
@@ -215,6 +216,7 @@ export class IrohMobileTransport {
         if (conn.bindingId && this.byBinding.get(conn.bindingId) === conn) {
             this.byBinding.delete(conn.bindingId);
         }
+        this.deps.log?.("info", `iroh v4 closed connId=${conn.connId} code=${code} reason=${reason}`);
         this.deps.onClose?.(conn, code, reason);
     }
     async handleText(conn, rawText) {
@@ -244,6 +246,7 @@ export class IrohMobileTransport {
                 return;
             }
             if (!outcome.ok) {
+                this.deps.log?.("warn", `iroh v4 hello rejected connId=${conn.connId} code=${outcome.code}`);
                 conn.sendRawJson(outcome.rejectedFrame);
                 conn.close(CLOSE_CODES.authFailed, outcome.code);
                 return;
@@ -266,6 +269,7 @@ export class IrohMobileTransport {
             conn.state = "ready";
             this.byBinding.set(outcome.binding.bindingId, conn);
             // Immediately emit v4/accepted (includes embedded hostInfo & caps — zero host/info RTT!)
+            this.deps.log?.("info", `iroh v4 accepted connId=${conn.connId} binding=${outcome.binding.bindingId.slice(0, 12)}`);
             conn.sendRawJson(outcome.acceptedFrame);
             this.deps.onReady?.(conn, outcome.principal, outcome.context);
             // Immediately execute pipelined bootstrap reads concurrently in the SAME RTT!

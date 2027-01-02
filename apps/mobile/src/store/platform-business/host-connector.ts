@@ -14,6 +14,7 @@ import type { PlatformBusinessConnectResult, PlatformBusinessOptions, VerifiedPl
 type Options = Pick<PlatformBusinessOptions, "account" | "platformId" | "platformOrigin" | "verifiedRegistration" | "crypto" | "transport" | "iroh">;
 type Failure = Exclude<PlatformBusinessConnectResult, { ok: true }>;
 const UNUSED_LEASE_WINDOW_MS = 30_000;
+const IROH_CONNECT_TIMEOUT_MS = 12_000;
 
 interface UpgradeRetry {
   subject: PlatformConnectionSubject;
@@ -32,6 +33,7 @@ export class PlatformHostConnector {
   private readonly options: Options;
   private readonly upgradeRetries = new Map<string, UpgradeRetry>();
   private readonly registeredIrohKeys = new Set<string>();
+  private readonly registeredIrohScopes = new Set<string>();
 
   constructor(options: Options) { this.options = options; }
 
@@ -133,64 +135,136 @@ export class PlatformHostConnector {
       if (!bindingCurrent()) return failed("stale-generation");
       nextStage("ws");
       if (binding.iroh && options.iroh) {
-        // Ensure local iroh endpoint is started and registered with Gateway ONCE per registration so domestic relay admits it.
-        const startedIroh = await options.iroh.start(binding.iroh.relayUrl);
-        const regKey = `${subject.registrationId}:${startedIroh.endpointId}:${binding.iroh.relayUrl ?? ""}`;
-        if (!this.registeredIrohKeys.has(regKey) && account.registerIrohEndpoint) {
-          const regRes = await account.registerIrohEndpoint({
-            registrationId: subject.registrationId,
-            endpointId: startedIroh.endpointId,
-            ...(binding.iroh.relayUrl && { relayUrl: binding.iroh.relayUrl }),
-            signal: controller.signal,
-          }).catch(() => null);
-          if (regRes?.ok) this.registeredIrohKeys.add(regKey);
-        }
-        const irohAccepted = await connectIrohBusiness({
-          adapter: options.iroh,
-          iroh: binding.iroh,
-          lease: signedLease,
-          bindingId: binding.bindingId,
-          deviceId: subject.deviceId,
-          hostId: subject.hostId,
-          hostPublicKey: binding.hostPublicKey,
-          platformId: subject.platformId,
-          origin: subject.platformOrigin,
-          bootstrap: {
-            archivedFilter: "hide",
-            includeWorkspaces: true,
-            includeSessions: true,
-            includePending: true,
-          },
-          sign: (message) => options.crypto.signText(message),
-          verify: platformEd25519Verify,
-          time: () => account.sampleTrustedTime(),
-          isCurrent: bindingCurrent,
-          signal: controller.signal,
-          ...callbacks,
+        const irohAdapter = options.iroh;
+        const canFallbackWss = binding.socketUrl.length > 0 && binding.tlsSpkiSha256B64.length > 0;
+        const irohController = new AbortController();
+        const onOuterAbort = () => irohController.abort();
+        if (controller.signal.aborted) irohController.abort();
+        else controller.signal.addEventListener("abort", onOuterAbort, { once: true });
+        let irohTimer: ReturnType<typeof setTimeout> | undefined;
+        let irohTimedOut = false;
+        const irohTimeoutPromise = new Promise<never>((_, reject) => {
+          irohTimer = setTimeout(() => {
+            irohTimedOut = true;
+            irohController.abort();
+            reject(Object.assign(new Error("iroh_timeout"), { code: "iroh_timeout" }));
+          }, IROH_CONNECT_TIMEOUT_MS);
+          (irohTimer as unknown as { unref?: () => void }).unref?.();
         });
-        const expiresAt = Math.min(binding.expiresAt, irohAccepted.expiresAt, irohAccepted.context.policyExpiresAt);
-        const authorized = () => bindingCurrent() && account.sampleTrustedTime().now < expiresAt;
-        if (!authorized()) {
-          irohAccepted.socket.close();
-          return failed("stale-generation");
-        }
-        connected = true;
-        return {
-          ok: true,
-          accepted: { context: irohAccepted.context, lease: irohAccepted.lease, socket: irohAccepted.socket },
-          expiresAt,
-          authorized,
-          hostInfo: irohAccepted.hostInfo,
-          consumeBootstrap: irohAccepted.consumeBootstrap,
-          quicMigrating: true,
-          renewInBand: async () => {
-            const refreshed = await account.prepareBusinessConnect({
-              hostId: subject.hostId, registrationId: subject.registrationId, signal: controller.signal,
+        try {
+          const scopeKey = `${subject.registrationId}:${binding.iroh.relayUrl ?? ""}`;
+          const attempt = (async () => {
+            let startedIroh: { readonly endpointId: string; readonly relayUrl?: string | null };
+            let needsKick = false;
+            if (!this.registeredIrohScopes.has(scopeKey) && account.registerIrohEndpoint) {
+              // Bind local endpoint key without dialing the relay yet when not started, so
+              // Gateway authorizes the endpointId BEFORE the very first relay WebSocket upgrade.
+              const existingId = irohAdapter.currentEndpointId?.() ?? null;
+              startedIroh = existingId
+                ? await irohAdapter.start(binding.iroh!.relayUrl)
+                : await irohAdapter.start(undefined);
+              const regKey = `${subject.registrationId}:${startedIroh.endpointId}:${binding.iroh!.relayUrl ?? ""}`;
+              if (!this.registeredIrohKeys.has(regKey)) {
+                const regRes = await account.registerIrohEndpoint({
+                  registrationId: subject.registrationId,
+                  endpointId: startedIroh.endpointId,
+                  ...(binding.iroh!.relayUrl && { relayUrl: binding.iroh!.relayUrl }),
+                  signal: irohController.signal,
+                }).catch(() => null);
+                if (!regRes?.ok) throw Object.assign(new Error("iroh_register_failed"), { code: "iroh_register_failed" });
+                this.registeredIrohKeys.add(regKey);
+                this.registeredIrohScopes.add(scopeKey);
+                needsKick = existingId !== null;
+              }
+              if (binding.iroh!.relayUrl) {
+                await irohAdapter.start(binding.iroh!.relayUrl);
+              }
+              if (needsKick) await irohAdapter.networkChanged?.();
+            } else {
+              startedIroh = await irohAdapter.start(binding.iroh!.relayUrl);
+              const regKey = `${subject.registrationId}:${startedIroh.endpointId}:${binding.iroh!.relayUrl ?? ""}`;
+              if (!this.registeredIrohKeys.has(regKey) && account.registerIrohEndpoint) {
+                const regRes = await account.registerIrohEndpoint({
+                  registrationId: subject.registrationId,
+                  endpointId: startedIroh.endpointId,
+                  ...(binding.iroh!.relayUrl && { relayUrl: binding.iroh!.relayUrl }),
+                  signal: irohController.signal,
+                }).catch(() => null);
+                if (regRes?.ok) {
+                  this.registeredIrohKeys.add(regKey);
+                  await irohAdapter.networkChanged?.();
+                }
+              }
+            }
+            if (!preparingCurrent() || irohController.signal.aborted) {
+              throw Object.assign(new Error("stale-generation"), { code: "stale-generation" });
+            }
+            return connectIrohBusiness({
+              adapter: irohAdapter,
+              iroh: binding.iroh!,
+              lease: signedLease,
+              bindingId: binding.bindingId,
+              deviceId: subject.deviceId,
+              hostId: subject.hostId,
+              hostPublicKey: binding.hostPublicKey,
+              platformId: subject.platformId,
+              origin: subject.platformOrigin,
+              bootstrap: {
+                archivedFilter: "hide",
+                includeWorkspaces: true,
+                includeSessions: true,
+                includePending: true,
+              },
+              sign: (message) => options.crypto.signText(message),
+              verify: platformEd25519Verify,
+              time: () => account.sampleTrustedTime(),
+              isCurrent: bindingCurrent,
+              signal: irohController.signal,
+              ...callbacks,
             });
-            if (!refreshed.ok || !isCurrent()) return null;
-            return irohAccepted.renewInBand(refreshed.value.activation.signedLease);
-          },
-        };
+          })();
+          const irohAccepted = await Promise.race([attempt, irohTimeoutPromise]);
+          const expiresAt = Math.min(binding.expiresAt, irohAccepted.expiresAt, irohAccepted.context.policyExpiresAt);
+          const authorized = () => bindingCurrent() && account.sampleTrustedTime().now < expiresAt;
+          if (!authorized()) {
+            irohAccepted.socket.close();
+            return failed("stale-generation");
+          }
+          connected = true;
+          return {
+            ok: true,
+            accepted: { context: irohAccepted.context, lease: irohAccepted.lease, socket: irohAccepted.socket },
+            expiresAt,
+            authorized,
+            hostInfo: irohAccepted.hostInfo,
+            consumeBootstrap: irohAccepted.consumeBootstrap,
+            quicMigrating: true,
+            renewInBand: async () => {
+              const refreshed = await account.prepareBusinessConnect({
+                hostId: subject.hostId, registrationId: subject.registrationId, signal: controller.signal,
+              });
+              if (!refreshed.ok || !isCurrent()) return null;
+              return irohAccepted.renewInBand(refreshed.value.activation.signedLease);
+            },
+          };
+        } catch (irohErr) {
+          if (controller.signal.aborted || !preparingCurrent() || !canFallbackWss) {
+            throw irohErr;
+          }
+          // Fall through cleanly to Tailnet WSS /mobile/v3 when iroh fails or times out.
+          const fallbackCode = irohTimedOut ? "iroh_timeout" : (platformExceptionCode(irohErr) ?? "iroh_failed");
+          account.recordConnectionDiagnostic({
+            path: "mobile/v3 connect",
+            durationMs: platformElapsedMs(started),
+            stages: { ...stages, [stage]: platformElapsedMs(stageStarted) },
+            outcome: "failed",
+            code: fallbackCode,
+          }, generation);
+          nextStage("ws");
+        } finally {
+          if (irohTimer) clearTimeout(irohTimer);
+          controller.signal.removeEventListener("abort", onOuterAbort);
+        }
       }
       const accepted = await connectPlatformBusiness({
         transport: options.transport,

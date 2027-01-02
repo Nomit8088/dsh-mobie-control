@@ -1,6 +1,6 @@
 {
   "name": "@dsh-mobile/bridge",
-  "version": "2.2.1",
+  "version": "2.2.2",
   "type": "module",
   "description": "DSH Host plugin: mobile/v3 bridge over Tailscale pinned TLS",
   "main": "./lib/index.js",

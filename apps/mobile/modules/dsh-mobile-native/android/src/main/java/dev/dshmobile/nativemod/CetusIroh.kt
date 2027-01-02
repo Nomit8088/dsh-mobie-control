@@ -97,6 +97,7 @@ internal class CetusIroh private constructor(context: Context) {
       if (trimmedRelay != null) put("relayUrl", trimmedRelay)
       put("keepaliveSecs", 15)
       put("idleTimeoutSecs", 300)
+      put("connectTimeoutSecs", 10)
     }
     val id = CetusIrohNative.nativeStart(config.toString(), nativeListener)
     endpointId = id
@@ -144,6 +145,12 @@ internal class CetusIroh private constructor(context: Context) {
     val raw = CetusIrohNative.nativeProbePath(connId)
     val obj = runCatching { JSONObject(raw) }.getOrDefault(JSONObject().put("path", "unknown"))
     return jsonObjectToMap(obj)
+  }
+
+  fun networkChanged() {
+    if (endpointId != null) {
+      runCatching { CetusIrohNative.nativeNetworkChanged() }
+    }
   }
 
   fun stop() = synchronized(lock) {

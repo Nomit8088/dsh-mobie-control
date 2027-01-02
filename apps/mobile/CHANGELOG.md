@@ -4,6 +4,12 @@
 
 ## Unreleased
 
+## 0.7.20 · 2027-01-02 · versionCode 46
+
+- 修复 Release APK 启用 R8 混淆后 `IrohEventListener.onIrohEvent` 与 `CetusIrohNative` 被移除/改名，导致原生 `iroh` 永远无法向 JS 派发 `v4/accepted` / `text` / `closed` 事件并卡在「正在连接电脑...」的问题（新增 `iroh-consumer-rules.pro`，并在 JNI 回调失败时打印与清理异常）。
+- 将全部 `iroh*` 原生操作迁移至独立 `irohWorkers` 线程池，并为 Rust `connect()` 与 JS 层 `iroh` 建链分别增加 10s / 12s 超时保护，避免慢连或超时阻塞 `networkWorkers` 上的 HTTPS 平台请求与手机网络恢复。
+- 调整 `PlatformHostConnector` 在首次连接时先绑定本地 `endpointId` 并完成 Gateway `/api/v1/iroh/endpoints` 注册后再拨号 Relay（必要时调用 `irohNetworkChanged` 打破退避）；当 `iroh` 失败或超时时自动无感回退至 Tailnet WSS `/mobile/v3`。
+
 ## 0.7.19 · 2027-01-02 · versionCode 45
 
 - CET-092 接入 `iroh` QUIC P2P + 自建国内中继传输（`cetus-iroh-android` JNI `arm64-v8a` / `x86_64`），`cetus/mobile/v4` 1-RTT 握手（内嵌 `hostInfo` + 流水线 `v4/bootstrap` 零串行引导）、租约 75% 生命周期带内 `v4/renew` 无感续租、90s 切后台宽限及 Wi-Fi↔蜂窝 QUIC 连接迁移。

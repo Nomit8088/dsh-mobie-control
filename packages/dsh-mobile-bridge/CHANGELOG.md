@@ -1,8 +1,13 @@
 # Bridge 变更记录
 
-本模块独立使用 `bridge/v<version>` 命名 tag。当前 [package.json](package.json) 与 [运行时版本常量](src/types.ts) 为 **2.2.1**。源码归档、离线签发、市场开放及主机安装分别核实。
+本模块独立使用 `bridge/v<version>` 命名 tag。当前 [package.json](package.json) 与 [运行时版本常量](src/types.ts) 为 **2.2.2**。源码归档、离线签发、市场开放及主机安装分别核实。
 
 ## Unreleased
+
+## 2.2.2 · 2027-01-02
+
+- 为 `cetus-iroh-core` 出站 QUIC `connect()` 与控制流打开增加默认 10s 超时保护（可通过 `connectTimeoutSecs` 配置），防止不可达对端长期阻塞。
+- 为 `IrohMobileTransport` 补充 `incoming`、`v4/accepted`、`v4/rejected` 与 `closed` 诊断日志，便于现场排查握手失败原因。
 
 ## 2.2.1 · 2027-01-02
 

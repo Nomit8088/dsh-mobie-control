@@ -54,6 +54,8 @@ export interface IrohNativeConnection {
 
 export interface IrohTransportAdapter {
   start(relayUrl?: string): Promise<{ readonly endpointId: string; readonly relayUrl?: string | null }>;
+  currentEndpointId?(): string | null;
+  networkChanged?(): void | Promise<void>;
   connect(
     remoteEndpointId: string,
     alpn: string,
@@ -117,6 +119,10 @@ export async function connectIrohBusiness(options: IrohBusinessConnectOptions): 
     options.iroh.relayUrl,
     options.iroh.directAddrs,
   );
+  if (options.signal.aborted || !options.isCurrent()) {
+    void options.adapter.closeConnection(nativeConn.connId, 1000, "released");
+    throw Object.assign(new Error("authority/unavailable"), { code: "authority/unavailable" });
+  }
   if (nativeConn.remoteEndpointId !== options.iroh.endpointId) {
     void options.adapter.closeConnection(nativeConn.connId, 4002, "endpoint_mismatch");
     throw Object.assign(new Error("auth/invalid"), { code: "auth/invalid" });
