@@ -5,6 +5,7 @@ import {
   base64Decode,
   base64Encode,
   PLATFORM_BUSINESS_PATH,
+  parseIrohEndpointDescriptor,
   platformBindingIdFromDigest,
   platformBindingIdInput,
   toHex,
@@ -323,22 +324,29 @@ export function validateBinding(value: VerifiedPlatformBinding, subject: Platfor
     throw unavailable();
   }
   createPlatformScope(value);
-  const url = assertBusinessRoute(value.socketUrl, "socket");
-  if (url.pathname !== PLATFORM_BUSINESS_PATH) throw unavailable();
-  const pin = base64Decode(value.tlsSpkiSha256B64);
+  const parsedIroh = value.iroh !== undefined ? parseIrohEndpointDescriptor(value.iroh) : null;
+  if (value.iroh !== undefined && !parsedIroh) throw unavailable();
   const key = b64urlDecode(value.hostPublicKey);
-  if (pin.length !== 32 || base64Encode(pin) !== value.tlsSpkiSha256B64
-    || key.length !== 32 || b64urlEncode(key) !== value.hostPublicKey
+  if (key.length !== 32 || b64urlEncode(key) !== value.hostPublicKey
     || toHex(sha256(key)) !== value.hostKeyFingerprint) throw unavailable();
-  // The id is derived from the subject tuple, not chosen by the producer: a binding re-issued for
-  // another host/account/device cannot keep a previously trusted id.
   if (value.bindingId !== platformBindingIdFromDigest(toHex(sha256(utf8(platformBindingIdInput(subject)))))) {
     throw unavailable();
   }
-  // The platform binding carries the SPKI pin in the standard padded base64 wire form, while the
-  // pinned transport (native PinnedTransport.validatePin) takes base64url without padding. Normalize
-  // once here: passing the wire form through made the native call reject before it dialed, which the
-  // UI could only report as a generic connection failure.
-  return { ...subject, bindingId: value.bindingId, socketUrl: url.href, tlsSpkiSha256B64: b64urlEncode(pin),
-    hostPublicKey: value.hostPublicKey, hostKeyFingerprint: value.hostKeyFingerprint, expiresAt: value.expiresAt };
+  // iroh-only binding: QUIC TLS 1.3 natively authenticates host's Ed25519 EndpointId (no WSS/SPKI required).
+  if (parsedIroh && value.socketUrl === "" && value.tlsSpkiSha256B64 === "") {
+    return {
+      ...subject, bindingId: value.bindingId, socketUrl: "", tlsSpkiSha256B64: "",
+      hostPublicKey: value.hostPublicKey, hostKeyFingerprint: value.hostKeyFingerprint,
+      expiresAt: value.expiresAt, iroh: parsedIroh,
+    };
+  }
+  const url = assertBusinessRoute(value.socketUrl, "socket");
+  if (url.pathname !== PLATFORM_BUSINESS_PATH) throw unavailable();
+  const pin = base64Decode(value.tlsSpkiSha256B64);
+  if (pin.length !== 32 || base64Encode(pin) !== value.tlsSpkiSha256B64) throw unavailable();
+  return {
+    ...subject, bindingId: value.bindingId, socketUrl: url.href, tlsSpkiSha256B64: b64urlEncode(pin),
+    hostPublicKey: value.hostPublicKey, hostKeyFingerprint: value.hostKeyFingerprint, expiresAt: value.expiresAt,
+    ...(parsedIroh && { iroh: parsedIroh }),
+  };
 }

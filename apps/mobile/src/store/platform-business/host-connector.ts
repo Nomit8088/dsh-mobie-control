@@ -6,11 +6,12 @@ import { platformElapsedMs, platformExceptionCode, platformMonotonicNow, type Pl
 import { platformGenerationMatches, type PlatformTransportGeneration } from "../../contracts/platform-transport.ts";
 import { bridgeOriginFromSocketUrl } from "../../dev-preview/policy.ts";
 import { BridgeUpgradeUnavailable, connectPlatformBusiness, type PlatformBusinessConnectOptions } from "../../transport/platform-business.ts";
+import { connectIrohBusiness } from "../../transport/iroh-business.ts";
 import type { OpenedPlatformConnection, PlatformConnectionSubject } from "../../transport/platform-connections.ts";
 import { validateBinding } from "./parsers.ts";
 import type { PlatformBusinessConnectResult, PlatformBusinessOptions, VerifiedPlatformBinding } from "./types.ts";
 
-type Options = Pick<PlatformBusinessOptions, "account" | "platformId" | "platformOrigin" | "verifiedRegistration" | "crypto" | "transport">;
+type Options = Pick<PlatformBusinessOptions, "account" | "platformId" | "platformOrigin" | "verifiedRegistration" | "crypto" | "transport" | "iroh">;
 type Failure = Exclude<PlatformBusinessConnectResult, { ok: true }>;
 const UNUSED_LEASE_WINDOW_MS = 30_000;
 
@@ -30,6 +31,7 @@ interface UpgradeRetry {
 export class PlatformHostConnector {
   private readonly options: Options;
   private readonly upgradeRetries = new Map<string, UpgradeRetry>();
+  private readonly registeredIrohKeys = new Set<string>();
 
   constructor(options: Options) { this.options = options; }
 
@@ -130,6 +132,66 @@ export class PlatformHostConnector {
       };
       if (!bindingCurrent()) return failed("stale-generation");
       nextStage("ws");
+      if (binding.iroh && options.iroh) {
+        // Ensure local iroh endpoint is started and registered with Gateway ONCE per registration so domestic relay admits it.
+        const startedIroh = await options.iroh.start(binding.iroh.relayUrl);
+        const regKey = `${subject.registrationId}:${startedIroh.endpointId}:${binding.iroh.relayUrl ?? ""}`;
+        if (!this.registeredIrohKeys.has(regKey) && account.registerIrohEndpoint) {
+          const regRes = await account.registerIrohEndpoint({
+            registrationId: subject.registrationId,
+            endpointId: startedIroh.endpointId,
+            ...(binding.iroh.relayUrl && { relayUrl: binding.iroh.relayUrl }),
+            signal: controller.signal,
+          }).catch(() => null);
+          if (regRes?.ok) this.registeredIrohKeys.add(regKey);
+        }
+        const irohAccepted = await connectIrohBusiness({
+          adapter: options.iroh,
+          iroh: binding.iroh,
+          lease: signedLease,
+          bindingId: binding.bindingId,
+          deviceId: subject.deviceId,
+          hostId: subject.hostId,
+          hostPublicKey: binding.hostPublicKey,
+          platformId: subject.platformId,
+          origin: subject.platformOrigin,
+          bootstrap: {
+            archivedFilter: "hide",
+            includeWorkspaces: true,
+            includeSessions: true,
+            includePending: true,
+          },
+          sign: (message) => options.crypto.signText(message),
+          verify: platformEd25519Verify,
+          time: () => account.sampleTrustedTime(),
+          isCurrent: bindingCurrent,
+          signal: controller.signal,
+          ...callbacks,
+        });
+        const expiresAt = Math.min(binding.expiresAt, irohAccepted.expiresAt, irohAccepted.context.policyExpiresAt);
+        const authorized = () => bindingCurrent() && account.sampleTrustedTime().now < expiresAt;
+        if (!authorized()) {
+          irohAccepted.socket.close();
+          return failed("stale-generation");
+        }
+        connected = true;
+        return {
+          ok: true,
+          accepted: { context: irohAccepted.context, lease: irohAccepted.lease, socket: irohAccepted.socket },
+          expiresAt,
+          authorized,
+          hostInfo: irohAccepted.hostInfo,
+          consumeBootstrap: irohAccepted.consumeBootstrap,
+          quicMigrating: true,
+          renewInBand: async () => {
+            const refreshed = await account.prepareBusinessConnect({
+              hostId: subject.hostId, registrationId: subject.registrationId, signal: controller.signal,
+            });
+            if (!refreshed.ok || !isCurrent()) return null;
+            return irohAccepted.renewInBand(refreshed.value.activation.signedLease);
+          },
+        };
+      }
       const accepted = await connectPlatformBusiness({
         transport: options.transport,
         url: binding.socketUrl,

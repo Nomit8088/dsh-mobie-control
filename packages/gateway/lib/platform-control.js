@@ -591,6 +591,7 @@ export class PlatformControl {
                 deviceKeyFingerprint: phone.deviceKeyFingerprint };
             const binding = parsePlatformBusinessBinding({ ...subject, bindingId: businessBindingId(subject),
                 socketUrl: endpoint.socketUrl, tlsSpkiSha256B64: endpoint.tlsSpkiSha256B64,
+                ...(endpoint.iroh && { iroh: endpoint.iroh }),
                 hostPublicKey: host.publicKey, hostKeyFingerprint: host.hostKeyFingerprint, expiresAt: snapshot.expiresAt });
             requirePlatform(binding, 'authority/unavailable');
             return binding;

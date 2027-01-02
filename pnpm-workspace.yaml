@@ -1,5 +1,6 @@
 packages:
   - "packages/*"
+  - "!packages/cetus-iroh"
   - "apps/*"
   - "tools/*"
 allowBuilds:

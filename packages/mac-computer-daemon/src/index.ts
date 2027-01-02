@@ -22,6 +22,7 @@ import { ExecRunner } from "./exec-runner.ts";
 import { HelperClient, SensitiveAppPolicy, type HelperRpcClient } from "./helper-client.ts";
 import { ReverseBridgeClient } from "./reverse-bridge.ts";
 import { StreamServer } from "./stream-server.ts";
+import { IrohStreamServer } from "./iroh-stream-server.ts";
 import { loadOrGenerateTlsMaterial } from "./tls.ts";
 import type { TlsMaterial } from "./types.ts";
 
@@ -55,6 +56,7 @@ export class MacComputerDaemon {
   private readonly browser?: BrowserManager;
   private tlsMaterial: TlsMaterial | null = null;
   private streamServerImpl: StreamServer | null = null;
+  private irohStreamServerImpl: IrohStreamServer | null = null;
   private reverseBridgeImpl: ReverseBridgeClient | null = null;
   private caffeinateProc: ChildProcess | null = null;
   private readonly allowTestLoopbackStream: boolean;
@@ -176,6 +178,28 @@ export class MacComputerDaemon {
     });
     const bound = await this.streamServerImpl.start();
 
+    if (process.env.CETUS_IROH_DISABLED !== "1") {
+      try {
+        this.irohStreamServerImpl = new IrohStreamServer({
+          stateDir: join(this.config.dataDir, "iroh"),
+          ...(process.env.CETUS_IROH_RELAY_URL ? { relayUrl: process.env.CETUS_IROH_RELAY_URL } : {}),
+          controlState: this.controlState,
+          helper: this.helper,
+          displayWidth: this.config.display.botWidth,
+          displayHeight: this.config.display.botHeight,
+          watchFps: this.config.stream.watchFps,
+          watchQuality: this.config.stream.watchQuality,
+          takeoverFps: this.config.stream.takeoverFps,
+          takeoverQuality: this.config.stream.takeoverQuality,
+          authTimeoutMs: this.config.stream.authTimeoutMs,
+          audit: this.audit,
+        });
+        await this.irohStreamServerImpl.start();
+      } catch {
+        this.irohStreamServerImpl = null;
+      }
+    }
+
     this.reverseBridgeImpl = new ReverseBridgeClient({
       url: this.config.reverseBridgeUrl,
       authToken: this.config.authToken,
@@ -187,6 +211,7 @@ export class MacComputerDaemon {
       browser: this.browser,
       sensitiveAppPolicy: this.sensitiveAppPolicy,
       execRunner: this.execRunner,
+      irohStreamDescriptor: () => this.irohStreamServerImpl?.descriptor() ?? null,
       streamServer: this.streamServerImpl,
       tls: this.tlsMaterial,
       audit: this.audit,
@@ -226,6 +251,10 @@ export class MacComputerDaemon {
     this.controlState.dispose();
     this.execRunner.abortAll("daemon-shutdown");
 
+    if (this.irohStreamServerImpl) {
+      await this.irohStreamServerImpl.stop().catch(() => {});
+      this.irohStreamServerImpl = null;
+    }
     if (this.streamServerImpl) {
       await this.streamServerImpl.stop();
       this.streamServerImpl = null;

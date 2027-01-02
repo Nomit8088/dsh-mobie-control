@@ -59,6 +59,7 @@ export interface PlatformComputerDirectory {
 
 export interface PlatformBusinessConnectResponse {
   schemaVersion: 1;
+  serverTime?: number;
   binding: PlatformBusinessBinding;
   lease: PlatformSigned<'business-lease'>;
   presence: PlatformInstancePresence | null;
@@ -147,7 +148,12 @@ export function parsePlatformInstancePresence(value: unknown): PlatformInstanceP
 
 export function parsePlatformBusinessConnectResponse(value: unknown): PlatformBusinessConnectResponse | null {
   return parse(value, v => {
-    if (!exact(v, {
+    if (!v || typeof v !== 'object' || Array.isArray(v)) return false;
+    const rec = v as Record<string, unknown>;
+    const hasServerTime = rec.serverTime !== undefined;
+    if (hasServerTime && !(typeof rec.serverTime === 'number' && Number.isSafeInteger(rec.serverTime) && rec.serverTime > 0)) return false;
+    const base = hasServerTime ? Object.fromEntries(Object.entries(rec).filter(([k]) => k !== 'serverTime')) : rec;
+    if (!exact(base, {
       schemaVersion: literal,
       binding: b => parsePlatformBusinessBinding(b) !== null,
       lease: l => {

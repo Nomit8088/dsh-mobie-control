@@ -1176,7 +1176,11 @@ export class PlatformBusinessStore {
 
   async loadCapabilities(): Promise<void> {
     const active = this.requireActive();
-    const info = businessRecord(await active.rpc.request("host/info", {}));
+    // Fast path (iroh v4): hostInfo + caps arrived embedded in `v4/accepted` (0ms, zero extra RTT!).
+    const embedded = active.connection.hostInfo;
+    const info = embedded
+      ? { caps: embedded.caps, host: { dshVersion: embedded.dshVersion } }
+      : businessRecord(await active.rpc.request("host/info", {}));
     this.requireActive(active);
     if (!Array.isArray(info?.caps) || !info.caps.every((cap) => typeof cap === "string")) throw badFrame();
     const caps = Array.from(new Set<string>(info.caps));
@@ -1292,11 +1296,17 @@ export class PlatformBusinessStore {
     const sequence = ++this.listGeneration;
     const selection = this.historyGeneration;
     const requestedFilter = this.state.archivedFilter;
+    // Fast path (iroh v4): consume pipelined bootstrap snapshot if already pushed in the auth RTT!
+    const boot = requestedFilter === "hide" ? active.connection.consumeBootstrap?.() ?? null : null;
     const [response, registry, locks] = await Promise.all([
-      this.state.caps.includes("session/list")
-        ? active.rpc.request("session/list", requestedFilter === "hide" ? {} : { archived: requestedFilter })
-        : null,
-      this.state.caps.includes(CAP_WORKSPACE_LIST) ? active.rpc.request(CAP_WORKSPACE_LIST, {}) : null,
+      boot?.sessions
+        ? boot.sessions
+        : this.state.caps.includes("session/list")
+          ? active.rpc.request("session/list", requestedFilter === "hide" ? {} : { archived: requestedFilter })
+          : null,
+      boot?.workspaces
+        ? boot.workspaces
+        : this.state.caps.includes(CAP_WORKSPACE_LIST) ? active.rpc.request(CAP_WORKSPACE_LIST, {}) : null,
       this.options.pendingOperations.read(active.connection, this.state.caps).catch(() => null),
     ]);
     this.requireActive(active);

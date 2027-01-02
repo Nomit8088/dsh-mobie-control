@@ -1,6 +1,7 @@
 /** Shared cross-platform contracts and strict validators for Admin Mac Computer Control (`bot/v1/computer`). */
 import { isPlatformBase64url, platformExact, platformInteger } from "./platform.ts";
 import { isTailnetHost } from "./tailnet.ts";
+import { parseIrohEndpointDescriptor, type IrohEndpointDescriptor } from "./iroh.ts";
 import { BOT_LOCAL_REVIEW_STATES, MAC_BROWSER_REVIEW_VALUES, isBotAutoReviewSettings, isMacBrowserRef, isMacBrowserUuid, type BotAutoReviewSettings, type BotLocalReviewState } from "./bot-auto-review.ts";
 
 export const BOT_CAP_COMPUTER = "bot/v1/computer" as const;
@@ -169,6 +170,7 @@ export interface BotComputerStreamOpenResult {
   readonly tailnetUrl: string;
   /** 43-char unpadded base64url(SHA-256(SPKI DER)), aligned with bridge/tls.ts and Android PinnedTls.kt. */
   readonly tlsSpkiSha256B64: string;
+  readonly iroh?: IrohEndpointDescriptor;
   readonly display: BotComputerDisplay;
   readonly controlMode: BotComputerStateMode;
 }
@@ -482,17 +484,22 @@ export function parseBotComputerStatusResult(value: unknown): BotComputerStatusR
 }
 
 export function parseBotComputerStreamOpenResult(value: unknown): BotComputerStreamOpenResult | null {
-  return parseSnapshot<BotComputerStreamOpenResult>(value, v =>
-    platformExact(v, {
+  return parseSnapshot<BotComputerStreamOpenResult>(value, v => {
+    if (!v || typeof v !== "object" || Array.isArray(v)) return false;
+    const rec = v as Record<string, unknown>;
+    const hasIroh = rec.iroh !== undefined;
+    if (hasIroh && !parseIrohEndpointDescriptor(rec.iroh)) return false;
+    const base = hasIroh ? Object.fromEntries(Object.entries(rec).filter(([k]) => k !== "iroh")) : rec;
+    return platformExact(base, {
       sessionId: isBotComputerSessionId,
       ticket: t => typeof t === "string" && STREAM_TICKET_RE.test(t),
       expiresAt: t => isPosInt(t),
-      tailnetUrl: isValidBotComputerTailnetUrl,
-      tlsSpkiSha256B64: isBotComputerSpkiPin,
+      tailnetUrl: u => (hasIroh && u === "") || isValidBotComputerTailnetUrl(u),
+      tlsSpkiSha256B64: p => (hasIroh && p === "") || isBotComputerSpkiPin(p),
       display: isBotComputerDisplay,
       controlMode: isBotComputerStateMode,
-    }),
-  );
+    });
+  });
 }
 
 export function parseBotComputerStreamCloseArgs(value: unknown): BotComputerStreamCloseArgs | null {

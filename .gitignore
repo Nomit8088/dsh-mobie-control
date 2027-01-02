@@ -16,6 +16,7 @@ apps/mobile/ios/
 apps/mobile/modules/*/android/build/
 apps/mobile/modules/*/android/.gradle/
 apps/mobile/modules/*/android/local.properties
+apps/mobile/modules/dsh-mobile-native/android/src/main/jniLibs/
 *.apk
 *.aab
 

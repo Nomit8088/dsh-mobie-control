@@ -1,6 +1,7 @@
 /** Shared cross-platform contracts and strict validators for Admin Mac Computer Control (`bot/v1/computer`). */
 import { isPlatformBase64url, platformExact, platformInteger } from "./platform.js";
 import { isTailnetHost } from "./tailnet.js";
+import { parseIrohEndpointDescriptor } from "./iroh.js";
 import { BOT_LOCAL_REVIEW_STATES, MAC_BROWSER_REVIEW_VALUES, isBotAutoReviewSettings, isMacBrowserRef, isMacBrowserUuid } from "./bot-auto-review.js";
 export const BOT_CAP_COMPUTER = "bot/v1/computer";
 export const BOT_COMPUTER_STREAM_PATH = "/computer/v1/stream";
@@ -314,15 +315,24 @@ export function parseBotComputerStatusResult(value) {
     }));
 }
 export function parseBotComputerStreamOpenResult(value) {
-    return parseSnapshot(value, v => platformExact(v, {
-        sessionId: isBotComputerSessionId,
-        ticket: t => typeof t === "string" && STREAM_TICKET_RE.test(t),
-        expiresAt: t => isPosInt(t),
-        tailnetUrl: isValidBotComputerTailnetUrl,
-        tlsSpkiSha256B64: isBotComputerSpkiPin,
-        display: isBotComputerDisplay,
-        controlMode: isBotComputerStateMode,
-    }));
+    return parseSnapshot(value, v => {
+        if (!v || typeof v !== "object" || Array.isArray(v))
+            return false;
+        const rec = v;
+        const hasIroh = rec.iroh !== undefined;
+        if (hasIroh && !parseIrohEndpointDescriptor(rec.iroh))
+            return false;
+        const base = hasIroh ? Object.fromEntries(Object.entries(rec).filter(([k]) => k !== "iroh")) : rec;
+        return platformExact(base, {
+            sessionId: isBotComputerSessionId,
+            ticket: t => typeof t === "string" && STREAM_TICKET_RE.test(t),
+            expiresAt: t => isPosInt(t),
+            tailnetUrl: u => (hasIroh && u === "") || isValidBotComputerTailnetUrl(u),
+            tlsSpkiSha256B64: p => (hasIroh && p === "") || isBotComputerSpkiPin(p),
+            display: isBotComputerDisplay,
+            controlMode: isBotComputerStateMode,
+        });
+    });
 }
 export function parseBotComputerStreamCloseArgs(value) {
     return parseSnapshot(value, v => platformExact(v, {

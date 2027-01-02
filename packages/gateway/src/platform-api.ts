@@ -36,6 +36,7 @@ import {
   parseOverlayEnrollRequest, parseOverlayNodeRequest, parsePlatformAppVersionReport, parseSessionShareAuthorizationRequest, platformCanonicalJson, platformShareTargetBytes,
   PLATFORM_OVERLAY_ENROLL_PATH as enrollPath, PLATFORM_OVERLAY_NODES_PATH as nodePath, PLATFORM_APP_VERSION_REPORT_PATH, PLATFORM_BRIDGE_SESSION_REPORTS_PATH,
   PLATFORM_BUSINESS_BINDINGS_PATH, PLATFORM_BUSINESS_CONNECT_PATH, PLATFORM_INSTANCE_PRESENCE_HEADER, PLATFORM_INSTANCE_PRESENCE_VERSION,
+  PLATFORM_IROH_ENDPOINTS_PATH, isIrohDirectAddr, isIrohEndpointId, isIrohRelayUrl, parsePlatformBusinessBinding,
   PLATFORM_APP_PROFILE_PATH, PLATFORM_APP_PROFILE_NAME_PATH, PLATFORM_APP_PROFILE_PASSWORD_PATH,
   PLATFORM_APP_PROFILE_AVATAR_PATH, PLATFORM_APP_ACCOUNT_AVATAR_PATH,
   PLATFORM_SHARE_AUTHORIZATIONS_PATH, PLATFORM_SHARE_RECEIPT_LIFETIME_MS,
@@ -52,6 +53,7 @@ import {
 /** Unauthenticated trust health for external monitors. */
 export const PLATFORM_TRUST_HEALTH_PATH = '/healthz/trust' as const;
 import { PlatformOverlay, overlayView } from './platform-overlay.ts';
+import { PlatformIrohRegistry } from './platform-iroh.ts';
 import { PlatformAuth } from './platform-auth.ts';
 import { PlatformBots, PlatformBotProofs, type BotNodeProofIdentity } from './platform-bots.ts';
 import { appBotGroupPaths } from './platform-bot-groups.ts';
@@ -200,9 +202,11 @@ const proofRoutes = {
   '/api/v1/business-leases': ['lease-request', 'POST', false],
   [PLATFORM_BUSINESS_BINDINGS_PATH]: ['lease-request', 'POST', false],
   [PLATFORM_BUSINESS_CONNECT_PATH]: ['lease-request', 'POST', false],
+  [PLATFORM_IROH_ENDPOINTS_PATH]: ['app-register', 'POST', false],
   [PLATFORM_BOT_CONNECT_PATH]: ['lease-request', 'POST', false],
   [PLATFORM_BOT_GROUP_CONNECT_PATH]: ['lease-request', 'POST', false],
   '/api/v1/bridge/registrations': ['host-register', 'POST', true],
+  '/api/v1/bridge/iroh-endpoint': ['host-control', 'POST', true],
   '/api/v1/bridge/control': ['host-control', 'GET', true],
   [CONTROL_STREAM_PATH]: ['host-control', 'GET', true],
   '/api/v1/bridge/control-acks': ['host-control-ack', 'POST', true],
@@ -265,6 +269,7 @@ function bearer(req: IncomingMessage): string {
 
 export class PlatformApi {
   private readonly overlay: PlatformOverlay;
+  readonly iroh: PlatformIrohRegistry;
   private readonly resources: PlatformResources;
   private readonly skillUploads: PlatformSkillUploads;
   private readonly nas: PlatformNas;
@@ -319,6 +324,7 @@ export class PlatformApi {
     this.bots = bots;
     this.botPush = botPush;
     this.overlay = overlay;
+    this.iroh = new PlatformIrohRegistry(store.db, store.origin, process.env.CETUS_IROH_RELAY_URL);
     this.store = store;
     this.auth = auth;
     this.control = control;
@@ -345,7 +351,8 @@ export class PlatformApi {
         || path === PLATFORM_SHARE_AUTHORIZATIONS_PATH || path === PLATFORM_BRIDGE_SESSION_REPORTS_PATH || path === PLATFORM_BRIDGE_OBSERVATION_PATH
         || path === resourceReport || path === resourcePoll || path === resourceAck
         || path === PLATFORM_NAS_REPORT_PATH || path === PLATFORM_NAS_AUTHORIZE_PATH
-        || path === PLATFORM_BRIDGE_PUSH_RECIPIENTS_PATH || path === PLATFORM_BRIDGE_PUSH_EVENTS_PATH;
+        || path === PLATFORM_BRIDGE_PUSH_RECIPIENTS_PATH || path === PLATFORM_BRIDGE_PUSH_EVENTS_PATH
+        || path === '/api/v1/bridge/iroh-endpoint';
       if (metadataRoute) requirePlatform(header(req, 'authorization') === undefined && header(req, 'cookie') === undefined);
       const pinned = metadataRoute ? this.control.hostShareKey(hostId) : this.control.hostKey(hostId);
       if (kind === 'host-register') {
@@ -1135,8 +1142,11 @@ export class PlatformApi {
           const subject = current.subject;
           requirePlatform(subject && input.hostId === subject.hostId && input.registrationId === subject.registrationId
             && subject.deviceId === current.issuer, 'auth/invalid');
-          return { binding: this.control.businessBinding({ accountId: subject.accountId, hostId: input.hostId,
-            registrationId: input.registrationId, deviceId: subject.deviceId, now, loginSessionId: current.loginSessionId ?? undefined }) };
+          const rawBinding = this.control.businessBinding({ accountId: subject.accountId, hostId: input.hostId,
+            registrationId: input.registrationId, deviceId: subject.deviceId, now, loginSessionId: current.loginSessionId ?? undefined });
+          const hostIroh = rawBinding.iroh ?? this.iroh.getDescriptor('host', input.hostId);
+          const binding = hostIroh ? parsePlatformBusinessBinding({ ...rawBinding, iroh: hostIroh }) ?? rawBinding : rawBinding;
+          return { binding };
         })); return;
       }
       case '/api/v1/business-leases':
@@ -1151,15 +1161,56 @@ export class PlatformApi {
           const claims = this.control.leaseEligibility({ hostId: input.hostId, registrationId: input.registrationId,
             accountId: subject.accountId, loginSessionId: current.loginSessionId });
           requirePlatform(claims.deviceKeyFingerprint === current.keyFingerprint, 'auth/invalid');
-          const binding = withBinding ? this.control.businessBinding({ accountId: subject.accountId, hostId: input.hostId,
+          const rawBinding = withBinding ? this.control.businessBinding({ accountId: subject.accountId, hostId: input.hostId,
             registrationId: input.registrationId, deviceId: subject.deviceId, now, loginSessionId: current.loginSessionId }) : null;
+          const hostIroh = rawBinding ? (rawBinding.iroh ?? this.iroh.getDescriptor('host', input.hostId)) : null;
+          const binding = rawBinding && hostIroh ? (parsePlatformBusinessBinding({ ...rawBinding, iroh: hostIroh }) ?? rawBinding) : rawBinding;
           const lease: BusinessLease = { ...claims, leaseId: platformId('lease_') };
           const signed = this.signing.issue({ schemaVersion: 1, purpose: 'business-lease', payload: lease }, { kind: 'host', hostId: input.hostId });
           this.control.recordLease(lease);
           if (!binding) return signed;
           const presence = this.control.hostPresence(input.hostId, now);
-          return { schemaVersion: 1 as const, binding, lease: signed, presence };
+          return { schemaVersion: 1 as const, serverTime: now, binding, lease: signed, presence };
         })); return;
+      }
+      case PLATFORM_IROH_ENDPOINTS_PATH: {
+        const input = exactWithOptional(body, { registrationId: registrationCheck, endpointId: isIrohEndpointId }, {
+          relayUrl: isIrohRelayUrl,
+        });
+        jsonResponse(res, 200, consume(now => {
+          const current = identity();
+          requirePlatform(current.subject && current.subject.registrationId === input.registrationId && current.issuer === current.subject.deviceId, 'auth/invalid');
+          const desc = this.iroh.register({
+            endpointId: input.endpointId,
+            kind: 'phone',
+            ownerId: input.registrationId,
+            accountId: current.subject.accountId,
+            relayUrl: input.relayUrl ?? null,
+            now,
+          });
+          return { status: 'registered' as const, endpointId: desc.endpointId, relayUrl: desc.relayUrl };
+        })); return;
+      }
+      case '/api/v1/bridge/iroh-endpoint': {
+        const input = exactWithOptional(body, { endpointId: isIrohEndpointId }, {
+          relayUrl: isIrohRelayUrl,
+          directAddrs: (v): v is string[] => Array.isArray(v) && v.length <= 16 && v.every(isIrohDirectAddr),
+        });
+        const { hostId, now, desc } = consume(now => {
+          const hostId = identity().issuer;
+          const desc = this.iroh.register({
+            endpointId: input.endpointId,
+            kind: 'host',
+            ownerId: hostId,
+            relayUrl: input.relayUrl ?? null,
+            directAddrs: input.directAddrs ?? null,
+            now,
+          });
+          this.versions.recordHostContact(hostId, now);
+          return { hostId, now, desc };
+        });
+        this.control.noteHostContact(hostId, now);
+        jsonResponse(res, 200, { status: 'registered' as const, endpointId: desc.endpointId, relayUrl: desc.relayUrl }); return;
       }
       case PLATFORM_SHARE_AUTHORIZATIONS_PATH: {
         const input = parseSessionShareAuthorizationRequest(body);
@@ -1261,6 +1312,16 @@ export class PlatformApi {
           const host = identity();
           requirePlatform(host.issuer === input.hostId && host.publicKey === input.publicKey, 'auth/invalid');
           const registered = this.control.registerHost(input);
+          if (input.endpoint?.iroh) {
+            this.iroh.register({
+              endpointId: input.endpoint.iroh.endpointId,
+              kind: 'host',
+              ownerId: registered.hostId,
+              relayUrl: input.endpoint.iroh.relayUrl ?? null,
+              directAddrs: input.endpoint.iroh.directAddrs ?? null,
+              now,
+            });
+          }
           this.versions.recordHostRegistration(registered, now);
           return { registered, now };
         });
@@ -1531,5 +1592,28 @@ export class PlatformApi {
         jsonResponse(res, 200, result); return;
       }
     }
+  }
+
+  /** Loopback-only check queried by `cetus-iroh-relay` AccessControl. */
+  isIrohEndpointAllowed(endpointId: string): boolean {
+    const row = this.iroh.lookupByEndpointId(endpointId);
+    if (!row) return false;
+    if (row.kind === 'host') {
+      const host = this.store.db.prepare('SELECT entity FROM platform_control_hosts WHERE host_id=?').get(row.owner_id) as { entity: string } | undefined;
+      if (!host) return false;
+      try {
+        const parsed = JSON.parse(host.entity) as { status?: string; approval?: string };
+        return parsed.status === 'enabled' && parsed.approval === 'approved';
+      } catch { return false; }
+    }
+    if (row.kind === 'phone') {
+      const phone = this.store.db.prepare('SELECT entity FROM platform_control_phones WHERE registration_id=?').get(row.owner_id) as { entity: string } | undefined;
+      if (!phone) return false;
+      try {
+        const parsed = JSON.parse(phone.entity) as { status?: string; approval?: string };
+        return parsed.status === 'enabled' && parsed.approval === 'approved';
+      } catch { return false; }
+    }
+    return true;
   }
 }

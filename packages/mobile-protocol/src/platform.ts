@@ -12,6 +12,7 @@ export interface PlatformBindingSubject extends PlatformSubject {
 export interface PlatformBusinessBinding extends PlatformBindingSubject {
   bindingId: string; socketUrl: string; tlsSpkiSha256B64: string;
   hostPublicKey: string; hostKeyFingerprint: string; expiresAt: number;
+  iroh?: { readonly endpointId: string; readonly relayUrl?: string; readonly directAddrs?: readonly string[] };
 }
 /** Domain-separated tuple. Consumers hash its UTF-8 bytes with SHA-256. */
 export function platformBindingIdInput(s: PlatformBindingSubject): string {
@@ -423,16 +424,33 @@ export const parsePrincipal = (v: unknown) => parse<Principal>(principal, v);
 export const parseBusinessLease = (v: unknown) => parse<BusinessLease>(businessLease, v);
 export const parseLoginRevocation = (v: unknown) => parse<LoginRevocation>(revocation, v);
 export const parseHostPolicySnapshot = (v: unknown) => parse<HostPolicySnapshot>(policy, v);
-export const parsePlatformBusinessBinding = (v: unknown) => parse<PlatformBusinessBinding>(x => platformExact(x, {
-  ...subject, platformId: text, platformOrigin: origin, deviceKeyFingerprint: fingerprint, bindingId: binding,
-  hostPublicKey: k => isPlatformBase64url(k, 32), hostKeyFingerprint: fingerprint, expiresAt: positive,
-  tlsSpkiSha256B64: k => typeof k === 'string' && /^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$/.test(k),
-  socketUrl: u => {
-    if (typeof u !== 'string' || u.length > 512) return false;
-    try { const url = new URL(u); return url.protocol === 'wss:' && !url.username && !url.password
-      && `${url.origin}/mobile/v3` === u; } catch { return false; }
-  },
-}), v);
+export const parsePlatformBusinessBinding = (v: unknown) => parse<PlatformBusinessBinding>(x => {
+  if (!x || typeof x !== 'object' || Array.isArray(x)) return false;
+  const rec = x as Record<string, unknown>;
+  const hasIroh = rec.iroh !== undefined;
+  const irohOk = !hasIroh || (() => {
+    const ir = rec.iroh as Record<string, unknown>;
+    if (!ir || typeof ir !== 'object' || Array.isArray(ir)) return false;
+    for (const k of Object.keys(ir)) if (k !== 'endpointId' && k !== 'relayUrl' && k !== 'directAddrs') return false;
+    if (typeof ir.endpointId !== 'string' || !/^[0-9a-f]{64}$/.test(ir.endpointId)) return false;
+    if (ir.relayUrl !== undefined && (typeof ir.relayUrl !== 'string' || ir.relayUrl.length > 512 || !/^https?:\/\//.test(ir.relayUrl))) return false;
+    if (ir.directAddrs !== undefined && (!Array.isArray(ir.directAddrs) || ir.directAddrs.length > 16 || !ir.directAddrs.every(a => typeof a === 'string' && a.length <= 128))) return false;
+    return true;
+  })();
+  if (!irohOk) return false;
+  const base = hasIroh ? Object.fromEntries(Object.entries(rec).filter(([k]) => k !== 'iroh')) : rec;
+  return platformExact(base, {
+    ...subject, platformId: text, platformOrigin: origin, deviceKeyFingerprint: fingerprint, bindingId: binding,
+    hostPublicKey: k => isPlatformBase64url(k, 32), hostKeyFingerprint: fingerprint, expiresAt: positive,
+    tlsSpkiSha256B64: k => (hasIroh && k === '') || (typeof k === 'string' && /^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$/.test(k)),
+    socketUrl: u => {
+      if (hasIroh && u === '') return true;
+      if (typeof u !== 'string' || u.length > 512) return false;
+      try { const url = new URL(u); return url.protocol === 'wss:' && !url.username && !url.password
+        && `${url.origin}/mobile/v3` === u; } catch { return false; }
+    },
+  });
+}, v);
 export const parseControlOperation = (v: unknown) => parse<ControlOperation>(control, v);
 export const parseBusinessOperation = (v: unknown) => parse<BusinessOperation>(business, v);
 export const parseSessionAccess = (v: unknown) => parse<SessionAccess>(sessionAccess, v);

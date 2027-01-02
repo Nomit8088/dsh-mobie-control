@@ -4,6 +4,7 @@ import { type BotTailnetRoute } from '@dsh-mobile/protocol';
 /** Unauthenticated trust health for external monitors. */
 export declare const PLATFORM_TRUST_HEALTH_PATH: "/healthz/trust";
 import { PlatformOverlay } from './platform-overlay.ts';
+import { PlatformIrohRegistry } from './platform-iroh.ts';
 import { PlatformAuth } from './platform-auth.ts';
 import { PlatformBots } from './platform-bots.ts';
 import { PlatformBotPush } from './platform-bot-push.ts';
@@ -17,6 +18,7 @@ import type { PlatformAppEvents } from './platform-app-events.ts';
 import { PlatformPush } from './platform-push.ts';
 export declare class PlatformApi {
     private readonly overlay;
+    readonly iroh: PlatformIrohRegistry;
     private readonly resources;
     private readonly skillUploads;
     private readonly nas;
@@ -72,4 +74,6 @@ export declare class PlatformApi {
     private botNodeIdentity;
     private pollBotNode;
     private provenBotNode;
+    /** Loopback-only check queried by `cetus-iroh-relay` AccessControl. */
+    isIrohEndpointAllowed(endpointId: string): boolean;
 }

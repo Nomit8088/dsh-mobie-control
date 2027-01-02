@@ -103,6 +103,7 @@ export declare class Bridge {
     private controls;
     private commandCatalog;
     private transport;
+    private irohTransport;
     private platformPlane;
     private stopEnvironmentSync?;
     private stopEnvironmentSetup?;

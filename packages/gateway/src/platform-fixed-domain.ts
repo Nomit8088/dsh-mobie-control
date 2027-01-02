@@ -1,14 +1,32 @@
 import type { DatabaseSync } from 'node:sqlite';
-import { isTailnetHost, platformBindingIdFromDigest, platformBindingIdInput, platformCanonicalJson,
-  type PlatformBindingSubject } from '@dsh-mobile/protocol';
+import {
+  isTailnetHost,
+  parseIrohEndpointDescriptor,
+  platformBindingIdFromDigest,
+  platformBindingIdInput,
+  platformCanonicalJson,
+  type IrohEndpointDescriptor,
+  type PlatformBindingSubject,
+} from '@dsh-mobile/protocol';
 import { requirePlatform, sha256 } from './platform-common.ts';
 
 export const wholeDomainConsent = 'all-existing-history-and-future-desktop-business';
-export type BusinessEndpoint = { socketUrl: string; tlsSpkiSha256B64: string };
+export type BusinessEndpoint = {
+  socketUrl: string;
+  tlsSpkiSha256B64: string;
+  iroh?: IrohEndpointDescriptor;
+};
 export function validEndpoint(input: unknown): input is BusinessEndpoint {
-  if (!input || typeof input !== 'object' || Object.keys(input).length !== 2) return false;
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return false;
+  const keys = Object.keys(input);
+  if (keys.length < 2 || keys.length > 3 || !keys.every(k => k === 'socketUrl' || k === 'tlsSpkiSha256B64' || k === 'iroh')) {
+    return false;
+  }
   const endpoint = input as BusinessEndpoint;
   if (typeof endpoint.socketUrl !== 'string' || typeof endpoint.tlsSpkiSha256B64 !== 'string') return false;
+  const hasIroh = endpoint.iroh !== undefined;
+  if (hasIroh && !parseIrohEndpointDescriptor(endpoint.iroh)) return false;
+  if (hasIroh && endpoint.socketUrl === '' && endpoint.tlsSpkiSha256B64 === '') return true;
   const pin = Buffer.from(endpoint.tlsSpkiSha256B64, 'base64');
   if (pin.length !== 32 || pin.toString('base64') !== endpoint.tlsSpkiSha256B64) return false;
   try {

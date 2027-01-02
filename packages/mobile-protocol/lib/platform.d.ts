@@ -16,6 +16,11 @@ export interface PlatformBusinessBinding extends PlatformBindingSubject {
     hostPublicKey: string;
     hostKeyFingerprint: string;
     expiresAt: number;
+    iroh?: {
+        readonly endpointId: string;
+        readonly relayUrl?: string;
+        readonly directAddrs?: readonly string[];
+    };
 }
 /** Domain-separated tuple. Consumers hash its UTF-8 bytes with SHA-256. */
 export declare function platformBindingIdInput(s: PlatformBindingSubject): string;

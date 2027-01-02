@@ -14,7 +14,7 @@
  * This object is deliberately side-effect light so it can be exercised in
  * isolation against a real in-process gateway control plane.
  */
-import { type UpgradeObservation, type SkillLibraryHealthReport, type HostPolicySnapshot, type PlatformTime, type PlatformVerify } from "@dsh-mobile/protocol";
+import { type UpgradeObservation, type SkillLibraryHealthReport, type IrohEndpointDescriptor, type HostPolicySnapshot, type PlatformTime, type PlatformVerify } from "@dsh-mobile/protocol";
 import type { SkillConsumerOptions } from '@dsh-mobile/protocol/skill-consumer';
 import type { SkillUploadRequest } from './platform-skill-sync.ts';
 import type { SkillLibraryRequest } from './platform-skill-library.ts';
@@ -25,7 +25,7 @@ import type { PlatformNasFiles } from "./platform-nas.ts";
 import { PlatformSessionService, type PlatformSessionTestAdapter } from "./platform-session-service.ts";
 import { BridgePushReporter } from "./push.ts";
 import { PlatformAdmissionGate } from "./platform-admission.ts";
-import { PlatformHandshakeSession, type LocalBinding } from "./platform-handshake.ts";
+import { PlatformHandshakeSession, type LocalBinding, type PlatformHandshakeDeps } from "./platform-handshake.ts";
 import { type PlatformHttpTransport } from "./platform-http.ts";
 export interface PlatformClockSample {
     bootId: string;
@@ -256,6 +256,7 @@ export declare class PlatformPlane {
     reportBusinessEndpoint(endpoint: {
         socketUrl: string;
         tlsSpkiSha256B64: string;
+        iroh?: IrohEndpointDescriptor;
     }, botDshEndpoint?: string): Promise<void>;
     startObservations(snapshot: (health: UpgradeObservation['health']) => UpgradeObservation): void;
     /** Independent of both control transports. Older platforms reject this path at challenge time. */
@@ -271,6 +272,8 @@ export declare class PlatformPlane {
     protected resolvePlatformBinding(bindingId: string): LocalBinding | undefined;
     /** A fresh proof transcript on the independent Bot socket. Bind refusal is offered only to task writers that can decide. */
     createBotDshHandshake(tasks?: boolean, bindRefusal?: boolean, expectedRoute?: "ordinary" | "personal"): BotDshHandshake;
+    /** Shared handshake deps for both legacy v3 and iroh v4 1-RTT auth/renewal. */
+    handshakeDeps(): PlatformHandshakeDeps;
     /** A fresh handshake session for one mobile/v3 connection. */
     createHandshakeSession(): PlatformHandshakeSession;
     /** One poll → reconcile outstanding ACKs → apply/commit/ACK deliveries. */

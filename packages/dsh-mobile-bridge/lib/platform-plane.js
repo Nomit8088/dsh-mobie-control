@@ -14,7 +14,7 @@
  * This object is deliberately side-effect light so it can be exercised in
  * isolation against a real in-process gateway control plane.
  */
-import { advancePlatformTime, CAP_RESOURCES_V1, PLATFORM_BRIDGE_OBSERVATION_PATH, parseUpgradeObservation, CAP_SKILL_LIBRARY_V1, parseSkillRequest, SKILL_LIBRARY_HEADER, isPlatformBase64url, platformCanonicalJson, parseBotDshEndpoint, BOT_TASK_PATH, BOT_TASK_OPTIONAL_METHODS, verifyBotTaskLease, verifyPlatformTimeResponse, verifyPlatformSigned, PLATFORM_TIME_PATH, } from "@dsh-mobile/protocol";
+import { advancePlatformTime, CAP_RESOURCES_V1, PLATFORM_BRIDGE_OBSERVATION_PATH, parseUpgradeObservation, CAP_SKILL_LIBRARY_V1, parseSkillRequest, SKILL_LIBRARY_HEADER, isPlatformBase64url, platformCanonicalJson, parseIrohEndpointDescriptor, parseBotDshEndpoint, BOT_TASK_PATH, BOT_TASK_OPTIONAL_METHODS, verifyBotTaskLease, verifyPlatformTimeResponse, verifyPlatformSigned, PLATFORM_TIME_PATH, } from "@dsh-mobile/protocol";
 import { resolve } from "node:path";
 import { FixedOwnerDomain } from "./platform-fixed-owner.js";
 import { createHash, randomBytes } from "node:crypto";
@@ -58,11 +58,18 @@ function parseBusinessEndpoint(input) {
     if (!input || typeof input !== "object" || Array.isArray(input))
         return null;
     const keys = Object.keys(input);
-    if (keys.length !== 2 || !Object.hasOwn(input, "socketUrl") || !Object.hasOwn(input, "tlsSpkiSha256B64"))
+    if (keys.length < 2 || keys.length > 3 || !Object.hasOwn(input, "socketUrl") || !Object.hasOwn(input, "tlsSpkiSha256B64")
+        || !keys.every(k => k === "socketUrl" || k === "tlsSpkiSha256B64" || k === "iroh"))
         return null;
-    const { socketUrl, tlsSpkiSha256B64 } = input;
+    const { socketUrl, tlsSpkiSha256B64, iroh } = input;
     if (typeof socketUrl !== "string" || typeof tlsSpkiSha256B64 !== "string")
         return null;
+    const parsedIroh = iroh !== undefined ? parseIrohEndpointDescriptor(iroh) : null;
+    if (iroh !== undefined && !parsedIroh)
+        return null;
+    if (parsedIroh && socketUrl === "" && tlsSpkiSha256B64 === "") {
+        return { socketUrl: "", tlsSpkiSha256B64: "", iroh: parsedIroh };
+    }
     const pin = Buffer.from(tlsSpkiSha256B64, "base64");
     if (pin.length !== 32 || pin.toString("base64") !== tlsSpkiSha256B64)
         return null;
@@ -76,7 +83,7 @@ function parseBusinessEndpoint(input) {
     catch {
         return null;
     }
-    return { socketUrl, tlsSpkiSha256B64 };
+    return { socketUrl, tlsSpkiSha256B64, ...(parsedIroh && { iroh: parsedIroh }) };
 }
 /**
  * Validate the center's fixed-owner checkpoint. An absent checkpoint (undefined
@@ -1087,12 +1094,10 @@ export class PlatformPlane {
     createBotDshHandshake(tasks = false, bindRefusal = false, expectedRoute) {
         return new BotDshHandshake(this.admission, this.hostSigner, tasks, this.taskWrites, bindRefusal && this.taskWrites, expectedRoute);
     }
-    /** A fresh handshake session for one mobile/v3 connection. */
-    createHandshakeSession() {
-        // Platform-scoped binding only. Absent a verified provider we resolve
-        // nothing and every offer is rejected — legacy devices/bindings are NOT used.
+    /** Shared handshake deps for both legacy v3 and iroh v4 1-RTT auth/renewal. */
+    handshakeDeps() {
         const resolveBinding = (bindingId) => this.resolvePlatformBinding(bindingId);
-        const deps = {
+        return {
             hostId: this.hostId,
             hostSigner: this.hostSigner,
             trust: this.trust,
@@ -1105,7 +1110,10 @@ export class PlatformPlane {
             sharedVerified: () => this.hasCoordinatedTestAuthority(),
             onUnknownKid: () => this.refreshKeysetSoon(),
         };
-        return new PlatformHandshakeSession(deps, this.origin);
+    }
+    /** A fresh handshake session for one mobile/v3 connection. */
+    createHandshakeSession() {
+        return new PlatformHandshakeSession(this.handshakeDeps(), this.origin);
     }
     /** One poll → reconcile outstanding ACKs → apply/commit/ACK deliveries. */
     async pollOnce(waitMs = 0) {

@@ -1,4 +1,11 @@
-import { type AccountContextV2, type BusinessLease } from "@dsh-mobile/protocol";
+import {
+  IROH_BACKGROUND_GRACE_MS,
+  computeLeaseRenewalDelayMs,
+  type AccountContextV2,
+  type BusinessLease,
+  type IrohV4BootstrapPayload,
+  type IrohV4HostInfo,
+} from "@dsh-mobile/protocol";
 import type { PlatformCloseReason, PlatformProbeOutcome } from "../contracts/platform-diagnostics.ts";
 import type { PinnedSocket } from "../contracts/transport.ts";
 import { PlatformBusinessRpc } from "../protocol/platform-client.ts";
@@ -23,6 +30,14 @@ export interface OpenedPlatformConnection {
   readonly endpoint?: { readonly httpsOrigin: string; readonly expectedSpkiB64: string };
   readonly expiresAt: number;
   readonly authorized: () => boolean;
+  /** Present on iroh v4 connections: embedded hostInfo (eliminates serial host/info RTT). */
+  readonly hostInfo?: IrohV4HostInfo;
+  /** Present on iroh v4 connections: pipelined bootstrap snapshot. */
+  readonly consumeBootstrap?: () => IrohV4BootstrapPayload | null;
+  /** Present on iroh v4 connections: silent in-band lease renewal (zero disconnect). */
+  readonly renewInBand?: () => Promise<{ readonly context: AccountContextV2; readonly expiresAt: number } | null>;
+  /** True when backed by QUIC Connection Migration (90s background grace + roaming). */
+  readonly quicMigrating?: boolean;
 }
 
 export interface PlatformConnection {
@@ -33,6 +48,8 @@ export interface PlatformConnection {
   readonly rpc: PlatformBusinessRpc;
   readonly probeTailnetPath?: PinnedSocket["probeTailnetPath"];
   readonly endpoint?: { readonly httpsOrigin: string; readonly expectedSpkiB64: string };
+  readonly hostInfo?: IrohV4HostInfo;
+  readonly consumeBootstrap?: () => IrohV4BootstrapPayload | null;
   readonly isCurrent: () => boolean;
 }
 
@@ -68,6 +85,9 @@ interface Entry<F extends ConnectionFailure> {
   ready: Promise<Result<F>>;
   connection?: PlatformConnection;
   timer?: ReturnType<typeof setTimeout>;
+  renewTimer?: ReturnType<typeof setTimeout>;
+  bgGraceTimer?: ReturnType<typeof setTimeout>;
+  quicMigrating?: boolean;
 }
 
 /** Holds one authenticated socket and one RPC sequence for each live binding subject. */
@@ -97,13 +117,32 @@ export class PlatformConnections<F extends ConnectionFailure> {
     for (const [key, entry] of this.entries) {
       if (!entry.connection) continue;
       if (!entry.connection.isCurrent()) this.close(key, entry, "auth");
-      else entry.connection.rpc.probe(this.foreground);
+      // For QUIC-migrating iroh connections, only run a lightweight foreground probe;
+      // Rust iroh already migrates the underlying UDP/Relay path automatically.
+      else if (this.foreground || !entry.quicMigrating) entry.connection.rpc.probe(this.foreground);
     }
   }
 
   private updateHeartbeat(entry: Entry<F>, leavingForeground = false): void {
-    const enabled = this.foreground || [...entry.holders].some(holder => holder.keepInBackground);
-    entry.connection?.rpc.setHeartbeatEnabled(enabled, leavingForeground);
+    const hasBgHolder = [...entry.holders].some(holder => holder.keepInBackground);
+    if (this.foreground || hasBgHolder) {
+      if (entry.bgGraceTimer) { clearTimeout(entry.bgGraceTimer); entry.bgGraceTimer = undefined; }
+      entry.connection?.rpc.setHeartbeatEnabled(true, false);
+      return;
+    }
+    // For QUIC connections, keep alive for a 90s grace window so short app switches resume in 0ms.
+    if (entry.quicMigrating && leavingForeground && !entry.bgGraceTimer) {
+      entry.bgGraceTimer = setTimeout(() => {
+        entry.bgGraceTimer = undefined;
+        if (!this.foreground && ![...entry.holders].some(h => h.keepInBackground)) {
+          entry.connection?.rpc.setHeartbeatEnabled(false, true);
+        }
+      }, IROH_BACKGROUND_GRACE_MS);
+      return;
+    }
+    if (!entry.bgGraceTimer) {
+      entry.connection?.rpc.setHeartbeatEnabled(false, leavingForeground);
+    }
   }
 
   acquire(subject: PlatformConnectionSubject, listener: ConnectionListener = {}, signal?: AbortSignal): PlatformConnectionHold<F> {
@@ -186,6 +225,7 @@ export class PlatformConnections<F extends ConnectionFailure> {
         if (entry.connection && authorized()) options.onFrame?.(entry.connection, frame);
         for (const holder of [...entry.holders]) if (authorized() && entry.holders.has(holder)) holder.onFrame?.(frame);
       }, reason => this.close(key, entry, reason), (outcome, durationMs) => options.onForegroundProbe?.(subject, outcome, durationMs));
+      entry.quicMigrating = opened.quicMigrating === true;
       entry.connection = {
         subject,
         identity,
@@ -194,10 +234,29 @@ export class PlatformConnections<F extends ConnectionFailure> {
         rpc,
         ...(socket.probeTailnetPath && { probeTailnetPath: socket.probeTailnetPath }),
         ...(opened.endpoint ? { endpoint: opened.endpoint } : {}),
+        ...(opened.hostInfo ? { hostInfo: opened.hostInfo } : {}),
+        ...(opened.consumeBootstrap ? { consumeBootstrap: opened.consumeBootstrap } : {}),
         isCurrent: authorized,
       };
       this.updateHeartbeat(entry);
-      entry.timer = setTimeout(() => this.close(key, entry, "auth"), Math.max(0, opened.expiresAt - options.now()));
+      const scheduleDeadlines = (issuedAt: number, expiresAt: number) => {
+        clearTimeout(entry.timer);
+        clearTimeout(entry.renewTimer);
+        entry.timer = setTimeout(() => this.close(key, entry, "auth"), Math.max(0, expiresAt - options.now()));
+        if (opened.renewInBand) {
+          const delayMs = computeLeaseRenewalDelayMs(options.now(), issuedAt, expiresAt);
+          entry.renewTimer = setTimeout(() => {
+            if (!isCurrent()) return;
+            void opened.renewInBand!().then((renewed) => {
+              if (!renewed || !isCurrent()) return;
+              scheduleDeadlines(options.now(), renewed.expiresAt);
+            }).catch(() => {
+              // If silent renewal fails, the hard expiry timer remains the fail-closed backstop.
+            });
+          }, delayMs);
+        }
+      };
+      scheduleDeadlines(lease.issuedAt, opened.expiresAt);
       return { ok: true, connection: entry.connection };
     }).catch(() => options.cancelled());
     const entry: Entry<F> = { subject, controller, holders: new Set(), ready };
@@ -209,6 +268,8 @@ export class PlatformConnections<F extends ConnectionFailure> {
     if (this.entries.get(key) !== entry) return;
     this.entries.delete(key);
     clearTimeout(entry.timer);
+    clearTimeout(entry.renewTimer);
+    clearTimeout(entry.bgGraceTimer);
     entry.connection?.rpc.close();
     if (entry.connection) this.options.onClosed?.(entry.connection, reason);
     entry.controller.abort();

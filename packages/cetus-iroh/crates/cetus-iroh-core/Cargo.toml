@@ -1,0 +1,24 @@
+[package]
+name = "cetus-iroh-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+bytes.workspace = true
+data-encoding.workspace = true
+iroh.workspace = true
+iroh-base.workspace = true
+iroh-relay.workspace = true
+n0-future.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+iroh-relay = { version = "1.7.0", default-features = false, features = ["server", "tls-ring"] }
+rcgen = "0.13"

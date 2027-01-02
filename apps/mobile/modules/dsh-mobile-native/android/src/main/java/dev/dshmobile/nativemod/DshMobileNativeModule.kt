@@ -51,6 +51,11 @@ class DshMobileNativeModule : Module() {
   private var alertRequest = 0L
   private val personal = lazy { PersonalTransport(appContext.applicationContext) { if (access.live()) sendEvent("onPersonalSocketEvent", it) } }
   private val managedNetwork = lazy { CetusTailnet.get(appContext.applicationContext).also { it.addRetirementListener(tailnetRetirement) } }
+  private val iroh by lazy {
+    CetusIroh.get(appContext.applicationContext).also { node ->
+      node.addEventListener { event -> if (access.managed()) sendEvent("onIrohEvent", event) }
+    }
+  }
   private val tailnet: CetusTailnet get() {
     check(access.managed())
     return managedNetwork.value
@@ -262,7 +267,7 @@ class DshMobileNativeModule : Module() {
   override fun definition() = ModuleDefinition {
     Name("DshMobileNative")
 
-    Events("onSocketEvent", "onPublicWssEvent", "onPersonalSocketEvent", "onUpdateDownloadEvent", "onNotificationAction", "onSpeechEvent", "onBackgroundState", "onDefaultNetworkChanged")
+    Events("onSocketEvent", "onPublicWssEvent", "onPersonalSocketEvent", "onIrohEvent", "onUpdateDownloadEvent", "onNotificationAction", "onSpeechEvent", "onBackgroundState", "onDefaultNetworkChanged")
     registerPersonalFunctions()
     Function("getDefaultNetworkStatus") { networkStatus.facts() }
 
@@ -595,6 +600,44 @@ class DshMobileNativeModule : Module() {
     AsyncFunction("tailnetLogout") { promise: Promise ->
       val ticket = tailnet.reserveIntent(true)
       networkWorkers.execute { try { promise.resolve(tailnet.logout(ticket)) } catch (error: Throwable) { promise.rejectNative(error) } }
+    }
+
+    // Native iroh QUIC P2P + domestic relay transport (`cetus/mobile/v4`).
+    AsyncFunction("irohStart") { relayUrl: String?, promise: Promise ->
+      networkWorkers.execute {
+        try { promise.resolve(iroh.start(relayUrl)) }
+        catch (error: Throwable) { promise.reject("ERR_IROH_START", error.message ?: "iroh start failed", error) }
+      }
+    }
+    Function("irohEndpointId") { iroh.currentEndpointId() }
+    AsyncFunction("irohConnect") { remoteEndpointId: String, alpn: String, relayUrl: String?, directAddrs: List<String>?, promise: Promise ->
+      networkWorkers.execute {
+        try { promise.resolve(iroh.connect(remoteEndpointId, alpn, relayUrl, directAddrs)) }
+        catch (error: Throwable) { promise.reject("ERR_IROH_CONNECT", error.message ?: "iroh connect failed", error) }
+      }
+    }
+    AsyncFunction("irohSendText") { connId: Double, text: String, promise: Promise ->
+      networkWorkers.execute {
+        try { iroh.sendText(connId.toLong(), text); promise.resolve(null) }
+        catch (error: Throwable) { promise.reject("ERR_IROH_SEND", error.message ?: "iroh send failed", error) }
+      }
+    }
+    AsyncFunction("irohCloseConnection") { connId: Double, code: Int, reason: String, promise: Promise ->
+      networkWorkers.execute {
+        runCatching { iroh.closeConnection(connId.toLong(), code, reason) }
+        promise.resolve(null)
+      }
+    }
+    AsyncFunction("irohProbePath") { connId: Double, promise: Promise ->
+      networkWorkers.execute {
+        promise.resolve(runCatching { iroh.probePath(connId.toLong()) }.getOrDefault(mapOf("path" to "unknown")))
+      }
+    }
+    AsyncFunction("irohStop") { promise: Promise ->
+      networkWorkers.execute {
+        runCatching { iroh.stop() }
+        promise.resolve(null)
+      }
     }
 
     AsyncFunction("openSocket") { url: String, expectedSpkiB64: String, socketId: Int, promise: Promise ->

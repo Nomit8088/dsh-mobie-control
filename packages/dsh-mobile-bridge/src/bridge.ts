@@ -81,6 +81,7 @@ import { BridgeStore, identityFromStored, newStoreData, type StoreData } from ".
 import { generateTlsMaterial, localTailnetAddresses, pickTailnetAddress, validateTlsMaterial } from "./tls.ts";
 import { BRIDGE_VERSION, plainBridgeConfig, type BridgeConfig, type HostDescriptor } from "./types.ts";
 import { MobileTransport, type MobileConnection } from "./transport.ts";
+import { IrohMobileTransport } from "./iroh-transport.ts";
 import { isTaskCommand, taskHash, TASK_CONTEXT_MAX_PARTS, TASK_CONTEXT_PART_BYTES, type BindChannel, type BindProof, type ContextManifest, type ContextPart, type TaskCommand, type TaskReceipt } from "@dsh-mobile/protocol/task-journal";
 import { HostContext } from "./task-host.ts";
 import {
@@ -374,6 +375,7 @@ export class Bridge {
   private controls: ControlSettingsService | undefined;
   private commandCatalog: CommandCatalogService | undefined;
   private transport: MobileTransport | undefined;
+  private irohTransport: IrohMobileTransport | undefined;
   private platformPlane: PlatformPlane | undefined;
   private stopEnvironmentSync?: () => Promise<void>;
   private stopEnvironmentSetup?: () => Promise<void>;
@@ -1064,13 +1066,52 @@ export class Bridge {
     // granted: the transport fixed its `wsUrl` at start() while
     // `businessAvailable` was still false, so mirror the reported socket here.
     // Actual admission is still decided per connection by `hasDomainAuthority()`.
-    if (endpointReport !== null && this.wsUrl === "") {
-      this.wsUrl = endpointReport.socketUrl;
-    }
-    if (platformPlane !== undefined && endpointReport !== null) {
+    // Start native iroh QUIC v4 listener when platform plane is configured and native addon is present.
+    let irohDescriptor = null;
+    if (platformPlane !== undefined && process.env.CETUS_IROH_DISABLED !== "1") {
       try {
-        const botEndpoint = botDshTransport ? botDshEndpointFor(endpointReport.socketUrl, botDns) : null;
-        await platformPlane.reportBusinessEndpoint(endpointReport, botEndpoint ?? undefined);
+        const irohTransport = new IrohMobileTransport({
+          stateDir: join(this.dataDir, "iroh"),
+          ...(process.env.CETUS_IROH_RELAY_URL ? { relayUrl: process.env.CETUS_IROH_RELAY_URL } : {}),
+          handshakeDeps: () => platformPlane.handshakeDeps(),
+          admission: platformPlane.admission,
+          isPlatformAvailable: () => platformPlane.businessAvailable,
+          buildHostInfo: (context) => ({
+            hostId: this.hostId,
+            hostBootId: this.hostBootId,
+            bridgeVersion: BRIDGE_VERSION,
+            ...(this.hostDescriptor.dshVersion ? { dshVersion: this.hostDescriptor.dshVersion } : {}),
+            caps: [...this.platformCapabilities(context.mode === "shared", context)],
+          }),
+          onRequest: (connection, frame) => this.handleRequest(connection as unknown as MobileConnection, frame),
+          onReady: (connection, _principal, context) => {
+            this.log("info", "iroh v4 authenticated mode=" + context.mode + " peer=" + connection.remoteEndpointId.slice(0, 12));
+            pending?.sendSnapshotTo(connection as unknown as MobileConnection, context.mode === "shared" ? (id) => this.platformCanRead(connection as unknown as MobileConnection, id) : undefined);
+            this.push?.recheck();
+          },
+          onClose: (connection, code) => this.onConnectionClosed(connection as unknown as MobileConnection, code),
+          log: (level, message) => this.log(level, message),
+        });
+        irohDescriptor = await irohTransport.start();
+        this.irohTransport = irohTransport;
+      } catch (err) {
+        this.log("warn", "iroh v4 transport unavailable (continuing): " + (err instanceof Error ? err.message : String(err)));
+      }
+    }
+
+    let finalEndpointReport: { socketUrl: string; tlsSpkiSha256B64: string; iroh?: NonNullable<typeof irohDescriptor> } | null = endpointReport;
+    if (finalEndpointReport !== null && irohDescriptor !== null) {
+      finalEndpointReport = { ...finalEndpointReport, iroh: irohDescriptor };
+    } else if (finalEndpointReport === null && providerPresent && irohDescriptor !== null) {
+      finalEndpointReport = { socketUrl: "", tlsSpkiSha256B64: "", iroh: irohDescriptor };
+    }
+    if (finalEndpointReport !== null && this.wsUrl === "") {
+      this.wsUrl = finalEndpointReport.socketUrl;
+    }
+    if (platformPlane !== undefined && finalEndpointReport !== null) {
+      try {
+        const botEndpoint = botDshTransport && finalEndpointReport.socketUrl ? botDshEndpointFor(finalEndpointReport.socketUrl, botDns) : null;
+        await platformPlane.reportBusinessEndpoint(finalEndpointReport, botEndpoint ?? undefined);
       } catch (error) {
         this.log("warn", "platform business endpoint report failed");
       }
@@ -3688,6 +3729,8 @@ export class Bridge {
     await skillsStopped;
     await this.platformPlane?.stop().catch(() => undefined);
     this.platformPlane = undefined;
+    await this.irohTransport?.stop().catch(() => undefined);
+    this.irohTransport = undefined;
     await this.transport?.stop().catch(() => undefined);
     await this.admin?.stop().catch(() => undefined);
     this.attachments?.dispose();

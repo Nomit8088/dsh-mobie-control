@@ -48,6 +48,7 @@ export interface ReverseBridgeOptions {
   readonly sensitiveAppPolicy: SensitiveAppPolicy;
   readonly execRunner: ExecRunner;
   readonly streamServer: StreamServer;
+  readonly irohStreamDescriptor?: () => { readonly endpointId: string; readonly relayUrl?: string; readonly directAddrs?: readonly string[] } | null;
   readonly tls: TlsMaterial;
   readonly audit?: AuditLogger;
   readonly heartbeatIntervalMs?: number;
@@ -73,6 +74,7 @@ export class ReverseBridgeClient {
   private readonly sensitiveAppPolicy: SensitiveAppPolicy;
   private readonly execRunner: ExecRunner;
   private readonly streamServer: StreamServer;
+  private readonly irohStreamDescriptor?: () => { readonly endpointId: string; readonly relayUrl?: string; readonly directAddrs?: readonly string[] } | null;
   private readonly tls: TlsMaterial;
   private readonly audit?: AuditLogger;
   private readonly heartbeatIntervalMs: number;
@@ -105,6 +107,7 @@ export class ReverseBridgeClient {
     this.sensitiveAppPolicy = options.sensitiveAppPolicy;
     this.execRunner = options.execRunner;
     this.streamServer = options.streamServer;
+    this.irohStreamDescriptor = options.irohStreamDescriptor;
     this.tls = options.tls;
     this.audit = options.audit;
     this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? 15_000;
@@ -559,6 +562,7 @@ export class ReverseBridgeClient {
           sessionId: typeof params.sessionId === "string" ? params.sessionId : undefined,
         };
         const issued = this.controlState.issueStreamTicket(binding);
+        const irohDesc = this.irohStreamDescriptor?.() ?? null;
         const result: StreamOpenResult = {
           sessionId: issued.sessionId,
           ticket: issued.ticket,
@@ -566,6 +570,7 @@ export class ReverseBridgeClient {
           tailnetUrl: this.streamServer.tailnetUrl,
           spkiFingerprint: this.tls.spkiFingerprint,
           tlsSpkiSha256B64: this.tls.tlsSpkiSha256B64,
+          ...(irohDesc && { iroh: irohDesc }),
           display: { width: this.displayWidth, height: this.displayHeight },
           controlMode: this.controlState.mode,
         };

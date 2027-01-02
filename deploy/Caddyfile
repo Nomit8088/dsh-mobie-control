@@ -6,11 +6,24 @@
 }
 
 {$CETUS_PLATFORM_ORIGIN} {
+	# Never expose loopback-only internal endpoints (e.g. /internal/iroh/allow) publicly.
+	respond /internal/* 404
+
 	@upgrade {
 		header Upgrade *
-		not path /api/v1/bridge/control-stream
+		not path /api/v1/bridge/control-stream /iroh-relay /iroh-relay/*
 	}
 	respond @upgrade 404
+
+	# Domestic self-hosted iroh-relay (reuses platform domain via path prefix).
+	# QAD UDP 7842 is exposed directly on host/compose firewall (bypassing Caddy HTTP).
+	handle_path /iroh-relay* {
+		reverse_proxy 127.0.0.1:{$CETUS_IROH_RELAY_PORT:3340} {
+			import platform_proxy_headers
+			flush_interval -1
+		}
+	}
+
 	@apk_download {
 		method GET HEAD
 		path /v1/updates/apk/*

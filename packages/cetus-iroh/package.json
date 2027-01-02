@@ -1,0 +1,21 @@
+{
+  "name": "@dsh-mobile/iroh",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Cetus iroh QUIC P2P native transport (Node N-API + Android JNI + domestic relay)",
+  "main": "./index.mjs",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./index.mjs"
+    }
+  },
+  "scripts": {
+    "build:napi": "bash ./scripts/build-napi.sh",
+    "build:relay": "cargo build --release -p cetus-iroh-relay",
+    "build:android": "bash ./scripts/build-android.sh",
+    "test:rust": "cargo test -p cetus-iroh-core"
+  }
+}

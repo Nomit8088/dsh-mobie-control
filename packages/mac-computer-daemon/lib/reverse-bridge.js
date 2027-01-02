@@ -30,6 +30,7 @@ export class ReverseBridgeClient {
     sensitiveAppPolicy;
     execRunner;
     streamServer;
+    irohStreamDescriptor;
     tls;
     audit;
     heartbeatIntervalMs;
@@ -60,6 +61,7 @@ export class ReverseBridgeClient {
         this.sensitiveAppPolicy = options.sensitiveAppPolicy;
         this.execRunner = options.execRunner;
         this.streamServer = options.streamServer;
+        this.irohStreamDescriptor = options.irohStreamDescriptor;
         this.tls = options.tls;
         this.audit = options.audit;
         this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? 15_000;
@@ -497,6 +499,7 @@ export class ReverseBridgeClient {
                     sessionId: typeof params.sessionId === "string" ? params.sessionId : undefined,
                 };
                 const issued = this.controlState.issueStreamTicket(binding);
+                const irohDesc = this.irohStreamDescriptor?.() ?? null;
                 const result = {
                     sessionId: issued.sessionId,
                     ticket: issued.ticket,
@@ -504,6 +507,7 @@ export class ReverseBridgeClient {
                     tailnetUrl: this.streamServer.tailnetUrl,
                     spkiFingerprint: this.tls.spkiFingerprint,
                     tlsSpkiSha256B64: this.tls.tlsSpkiSha256B64,
+                    ...(irohDesc && { iroh: irohDesc }),
                     display: { width: this.displayWidth, height: this.displayHeight },
                     controlMode: this.controlState.mode,
                 };

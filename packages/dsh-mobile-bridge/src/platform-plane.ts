@@ -25,6 +25,8 @@ import {
   type SkillMethod,
   isPlatformBase64url,
   platformCanonicalJson,
+  parseIrohEndpointDescriptor,
+  type IrohEndpointDescriptor,
   parseBotDshEndpoint, BOT_TASK_PATH, BOT_TASK_OPTIONAL_METHODS, verifyBotTaskLease,
   verifyPlatformTimeResponse,
   verifyPlatformSigned,
@@ -96,12 +98,18 @@ function nonNegativeInteger(value: unknown): value is number {
  * Rejects credentials, query, fragment, non-canonical base64 and wrong lengths,
  * mirroring the gateway's `validEndpoint` check.
  */
-function parseBusinessEndpoint(input: unknown): { socketUrl: string; tlsSpkiSha256B64: string } | null {
+function parseBusinessEndpoint(input: unknown): { socketUrl: string; tlsSpkiSha256B64: string; iroh?: IrohEndpointDescriptor } | null {
   if (!input || typeof input !== "object" || Array.isArray(input)) return null;
   const keys = Object.keys(input);
-  if (keys.length !== 2 || !Object.hasOwn(input, "socketUrl") || !Object.hasOwn(input, "tlsSpkiSha256B64")) return null;
-  const { socketUrl, tlsSpkiSha256B64 } = input as { socketUrl: unknown; tlsSpkiSha256B64: unknown };
+  if (keys.length < 2 || keys.length > 3 || !Object.hasOwn(input, "socketUrl") || !Object.hasOwn(input, "tlsSpkiSha256B64")
+    || !keys.every(k => k === "socketUrl" || k === "tlsSpkiSha256B64" || k === "iroh")) return null;
+  const { socketUrl, tlsSpkiSha256B64, iroh } = input as { socketUrl: unknown; tlsSpkiSha256B64: unknown; iroh?: unknown };
   if (typeof socketUrl !== "string" || typeof tlsSpkiSha256B64 !== "string") return null;
+  const parsedIroh = iroh !== undefined ? parseIrohEndpointDescriptor(iroh) : null;
+  if (iroh !== undefined && !parsedIroh) return null;
+  if (parsedIroh && socketUrl === "" && tlsSpkiSha256B64 === "") {
+    return { socketUrl: "", tlsSpkiSha256B64: "", iroh: parsedIroh };
+  }
   const pin = Buffer.from(tlsSpkiSha256B64, "base64");
   if (pin.length !== 32 || pin.toString("base64") !== tlsSpkiSha256B64) return null;
   try {
@@ -111,7 +119,7 @@ function parseBusinessEndpoint(input: unknown): { socketUrl: string; tlsSpkiSha2
   } catch {
     return null;
   }
-  return { socketUrl, tlsSpkiSha256B64 };
+  return { socketUrl, tlsSpkiSha256B64, ...(parsedIroh && { iroh: parsedIroh }) };
 }
 
 type WireFixedOwnerCheckpoint = NonNullable<WireControlPoll["fixedOwnerCheckpoint"]>;
@@ -1060,7 +1068,7 @@ export class PlatformPlane {
    * registered, its registration is replayed with `fixedOwnerDomainId` +
    * `endpoint` so the gateway can report the fixed domain.
    */
-  async reportBusinessEndpoint(endpoint: { socketUrl: string; tlsSpkiSha256B64: string }, botDshEndpoint?: string): Promise<void> {
+  async reportBusinessEndpoint(endpoint: { socketUrl: string; tlsSpkiSha256B64: string; iroh?: IrohEndpointDescriptor }, botDshEndpoint?: string): Promise<void> {
     const valid = parseBusinessEndpoint(endpoint);
     if (!valid) throw new Error("platform: invalid business endpoint");
     const botEndpoint = parseBotDshEndpoint(botDshEndpoint);
@@ -1131,12 +1139,10 @@ export class PlatformPlane {
     return new BotDshHandshake(this.admission, this.hostSigner, tasks, this.taskWrites, bindRefusal && this.taskWrites, expectedRoute);
   }
 
-  /** A fresh handshake session for one mobile/v3 connection. */
-  createHandshakeSession(): PlatformHandshakeSession {
-    // Platform-scoped binding only. Absent a verified provider we resolve
-    // nothing and every offer is rejected — legacy devices/bindings are NOT used.
+  /** Shared handshake deps for both legacy v3 and iroh v4 1-RTT auth/renewal. */
+  handshakeDeps(): PlatformHandshakeDeps {
     const resolveBinding: BindingResolver = (bindingId) => this.resolvePlatformBinding(bindingId);
-    const deps: PlatformHandshakeDeps = {
+    return {
       hostId: this.hostId,
       hostSigner: this.hostSigner,
       trust: this.trust,
@@ -1149,7 +1155,11 @@ export class PlatformPlane {
       sharedVerified: () => this.hasCoordinatedTestAuthority(),
       onUnknownKid: () => this.refreshKeysetSoon(),
     };
-    return new PlatformHandshakeSession(deps, this.origin);
+  }
+
+  /** A fresh handshake session for one mobile/v3 connection. */
+  createHandshakeSession(): PlatformHandshakeSession {
+    return new PlatformHandshakeSession(this.handshakeDeps(), this.origin);
   }
 
   /** One poll → reconcile outstanding ACKs → apply/commit/ACK deliveries. */

@@ -298,23 +298,49 @@ export const parsePrincipal = (v) => parse(principal, v);
 export const parseBusinessLease = (v) => parse(businessLease, v);
 export const parseLoginRevocation = (v) => parse(revocation, v);
 export const parseHostPolicySnapshot = (v) => parse(policy, v);
-export const parsePlatformBusinessBinding = (v) => parse(x => platformExact(x, {
-    ...subject, platformId: text, platformOrigin: origin, deviceKeyFingerprint: fingerprint, bindingId: binding,
-    hostPublicKey: k => isPlatformBase64url(k, 32), hostKeyFingerprint: fingerprint, expiresAt: positive,
-    tlsSpkiSha256B64: k => typeof k === 'string' && /^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$/.test(k),
-    socketUrl: u => {
-        if (typeof u !== 'string' || u.length > 512)
+export const parsePlatformBusinessBinding = (v) => parse(x => {
+    if (!x || typeof x !== 'object' || Array.isArray(x))
+        return false;
+    const rec = x;
+    const hasIroh = rec.iroh !== undefined;
+    const irohOk = !hasIroh || (() => {
+        const ir = rec.iroh;
+        if (!ir || typeof ir !== 'object' || Array.isArray(ir))
             return false;
-        try {
-            const url = new URL(u);
-            return url.protocol === 'wss:' && !url.username && !url.password
-                && `${url.origin}/mobile/v3` === u;
-        }
-        catch {
+        for (const k of Object.keys(ir))
+            if (k !== 'endpointId' && k !== 'relayUrl' && k !== 'directAddrs')
+                return false;
+        if (typeof ir.endpointId !== 'string' || !/^[0-9a-f]{64}$/.test(ir.endpointId))
             return false;
-        }
-    },
-}), v);
+        if (ir.relayUrl !== undefined && (typeof ir.relayUrl !== 'string' || ir.relayUrl.length > 512 || !/^https?:\/\//.test(ir.relayUrl)))
+            return false;
+        if (ir.directAddrs !== undefined && (!Array.isArray(ir.directAddrs) || ir.directAddrs.length > 16 || !ir.directAddrs.every(a => typeof a === 'string' && a.length <= 128)))
+            return false;
+        return true;
+    })();
+    if (!irohOk)
+        return false;
+    const base = hasIroh ? Object.fromEntries(Object.entries(rec).filter(([k]) => k !== 'iroh')) : rec;
+    return platformExact(base, {
+        ...subject, platformId: text, platformOrigin: origin, deviceKeyFingerprint: fingerprint, bindingId: binding,
+        hostPublicKey: k => isPlatformBase64url(k, 32), hostKeyFingerprint: fingerprint, expiresAt: positive,
+        tlsSpkiSha256B64: k => (hasIroh && k === '') || (typeof k === 'string' && /^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$/.test(k)),
+        socketUrl: u => {
+            if (hasIroh && u === '')
+                return true;
+            if (typeof u !== 'string' || u.length > 512)
+                return false;
+            try {
+                const url = new URL(u);
+                return url.protocol === 'wss:' && !url.username && !url.password
+                    && `${url.origin}/mobile/v3` === u;
+            }
+            catch {
+                return false;
+            }
+        },
+    });
+}, v);
 export const parseControlOperation = (v) => parse(control, v);
 export const parseBusinessOperation = (v) => parse(business, v);
 export const parseSessionAccess = (v) => parse(sessionAccess, v);

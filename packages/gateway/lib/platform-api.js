@@ -5,10 +5,11 @@ import { CAP_ENVIRONMENT_SETUP_V1, ENVIRONMENT_SETUP_HEADER, ENVIRONMENT_SETUP_P
 import { PlatformEnvironmentSetup } from "./platform-environment-setup.js";
 import { randomBytes } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import { APP_EVENTS_CAPABILITY, APP_EVENTS_CAPABILITY_HEADER, PRIVATE_APPROVAL_HEADER, APP_EVENT_STREAM_PATH, BOT_CONTROL_MAX_WAIT_MS, BOT_NODE_IDENTITY_HEADER, BOT_NODE_POLL_HEADER, BOT_NODE_PROOF_HEADER, BOT_TAILNET_HEADER, BOT_TAILNET_VERSION, PLATFORM_BOT_NODE_OBSERVATION_PATH, PLATFORM_BOT_NODE_REVIEW_STATUS_PATH, PLATFORM_BRIDGE_OBSERVATION_PATH, PLATFORM_APP_BOTS_PATH, PLATFORM_APP_BOT_PUSH_PREFERENCES_PATH, PLATFORM_APP_BOT_PUSH_RESOLVE_PATH, PLATFORM_APP_BOT_PUSH_STATUS_PATH, PLATFORM_APP_BOT_GROUP_PUSH_PREFERENCES_PATH, PLATFORM_APP_BOT_GROUP_PUSH_STATUS_PATH, PLATFORM_BOT_CONNECT_PATH, PLATFORM_BOT_NODE_CHALLENGES_PATH, PLATFORM_BOT_NODE_CONTROL_ACKS_PATH, PLATFORM_BOT_NODE_CONTROL_PATH, PLATFORM_BOT_NODE_PUSH_EVENTS_PATH, PLATFORM_BOT_NODE_GROUP_PUSH_EVENTS_PATH, PLATFORM_BOT_NODE_REGISTER_PATH, PLATFORM_BOT_NODE_REPORT_PATH, PLATFORM_BOT_NODE_USAGE_PATH, PLATFORM_TRUST_KEYS_PATH, PLATFORM_APP_PERSONAL_BOTS_PATH, PLATFORM_APP_PERSONAL_BOT_OPERATIONS_PATH, PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH, PLATFORM_APP_BOT_GROUPS_PATH, PLATFORM_BOT_GROUP_CONNECT_PATH, parseBotSharedGroupConnectRequest, PLATFORM_APP_BOT_DSH_HOSTS_PATH, PLATFORM_APP_BOT_DSH_GRANTS_PATH, PLATFORM_BOT_NODE_DSH_LEASES_PATH, PLATFORM_BOT_NODE_DSH_CONFIG_LEASES_PATH, parseBotDshConfigLeaseRequest, PLATFORM_APP_BOT_SPACES_LIST_PATH, PLATFORM_APP_BOT_SPACES_POLICY_PATH, PLATFORM_SPACES_POLICY_PATH, parsePlatformBotSpaceListRequest, parsePlatformBotSpacePolicyRequest, PLATFORM_BOT_NODE_TASK_DIRECTORY_PATH, PLATFORM_BOT_NODE_TASK_LEASES_PATH, isBotTaskCapabilities, parseBotTaskEndpoint, parseBotTaskDirectoryRequest, parseBotTaskLeaseRequest, parseBotDshEndpoint, parseBotDshGrantRequest, parseBotDshLeaseRequest, parseBotPersonalMutation, parseBotPersonalNodeSyncRequest, botCanonicalJson, isBotNodeId, isPlatformBase64url, parseBotConnectRequest, parseBotNodeChallengeRequest, parseBotNodeControlPollRequest, parseBotNodeHttpSignedProof, parseBotPushEventRequest, parseBotPushPreferencesRequest, parseBotPushResolveRequest, parseBotPushStatusRequest, parseBotGroupPushEventRequest, parseBotGroupPushPreferencesRequest, parseBotGroupPushStatusRequest, parseBotTaskPushCapabilitiesRequest, parsePlatformSessionInventoryReport, parsePlatformSigned, parsePlatformTimeRequest, parseOverlayEnrollRequest, parseOverlayNodeRequest, parsePlatformAppVersionReport, parseSessionShareAuthorizationRequest, platformCanonicalJson, platformShareTargetBytes, PLATFORM_OVERLAY_ENROLL_PATH as enrollPath, PLATFORM_OVERLAY_NODES_PATH as nodePath, PLATFORM_APP_VERSION_REPORT_PATH, PLATFORM_BRIDGE_SESSION_REPORTS_PATH, PLATFORM_BUSINESS_BINDINGS_PATH, PLATFORM_BUSINESS_CONNECT_PATH, PLATFORM_INSTANCE_PRESENCE_HEADER, PLATFORM_INSTANCE_PRESENCE_VERSION, PLATFORM_APP_PROFILE_PATH, PLATFORM_APP_PROFILE_NAME_PATH, PLATFORM_APP_PROFILE_PASSWORD_PATH, PLATFORM_APP_PROFILE_AVATAR_PATH, PLATFORM_APP_ACCOUNT_AVATAR_PATH, PLATFORM_SHARE_AUTHORIZATIONS_PATH, PLATFORM_SHARE_RECEIPT_LIFETIME_MS, PLATFORM_NAS_REPORT_PATH, PLATFORM_NAS_AUTHORIZE_PATH, parseNasAuthorization, parseNasReport, PLATFORM_APP_PUSH_CHANNEL_PATH, PLATFORM_APP_PUSH_PREFERENCES_PATH, PLATFORM_APP_PUSH_RESOLVE_PATH, PLATFORM_APP_PUSH_STATUS_PATH, PLATFORM_APP_PUSH_WEBHOOKS_PATH, PLATFORM_APP_PUSH_WEBHOOK_DELETE_PATH, PLATFORM_APP_PUSH_WEBHOOK_SAVE_PATH, PLATFORM_APP_PUSH_WEBHOOK_TEST_PATH, PLATFORM_BRIDGE_PUSH_EVENTS_PATH, PLATFORM_BRIDGE_PUSH_RECIPIENTS_PATH, PLATFORM_PUSH_CAPABILITIES_PATH, PLATFORM_PUSH_CAPABILITIES_VERSION, PLATFORM_PUSH_CAPABILITIES_VERSION_HEADER, parsePushChannelRequest, parsePushPreferencesRequest, parsePushResolveRequest, parsePushStatusRequest, parsePushEventRequest, parsePushRecipientsRequest, parseWebhookDeleteRequest, parseWebhookSaveRequest, parseWebhookTestRequest, CAP_RESOURCES_V1, CAP_SKILL_LIBRARY_V1, SKILL_LIBRARY_HEADER, parseSkillRequest, skillMethodForPath, } from '@dsh-mobile/protocol';
+import { APP_EVENTS_CAPABILITY, APP_EVENTS_CAPABILITY_HEADER, PRIVATE_APPROVAL_HEADER, APP_EVENT_STREAM_PATH, BOT_CONTROL_MAX_WAIT_MS, BOT_NODE_IDENTITY_HEADER, BOT_NODE_POLL_HEADER, BOT_NODE_PROOF_HEADER, BOT_TAILNET_HEADER, BOT_TAILNET_VERSION, PLATFORM_BOT_NODE_OBSERVATION_PATH, PLATFORM_BOT_NODE_REVIEW_STATUS_PATH, PLATFORM_BRIDGE_OBSERVATION_PATH, PLATFORM_APP_BOTS_PATH, PLATFORM_APP_BOT_PUSH_PREFERENCES_PATH, PLATFORM_APP_BOT_PUSH_RESOLVE_PATH, PLATFORM_APP_BOT_PUSH_STATUS_PATH, PLATFORM_APP_BOT_GROUP_PUSH_PREFERENCES_PATH, PLATFORM_APP_BOT_GROUP_PUSH_STATUS_PATH, PLATFORM_BOT_CONNECT_PATH, PLATFORM_BOT_NODE_CHALLENGES_PATH, PLATFORM_BOT_NODE_CONTROL_ACKS_PATH, PLATFORM_BOT_NODE_CONTROL_PATH, PLATFORM_BOT_NODE_PUSH_EVENTS_PATH, PLATFORM_BOT_NODE_GROUP_PUSH_EVENTS_PATH, PLATFORM_BOT_NODE_REGISTER_PATH, PLATFORM_BOT_NODE_REPORT_PATH, PLATFORM_BOT_NODE_USAGE_PATH, PLATFORM_TRUST_KEYS_PATH, PLATFORM_APP_PERSONAL_BOTS_PATH, PLATFORM_APP_PERSONAL_BOT_OPERATIONS_PATH, PLATFORM_BOT_NODE_PERSONAL_SYNC_PATH, PLATFORM_APP_BOT_GROUPS_PATH, PLATFORM_BOT_GROUP_CONNECT_PATH, parseBotSharedGroupConnectRequest, PLATFORM_APP_BOT_DSH_HOSTS_PATH, PLATFORM_APP_BOT_DSH_GRANTS_PATH, PLATFORM_BOT_NODE_DSH_LEASES_PATH, PLATFORM_BOT_NODE_DSH_CONFIG_LEASES_PATH, parseBotDshConfigLeaseRequest, PLATFORM_APP_BOT_SPACES_LIST_PATH, PLATFORM_APP_BOT_SPACES_POLICY_PATH, PLATFORM_SPACES_POLICY_PATH, parsePlatformBotSpaceListRequest, parsePlatformBotSpacePolicyRequest, PLATFORM_BOT_NODE_TASK_DIRECTORY_PATH, PLATFORM_BOT_NODE_TASK_LEASES_PATH, isBotTaskCapabilities, parseBotTaskEndpoint, parseBotTaskDirectoryRequest, parseBotTaskLeaseRequest, parseBotDshEndpoint, parseBotDshGrantRequest, parseBotDshLeaseRequest, parseBotPersonalMutation, parseBotPersonalNodeSyncRequest, botCanonicalJson, isBotNodeId, isPlatformBase64url, parseBotConnectRequest, parseBotNodeChallengeRequest, parseBotNodeControlPollRequest, parseBotNodeHttpSignedProof, parseBotPushEventRequest, parseBotPushPreferencesRequest, parseBotPushResolveRequest, parseBotPushStatusRequest, parseBotGroupPushEventRequest, parseBotGroupPushPreferencesRequest, parseBotGroupPushStatusRequest, parseBotTaskPushCapabilitiesRequest, parsePlatformSessionInventoryReport, parsePlatformSigned, parsePlatformTimeRequest, parseOverlayEnrollRequest, parseOverlayNodeRequest, parsePlatformAppVersionReport, parseSessionShareAuthorizationRequest, platformCanonicalJson, platformShareTargetBytes, PLATFORM_OVERLAY_ENROLL_PATH as enrollPath, PLATFORM_OVERLAY_NODES_PATH as nodePath, PLATFORM_APP_VERSION_REPORT_PATH, PLATFORM_BRIDGE_SESSION_REPORTS_PATH, PLATFORM_BUSINESS_BINDINGS_PATH, PLATFORM_BUSINESS_CONNECT_PATH, PLATFORM_INSTANCE_PRESENCE_HEADER, PLATFORM_INSTANCE_PRESENCE_VERSION, PLATFORM_IROH_ENDPOINTS_PATH, isIrohDirectAddr, isIrohEndpointId, isIrohRelayUrl, parsePlatformBusinessBinding, PLATFORM_APP_PROFILE_PATH, PLATFORM_APP_PROFILE_NAME_PATH, PLATFORM_APP_PROFILE_PASSWORD_PATH, PLATFORM_APP_PROFILE_AVATAR_PATH, PLATFORM_APP_ACCOUNT_AVATAR_PATH, PLATFORM_SHARE_AUTHORIZATIONS_PATH, PLATFORM_SHARE_RECEIPT_LIFETIME_MS, PLATFORM_NAS_REPORT_PATH, PLATFORM_NAS_AUTHORIZE_PATH, parseNasAuthorization, parseNasReport, PLATFORM_APP_PUSH_CHANNEL_PATH, PLATFORM_APP_PUSH_PREFERENCES_PATH, PLATFORM_APP_PUSH_RESOLVE_PATH, PLATFORM_APP_PUSH_STATUS_PATH, PLATFORM_APP_PUSH_WEBHOOKS_PATH, PLATFORM_APP_PUSH_WEBHOOK_DELETE_PATH, PLATFORM_APP_PUSH_WEBHOOK_SAVE_PATH, PLATFORM_APP_PUSH_WEBHOOK_TEST_PATH, PLATFORM_BRIDGE_PUSH_EVENTS_PATH, PLATFORM_BRIDGE_PUSH_RECIPIENTS_PATH, PLATFORM_PUSH_CAPABILITIES_PATH, PLATFORM_PUSH_CAPABILITIES_VERSION, PLATFORM_PUSH_CAPABILITIES_VERSION_HEADER, parsePushChannelRequest, parsePushPreferencesRequest, parsePushResolveRequest, parsePushStatusRequest, parsePushEventRequest, parsePushRecipientsRequest, parseWebhookDeleteRequest, parseWebhookSaveRequest, parseWebhookTestRequest, CAP_RESOURCES_V1, CAP_SKILL_LIBRARY_V1, SKILL_LIBRARY_HEADER, parseSkillRequest, skillMethodForPath, } from '@dsh-mobile/protocol';
 /** Unauthenticated trust health for external monitors. */
 export const PLATFORM_TRUST_HEALTH_PATH = '/healthz/trust';
 import { PlatformOverlay, overlayView } from "./platform-overlay.js";
+import { PlatformIrohRegistry } from "./platform-iroh.js";
 import { PlatformAuth } from "./platform-auth.js";
 import { PlatformBots, PlatformBotProofs } from "./platform-bots.js";
 import { appBotGroupPaths } from "./platform-bot-groups.js";
@@ -156,9 +157,11 @@ const proofRoutes = {
     '/api/v1/business-leases': ['lease-request', 'POST', false],
     [PLATFORM_BUSINESS_BINDINGS_PATH]: ['lease-request', 'POST', false],
     [PLATFORM_BUSINESS_CONNECT_PATH]: ['lease-request', 'POST', false],
+    [PLATFORM_IROH_ENDPOINTS_PATH]: ['app-register', 'POST', false],
     [PLATFORM_BOT_CONNECT_PATH]: ['lease-request', 'POST', false],
     [PLATFORM_BOT_GROUP_CONNECT_PATH]: ['lease-request', 'POST', false],
     '/api/v1/bridge/registrations': ['host-register', 'POST', true],
+    '/api/v1/bridge/iroh-endpoint': ['host-control', 'POST', true],
     '/api/v1/bridge/control': ['host-control', 'GET', true],
     [CONTROL_STREAM_PATH]: ['host-control', 'GET', true],
     '/api/v1/bridge/control-acks': ['host-control-ack', 'POST', true],
@@ -218,6 +221,7 @@ function bearer(req) {
 }
 export class PlatformApi {
     overlay;
+    iroh;
     resources;
     skillUploads;
     nas;
@@ -269,6 +273,7 @@ export class PlatformApi {
         this.bots = bots;
         this.botPush = botPush;
         this.overlay = overlay;
+        this.iroh = new PlatformIrohRegistry(store.db, store.origin, process.env.CETUS_IROH_RELAY_URL);
         this.store = store;
         this.auth = auth;
         this.control = control;
@@ -295,7 +300,8 @@ export class PlatformApi {
                 || path === PLATFORM_SHARE_AUTHORIZATIONS_PATH || path === PLATFORM_BRIDGE_SESSION_REPORTS_PATH || path === PLATFORM_BRIDGE_OBSERVATION_PATH
                 || path === resourceReport || path === resourcePoll || path === resourceAck
                 || path === PLATFORM_NAS_REPORT_PATH || path === PLATFORM_NAS_AUTHORIZE_PATH
-                || path === PLATFORM_BRIDGE_PUSH_RECIPIENTS_PATH || path === PLATFORM_BRIDGE_PUSH_EVENTS_PATH;
+                || path === PLATFORM_BRIDGE_PUSH_RECIPIENTS_PATH || path === PLATFORM_BRIDGE_PUSH_EVENTS_PATH
+                || path === '/api/v1/bridge/iroh-endpoint';
             if (metadataRoute)
                 requirePlatform(header(req, 'authorization') === undefined && header(req, 'cookie') === undefined);
             const pinned = metadataRoute ? this.control.hostShareKey(hostId) : this.control.hostKey(hostId);
@@ -1167,8 +1173,11 @@ export class PlatformApi {
                     const subject = current.subject;
                     requirePlatform(subject && input.hostId === subject.hostId && input.registrationId === subject.registrationId
                         && subject.deviceId === current.issuer, 'auth/invalid');
-                    return { binding: this.control.businessBinding({ accountId: subject.accountId, hostId: input.hostId,
-                            registrationId: input.registrationId, deviceId: subject.deviceId, now, loginSessionId: current.loginSessionId ?? undefined }) };
+                    const rawBinding = this.control.businessBinding({ accountId: subject.accountId, hostId: input.hostId,
+                        registrationId: input.registrationId, deviceId: subject.deviceId, now, loginSessionId: current.loginSessionId ?? undefined });
+                    const hostIroh = rawBinding.iroh ?? this.iroh.getDescriptor('host', input.hostId);
+                    const binding = hostIroh ? parsePlatformBusinessBinding({ ...rawBinding, iroh: hostIroh }) ?? rawBinding : rawBinding;
+                    return { binding };
                 }));
                 return;
             }
@@ -1184,16 +1193,59 @@ export class PlatformApi {
                     const claims = this.control.leaseEligibility({ hostId: input.hostId, registrationId: input.registrationId,
                         accountId: subject.accountId, loginSessionId: current.loginSessionId });
                     requirePlatform(claims.deviceKeyFingerprint === current.keyFingerprint, 'auth/invalid');
-                    const binding = withBinding ? this.control.businessBinding({ accountId: subject.accountId, hostId: input.hostId,
+                    const rawBinding = withBinding ? this.control.businessBinding({ accountId: subject.accountId, hostId: input.hostId,
                         registrationId: input.registrationId, deviceId: subject.deviceId, now, loginSessionId: current.loginSessionId }) : null;
+                    const hostIroh = rawBinding ? (rawBinding.iroh ?? this.iroh.getDescriptor('host', input.hostId)) : null;
+                    const binding = rawBinding && hostIroh ? (parsePlatformBusinessBinding({ ...rawBinding, iroh: hostIroh }) ?? rawBinding) : rawBinding;
                     const lease = { ...claims, leaseId: platformId('lease_') };
                     const signed = this.signing.issue({ schemaVersion: 1, purpose: 'business-lease', payload: lease }, { kind: 'host', hostId: input.hostId });
                     this.control.recordLease(lease);
                     if (!binding)
                         return signed;
                     const presence = this.control.hostPresence(input.hostId, now);
-                    return { schemaVersion: 1, binding, lease: signed, presence };
+                    return { schemaVersion: 1, serverTime: now, binding, lease: signed, presence };
                 }));
+                return;
+            }
+            case PLATFORM_IROH_ENDPOINTS_PATH: {
+                const input = exactWithOptional(body, { registrationId: registrationCheck, endpointId: isIrohEndpointId }, {
+                    relayUrl: isIrohRelayUrl,
+                });
+                jsonResponse(res, 200, consume(now => {
+                    const current = identity();
+                    requirePlatform(current.subject && current.subject.registrationId === input.registrationId && current.issuer === current.subject.deviceId, 'auth/invalid');
+                    const desc = this.iroh.register({
+                        endpointId: input.endpointId,
+                        kind: 'phone',
+                        ownerId: input.registrationId,
+                        accountId: current.subject.accountId,
+                        relayUrl: input.relayUrl ?? null,
+                        now,
+                    });
+                    return { status: 'registered', endpointId: desc.endpointId, relayUrl: desc.relayUrl };
+                }));
+                return;
+            }
+            case '/api/v1/bridge/iroh-endpoint': {
+                const input = exactWithOptional(body, { endpointId: isIrohEndpointId }, {
+                    relayUrl: isIrohRelayUrl,
+                    directAddrs: (v) => Array.isArray(v) && v.length <= 16 && v.every(isIrohDirectAddr),
+                });
+                const { hostId, now, desc } = consume(now => {
+                    const hostId = identity().issuer;
+                    const desc = this.iroh.register({
+                        endpointId: input.endpointId,
+                        kind: 'host',
+                        ownerId: hostId,
+                        relayUrl: input.relayUrl ?? null,
+                        directAddrs: input.directAddrs ?? null,
+                        now,
+                    });
+                    this.versions.recordHostContact(hostId, now);
+                    return { hostId, now, desc };
+                });
+                this.control.noteHostContact(hostId, now);
+                jsonResponse(res, 200, { status: 'registered', endpointId: desc.endpointId, relayUrl: desc.relayUrl });
                 return;
             }
             case PLATFORM_SHARE_AUTHORIZATIONS_PATH: {
@@ -1303,6 +1355,16 @@ export class PlatformApi {
                     const host = identity();
                     requirePlatform(host.issuer === input.hostId && host.publicKey === input.publicKey, 'auth/invalid');
                     const registered = this.control.registerHost(input);
+                    if (input.endpoint?.iroh) {
+                        this.iroh.register({
+                            endpointId: input.endpoint.iroh.endpointId,
+                            kind: 'host',
+                            ownerId: registered.hostId,
+                            relayUrl: input.endpoint.iroh.relayUrl ?? null,
+                            directAddrs: input.endpoint.iroh.directAddrs ?? null,
+                            now,
+                        });
+                    }
                     this.versions.recordHostRegistration(registered, now);
                     return { registered, now };
                 });
@@ -1580,5 +1642,36 @@ export class PlatformApi {
                 return;
             }
         }
+    }
+    /** Loopback-only check queried by `cetus-iroh-relay` AccessControl. */
+    isIrohEndpointAllowed(endpointId) {
+        const row = this.iroh.lookupByEndpointId(endpointId);
+        if (!row)
+            return false;
+        if (row.kind === 'host') {
+            const host = this.store.db.prepare('SELECT entity FROM platform_control_hosts WHERE host_id=?').get(row.owner_id);
+            if (!host)
+                return false;
+            try {
+                const parsed = JSON.parse(host.entity);
+                return parsed.status === 'enabled' && parsed.approval === 'approved';
+            }
+            catch {
+                return false;
+            }
+        }
+        if (row.kind === 'phone') {
+            const phone = this.store.db.prepare('SELECT entity FROM platform_control_phones WHERE registration_id=?').get(row.owner_id);
+            if (!phone)
+                return false;
+            try {
+                const parsed = JSON.parse(phone.entity);
+                return parsed.status === 'enabled' && parsed.approval === 'approved';
+            }
+            catch {
+                return false;
+            }
+        }
+        return true;
     }
 }

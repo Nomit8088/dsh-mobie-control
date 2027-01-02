@@ -48,6 +48,7 @@ import {
   PLATFORM_APP_VERSION_REPORT_PATH,
   PLATFORM_BUSINESS_BINDINGS_PATH,
   PLATFORM_BUSINESS_CONNECT_PATH,
+  PLATFORM_IROH_ENDPOINTS_PATH,
   PLATFORM_INSTANCE_PRESENCE_HEADER,
   PLATFORM_INSTANCE_PRESENCE_VERSION,
   parsePlatformBusinessBinding,
@@ -2464,6 +2465,33 @@ export class PlatformAccountClient {
     if (!platformGenerationMatches(res.value.generation, this.generation)
       || this.session?.loginSessionId !== session.loginSessionId) return fail("stale-generation", true);
     return ok({ binding: binding.value, activation: activation.value, presence: parsed.presence });
+  }
+
+  /** Register this phone's persistent iroh EndpointId with Gateway so domestic `cetus-iroh-relay` admits it. */
+  registerIrohEndpoint(input: { registrationId: string; endpointId: string; relayUrl?: string; signal?: AbortSignal; timeoutMs?: number }): Promise<PlatformAccountResult<{ status: "registered"; endpointId: string; relayUrl?: string }>> {
+    return this.withLifecycle(async () => {
+      const access = await this.ensureAccess();
+      if (!access.ok) return access;
+      const session = access.value;
+      const res = await this.proven({
+        path: PLATFORM_IROH_ENDPOINTS_PATH,
+        method: "POST",
+        body: {
+          registrationId: input.registrationId,
+          endpointId: input.endpointId,
+          ...(input.relayUrl && { relayUrl: input.relayUrl }),
+        },
+        identity: { deviceId: this.deviceId ?? session.deviceId, publicKey: null, hostId: null, registrationId: input.registrationId },
+        credential: { scheme: "bearer", token: session.accessToken },
+        signal: input.signal,
+        timeoutMs: input.timeoutMs,
+      });
+      if (!res.ok) return res;
+      if (res.value.status !== 200) return statusFailure(res.value.status, res.value.body);
+      const parsed = safeJson(res.value.body) as { status?: string; endpointId?: string; relayUrl?: string } | null;
+      if (!parsed || parsed.status !== "registered" || typeof parsed.endpointId !== "string") return fail("invalid-response", false);
+      return ok({ status: "registered", endpointId: parsed.endpointId, ...(typeof parsed.relayUrl === "string" && { relayUrl: parsed.relayUrl }) });
+    });
   }
 
   /**

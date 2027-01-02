@@ -72,6 +72,7 @@ export interface PlatformComputerDirectory {
 }
 export interface PlatformBusinessConnectResponse {
     schemaVersion: 1;
+    serverTime?: number;
     binding: PlatformBusinessBinding;
     lease: PlatformSigned<'business-lease'>;
     presence: PlatformInstancePresence | null;

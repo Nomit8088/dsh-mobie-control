@@ -733,6 +733,7 @@ export class ComputerBridgeServer {
             expiresAt: raw.expiresAt,
             tailnetUrl: raw.tailnetUrl,
             tlsSpkiSha256B64: raw.spkiFingerprint,
+            ...(raw.iroh !== undefined && { iroh: raw.iroh }),
             display: raw.display,
             controlMode: raw.controlMode,
         };

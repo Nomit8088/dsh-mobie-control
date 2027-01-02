@@ -2,7 +2,7 @@ import { timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type RequestListener, type ServerResponse } from 'node:http';
 import { createServer as createHttpsServer, type ServerOptions as HttpsOptions } from 'node:https';
 import { APP_EVENT_STREAM_PATH, CONTROL_STREAM_PATH, PLATFORM_BUSINESS_CONNECT_PATH,
-  parseBotTailnetRoute, type BotTailnetRoute } from '@dsh-mobile/protocol';
+  PLATFORM_IROH_ALLOW_INTERNAL_PATH, isIrohEndpointId, parseBotTailnetRoute, type BotTailnetRoute } from '@dsh-mobile/protocol';
 import { PlatformReleaseCatalog, PlatformReleaseError } from './platform-release.ts';
 import { releaseIdIsValid, requireRelease } from './platform-release-contract.ts';
 import { MAX_ARTIFACT_BYTES } from './updates.ts';
@@ -263,6 +263,25 @@ export async function startPlatform(options: PlatformStoreOptions & { signingKey
         req.setTimeout(timeouts.uploadMs, () => req.destroy());
       } else limitRequestBody(req, res, timeouts.requestMs);
       void (async () => {
+        // Loopback-only internal allowlist check for same-host `cetus-iroh-relay` (never exposed via Caddy).
+        if (req.method === 'GET' && path.startsWith(`${PLATFORM_IROH_ALLOW_INTERNAL_PATH}?`)
+          && (req.socket.remoteAddress === '127.0.0.1' || req.socket.remoteAddress === '::1' || req.socket.remoteAddress === '::ffff:127.0.0.1')) {
+          const expectedRelayToken = process.env.CETUS_IROH_RELAY_TOKEN?.trim();
+          if (expectedRelayToken) {
+            const supplied = header(req, 'x-cetus-relay-token') ?? '';
+            const a = Buffer.from(expectedRelayToken, 'utf8');
+            const b = Buffer.from(supplied, 'utf8');
+            if (a.length !== b.length || !timingSafeEqual(a, b)) {
+              jsonResponse(res, 403, { allowed: false });
+              return;
+            }
+          }
+          const parsedUrl = new URL(path, 'http://127.0.0.1');
+          const endpointId = parsedUrl.searchParams.get('endpointId') ?? '';
+          const allowed = isIrohEndpointId(endpointId) && api.isIrohEndpointAllowed(endpointId);
+          jsonResponse(res, 200, { allowed });
+          return;
+        }
         // The reverse proxy must preserve the configured Host. Forwarded headers are never authority.
         if (req.socket.remoteAddress !== '127.0.0.1' || header(req, 'host') !== expectedHost) throw new PlatformHttpError('permission/denied');
         if (await handleConsoleBrandAsset(req, res, path)) return;

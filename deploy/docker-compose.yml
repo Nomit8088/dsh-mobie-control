@@ -5,9 +5,11 @@ services:
     environment:
       CETUS_PLATFORM_ORIGIN: ${CETUS_PLATFORM_ORIGIN:?required}
       CETUS_PLATFORM_PORT: ${CETUS_PLATFORM_PORT:-8444}
+      CETUS_IROH_RELAY_PORT: ${CETUS_IROH_RELAY_PORT:-3340}
     ports:
       - "80:80"
       - "443:443"
+      - "7842:7842/udp"
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy-data:/data
@@ -24,10 +26,29 @@ services:
     environment:
       CETUS_PLATFORM_ORIGIN: ${CETUS_PLATFORM_ORIGIN:?required}
       CETUS_PLATFORM_PORT: ${CETUS_PLATFORM_PORT:-8444}
+      CETUS_IROH_RELAY_TOKEN: ${CETUS_IROH_RELAY_TOKEN:-}
     volumes:
       - ${CETUS_PLATFORM_DATA_DIR:?required}:${CETUS_PLATFORM_DATA_DIR}
       - ${CETUS_WITNESS_DIR:?required}:${CETUS_WITNESS_DIR}
       - ${CETUS_SECRETS_DIR:?required}:${CETUS_SECRETS_DIR}:ro
+  iroh-relay:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.iroh-relay
+    restart: unless-stopped
+    network_mode: service:proxy
+    depends_on:
+      - proxy
+      - gateway
+    environment:
+      CETUS_RELAY_HTTP_BIND: 127.0.0.1:${CETUS_IROH_RELAY_PORT:-3340}
+      CETUS_RELAY_QUIC_BIND: 0.0.0.0:7842
+      CETUS_RELAY_AUTH_URL: http://127.0.0.1:${CETUS_PLATFORM_PORT:-8444}/internal/iroh/allow
+      CETUS_RELAY_AUTH_TOKEN: ${CETUS_IROH_RELAY_TOKEN:-}
+      CETUS_RELAY_QUIC_CERT_FILE: ${CETUS_RELAY_QUIC_CERT_FILE:-}
+      CETUS_RELAY_QUIC_KEY_FILE: ${CETUS_RELAY_QUIC_KEY_FILE:-}
+    volumes:
+      - caddy-data:/caddy-data:ro
 
 volumes:
   caddy-data:

@@ -1,9 +1,10 @@
 import type { DatabaseSync } from 'node:sqlite';
-import { type PlatformBindingSubject } from '@dsh-mobile/protocol';
+import { type IrohEndpointDescriptor, type PlatformBindingSubject } from '@dsh-mobile/protocol';
 export declare const wholeDomainConsent = "all-existing-history-and-future-desktop-business";
 export type BusinessEndpoint = {
     socketUrl: string;
     tlsSpkiSha256B64: string;
+    iroh?: IrohEndpointDescriptor;
 };
 export declare function validEndpoint(input: unknown): input is BusinessEndpoint;
 /** The single protocol identity for a business binding: SHA-256 over the domain-separated tuple. */

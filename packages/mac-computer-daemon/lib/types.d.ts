@@ -227,6 +227,11 @@ export interface StreamOpenResult {
     readonly tailnetUrl: string;
     readonly spkiFingerprint: string;
     readonly tlsSpkiSha256B64: string;
+    readonly iroh?: {
+        readonly endpointId: string;
+        readonly relayUrl?: string;
+        readonly directAddrs?: readonly string[];
+    };
     readonly display: {
         readonly width: number;
         readonly height: number;

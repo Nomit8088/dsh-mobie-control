@@ -1,0 +1,12 @@
+# syntax=docker/dockerfile:1
+FROM rust:1-bookworm AS builder
+WORKDIR /src/packages/cetus-iroh
+COPY packages/cetus-iroh/Cargo.toml packages/cetus-iroh/Cargo.lock ./
+COPY packages/cetus-iroh/crates ./crates
+RUN cargo build --release --bin cetus-iroh-relay
+
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
+COPY --from=builder /src/packages/cetus-iroh/target/release/cetus-iroh-relay /usr/local/bin/cetus-iroh-relay
+USER 65532:65532
+ENTRYPOINT ["/usr/local/bin/cetus-iroh-relay"]

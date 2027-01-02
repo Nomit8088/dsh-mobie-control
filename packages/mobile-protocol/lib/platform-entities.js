@@ -72,7 +72,14 @@ export function parsePlatformInstancePresence(value) {
 }
 export function parsePlatformBusinessConnectResponse(value) {
     return parse(value, v => {
-        if (!exact(v, {
+        if (!v || typeof v !== 'object' || Array.isArray(v))
+            return false;
+        const rec = v;
+        const hasServerTime = rec.serverTime !== undefined;
+        if (hasServerTime && !(typeof rec.serverTime === 'number' && Number.isSafeInteger(rec.serverTime) && rec.serverTime > 0))
+            return false;
+        const base = hasServerTime ? Object.fromEntries(Object.entries(rec).filter(([k]) => k !== 'serverTime')) : rec;
+        if (!exact(base, {
             schemaVersion: literal,
             binding: b => parsePlatformBusinessBinding(b) !== null,
             lease: l => {

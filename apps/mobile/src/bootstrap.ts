@@ -22,6 +22,7 @@ import type { AppBuildInfo } from "./contracts/update.ts";
 import type { AppDependencies, OfflineAssistantTurn } from "./store/deps.ts";
 import { mobileConnectSnapshot } from "./diagnostics/mobile-connect.ts";
 import { createAppDiagnostics } from "./native/diagnostics-integration.ts";
+import { createNativeIrohAdapter } from "./native/iroh.ts";
 import { DeviceExecutor, type WriteGate } from "./device/executor.ts";
 import { authorizeDeviceKernel, DeviceAuthorization } from "./device/authorization.ts";
 import { createNativeDeviceKernel } from "./device/native-kernel.ts";
@@ -535,6 +536,7 @@ export async function createAppDependencies(selection?: ManagedSelection): Promi
         platformOrigin,
         crypto,
         transport,
+        iroh: createNativeIrohAdapter(nativeModule),
         notifications,
         settings: settingsStore,
         newSessionSettings: createSecureStore("dsh-mobile/new-session-drafts/v1/", { strict: true }),

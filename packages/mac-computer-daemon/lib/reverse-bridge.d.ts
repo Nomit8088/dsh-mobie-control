@@ -19,6 +19,11 @@ export interface ReverseBridgeOptions {
     readonly sensitiveAppPolicy: SensitiveAppPolicy;
     readonly execRunner: ExecRunner;
     readonly streamServer: StreamServer;
+    readonly irohStreamDescriptor?: () => {
+        readonly endpointId: string;
+        readonly relayUrl?: string;
+        readonly directAddrs?: readonly string[];
+    } | null;
     readonly tls: TlsMaterial;
     readonly audit?: AuditLogger;
     readonly heartbeatIntervalMs?: number;
@@ -43,6 +48,7 @@ export declare class ReverseBridgeClient {
     private readonly sensitiveAppPolicy;
     private readonly execRunner;
     private readonly streamServer;
+    private readonly irohStreamDescriptor?;
     private readonly tls;
     private readonly audit?;
     private readonly heartbeatIntervalMs;

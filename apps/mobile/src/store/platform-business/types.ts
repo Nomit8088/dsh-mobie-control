@@ -27,6 +27,7 @@ import type { PlatformNotificationDestination } from "../../contracts/notificati
 import type { PlatformFailureDiagnostics } from "../../contracts/platform-diagnostics.ts";
 import type { KeyValueStore } from "../../contracts/storage.ts";
 import type { PinnedTransport } from "../../contracts/transport.ts";
+import type { IrohTransportAdapter } from "../../transport/iroh-business.ts";
 import type { PlatformNotificationRuntime } from "../../native/platform-notification-runtime.ts";
 import { PlatformBusinessRpcError, type PlatformBusinessRpcView } from "../../protocol/platform-client.ts";
 import type { DownloadTempSink } from "../../preview/reader.ts";
@@ -235,11 +236,14 @@ export interface PlatformBusinessOptions {
   account: Pick<PlatformAccountClient, "getSession" | "getAuthorizedSession" | "getScope" | "getDeviceId" | "getDeviceKeyFingerprint" | "currentGeneration" |
     "getEffectiveKeyset" | "sampleTrustedTime" | "ensureBusinessTime" | "prepareBusinessConnect" | "acceptScope" | "getBusinessBinding" | "recordConnectionDiagnostic"> & {
     canRetryBusinessLease?: PlatformAccountClient["canRetryBusinessLease"];
+    registerIrohEndpoint?: PlatformAccountClient["registerIrohEndpoint"];
   };
   platformId: string;
   platformOrigin: string;
   crypto: DeviceCrypto;
   transport: PinnedTransport;
+  /** Optional native iroh QUIC transport (preferred over Tailnet WSS when host advertises iroh). */
+  iroh?: IrohTransportAdapter | null;
   notifications?: PlatformNotificationRuntime;
   verifiedRegistration?: () => { registrationId: string; epoch: number } | null;
   onPendingReminderClosed?: (hostId: string, reminderId: string, meta?: PendingReminderClosedMeta) => void;

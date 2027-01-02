@@ -1,12 +1,21 @@
-import { isTailnetHost, platformBindingIdFromDigest, platformBindingIdInput, platformCanonicalJson } from '@dsh-mobile/protocol';
+import { isTailnetHost, parseIrohEndpointDescriptor, platformBindingIdFromDigest, platformBindingIdInput, platformCanonicalJson, } from '@dsh-mobile/protocol';
 import { requirePlatform, sha256 } from "./platform-common.js";
 export const wholeDomainConsent = 'all-existing-history-and-future-desktop-business';
 export function validEndpoint(input) {
-    if (!input || typeof input !== 'object' || Object.keys(input).length !== 2)
+    if (!input || typeof input !== 'object' || Array.isArray(input))
         return false;
+    const keys = Object.keys(input);
+    if (keys.length < 2 || keys.length > 3 || !keys.every(k => k === 'socketUrl' || k === 'tlsSpkiSha256B64' || k === 'iroh')) {
+        return false;
+    }
     const endpoint = input;
     if (typeof endpoint.socketUrl !== 'string' || typeof endpoint.tlsSpkiSha256B64 !== 'string')
         return false;
+    const hasIroh = endpoint.iroh !== undefined;
+    if (hasIroh && !parseIrohEndpointDescriptor(endpoint.iroh))
+        return false;
+    if (hasIroh && endpoint.socketUrl === '' && endpoint.tlsSpkiSha256B64 === '')
+        return true;
     const pin = Buffer.from(endpoint.tlsSpkiSha256B64, 'base64');
     if (pin.length !== 32 || pin.toString('base64') !== endpoint.tlsSpkiSha256B64)
         return false;

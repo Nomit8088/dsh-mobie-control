@@ -33,6 +33,7 @@ export declare class MacComputerDaemon {
     private readonly browser?;
     private tlsMaterial;
     private streamServerImpl;
+    private irohStreamServerImpl;
     private reverseBridgeImpl;
     private caffeinateProc;
     private readonly allowTestLoopbackStream;

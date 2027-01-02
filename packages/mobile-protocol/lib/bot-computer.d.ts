@@ -1,3 +1,4 @@
+import { type IrohEndpointDescriptor } from "./iroh.ts";
 import { type BotAutoReviewSettings, type BotLocalReviewState } from "./bot-auto-review.ts";
 export declare const BOT_CAP_COMPUTER: "bot/v1/computer";
 export declare const BOT_COMPUTER_STREAM_PATH: "/computer/v1/stream";
@@ -110,6 +111,7 @@ export interface BotComputerStreamOpenResult {
     readonly tailnetUrl: string;
     /** 43-char unpadded base64url(SHA-256(SPKI DER)), aligned with bridge/tls.ts and Android PinnedTls.kt. */
     readonly tlsSpkiSha256B64: string;
+    readonly iroh?: IrohEndpointDescriptor;
     readonly display: BotComputerDisplay;
     readonly controlMode: BotComputerStateMode;
 }
