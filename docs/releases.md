@@ -6,7 +6,7 @@
 
 | 产品 | 包 | 当前源码版本 | Tag |
 | --- | --- | --- | --- |
-| DSH 插件 | `@dsh-mobile/bridge` | 2.2.0 | `bridge/v2.2.0` |
+| DSH 插件 | `@dsh-mobile/bridge` | 2.2.1 | `bridge/v2.2.1` |
 | Android App | `@dsh-mobile/mobile` | 0.7.19 / versionCode 45 | `app/v0.7.19` |
 | Gateway | `@dsh-mobile/gateway` | 0.2.0 | `gateway/v0.2.0` |
 

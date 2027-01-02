@@ -285,35 +285,56 @@ export class ForgeBridgeService {
         return Math.min(this.deps.maxFrameBytes ?? DEFAULT_LIMITS.maxFrameBytes, DEFAULT_LIMITS.maxFrameBytes) - 4096;
     }
     resolveForge() {
-        const candidate = this.deps.getService("forge");
-        if (!candidate
-            || typeof candidate.changeRequestFromUrl !== "function"
-            || typeof candidate.changeRequestUrl !== "function"
-            || typeof candidate.viewer?.sources !== "function"
-            || typeof candidate.viewer?.list !== "function"
-            || typeof candidate.code?.diff !== "function"
-            || !candidate.status) {
+        try {
+            const candidate = this.deps.getService("forge");
+            if (!candidate
+                || typeof candidate.changeRequestFromUrl !== "function"
+                || typeof candidate.changeRequestUrl !== "function"
+                || typeof candidate.viewer?.sources !== "function"
+                || typeof candidate.viewer?.list !== "function"
+                || typeof candidate.code?.diff !== "function"
+                || !candidate.status) {
+                return undefined;
+            }
+            return candidate;
+        }
+        catch {
+            // Cordis throws when accessing child services (e.g. `forge:viewer`) without declaring them in `inject`.
             return undefined;
         }
-        return candidate;
     }
     resolveForgeSession() {
-        const candidate = this.deps.getService("forgeSession");
-        if (!candidate
-            || typeof candidate.changeRequests !== "function"
-            || typeof candidate.track !== "function"
-            || typeof candidate.dismiss !== "function") {
+        try {
+            const candidate = this.deps.getService("forgeSession");
+            if (!candidate
+                || typeof candidate.changeRequests !== "function"
+                || typeof candidate.track !== "function"
+                || typeof candidate.dismiss !== "function") {
+                return undefined;
+            }
+            return candidate;
+        }
+        catch {
             return undefined;
         }
-        return candidate;
     }
     resolveSessionsStore() {
-        const candidate = this.deps.getService("sessions");
-        return candidate && typeof candidate.get === "function" ? candidate : undefined;
+        try {
+            const candidate = this.deps.getService("sessions");
+            return candidate && typeof candidate.get === "function" ? candidate : undefined;
+        }
+        catch {
+            return undefined;
+        }
     }
     resolveSessionProjections() {
-        const candidate = this.deps.getService("sessionProjections");
-        return candidate && typeof candidate.getProjectionsFromCache === "function" ? candidate : undefined;
+        try {
+            const candidate = this.deps.getService("sessionProjections");
+            return candidate && typeof candidate.getProjectionsFromCache === "function" ? candidate : undefined;
+        }
+        catch {
+            return undefined;
+        }
     }
     /** Lazily reports whether both `ctx.forge` and `ctx.forgeSession` are live on the host. */
     get available() {

@@ -1,8 +1,13 @@
 # Bridge 变更记录
 
-本模块独立使用 `bridge/v<version>` 命名 tag。当前 [package.json](package.json) 与 [运行时版本常量](src/types.ts) 为 **2.2.0**。源码归档、离线签发、市场开放及主机安装分别核实。
+本模块独立使用 `bridge/v<version>` 命名 tag。当前 [package.json](package.json) 与 [运行时版本常量](src/types.ts) 为 **2.2.1**。源码归档、离线签发、市场开放及主机安装分别核实。
 
 ## Unreleased
+
+## 2.2.1 · 2027-01-02
+
+- 修复 `ForgeBridgeService.resolveForge()` 在 DSH `0.4.0-rc.1` 上读取未声明 `inject` 的子服务 `forge:viewer` 抛出异常并导致 `iroh v4` 握手阶段 `dsh web` 崩溃的问题；为 `resolveForge` / `resolveForgeSession` / `resolveSessionsStore` / `resolveSessionProjections` 补充 `try/catch` 降级保护。
+- 为 `IrohMobileTransport` 握手与帧处理补充异常捕获，避免单连接错误穿透 N-API 回调终止宿主进程。
 
 ## 2.2.0 · 2027-01-02
 

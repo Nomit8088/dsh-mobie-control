@@ -116,7 +116,10 @@ export class IrohMobileTransport {
                 if (!conn || typeof ev.text !== "string")
                     return;
                 this.resetIdle(conn);
-                void this.handleText(conn, ev.text);
+                void this.handleText(conn, ev.text).catch((err) => {
+                    this.deps.log?.("warn", `iroh v4 frame handler threw: ${err instanceof Error ? err.message : String(err)}`);
+                    conn.close(1011, "frame_error");
+                });
                 return;
             }
             case "closed": {
@@ -230,7 +233,16 @@ export class IrohMobileTransport {
                 conn.close(CLOSE_CODES.authFailed, "authority_unavailable");
                 return;
             }
-            const outcome = authenticateIrohV4Hello(this.deps.handshakeDeps(), parsed, conn.tlsBinding, (context) => this.deps.buildHostInfo(context));
+            let outcome;
+            try {
+                outcome = authenticateIrohV4Hello(this.deps.handshakeDeps(), parsed, conn.tlsBinding, (context) => this.deps.buildHostInfo(context));
+            }
+            catch (err) {
+                this.deps.log?.("warn", `iroh v4 hello threw: ${err instanceof Error ? err.message : String(err)}`);
+                conn.sendRawJson({ t: "v4/rejected", code: "internal/error" });
+                conn.close(CLOSE_CODES.authFailed, "handshake_error");
+                return;
+            }
             if (!outcome.ok) {
                 conn.sendRawJson(outcome.rejectedFrame);
                 conn.close(CLOSE_CODES.authFailed, outcome.code);

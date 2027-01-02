@@ -1,5 +1,5 @@
 /** Shared bridge types and deployment constants. */
-export declare const BRIDGE_VERSION = "2.2.0";
+export declare const BRIDGE_VERSION = "2.2.1";
 export declare const PLUGIN_NAME = "dsh-mobile-bridge";
 export interface KnowledgeRepository {
     readonly accountId: string;
