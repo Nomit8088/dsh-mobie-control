@@ -343,7 +343,7 @@ export class PlatformApi {
                 subject = { accountId: principal.account.accountId, deviceId, hostId, registrationId };
             }
         }
-        else if (skillMethodForPath('app', path) || isAppPushPath(path) || isAppBotPushPath(path) || isAppPersonalBotPath(path) || isAppBotDshPath(path) || isAppBotGroupPath(path) || path === APP_EVENT_STREAM_PATH) {
+        else if (skillMethodForPath('app', path) || isAppPushPath(path) || isAppBotPushPath(path) || isAppPersonalBotPath(path) || isAppBotDshPath(path) || isAppBotGroupPath(path) || path === APP_EVENT_STREAM_PATH || path === PLATFORM_IROH_ENDPOINTS_PATH) {
             requirePlatform(hostId === null && registrationId && header(req, 'cookie') === undefined, 'auth/invalid');
             const phone = this.control.overlayPhone(principal.account.accountId, registrationId);
             requirePlatform(phone?.deviceId === deviceId && phone.deviceKeyFingerprint === row.key_fingerprint
@@ -358,7 +358,7 @@ export class PlatformApi {
         else
             requirePlatform(hostId === null && registrationId === null);
         return { issuer: deviceId, publicKey: row.public_key, keyFingerprint: row.key_fingerprint, loginSessionId: principal.loginSessionId, subject,
-            ...((skillMethodForPath('app', path) || isAppPersonalBotPath(path) || isAppBotDshPath(path) || isAppBotGroupPath(path) || path === PLATFORM_BOT_GROUP_CONNECT_PATH || path === APP_EVENT_STREAM_PATH)
+            ...((skillMethodForPath('app', path) || isAppPersonalBotPath(path) || isAppBotDshPath(path) || isAppBotGroupPath(path) || path === PLATFORM_BOT_GROUP_CONNECT_PATH || path === APP_EVENT_STREAM_PATH || path === PLATFORM_IROH_ENDPOINTS_PATH)
                 && registrationId ? { registrationId } : {}) };
     }
     /** The version header negotiates the response shape only. Access has already been checked. */
@@ -1211,14 +1211,15 @@ export class PlatformApi {
                 const input = exactWithOptional(body, { registrationId: registrationCheck, endpointId: isIrohEndpointId }, {
                     relayUrl: isIrohRelayUrl,
                 });
+                const access = this.auth.appAccessPrincipal(bearer(req));
                 jsonResponse(res, 200, consume(now => {
                     const current = identity();
-                    requirePlatform(current.subject && current.subject.registrationId === input.registrationId && current.issuer === current.subject.deviceId, 'auth/invalid');
+                    requirePlatform(access && current.loginSessionId === access.loginSessionId && current.registrationId === input.registrationId, 'auth/invalid');
                     const desc = this.iroh.register({
                         endpointId: input.endpointId,
                         kind: 'phone',
                         ownerId: input.registrationId,
-                        accountId: current.subject.accountId,
+                        accountId: access.account.accountId,
                         relayUrl: input.relayUrl ?? null,
                         now,
                     });
