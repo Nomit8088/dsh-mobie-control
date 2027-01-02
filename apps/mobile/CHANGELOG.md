@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+## 0.7.21 · 2027-01-02 · versionCode 47
+
+- 紧急修复 `0.7.20` (`vc46`) 漏打 `assets/cetus-platform.json` 导致启动报错「平台配置异常，已保留原数据」的问题；本次在 `prebuild` 阶段传入 `CETUS_PLATFORM_PRESET=managed` 与 `platform.env`，并通过 `check-platform-bundle.mjs` 对成品 APK 做字节级核验。保留 `0.7.20` 全部 `iroh` R8 保留规则、独立 `irohWorkers` 线程池、10s/12s 超时与 Tailnet WSS 回退修复。
+
 ## 0.7.20 · 2027-01-02 · versionCode 46
 
 - 修复 Release APK 启用 R8 混淆后 `IrohEventListener.onIrohEvent` 与 `CetusIrohNative` 被移除/改名，导致原生 `iroh` 永远无法向 JS 派发 `v4/accepted` / `text` / `closed` 事件并卡在「正在连接电脑...」的问题（新增 `iroh-consumer-rules.pro`，并在 JNI 回调失败时打印与清理异常）。
