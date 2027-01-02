@@ -1,10 +1,3 @@
-/**
- * iroh QUIC desktop stream server for Mac Computer Daemon (`cetus/computer/v1`).
- *
- * Uses the exact same ticket authentication, binary JPEG frame encoding, and
- * human-takeover input guards as `StreamServer`, but runs directly over iroh
- * QUIC P2P + domestic self-hosted Relay (no Tailscale `utun` required).
- */
 import { type IrohEndpointDescriptor } from "@dsh-mobile/protocol";
 import type { AuditLogger } from "./audit.ts";
 import type { ControlStateMachine } from "./control-state.ts";

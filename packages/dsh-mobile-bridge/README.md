@@ -8,7 +8,7 @@
 
 `@dsh-mobile/bridge` 是加载到电脑 DSH 的 Cordis 插件。当前源码仅支持 DSH `0.4.0-rc.1` 和 Node.js `^24.22.3 || >=26.13.1`。原历史域提供方核验同一安装中的 Cordis `4.3.0` 与 JSONL `0.4.0-rc.1`。[接入与迁移](../../docs/bridge/development.md#rc1-接入与迁移) · [宿主实现事实](../../docs/shared/implementation-facts.md)
 
-当前版本为 **2.1.0**。旧版市场包 `2.0.0` 面向 DSH `0.3.0-rc.4`，不能安装到 RC1。请核对[固定发行提交和签名](../../docs/releases.md#bridge-原生市场发行)，不要授予版本豁免。
+当前版本为 **2.2.0**。旧版市场包 `2.0.0` 面向 DSH `0.3.0-rc.4`，不能安装到 RC1。请核对[固定发行提交和签名](../../docs/releases.md#bridge-原生市场发行)，不要授予版本豁免。
 
 可选的[知识库主机副本](../../docs/bridge/development.md#知识库主机副本)需要明确登记本地 Git 目录、远端和授权。拉取与确认写入分别启用，默认关闭。
 

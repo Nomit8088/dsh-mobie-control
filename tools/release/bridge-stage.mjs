@@ -1,5 +1,5 @@
 // Build an installable Git subdirectory without a workspace or install-time build scripts.
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { findPackageJSON } from 'node:module';
 import { dirname, join, relative, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -45,7 +45,7 @@ function compile(source, outDir, protocol) {
   }
 }
 
-export function stageBridge(outDir, root = resolve(import.meta.dirname, '../..')) {
+export function stageBridge(outDir, root = resolve(import.meta.dirname, '../..'), options = {}) {
   const status = inspectModule(root, 'bridge');
   if (!status.ok) throw new Error(status.errors.join('\n'));
   const bridge = join(root, MODULES.bridge.dir);
@@ -77,15 +77,32 @@ export function stageBridge(outDir, root = resolve(import.meta.dirname, '../..')
   for (const file of ['client/index.js', 'cordis.patch.yml']) {
     writeFileSync(join(out, file), readFileSync(join(bridge, file)), { flag: 'wx' });
   }
+  let bundledIroh = false;
+  if (options.includeIrohNative) {
+    const irohRoot = join(root, 'packages/cetus-iroh');
+    const triple = `${process.platform}-${process.arch}`;
+    const addonName = `cetus_iroh.${triple}.node`;
+    const addonPath = join(irohRoot, 'native', addonName);
+    if (!existsSync(addonPath)) {
+      throw new Error(`--include-iroh-native requested but missing ${addonPath}`);
+    }
+    mkdirSync(join(out, 'cetus-iroh', 'native'), { recursive: true });
+    for (const file of ['index.mjs', 'index.d.ts']) {
+      writeFileSync(join(out, 'cetus-iroh', file), readFileSync(join(irohRoot, file)), { flag: 'wx' });
+    }
+    writeFileSync(join(out, 'cetus-iroh', 'native', addonName), readFileSync(addonPath), { flag: 'wx' });
+    pkg.files = Array.isArray(pkg.files) ? [...new Set([...pkg.files, 'cetus-iroh/**'])] : ['lib/**', 'client/**', 'cordis.patch.yml', 'cetus-iroh/**'];
+    bundledIroh = true;
+  }
   // A failed build must never leave an installable package manifest.
   writeFileSync(join(out, 'package.json'), JSON.stringify(pkg, null, 2) + '\n', { flag: 'wx' });
-  return { directory: out, name: pkg.name, version: pkg.version, dsh: pkg.engines.dsh };
+  return { directory: out, name: pkg.name, version: pkg.version, dsh: pkg.engines.dsh, ...(bundledIroh ? { irohNative: `${process.platform}-${process.arch}` } : {}) };
 }
 
 if (import.meta.main) {
   try {
-    const { values } = parseArgs({ options: { 'out-dir': { type: 'string' } } });
+    const { values } = parseArgs({ options: { 'out-dir': { type: 'string' }, 'include-iroh-native': { type: 'boolean' } } });
     if (!values['out-dir']) throw new Error('Specify a new --out-dir for the Bridge package');
-    console.log(JSON.stringify(stageBridge(values['out-dir'])));
+    console.log(JSON.stringify(stageBridge(values['out-dir'], undefined, { includeIrohNative: Boolean(values['include-iroh-native']) })));
   } catch (error) { console.error(error.message); process.exitCode = 1; }
 }

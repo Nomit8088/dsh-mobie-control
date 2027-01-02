@@ -5,6 +5,8 @@
  * human-takeover input guards as `StreamServer`, but runs directly over iroh
  * QUIC P2P + domestic self-hosted Relay (no Tailscale `utun` required).
  */
+import { existsSync } from "node:fs";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   IROH_ALPN_COMPUTER_V1,
   IROH_IDLE_TIMEOUT_MS,
@@ -78,7 +80,12 @@ export class IrohStreamServer {
   async start(): Promise<IrohEndpointDescriptor> {
     if (this.node) return this.descriptor()!;
     const startFn = this.opts.startNode ?? (async (cfg, onEv) => {
-      const specifier = "../../cetus-iroh/index.mjs";
+      const candidates = [
+        new URL("../cetus-iroh/index.mjs", import.meta.url),
+        new URL("../../cetus-iroh/index.mjs", import.meta.url),
+      ];
+      const chosen = candidates.find((u) => existsSync(fileURLToPath(u)));
+      const specifier = chosen ? pathToFileURL(fileURLToPath(chosen)).href : "../../cetus-iroh/index.mjs";
       const mod = (await import(specifier)) as { IrohNode: { start: (c: unknown, cb: (ev: never) => void) => Promise<IrohNodeLike> } };
       return mod.IrohNode.start(cfg, onEv as never);
     });

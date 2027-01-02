@@ -6,6 +6,8 @@
  * without Tailscale or `dsh-tailnet-relay.mjs`.
  */
 import { addAbortListener } from "node:events";
+import { existsSync } from "node:fs";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   IROH_ALPN_BOT_DSH_V1,
   IROH_IDLE_TIMEOUT_MS,
@@ -48,7 +50,12 @@ export class IrohDshDialerPool {
   async ensureStarted(): Promise<IrohNodeLike> {
     if (this.node) return this.node;
     const startFn = this.opts.startNode ?? (async (cfg, onEv) => {
-      const specifier = "../../cetus-iroh/index.mjs";
+      const candidates = [
+        new URL("../cetus-iroh/index.mjs", import.meta.url),
+        new URL("../../cetus-iroh/index.mjs", import.meta.url),
+      ];
+      const chosen = candidates.find((u) => existsSync(fileURLToPath(u)));
+      const specifier = chosen ? pathToFileURL(fileURLToPath(chosen)).href : "../../cetus-iroh/index.mjs";
       const mod = (await import(specifier)) as { IrohNode: { start: (c: unknown, cb: (ev: never) => void) => Promise<IrohNodeLike> } };
       return mod.IrohNode.start(cfg, onEv as never);
     });

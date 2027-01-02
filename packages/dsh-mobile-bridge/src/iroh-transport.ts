@@ -32,6 +32,8 @@ import {
   type ResFrame,
 } from "@dsh-mobile/protocol";
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import type { PlatformAdmissionGate, PlatformConnectionAuthorization } from "./platform-admission.ts";
 import type { LocalBinding, PlatformHandshakeDeps } from "./platform-handshake.ts";
 import { authenticateIrohV4Hello, renewIrohV4Session } from "./iroh-handshake.ts";
@@ -121,7 +123,13 @@ export class IrohMobileTransport {
 
     const startFn = this.deps.startNode ?? (async (cfg, onEv) => {
       // Dynamic import so pure-TS tests without compiled N-API can still import Bridge modules.
-      const specifier = "../../cetus-iroh/index.mjs";
+      // Check bundled standalone package path (../cetus-iroh) before monorepo path (../../cetus-iroh).
+      const candidates = [
+        new URL("../cetus-iroh/index.mjs", import.meta.url),
+        new URL("../../cetus-iroh/index.mjs", import.meta.url),
+      ];
+      const chosen = candidates.find((u) => existsSync(fileURLToPath(u)));
+      const specifier = chosen ? pathToFileURL(fileURLToPath(chosen)).href : "../../cetus-iroh/index.mjs";
       const mod = (await import(specifier)) as { IrohNode: { start: (c: unknown, cb: (ev: never) => void) => Promise<IrohNodeLike> } };
       return mod.IrohNode.start(cfg, onEv as never);
     });

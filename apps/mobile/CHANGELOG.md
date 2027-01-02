@@ -4,6 +4,12 @@
 
 ## Unreleased
 
+## 0.7.19 · 2027-01-02 · versionCode 45
+
+- CET-092 接入 `iroh` QUIC P2P + 自建国内中继传输（`cetus-iroh-android` JNI `arm64-v8a` / `x86_64`），`cetus/mobile/v4` 1-RTT 握手（内嵌 `hostInfo` + 流水线 `v4/bootstrap` 零串行引导）、租约 75% 生命周期带内 `v4/renew` 无感续租、90s 切后台宽限及 Wi-Fi↔蜂窝 QUIC 连接迁移。
+- CET-085 新增移动工作台 DSH 交互式终端界面与 `terminal/v1` 客户端接入。
+- 合入 CET-086（Forge 代码评审双看板）、CET-054/056/066（私聊审批、多机派发与成果追问）、CET-090/080（按权调度与跨轮工作查证）、CET-031/084（首页任务中心与工作区管理）。
+
 - CET-054 成果选段追问明确区分正文与定位信息，提示 Bot 围绕选段作答。仅选段提问时保留来源和版本，不附带整份文件。
 
 - CET-054、056、066 联合更新[新版私聊](../../docs/app/usage.md#新版私聊)。任务从原回复进入，按电脑核对计划、配置和依赖。人工决定支持单击，复杂操作先核对全文，改稿需重新决定。联动工作台、聊天跟进、手机通知和文件版本，并修正横屏面板、引用聚焦及离开后的阅读恢复。适用能力和设备验证见[现状表](../../docs/shared/feature-matrix.md#私聊与多机委托联合验证)。
@@ -42,6 +48,9 @@
 - CET-079 应用连接改为账号共享，移除逐 Bot 名单、开关和反查，保留按服务调整、变更预览与逐次写入确认。配套节点升级后旧单 Bot 关闭记录失效。
 - CET-083 修复 Notion 预设工具名空白。预设与自定义服务共用可搜索的工具目录，区分发现总数、收到的名称与实际权限。
 
+## 0.7.18 · 2026-12-29 · versionCode 44
+
+- 基于 `889e63a9f1` 构建签名 Release APK（含重新编译的 `cetus-tailnet.aar`）并发布至 Gateway，操作 `op_wXhNcnh_8dcSGmQBOmsWCA` 已对账（`releaseId: release_e544535f-18d4-4378-92c7-6d57aad9a362`）。公网清单与完整回下载 APK 的 SHA-256 均为 `c145c8fb6b51d0c6cb8f064db4d8e7dd3c06cf0c98607e136dddc29650cd3764`（120,030,021 字节），与本地产物一致；v2 签名证书 SHA-256 与 0.7.17（versionCode 43）一致。已完成 `pnpm typecheck:app` 与 `dev.cetus/tailnet` Go 单测，真机覆盖安装与功能核验待执行。
 - CET-079 修复并发权限操作丢号。手机串行保存各应用的未决记录，切换账号保留原记录，存储异常或容量不足时阻止新提交。静态 MCP 先登记并预览权限，确认后才验证凭据和工具列表，连接失败时可重新预览。
 - CET-079 落地托管 Bot 统一应用权限界面与写入确认交互。
   - 新增 `bot/v1/connector-access` 能力协商、`bot/connector/access` 客户端封装与 `bot/connector/changed` 单调修订同步；按 `(accountId, nodeId, target)` 在 `KeyValueStore` 持久化设置变更 `operationId`（持久化失败直接阻止提交；未决期间关闭预览确认、阻断重复 `apply` 且仅按匹配 `operationId` 清理，认证完成后自动清理对应操作号），遇网络异常或进程重启保留查询坐标并提供「核实原操作结果 / 取消未完成变更」恢复卡片。

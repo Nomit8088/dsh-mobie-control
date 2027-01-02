@@ -1,8 +1,14 @@
 # Bridge 变更记录
 
-本模块独立使用 `bridge/v<version>` 命名 tag。当前 [package.json](package.json) 与 [运行时版本常量](src/types.ts) 为 **2.1.0**。源码归档、离线签发、市场开放及主机安装分别核实。
+本模块独立使用 `bridge/v<version>` 命名 tag。当前 [package.json](package.json) 与 [运行时版本常量](src/types.ts) 为 **2.2.0**。源码归档、离线签发、市场开放及主机安装分别核实。
 
 ## Unreleased
+
+## 2.2.0 · 2027-01-02
+
+本版仅支持 DSH `0.4.0-rc.1`，新增 `cetus/mobile/v4` iroh QUIC P2P 传输层、`terminal/v1` 交互式终端与 `forge/review/v1` 代码评审适配，并保留 `mobile/v3` 兼容。
+
+- CET-092 新增 `IrohMobileTransport` 与 `cetus/mobile/v4`（1-RTT RFC 5705 信道绑定握手、内嵌 `hostInfo`、并发 `v4/bootstrap`、带内 `v4/renew` 无感续租、300s 空闲超时与 15s QUIC 保活）；宿主机免 Tailscale 也可启动 iroh 监听。支持在独立打包插件内解析随包附带的 `cetus-iroh` 原生 N-API 插件（`../cetus-iroh` 优先，回退 `../../cetus-iroh`）。
 
 - CET-085 新增可选能力位 `terminal/v1` 及 11 项 `terminal/*` 交互式终端 RPC（`terminal/list`、`terminal/environment`、`terminal/shells`、`terminal/create`、`terminal/rename`、`terminal/close`、`terminal/hand-back`、`terminal/attach`、`terminal/detach`、`terminal/input`、`terminal/resize`）与 5 类推送帧（`terminal/snapshot`、`terminal/output`、`terminal/state`、`terminal/ack`、`terminal/closed`），同时支持托管 `/mobile/v3`（独占实例所有者）与个人直连 `/personal/workbench/v1`（任意已授权会话）。运行时懒探测 DSH `0.4.0-rc.1` 的 `terminalController`、`typertGateway` 与 `connection`（不写入 `inject`），按连接维护独立 owner `PeerScope`、大屏分片、20ms/64 KiB 输出合并、严格单调序号与策略变更即时撤权；`detach` 与断连永不终止宿主机 PTY。已重建 `lib/`；真实运行中 DSH 宿主与 Android 真机联调待验。
 

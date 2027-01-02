@@ -18,6 +18,8 @@ var __rewriteRelativeImportExtension = (this && this.__rewriteRelativeImportExte
  */
 import { CLOSE_CODES, IROH_ALPN_MOBILE_V4, IROH_IDLE_TIMEOUT_MS, IROH_KEEPALIVE_INTERVAL_MS, MAX_CONNECTIONS_PER_HOST, CAP_WORKSPACE_LIST, deriveDefaultIrohRelayUrl, encodeFrame, makePong, makeResError, parseInboundFrame, platformCanonicalJson, } from "@dsh-mobile/protocol";
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { authenticateIrohV4Hello, renewIrohV4Session } from "./iroh-handshake.js";
 const HANDSHAKE_TIMEOUT_MS = 30_000;
 export class IrohMobileTransport {
@@ -49,7 +51,13 @@ export class IrohMobileTransport {
         this.relayUrl = this.deps.relayUrl ?? (origin ? deriveDefaultIrohRelayUrl(origin) : undefined);
         const startFn = this.deps.startNode ?? (async (cfg, onEv) => {
             // Dynamic import so pure-TS tests without compiled N-API can still import Bridge modules.
-            const specifier = "../../cetus-iroh/index.mjs";
+            // Check bundled standalone package path (../cetus-iroh) before monorepo path (../../cetus-iroh).
+            const candidates = [
+                new URL("../cetus-iroh/index.mjs", import.meta.url),
+                new URL("../../cetus-iroh/index.mjs", import.meta.url),
+            ];
+            const chosen = candidates.find((u) => existsSync(fileURLToPath(u)));
+            const specifier = chosen ? pathToFileURL(fileURLToPath(chosen)).href : "../../cetus-iroh/index.mjs";
             const mod = (await import(__rewriteRelativeImportExtension(specifier)));
             return mod.IrohNode.start(cfg, onEv);
         });
