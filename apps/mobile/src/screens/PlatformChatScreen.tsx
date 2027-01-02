@@ -2,9 +2,10 @@ import { ChatReveal, CardFocus, ResultLine, useLiveEdge } from "../ui/codex/Chat
 import { atLiveEdge, cardOffset, historyAnchor, turnSummary } from "../ui/codex/chat-feedback.ts";
 import { ChatZoom } from "../ui/codex/ChatZoom.tsx";
 import { useHaptics } from "../ui/codex/Motion.tsx";
-import { CAP_ATTACHMENT, CAP_DEV_PREVIEW, CAP_FORGE_REVIEW, CAP_SESSION_QUEUE, CAP_PLATFORM_SESSION_ACCESS, CAP_SESSION_ATTACHMENT, CAP_SESSION_REFERENCES, CAP_SESSION_TURN_DIFF, CAP_WORKSPACE_GIT_DIFF, CAP_WORKSPACE_TREE, GOAL_MAX_OBJECTIVE_CHARS, utf8, type SessionGoalAction, type DeliverableTarget, type HostCommandSummary, type HostSkillSummary, type ImageMediaType, type ModelSelection, type QuestionItem, type TurnDiffSummary, type WorkspaceTreeEntry } from "@dsh-mobile/protocol";
+import { CAP_ATTACHMENT, CAP_DEV_PREVIEW, CAP_FORGE_REVIEW, CAP_SESSION_QUEUE, CAP_PLATFORM_SESSION_ACCESS, CAP_SESSION_ATTACHMENT, CAP_SESSION_REFERENCES, CAP_SESSION_TURN_DIFF, CAP_TERMINAL, CAP_WORKSPACE_GIT_DIFF, CAP_WORKSPACE_TREE, GOAL_MAX_OBJECTIVE_CHARS, utf8, type SessionGoalAction, type DeliverableTarget, type HostCommandSummary, type HostSkillSummary, type ImageMediaType, type ModelSelection, type QuestionItem, type TurnDiffSummary, type WorkspaceTreeEntry } from "@dsh-mobile/protocol";
 import { emptyForgeReviewState } from "../store/forge-review.ts";
 import { SessionForgeSheet, SessionForgeTopBarButton } from "../ui/codex/SessionForgeStrip.tsx";
+import { TerminalModal } from "../ui/codex/TerminalModal.tsx";
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { Alert, Animated, AppState, Easing, FlatList, Keyboard, Pressable, Share, StyleSheet, Switch, Text, TextInput, View, useWindowDimensions } from "react-native";
 
@@ -137,14 +138,21 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
     business.forgeReview?.getSnapshot ?? emptyForgeSnap,
   );
   const canForgeReview = state.mode === "exclusive" && state.caps.includes(CAP_FORGE_REVIEW) && forgeReviewState.eligible;
+  const canUseTerminal = state.mode === "exclusive" && state.caps.includes(CAP_TERMINAL);
+  const [terminalOpen, setTerminalOpen] = useState(false);
   const sessionForgeBindings = forgeReviewState.bindingsBySession.get(sessionId) ?? [];
   const [forgeSheetOpen, setForgeSheetOpen] = useState(false);
   useEffect(() => {
     setForgeSheetOpen(false);
+    setTerminalOpen(false);
     if (!canForgeReview) return;
     business.forgeReview?.ensureLoaded();
     void business.forgeReview?.refreshBindings(sessionId);
   }, [business, canForgeReview, sessionId]);
+  const terminalTransport = useMemo(
+    () => (terminalOpen && canUseTerminal ? business.createTerminalTransport() : null),
+    [terminalOpen, canUseTerminal, business, state.active],
+  );
   const outboxSnap = useSyncExternalStore(
     platformOutbox?.subscribe ?? noOutboxSub,
     platformOutbox?.getSnapshot ?? emptyOutboxSnap,
@@ -1542,8 +1550,20 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
       sheetBody = <>
         {state.chat?.metrics && <SessionStatistics value={state.chat.metrics} />}
         {button(supportsFollow ? state.following ? "重新同步会话" : "接收会话更新" : "刷新会话历史", refresh)}
-        {(state.caps.includes("file") || canForgeReview || canDevPreview || canReadWorkspaceGitDiff || canReadWorkspaceTree || canReadModel || hasMoreActions || canReadTeam || timeline || (canReadTimeline && timelineStale) || planInDetails || queueInDetails || activitiesInDetails) && (
+        {(state.caps.includes("file") || canForgeReview || canUseTerminal || canDevPreview || canReadWorkspaceGitDiff || canReadWorkspaceTree || canReadModel || hasMoreActions || canReadTeam || timeline || (canReadTimeline && timelineStale) || planInDetails || queueInDetails || activitiesInDetails) && (
           <Card style={cardGroup}>
+            {canUseTerminal && (
+              <SheetRow
+                title="终端"
+                note="连接当前会话工作目录的 DSH 交互式终端"
+                onPress={() => {
+                  closeSheet();
+                  Keyboard.dismiss();
+                  setTerminalOpen(true);
+                }}
+                trailing={<ChevronRightIcon color={colors.textSecondary} />}
+              />
+            )}
             {canForgeReview && (
               <SheetRow
                 title="变更请求（PR / MR）"
@@ -2266,6 +2286,16 @@ export function PlatformChatScreen({ business, state, sessionId, computerTitle, 
       } } : undefined}
       onRefresh={async () => { await business.refreshTimeline(); }}
       {...(state.caps.includes("session/timeline/update") && { onEdit: async (edit) => { await business.updateTimeline(edit); } })} />}
+    {canUseTerminal && (
+      <TerminalModal
+        visible={terminalOpen}
+        sessionId={sessionId}
+        sessionTitle={title}
+        transport={terminalTransport}
+        onClose={() => setTerminalOpen(false)}
+        onOpenAppearanceSettings={() => navigate({ name: "settings_appearance" })}
+      />
+    )}
     {canForgeReview && (
       <SessionForgeSheet
         visible={forgeSheetOpen}

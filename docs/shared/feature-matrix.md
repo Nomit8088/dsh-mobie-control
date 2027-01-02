@@ -33,6 +33,17 @@ CET-054、CET-056 人工审批和 CET-066 按 V3 联合核对。基线 `71007e5b
 
 单机修复后 `pnpm verify` 运行得到 9,366 通过、0 失败、9 条件跳过。选段提示最后调整后另跑 `pnpm typecheck:app` 及选段、派发和签名专项 21 项，均通过。未验正式登录和公网链路、工作台全屏导航、双机依赖与现场撤权。未覆盖线上官网、真实外部连接器写入、夜间通知或 Android 中文输入法。未做正式签名安装、发布或部署。
 
+## CET-085 移动工作台交互式终端
+
+2027-01-02，完成共享协议、Bridge 宿主适配、个人直连复用与 App 离线终端渲染及样式设置实现，未发布、未部署。
+
+| 范围 | 隔离验证 | 仍须核实 |
+| --- | --- | --- |
+| Phase 0 真实 RC1 宿主探针 | 基于本机实装 `@deepseek-ai/dsh@0.4.0-rc.1`（Node 26.13.1）隔离上下文验证 `createPeer` + `typertGateway` 完整闭环：环境与 Shell 探测、创建、附着/输入/缩放、断连重连环境变量保留、`openForAgent` 接管与 `handBack` 二次确认、`peer.dispose()` 立即中止流与显式关闭。 | 生产运行的真实 DSH 进程多窗口并发附着与长时间大输出压测。 |
+| Protocol (`terminal/v1`) | [协议测试](../../packages/mobile-protocol/test/terminal.test.mjs)覆盖 11 项 `terminal/*` 方法与 5 类推送帧严格校验、个人直连白名单、增补错误码及 UTF-16 代理对安全分片。 | 无额外环境依赖，随 Bridge 与 App 配套验收。 |
+| Bridge (`TerminalBridgeService` + 托管/个人直连) | [Bridge 回归](../../packages/dsh-mobile-bridge/test/terminal.test.mjs)覆盖懒探测降级、独占/共享权限拒绝、个人直连已授权会话放行与未授权拒绝、大屏分片、输出合并与序保、单调序列检查、`detach`/撤权不杀 PTY 及 `recheckAll()` 立即中止。已重建 `lib/`。 | 真实运行中 DSH 宿主的托管 `/mobile/v3` 与局域网个人直连端到端实测。 |
+| App（离线 VT100 WebView / 终端页 / 外观样式） | [App 回归](../../apps/mobile/test/terminal.test.mjs)覆盖 ANSI SGR/256 色/TrueColor/备用屏/CJK 宽字符/DSR 自动回复/回滚缓冲、5 套主题与字号光标解析、分片快照重组与输出保序、Agent 观察/接管/归还确认、只读拒绝与断连零重放；离线终端包经 `apps/mobile/tools/build-terminal.mjs` 构建。 | Android 签名 APK 构建、真机软键盘/中文输入法/长按选字复制、横竖屏自适应缩放、5 套终端主题深浅色实机视觉核验与真机全链路联调。 |
+
 ## CET-086 工作台接入 Forge 代码评审与 1A-2 双看板
 
 2027-01-01，基于 `da11d81c` 合入 `master` 完成一期实现，未发布、未部署。

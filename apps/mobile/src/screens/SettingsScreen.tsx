@@ -24,6 +24,15 @@ import {
   resolveAssistantDisplayName,
 } from "../theme/appearance-identity.ts";
 import { pickCustomAvatarImage } from "../theme/avatar-picker.ts";
+import {
+  TERMINAL_CURSOR_OPTIONS,
+  TERMINAL_FONT_SIZE_OPTIONS,
+  TERMINAL_THEME_OPTIONS,
+  resolveTerminalFontMetrics,
+  resolveTerminalPalette,
+  type TerminalCursorStyle,
+  type TerminalFontSizeId,
+} from "../theme/terminal-themes.ts";
 import { type FontScaleName, type ThemeMode } from "../theme/types.ts";
 import { useTheme } from "../theme/ThemeProvider.tsx";
 import { AvatarPortrait } from "../ui/brand/AvatarPortrait.tsx";
@@ -452,6 +461,7 @@ export function SettingsAppearanceScreen() {
   const fonts = useCodexFonts();
   const {
     settings,
+    resolvedScheme,
     systemReduceMotion,
     motionReady,
     reduceMotion,
@@ -468,7 +478,12 @@ export function SettingsAppearanceScreen() {
     setAssistantAvatarPreset,
     setCustomAssistantAvatar,
     resetAssistantIdentity,
+    setTerminalTheme,
+    setTerminalFontSize,
+    setTerminalCursorStyle,
   } = useTheme();
+  const terminalPalette = resolveTerminalPalette(settings.terminalTheme, resolvedScheme);
+  const terminalFont = resolveTerminalFontMetrics(settings.terminalFontSize);
   const [draftName, setDraftName] = useState(settings.assistantName);
   const [pickingAvatar, setPickingAvatar] = useState(false);
 
@@ -507,6 +522,103 @@ export function SettingsAppearanceScreen() {
           checked={reduceMotion} disabled={!motionReady || systemReduceMotion} onPress={() => setSimplifiedShadows(!settings.simplifiedShadows)} />
         <AppearanceSwitch label="触觉反馈" subtitle="切换、拖动和操作结果跟随系统触感设置"
           value={settings.haptics} onValueChange={setHaptics} />
+      </ManagementGroup>
+      <ManagementGroup title="终端样式" hint="托管工作台与个人直连会话终端共用这套外观，仅保存在本机。切换终端字号时会自动调整宿主机终端行列数。">
+        <View style={{ padding: metrics.space.md, gap: metrics.space.md }}>
+          <View
+            style={{
+              backgroundColor: terminalPalette.background,
+              borderColor: terminalPalette.chromeBorder,
+              borderWidth: 1,
+              borderRadius: 12,
+              paddingHorizontal: 12,
+              paddingVertical: 10,
+              gap: 3,
+            }}
+          >
+            <Text style={{ fontFamily: "monospace", fontSize: terminalFont.px, lineHeight: terminalFont.lineHeight, color: terminalPalette.ansi[2] }}>
+              ~/cetus-mobile <Text style={{ color: terminalPalette.ansi[4] }}>main</Text>
+            </Text>
+            <Text style={{ fontFamily: "monospace", fontSize: terminalFont.px, lineHeight: terminalFont.lineHeight, color: terminalPalette.foreground }}>
+              <Text style={{ color: terminalPalette.cursor }}>$ </Text>
+              pnpm test:bridge
+            </Text>
+            <Text style={{ fontFamily: "monospace", fontSize: terminalFont.px, lineHeight: terminalFont.lineHeight, color: terminalPalette.muted }}>
+              ✓ 5 passed (172ms) · 0 failed
+            </Text>
+            <View style={{ flexDirection: "row", alignItems: "center" }}>
+              <Text style={{ fontFamily: "monospace", fontSize: terminalFont.px, lineHeight: terminalFont.lineHeight, color: terminalPalette.cursor }}>
+                ${" "}
+              </Text>
+              <View
+                style={{
+                  width: settings.terminalCursorStyle === "bar" ? 2 : Math.max(7, Math.round(terminalFont.px * 0.58)),
+                  height: settings.terminalCursorStyle === "underline" ? 2 : Math.round(terminalFont.px * 1.15),
+                  marginTop: settings.terminalCursorStyle === "underline" ? Math.round(terminalFont.px * 0.95) : 0,
+                  backgroundColor: terminalPalette.cursor,
+                  borderRadius: settings.terminalCursorStyle === "block" ? 2 : 0,
+                }}
+              />
+            </View>
+          </View>
+
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: metrics.space.sm }}>
+            {TERMINAL_THEME_OPTIONS.map((opt) => {
+              const selected = settings.terminalTheme === opt.id;
+              return (
+                <Pressable
+                  key={opt.id}
+                  accessibilityRole="radio"
+                  accessibilityState={{ checked: selected }}
+                  onPress={() => setTerminalTheme(opt.id)}
+                  style={({ pressed }) => ({
+                    width: "48%",
+                    borderRadius: 12,
+                    borderWidth: 1,
+                    borderColor: selected ? colors.accent : colors.border,
+                    backgroundColor: selected ? colors.accentSoft : pressed ? colors.bgRow : colors.bg,
+                    padding: 10,
+                    gap: 6,
+                  })}
+                >
+                  <View
+                    style={{
+                      height: 30,
+                      borderRadius: 7,
+                      borderWidth: 1,
+                      borderColor: opt.swatchBorder,
+                      backgroundColor: opt.swatchBg,
+                      paddingHorizontal: 8,
+                      flexDirection: "row",
+                      alignItems: "center",
+                    }}
+                  >
+                    <Text style={{ fontFamily: "monospace", fontSize: 10, color: opt.swatchAccent }}>$</Text>
+                    <Text style={{ fontFamily: "monospace", fontSize: 10, color: opt.swatchFg }}> ls -la</Text>
+                  </View>
+                  <Text style={text(fonts.small, { color: colors.text, weight: selected ? "600" : "400" })}>
+                    {opt.label}
+                  </Text>
+                  <Text numberOfLines={1} style={text(fonts.micro, { color: colors.textTertiary })}>
+                    {opt.subtitle}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+        </View>
+        <AppearanceChoices<TerminalFontSizeId>
+          label="终端字号"
+          options={TERMINAL_FONT_SIZE_OPTIONS}
+          value={settings.terminalFontSize}
+          onChange={setTerminalFontSize}
+        />
+        <AppearanceChoices<TerminalCursorStyle>
+          label="光标样式"
+          options={TERMINAL_CURSOR_OPTIONS}
+          value={settings.terminalCursorStyle}
+          onChange={setTerminalCursorStyle}
+        />
       </ManagementGroup>
       <ManagementGroup title="会话页面" hint="工作台会话和 Bot 会话都会使用这些开关。工作台里关闭后，计划、队列和活动仍可在右上角「会话详情」查看；记录转轮关闭后，两侧会话都不再显示右侧刻度。">
         <AppearanceSwitch label="计划与时间线" subtitle="在会话顶部显示当前进度"

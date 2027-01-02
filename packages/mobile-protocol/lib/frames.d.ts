@@ -6,6 +6,7 @@ import { type Limits } from "./constants.ts";
 import { type WireError } from "./errors.ts";
 import { type DeviceControlEventFrame, type DeviceControlRequest } from "./device-control.ts";
 import type { NotificationEventFrame, PendingNotificationFrame } from "./notifications.ts";
+import type { TerminalEventFrame } from "./terminal.ts";
 export interface HostInfo {
     hostId: string;
     name: string;
@@ -237,7 +238,7 @@ export interface DeviceToolProgressFrame {
     total?: number;
 }
 export type InboundFrame = ReqFrame | PingFrame | ByeFrame | ClientResFrame | DeviceToolResultFrame | DeviceToolProgressFrame | DeviceControlEventFrame;
-export type OutboundFrame = PongFrame | ErrorFrame | ByeFrame | ResFrame | EventFrame | NotificationEventFrame | PendingNotificationFrame | import("./platform-session-access.ts").SessionAccessRevokedFrame | AssistantFrame | SubEndFrame | ApprovalRequestFrame | QuestionRequestFrame | InteractionClosedFrame | BindingRevokedFrame | DeviceToolCallFrame | DeviceToolCancelFrame | DeviceControlRequest | DeviceControlEventFrame;
+export type OutboundFrame = PongFrame | ErrorFrame | ByeFrame | ResFrame | EventFrame | NotificationEventFrame | PendingNotificationFrame | import("./platform-session-access.ts").SessionAccessRevokedFrame | AssistantFrame | SubEndFrame | ApprovalRequestFrame | QuestionRequestFrame | InteractionClosedFrame | BindingRevokedFrame | DeviceToolCallFrame | DeviceToolCancelFrame | DeviceControlRequest | DeviceControlEventFrame | TerminalEventFrame;
 export declare function encodeFrame(frame: OutboundFrame | InboundFrame): string;
 export declare function frameByteLength(text: string): number;
 /** Parse and validate one inbound client frame. */

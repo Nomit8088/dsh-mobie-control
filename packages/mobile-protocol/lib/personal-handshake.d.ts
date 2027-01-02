@@ -1,5 +1,5 @@
 import { type PersonalIdentity, type PersonalInvite, type PersonalKind } from './personal-access.ts';
-export declare const PERSONAL_ERRORS: readonly ["pair/expired", "pair/busy", "pair/invalid", "pair/denied", "pair/cancelled", "auth/invalid", "auth/binding-revoked", "auth/expired", "protocol/incompatible", "protocol/bad-frame", "protocol/args-invalid", "permission/denied", "capability/unavailable", "storage/unavailable", "operation/conflict", "operation/unknown", "file/conflict", "turn/model-not-allowed", "quota/exceeded", "rate/limited", "authority/unavailable"];
+export declare const PERSONAL_ERRORS: readonly ["pair/expired", "pair/busy", "pair/invalid", "pair/denied", "pair/cancelled", "auth/invalid", "auth/binding-revoked", "auth/expired", "protocol/incompatible", "protocol/bad-frame", "protocol/args-invalid", "permission/denied", "capability/unavailable", "storage/unavailable", "operation/conflict", "operation/unknown", "file/conflict", "turn/model-not-allowed", "quota/exceeded", "rate/limited", "authority/unavailable", "terminal/unavailable", "terminal/limit-reached", "terminal/control-unavailable"];
 export type PersonalErrorCode = typeof PERSONAL_ERRORS[number];
 export declare const isPersonalError: (v: unknown) => v is PersonalErrorCode;
 export type PersonalDecision = 'allow' | 'deny';

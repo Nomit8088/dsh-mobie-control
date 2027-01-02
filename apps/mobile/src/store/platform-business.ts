@@ -7,6 +7,15 @@ import {
   CAP_ATTACHMENT,
   CAP_DEV_PREVIEW,
   CAP_FORGE_REVIEW,
+  CAP_TERMINAL,
+  isTerminalEventType,
+  parseTerminalAttachValue,
+  parseTerminalCreateValue,
+  parseTerminalEnvironmentValue,
+  parseTerminalEventFrame,
+  parseTerminalHandBackValue,
+  parseTerminalListValue,
+  parseTerminalShellsValue,
   CAP_NAS,
   CAP_NOTIFICATION_PENDING,
   CAP_PENDING_INTERACTION_KEY,
@@ -147,6 +156,8 @@ import { PlatformHostConnector } from "./platform-business/host-connector.ts";
 import { canCheckPendingOperation, pendingOperationResult } from "./pending-operations.ts";
 import { WorkspaceManagement } from "./workspace-management.ts";
 import { createForgeReviewController, type ForgeReviewController } from "./forge-review.ts";
+import type { TerminalTransport } from "./terminal.ts";
+import type { TerminalEventFrame } from "@dsh-mobile/protocol";
 import { applyArchivedFilter, applyArchivedSet } from "../ui/codex/session-organization.ts";
 import { hostAccessDenied, type ComputerAccessCheck } from "./platform-computers.ts";
 import { createPlatformScope, platformFenceMatches, platformScopeKey, platformScopeMatches, type PlatformRuntimeFence, type PlatformScope } from "./platform-scope.ts";
@@ -325,6 +336,8 @@ export class PlatformBusinessStore {
   readonly defaultNetwork: PlatformBusinessOptions["defaultNetwork"];
   readonly workspaceManagement: WorkspaceManagement;
   readonly forgeReview: ForgeReviewController;
+  private readonly terminalEventListeners = new Set<(frame: TerminalEventFrame) => void>();
+  private readonly terminalDisconnectListeners = new Set<(reason: string) => void>();
   private readonly newSessionDrafts: NewSessionDrafts;
   private readonly deniedDraftHosts = new Map<string, string>();
 
@@ -445,6 +458,9 @@ export class PlatformBusinessStore {
     this.sessionAttachmentCache.clear();
     this.releaseChat();
     this.resetFile();
+    for (const listener of this.terminalDisconnectListeners) {
+      try { listener("disconnected"); } catch { /* ignore */ }
+    }
     const attempt = this.attempt;
     const active = this.active;
     this.attempt = null;
@@ -849,6 +865,17 @@ export class PlatformBusinessStore {
           && this.hasSession(active, follow.sessionId) && this.chatReducer?.getState().lastSeq === seq) {
           this.options.recent?.recordHistory(active.identity, follow.sessionId, history);
         }
+      }
+      return;
+    }
+    if (isTerminalEventType(frame.t)) {
+      try {
+        const parsed = parseTerminalEventFrame(frame);
+        for (const listener of this.terminalEventListeners) {
+          try { listener(parsed); } catch { /* ignore */ }
+        }
+      } catch {
+        // Ignore malformed terminal push frames.
       }
       return;
     }
@@ -3858,6 +3885,107 @@ export class PlatformBusinessStore {
     const result = await active.rpc.request("forge/session/unlink", { sessionId, url }, { isCurrent, ...(signal ? { signal } : {}) });
     this.requireActive(active);
     return parseForgeSessionUnlinkValue(result);
+  }
+
+  private requireTerminalActive() {
+    const active = this.requireSessionRead();
+    if (this.state.mode !== "exclusive" || !this.state.caps.includes(CAP_TERMINAL)) throw denied();
+    return active;
+  }
+
+  createTerminalTransport(): TerminalTransport {
+    const pinnedActive = this.active;
+    const scopeKey = pinnedActive
+      ? `managed:${pinnedActive.identity.hostId}:${pinnedActive.identity.bindingId}:${pinnedActive.identity.registrationId}`
+      : "managed:none";
+    const ensurePinned = () => {
+      const active = this.requireTerminalActive();
+      if (pinnedActive !== null && active !== pinnedActive) throw unavailable();
+      const isCurrent = () => this.active === active && active.isCurrent();
+      return { active, isCurrent };
+    };
+    return {
+      scopeKey,
+      get available() {
+        return pinnedActive !== null;
+      },
+      list: async (sessionId) => {
+        const { active, isCurrent } = ensurePinned();
+        const res = await active.rpc.request("terminal/list", { sessionId }, { sessionId, isCurrent });
+        this.requireActive(active);
+        return parseTerminalListValue(res);
+      },
+      environment: async (sessionId) => {
+        const { active, isCurrent } = ensurePinned();
+        const res = await active.rpc.request("terminal/environment", { sessionId }, { sessionId, isCurrent });
+        this.requireActive(active);
+        return parseTerminalEnvironmentValue(res);
+      },
+      shells: async (sessionId) => {
+        const { active, isCurrent } = ensurePinned();
+        const res = await active.rpc.request("terminal/shells", { sessionId }, { sessionId, isCurrent });
+        this.requireActive(active);
+        return parseTerminalShellsValue(res);
+      },
+      create: async (args) => {
+        const { active, isCurrent } = ensurePinned();
+        const res = await active.rpc.request("terminal/create", args, { sessionId: args.sessionId, isCurrent });
+        this.requireActive(active);
+        return parseTerminalCreateValue(res);
+      },
+      rename: async (args) => {
+        const { active, isCurrent } = ensurePinned();
+        await active.rpc.request("terminal/rename", args, { sessionId: args.sessionId, isCurrent });
+        this.requireActive(active);
+      },
+      close: async (args) => {
+        const { active, isCurrent } = ensurePinned();
+        await active.rpc.request("terminal/close", args, { sessionId: args.sessionId, isCurrent });
+        this.requireActive(active);
+      },
+      handBack: async (args) => {
+        const { active, isCurrent } = ensurePinned();
+        const res = await active.rpc.request("terminal/hand-back", args, { sessionId: args.sessionId, isCurrent });
+        this.requireActive(active);
+        return parseTerminalHandBackValue(res);
+      },
+      attach: async (args) => {
+        const { active, isCurrent } = ensurePinned();
+        const res = await active.rpc.request("terminal/attach", args, { sessionId: args.sessionId, isCurrent });
+        this.requireActive(active);
+        return parseTerminalAttachValue(res);
+      },
+      detach: async (args) => {
+        const { active, isCurrent } = ensurePinned();
+        await active.rpc.request("terminal/detach", args, { isCurrent });
+      },
+      input: async (args) => {
+        const { active, isCurrent } = ensurePinned();
+        const res = await active.rpc.request("terminal/input", args, { isCurrent });
+        return { accepted: (res as { accepted?: boolean } | null)?.accepted === true };
+      },
+      resize: async (args) => {
+        const { active, isCurrent } = ensurePinned();
+        const res = await active.rpc.request("terminal/resize", args, { isCurrent });
+        return { accepted: (res as { accepted?: boolean } | null)?.accepted === true };
+      },
+      subscribeEvents: (listener) => {
+        const wrapped = (frame: TerminalEventFrame) => {
+          if (pinnedActive !== null && this.active !== pinnedActive) return;
+          listener(frame);
+        };
+        this.terminalEventListeners.add(wrapped);
+        return () => {
+          this.terminalEventListeners.delete(wrapped);
+        };
+      },
+      subscribeDisconnect: (listener) => {
+        this.terminalDisconnectListeners.add(listener);
+        return () => {
+          this.terminalDisconnectListeners.delete(listener);
+        };
+      },
+    };
   }
 }
 

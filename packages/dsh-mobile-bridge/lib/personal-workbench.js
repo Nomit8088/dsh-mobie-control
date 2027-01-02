@@ -1,11 +1,11 @@
 import { win32 } from 'node:path';
-import { BridgeError, isPersonalOperationId, isPersonalResourceId, parsePersonalRpc, parsePersonalScope, personalHash, platformCanonicalJson, } from '@dsh-mobile/protocol';
+import { BridgeError, isPersonalOperationId, isPersonalResourceId, parsePersonalRpc, parsePersonalScope, personalHash, platformCanonicalJson, TERMINAL_METHODS, } from '@dsh-mobile/protocol';
 import { FILE_METHODS, personalFile } from "./personal-files.js";
 import { PENDING_METHODS, pendingCaps, personalPending } from "./personal-pending.js";
 import { captureWrite, deny, hostSessions, projectAssistant, projectEvent, projectRecord, projectSnapshot, workspaceProof } from "./personal-session.js";
 const BASIC_METHODS = ['session/list/page', 'session/history', 'session/send', 'session/create',
     'session/subscribe', 'session/unsubscribe'];
-export const WORKBENCH_CAPS = [...BASIC_METHODS, ...FILE_METHODS, ...PENDING_METHODS];
+export const WORKBENCH_CAPS = [...BASIC_METHODS, ...FILE_METHODS, ...PENDING_METHODS, ...TERMINAL_METHODS];
 export function workbenchCaps(deps) {
     const caps = BASIC_METHODS.filter(method => {
         if (method === 'session/history')
@@ -20,6 +20,8 @@ export function workbenchCaps(deps) {
     });
     if (deps.files?.available && caps.includes('session/history'))
         caps.push(...FILE_METHODS);
+    if (deps.terminal?.available)
+        caps.push(...TERMINAL_METHODS);
     return [...caps, ...pendingCaps(deps)];
 }
 const opaque = (id) => isPersonalResourceId(id) && !win32.isAbsolute(id);
@@ -122,7 +124,9 @@ export async function createWorkbench(deps, peer) {
     const { bindingId, grantRev, connectionId } = peer;
     const caps = new Set(workbenchCaps(deps).filter(cap => peer.caps.includes(cap)));
     const files = FILE_METHODS.every(cap => caps.has(cap)) ? deps.files : undefined;
+    const terminal = TERMINAL_METHODS.every(cap => caps.has(cap)) ? deps.terminal : undefined;
     const fileKey = JSON.stringify(['personal', bindingId, grantRev, connectionId]);
+    const terminalKey = JSON.stringify(['personal-terminal', bindingId, grantRev, connectionId]);
     let closed = false;
     const { witness, grants, workspaces, authorize, checkPeer, domain } = await bind(deps, peer.scope, () => {
         if (closed)
@@ -435,6 +439,67 @@ export async function createWorkbench(deps, peer) {
                 check();
                 return { accepted: true };
             }
+            case 'terminal/list':
+            case 'terminal/environment':
+            case 'terminal/shells':
+            case 'terminal/create':
+            case 'terminal/rename':
+            case 'terminal/close':
+            case 'terminal/hand-back':
+            case 'terminal/attach':
+            case 'terminal/detach':
+            case 'terminal/input':
+            case 'terminal/resize': {
+                if (!terminal || !terminal.available || deps.terminal !== terminal) {
+                    throw new BridgeError('capability/unavailable');
+                }
+                const checkConnection = () => {
+                    authorize();
+                    if (closed || !terminal.available || deps.terminal !== terminal)
+                        throw new BridgeError('capability/unavailable');
+                };
+                if (req.method === 'terminal/detach')
+                    return terminal.detach(terminalKey, req.args, checkConnection);
+                if (req.method === 'terminal/input')
+                    return terminal.input(terminalKey, req.args, checkConnection);
+                if (req.method === 'terminal/resize')
+                    return terminal.resize(terminalKey, req.args, checkConnection);
+                const sessionId = req.args.sessionId;
+                const checkSessionAccess = () => {
+                    checkConnection();
+                    read(sessionId);
+                };
+                checkSessionAccess();
+                switch (req.method) {
+                    case 'terminal/list':
+                        return await terminal.list(terminalKey, req.args, checkSessionAccess);
+                    case 'terminal/environment':
+                        return await terminal.environment(terminalKey, req.args, checkSessionAccess);
+                    case 'terminal/shells':
+                        return await terminal.shells(terminalKey, req.args, checkSessionAccess);
+                    case 'terminal/create':
+                        return await terminal.create(terminalKey, req.args, checkSessionAccess);
+                    case 'terminal/rename':
+                        return await terminal.rename(terminalKey, req.args, checkSessionAccess);
+                    case 'terminal/close':
+                        return await terminal.close(terminalKey, req.args, checkSessionAccess);
+                    case 'terminal/hand-back':
+                        return await terminal.handBack(terminalKey, req.args, checkSessionAccess);
+                    case 'terminal/attach':
+                        return await terminal.attach(terminalKey, req.args, checkSessionAccess, frame => {
+                            if (closed)
+                                return false;
+                            try {
+                                checkSessionAccess();
+                                peer.emit(frame);
+                                return true;
+                            }
+                            catch {
+                                return false;
+                            }
+                        });
+                }
+            }
             default: throw new BridgeError('capability/unavailable');
         }
     }
@@ -486,6 +551,7 @@ export async function createWorkbench(deps, peer) {
         subscriptions.clear();
         pending?.close();
         files?.releaseConnection(fileKey);
+        terminal?.revokeConnection(terminalKey);
         deps.sessions.closeConnection(connectionId);
         for (const dispose of disposers.splice(0))
             dispose();

@@ -23,6 +23,7 @@ export * from "./workspace-review.ts";
 export * from "./workspace-management.ts";
 export * from "./dev-preview.ts";
 export * from "./forge.ts";
+export * from "./terminal.ts";
 export * from "./tailnet.ts";
 export * from "./iroh.ts";
 export * from "./schedules.ts";

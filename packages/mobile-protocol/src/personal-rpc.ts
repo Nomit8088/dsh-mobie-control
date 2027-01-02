@@ -7,12 +7,28 @@ import { literal, positiveInt, bool } from './bot-fields.ts';
 import { isSessionResume } from './session-resume.ts';
 import { isPersonalResourceId, isPersonalKind, type PersonalKind } from './personal-access.ts';
 import { isPersonalError, type PersonalErrorCode } from './personal-handshake.ts';
+import {
+  isTerminalMethod,
+  parseTerminalAttachArgs,
+  parseTerminalCloseArgs,
+  parseTerminalCreateArgs,
+  parseTerminalDetachArgs,
+  parseTerminalEnvironmentArgs,
+  parseTerminalHandBackArgs,
+  parseTerminalInputArgs,
+  parseTerminalListArgs,
+  parseTerminalRenameArgs,
+  parseTerminalResizeArgs,
+  parseTerminalShellsArgs,
+  TERMINAL_METHODS,
+} from './terminal.ts';
 import type { MethodArgsMap } from './methods.ts';
 import { utf8 } from './util.ts';
 
 const common = ['personal/operation/get', 'personal/device/unbind', 'personal/routes/get'] as const;
 const workbench = ['session/list/page', 'session/subscribe', 'session/unsubscribe', 'session/history', 'session/send',
-  'session/create', 'pending/list', 'approval/respond', 'question/respond', 'file/list', 'file/stat', 'file/read', 'file/read/abort'] as const;
+  'session/create', 'pending/list', 'approval/respond', 'question/respond', 'file/list', 'file/stat', 'file/read', 'file/read/abort',
+  ...TERMINAL_METHODS] as const;
 const bot = ['bot/thread/list', 'bot/thread/create', 'bot/history', 'bot/turn/send', 'bot/turn/subscribe', 'bot/turn/status',
   'bot/model/options', 'bot/model/set'] as const;
 export const PERSONAL_METHODS = { workbench: [...common, ...workbench], bot: [...common, ...bot] } as const;
@@ -78,7 +94,19 @@ function checkArgs({ args: a, method, operationId }: PersonalRpc): boolean {
     case 'file/stat': case 'file/read/abort': return platformExact(a, file);
     case 'file/read': return platformExact(a, { ...file, offset: platformInteger, length: n => positiveInt(n) && n <= DEFAULT_LIMITS.fileReadChunkBytes,
       purpose: v => v === 'preview' || v === 'download', expectedVersion: isPersonalResourceId });
+    case 'terminal/list': parseTerminalListArgs(a); return isPersonalResourceId(a.sessionId);
+    case 'terminal/environment': parseTerminalEnvironmentArgs(a); return isPersonalResourceId(a.sessionId);
+    case 'terminal/shells': parseTerminalShellsArgs(a); return isPersonalResourceId(a.sessionId);
+    case 'terminal/create': parseTerminalCreateArgs(a); return isPersonalResourceId(a.sessionId);
+    case 'terminal/rename': parseTerminalRenameArgs(a); return isPersonalResourceId(a.sessionId);
+    case 'terminal/close': parseTerminalCloseArgs(a); return isPersonalResourceId(a.sessionId);
+    case 'terminal/hand-back': parseTerminalHandBackArgs(a); return isPersonalResourceId(a.sessionId);
+    case 'terminal/attach': parseTerminalAttachArgs(a); return isPersonalResourceId(a.sessionId);
+    case 'terminal/detach': parseTerminalDetachArgs(a); return true;
+    case 'terminal/input': parseTerminalInputArgs(a); return true;
+    case 'terminal/resize': parseTerminalResizeArgs(a); return true;
     default: {
+      if (isTerminalMethod(method)) return false;
       if (!isBotRpcMethod(method)) return false;
       parseBotRpcArgs(method, a);
       if (method === 'bot/turn/send') return platformExact(a, { requestId: literal(operationId), text, threadId: isPersonalResourceId });

@@ -6,6 +6,7 @@ import type { WorkspaceReviewMethodArgsMap, WorkspaceReviewMethodValueMap } from
 import type { WorkspaceManagementMethodArgsMap, WorkspaceManagementMethodValueMap } from "./workspace-management.ts";
 import type { DevPreviewMethodArgsMap, DevPreviewMethodValueMap } from "./dev-preview.ts";
 import type { ForgeMethodArgsMap, ForgeMethodValueMap } from "./forge.ts";
+import type { TerminalMethodArgsMap, TerminalMethodValueMap } from "./terminal.ts";
 import type { ScheduleMethodArgsMap, ScheduleMethodValueMap } from "./schedules.ts";
 import type { PluginInteractionMethodArgsMap, PluginInteractionMethodValueMap } from "./plugin-interactions.ts";
 import type { DeviceControlMethodArgsMap, DeviceControlMethodValueMap } from "./device-control.ts";
@@ -297,7 +298,7 @@ export interface CommandExecuteValue {
     text?: string;
     duplicate?: boolean;
 }
-export interface MethodArgsMap extends DeviceControlMethodArgsMap, ScheduleMethodArgsMap, PluginInteractionMethodArgsMap, WorkspaceReviewMethodArgsMap, WorkspaceManagementMethodArgsMap, DevPreviewMethodArgsMap, ForgeMethodArgsMap {
+export interface MethodArgsMap extends DeviceControlMethodArgsMap, ScheduleMethodArgsMap, PluginInteractionMethodArgsMap, WorkspaceReviewMethodArgsMap, WorkspaceManagementMethodArgsMap, DevPreviewMethodArgsMap, ForgeMethodArgsMap, TerminalMethodArgsMap {
     "account/context": Record<string, never>;
     "session/attachment": SessionAttachmentArgs;
     "session/turn-diff/summary": TurnDiffArgs;
@@ -596,7 +597,7 @@ export interface MethodArgsMap extends DeviceControlMethodArgsMap, ScheduleMetho
         answers: QuestionAnswerItem[];
     };
 }
-export type MethodValueMap = DeviceControlMethodValueMap & ScheduleMethodValueMap & PluginInteractionMethodValueMap & WorkspaceReviewMethodValueMap & WorkspaceManagementMethodValueMap & DevPreviewMethodValueMap & ForgeMethodValueMap & {
+export type MethodValueMap = DeviceControlMethodValueMap & ScheduleMethodValueMap & PluginInteractionMethodValueMap & WorkspaceReviewMethodValueMap & WorkspaceManagementMethodValueMap & DevPreviewMethodValueMap & ForgeMethodValueMap & TerminalMethodValueMap & {
     "session/attachment": SessionAttachmentValue;
     "session/turn-diff/summary": TurnDiffSummary | null;
     "session/turn-diff/patch": TurnDiffPatch | null;

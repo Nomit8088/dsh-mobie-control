@@ -3,7 +3,7 @@
  * attachments, deliverable files, device tools, pending approvals/questions)
  * extracted from Bridge.handleRequest.
  */
-import { BridgeError, CAP_DEV_PREVIEW, CAP_FILE_PREVIEW, CAP_FILE_RESOURCE, CAP_FORGE_REVIEW, CAP_NOTIFICATION_SUBSCRIBE, CAP_PLUGIN_INTERACTIONS, makeResOk, parseDevPreviewCloseArgs, parseDevPreviewOpenArgs, parseDevPreviewPortsArgs, parseDevPreviewRenewArgs, parseForgeDetailArgs, parseForgeDiffFilesArgs, parseForgeDiffPatchArgs, parseForgeListArgs, parseForgeSessionBindingsArgs, parseForgeSessionLinkArgs, parseNotificationSubscribeArgs, parsePluginInteractionsCancelArgs, parsePluginInteractionsInvokeArgs, parsePluginInteractionsListArgs, } from "@dsh-mobile/protocol";
+import { BridgeError, CAP_DEV_PREVIEW, CAP_FILE_PREVIEW, CAP_FILE_RESOURCE, CAP_FORGE_REVIEW, CAP_NOTIFICATION_SUBSCRIBE, CAP_PLUGIN_INTERACTIONS, CAP_TERMINAL, makeResOk, parseDevPreviewCloseArgs, parseDevPreviewOpenArgs, parseDevPreviewPortsArgs, parseDevPreviewRenewArgs, parseForgeDetailArgs, parseForgeDiffFilesArgs, parseForgeDiffPatchArgs, parseForgeListArgs, parseForgeSessionBindingsArgs, parseForgeSessionLinkArgs, parseNotificationSubscribeArgs, parsePluginInteractionsCancelArgs, parsePluginInteractionsInvokeArgs, parsePluginInteractionsListArgs, parseTerminalAttachArgs, parseTerminalCloseArgs, parseTerminalCreateArgs, parseTerminalDetachArgs, parseTerminalEnvironmentArgs, parseTerminalHandBackArgs, parseTerminalInputArgs, parseTerminalListArgs, parseTerminalRenameArgs, parseTerminalResizeArgs, parseTerminalShellsArgs, } from "@dsh-mobile/protocol";
 import { optionalNumber, optionalString, parseAttachmentBeginArgs, parseAttachmentChunkArgs, parseDeliverableTarget, parseFilePurpose, parsePendingResponse, parseUploadId, previewVersions, previewWindow, requireString, } from "./bridge-rpc-helpers.js";
 export async function dispatchExtensionRpc(ctx, connection, frame) {
     const { id, method, args } = frame;
@@ -275,6 +275,62 @@ export async function dispatchExtensionRpc(ctx, connection, frame) {
                     return makeResOk(id, await service.linkSession(parseForgeSessionLinkArgs(args), authorize, signal));
                 case "forge/session/unlink":
                     return makeResOk(id, await service.unlinkSession(parseForgeSessionLinkArgs(args), authorize, signal));
+            }
+        }
+        case "terminal/list":
+        case "terminal/environment":
+        case "terminal/shells":
+        case "terminal/create":
+        case "terminal/rename":
+        case "terminal/close":
+        case "terminal/hand-back":
+        case "terminal/attach":
+        case "terminal/detach":
+        case "terminal/input":
+        case "terminal/resize": {
+            if (ctx.shared || !ctx.canUseTerminal(connection)) {
+                throw new BridgeError("permission/denied", "terminal requires exclusive owner");
+            }
+            const service = ctx.terminal();
+            if (!service || !service.available)
+                throw new BridgeError("terminal/unavailable");
+            const guard = ctx.objectGuard;
+            const generation = connection.generation;
+            const authorize = () => {
+                guard?.();
+                if (connection.generation !== generation || !ctx.canUseTerminal(connection)) {
+                    throw new BridgeError("permission/denied", "terminal requires exclusive owner");
+                }
+                if (!connection.negotiatedCapabilities.includes(CAP_TERMINAL)) {
+                    throw new BridgeError("protocol/unsupported-capability");
+                }
+            };
+            authorize();
+            ctx.setResponseFence?.(frame, authorize);
+            const signal = AbortSignal.any([connection.signal, AbortSignal.timeout(15_000)]);
+            switch (method) {
+                case "terminal/list":
+                    return makeResOk(id, await service.list(connection.id, parseTerminalListArgs(args), authorize, signal));
+                case "terminal/environment":
+                    return makeResOk(id, await service.environment(connection.id, parseTerminalEnvironmentArgs(args), authorize, signal));
+                case "terminal/shells":
+                    return makeResOk(id, await service.shells(connection.id, parseTerminalShellsArgs(args), authorize, signal));
+                case "terminal/create":
+                    return makeResOk(id, await service.create(connection.id, parseTerminalCreateArgs(args), authorize, signal));
+                case "terminal/rename":
+                    return makeResOk(id, await service.rename(connection.id, parseTerminalRenameArgs(args), authorize, signal));
+                case "terminal/close":
+                    return makeResOk(id, await service.close(connection.id, parseTerminalCloseArgs(args), authorize, signal));
+                case "terminal/hand-back":
+                    return makeResOk(id, await service.handBack(connection.id, parseTerminalHandBackArgs(args), authorize, signal));
+                case "terminal/attach":
+                    return makeResOk(id, await service.attach(connection.id, parseTerminalAttachArgs(args), authorize, (eventFrame) => connection.send(eventFrame), signal));
+                case "terminal/detach":
+                    return makeResOk(id, service.detach(connection.id, parseTerminalDetachArgs(args), authorize));
+                case "terminal/input":
+                    return makeResOk(id, service.input(connection.id, parseTerminalInputArgs(args), authorize));
+                case "terminal/resize":
+                    return makeResOk(id, service.resize(connection.id, parseTerminalResizeArgs(args), authorize));
             }
         }
         default:

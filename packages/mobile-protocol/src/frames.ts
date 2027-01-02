@@ -7,6 +7,7 @@ import { BridgeError, type WireError } from "./errors.ts";
 import { utf8 } from "./util.ts";
 import { isDeviceControlMethod, validateDeviceControlArgs, parseDeviceControlEvent, type DeviceControlEventFrame, type DeviceControlRequest } from "./device-control.ts";
 import type { NotificationEventFrame, PendingNotificationFrame } from "./notifications.ts";
+import type { TerminalEventFrame } from "./terminal.ts";
 
 export interface HostInfo {
   hostId: string;
@@ -257,7 +258,8 @@ export type OutboundFrame =
   | DeviceToolCallFrame
   | DeviceToolCancelFrame
   | DeviceControlRequest
-  | DeviceControlEventFrame;
+  | DeviceControlEventFrame
+  | TerminalEventFrame;
 
 export function encodeFrame(frame: OutboundFrame | InboundFrame): string {
   return JSON.stringify(frame);

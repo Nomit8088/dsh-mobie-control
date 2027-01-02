@@ -19,6 +19,19 @@ CET-086 一期在托管 `/mobile/v3` 新增可选能力位 `forge/review/v1`（�
 | `forge/session/bindings` | 可选 `sessionId` | 基于当前所有者可见会话的 `forgeChangeRequests` 投影与实时服务返回双向绑定 |
 | `forge/session/link` / `forge/session/unlink` | `sessionId`、规范 `url` | 复用宿主 `ctx.forgeSession.track` / `dismiss` 绑定或解绑已有会话，并落盘同步 |
 
+## 工作台交互式终端（terminal/v1）
+
+CET-085 在托管 `/mobile/v3` 新增可选能力位 `terminal/v1`（见[协议定义](../../packages/mobile-protocol/src/terminal.ts)），并在个人直连 `/personal/workbench/v1` 按方法名同步开放。托管模式仅在独占实例所有者连接且宿主已挂载 `@deepseek-ai/dsh-api-terminal-controller`（`ctx.terminalController`、`ctx.typertGateway` 与 `ctx.connection`）时宣告；共享实例、非所有者及 Bot 通道均不开放。个人直连模式中，任何已在 `PersonalScope` 获权访问的会话均允许使用终端。
+
+| 方法 | 参数与约束 | 响应与语义 |
+| --- | --- | --- |
+| `terminal/list` / `terminal/environment` / `terminal/shells` | `{ sessionId }` | 列举会话终端摘要（含 `origin`、`control`、`sandboxMode`）、宿主终端环境上限与可用 Shell |
+| `terminal/create` | `{ sessionId, terminalId, cols, rows, shellPath? }` | 在会话工作目录创建持久 PTY，返回 `TerminalSummary` |
+| `terminal/rename` / `terminal/close` | `{ sessionId, terminalId, title? }` | 改名或显式终止宿主机 PTY（仅 `terminal/close` 会结束进程） |
+| `terminal/hand-back` | `{ sessionId, terminalId, confirmed }` | 归还用户已接管的 Agent 终端，返回 `returned` / `needs-confirmation` / `unavailable` |
+| `terminal/attach` / `terminal/detach` | `{ sessionId, terminalId, retain? }` / `{ attachId }` | 附着或断开实时流；附着后通过服务器推送 `terminal/snapshot`（大分片）、`terminal/output`（合并帧）、`terminal/state`、`terminal/ack` 与 `terminal/closed`。`detach` 与断连永不终止宿主机 PTY |
+| `terminal/input` / `terminal/resize` | `{ attachId, sequence, data, typed? }` / `{ attachId, sequence, cols, rows }` | 严格递增 `sequence`；终端协议自动回复必须传 `typed: false` 以避免误接管 Agent 终端；断线或失权后严禁离线排队与自动重放 |
+
 共享连接协商 `session/access/v1` 或 `session/operation/get` 后，可在重读原会话待办时用 `{operationId}` 查询已登记的审批和提问。要求操作号、会话和交互相符，返回 `committed`、`error` 为空且无消息发送等其他操作的字段值，才确认该笔结算。冲突、无记录、无权或证据不全均不能重发。独占连接不使用这一共享方法。
 
 独占连接另行协商 `session/timeline/overview/get`，同时要求 `session/timeline/get`。请求 `sessionIds` 为 1 至 20 个不同的已获权会话 ID。响应 `items` 只含原集合内可核实的 `sessionId`、`treeId`、`step`、`status`、`progressBps`、`completed` 和 `total`。同级按 `timeShare` 加权并排除退出的项，未完成最多 9999 基点。缺项不推算进度，点详情才按原会话和树复查。参见[进度协议](../../packages/mobile-protocol/src/timeline.ts)和[进度规范](timeline-progress.md)。

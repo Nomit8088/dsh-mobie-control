@@ -1,4 +1,23 @@
-import { CAP_PENDING_INTERACTION_KEY, isPersonalResourceId, parsePersonalScope, platformInteger, type MethodValueMap, type SessionListPageValue, type SessionPage } from "@dsh-mobile/protocol";
+import {
+  CAP_PENDING_INTERACTION_KEY,
+  TERMINAL_METHODS,
+  isPersonalResourceId,
+  isTerminalEventType,
+  parsePersonalScope,
+  parseTerminalAttachValue,
+  parseTerminalCreateValue,
+  parseTerminalEnvironmentValue,
+  parseTerminalEventFrame,
+  parseTerminalHandBackValue,
+  parseTerminalListValue,
+  parseTerminalShellsValue,
+  platformInteger,
+  type MethodValueMap,
+  type SessionListPageValue,
+  type SessionPage,
+  type TerminalEventFrame,
+} from "@dsh-mobile/protocol";
+import type { TerminalTransport } from "../store/terminal.ts";
 import { createChatReducer } from "../chat/index.ts";
 import type { ChatReducer, ChatViewState } from "../contracts/chat.ts";
 import { businessRecord } from "../protocol/platform-client.ts";
@@ -79,6 +98,8 @@ export class PersonalWorkbench {
   private homeRead = 0;
   private home?: { items: readonly HomeTask[]; state: WorkbenchState; expiresAt: number };
   private freshList = false;
+  private readonly terminalEventListeners = new Set<(frame: TerminalEventFrame) => void>();
+  private readonly terminalDisconnectListeners = new Set<(reason: string) => void>();
 
   constructor(client: PersonalClient) {
     this.client = client;
@@ -116,6 +137,11 @@ export class PersonalWorkbench {
 
   dispose() {
     this.retired = true;
+    for (const listener of this.terminalDisconnectListeners) {
+      try { listener("disconnected"); } catch { /* ignore */ }
+    }
+    this.terminalDisconnectListeners.clear();
+    this.terminalEventListeners.clear();
     this.clearHomeTasks();
     this.selection++;
     this.cache.clear();
@@ -266,6 +292,17 @@ export class PersonalWorkbench {
   receive(value: unknown) {
     const frame = businessRecord(value);
     if (this.retired || !frame) return;
+    if (isTerminalEventType(frame.t)) {
+      try {
+        const parsed = parseTerminalEventFrame(frame);
+        for (const listener of this.terminalEventListeners) {
+          try { listener(parsed); } catch { /* ignore */ }
+        }
+      } catch {
+        // Ignore malformed terminal event frame.
+      }
+      return;
+    }
     const { opening, follow } = this;
     if (opening && (opening.sessionId === frame.sessionId || frame.t === "sub_end")) {
       if (opening.events.length >= 64) throw malformed();
@@ -376,6 +413,94 @@ export class PersonalWorkbench {
     this.client.check();
     if (!this.deliverables) throw new Error("permission/denied");
     return this.deliverables;
+  }
+
+  supportsTerminal(): boolean {
+    return !this.retired && TERMINAL_METHODS.every((method) => this.client.supports(method));
+  }
+
+  createTerminalTransport(): TerminalTransport {
+    const scopeKey = `personal:${this.client.binding.bindingId}:${this.client.binding.grantRev}:${this.client.connectionId}`;
+    const check = () => {
+      if (this.retired) throw new Error("authority/unavailable");
+      this.client.check();
+    };
+    return {
+      scopeKey,
+      available: this.supportsTerminal(),
+      list: async (sessionId) => {
+        check();
+        const res = await this.client.read("terminal/list", { sessionId });
+        check();
+        return parseTerminalListValue(res);
+      },
+      environment: async (sessionId) => {
+        check();
+        const res = await this.client.read("terminal/environment", { sessionId });
+        check();
+        return parseTerminalEnvironmentValue(res);
+      },
+      shells: async (sessionId) => {
+        check();
+        const res = await this.client.read("terminal/shells", { sessionId });
+        check();
+        return parseTerminalShellsValue(res);
+      },
+      create: async (args) => {
+        check();
+        const res = await this.client.read("terminal/create", args);
+        check();
+        return parseTerminalCreateValue(res);
+      },
+      rename: async (args) => {
+        check();
+        await this.client.read("terminal/rename", args);
+        check();
+      },
+      close: async (args) => {
+        check();
+        await this.client.read("terminal/close", args);
+        check();
+      },
+      handBack: async (args) => {
+        check();
+        const res = await this.client.read("terminal/hand-back", args);
+        check();
+        return parseTerminalHandBackValue(res);
+      },
+      attach: async (args) => {
+        check();
+        const res = await this.client.read("terminal/attach", args);
+        check();
+        return parseTerminalAttachValue(res);
+      },
+      detach: async (args) => {
+        if (this.retired) return;
+        await this.client.read("terminal/detach", args);
+      },
+      input: async (args) => {
+        check();
+        const res = await this.client.read("terminal/input", args);
+        return { accepted: (res as { accepted?: boolean } | null)?.accepted === true };
+      },
+      resize: async (args) => {
+        check();
+        const res = await this.client.read("terminal/resize", args);
+        return { accepted: (res as { accepted?: boolean } | null)?.accepted === true };
+      },
+      subscribeEvents: (listener) => {
+        this.terminalEventListeners.add(listener);
+        return () => {
+          this.terminalEventListeners.delete(listener);
+        };
+      },
+      subscribeDisconnect: (listener) => {
+        this.terminalDisconnectListeners.add(listener);
+        return () => {
+          this.terminalDisconnectListeners.delete(listener);
+        };
+      },
+    };
   }
 
   async create(workspaceId: string) {

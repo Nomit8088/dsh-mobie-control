@@ -7,6 +7,7 @@
 - 工作区管理仅限满足[协议资格](protocol.md#工作区管理和归档回执)的独占连接。在手机、Bridge 和宿主写入边界分别复核。手机安全存储只保留待查操作号、动作、工作区标识和时间。网络断开后不自动重发。Bridge 用权限范围和意图摘要隔离原操作，先持久登记再执行。明细查询重新核权，撤权立即停止后续操作。
 - 影响不明时禁止注销。归档覆盖全区未归档成员，活动、子代理、后台作业、计划、审批、提问、未明写入和工作树风险均需保护。默认再保留置顶项，改变选项要重算并重新确认。不能强停、回收工作树或修改项目目录。缺少原子复核时不开放新增写入。
 - **工作台代码评审（Forge v1）**：仅独占实例所有者可用；共享实例或非所有者既不宣告 `forge/review/v1`，服务端对任何 `forge/*` 调用亦在路由早期直接返回 `permission/denied`，并在响应返回前复核授权代次与所有权。GitHub/GitLab 凭据由宿主 DSH Forge 插件本地保管，手机端与 Gateway 不接触令牌。会话关联查询仅读取当前所有者可见会话的 `forgeChangeRequests` 投影，不唤醒未加载会话，且全部变更请求均按规范 URL 与 `(forge, host, repository, number)` 严格隔离。App 端按 `hostId:bindingId:connectionGeneration` 隔离状态，切换电脑或连接代次时立即清空旧数据并丢弃在途迟到响应。
+- **工作台交互式终端（`terminal/v1`）**：托管 `/mobile/v3` 严格限定独占实例所有者（共享实例、非所有者及 Bot 通道在路由早期直接返回 `permission/denied`），会话级调用全部经 `captureLocalScope` 绑定本机环境并在响应前与每次推送前复核授权栅栏；个人直连 `/personal/workbench/v1` 仅对 `PersonalScope` 已授权会话开放。Bridge 为每条连接在进程内创建独立的 owner `PeerScope`，单连接并发附着上限 4 个；连接关闭、策略变更或撤权时立即中止流并调用 `peer.dispose()`，永不因断连或 `detach` 静默调用 `terminal/close`。App 端严格按连接/会话作用域隔离状态，断线或失权后立即锁定输入且禁止离线缓存与自动重放；离线 WebView 渲染器启用 `default-src 'none'` CSP 与随机 `nonce` 鉴权，零外部网络请求。
 
 ## 个人设备与本机管理
 

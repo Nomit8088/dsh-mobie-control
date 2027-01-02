@@ -38,9 +38,10 @@ import {
   parseWorkspaceTreeArgs,
 } from "@dsh-mobile/protocol";
 import { WorkspaceReviewService } from "./workspace-review.ts";
-import { CAP_DEV_PREVIEW, CAP_FORGE_REVIEW, isForgeMethod } from "@dsh-mobile/protocol";
+import { CAP_DEV_PREVIEW, CAP_FORGE_REVIEW, CAP_TERMINAL, isForgeMethod, isTerminalMethod } from "@dsh-mobile/protocol";
 import { DevPreviewService, HARD_DENIED_INFRA_PORTS, extractPortFromOrigin } from "./dev-preview.ts";
 import { ForgeBridgeService } from "./forge.ts";
+import { TerminalBridgeService } from "./terminal.ts";
 import { NotificationService } from "./notifications.ts";
 import { CAP_NOTIFICATION_PENDING, CAP_NOTIFICATION_SUBSCRIBE, PUSH_CAPABILITY, PUSH_EVENT_LIFETIME_MS,
   type PendingNotificationEvent } from "@dsh-mobile/protocol";
@@ -228,6 +229,8 @@ const ENVIRONMENT_METHODS = new Set([
   "session/goal/update", "session/turn-diff/summary", "session/turn-diff/patch",
   "workspace/git-diff/summary", "workspace/git-diff/patch", "workspace/tree", "workspace/file/read", CAP_SESSION_REFERENCES,
   "file/list", "file/stat", "file/read", "file/preview/stat", "file/preview/read", "file/resource/stat", "file/resource/read",
+  "terminal/list", "terminal/environment", "terminal/shells", "terminal/create",
+  "terminal/rename", "terminal/close", "terminal/hand-back", "terminal/attach",
 ]);
 
 function botDshArgs(args: Record<string, unknown>, ...allowed: string[]): void {
@@ -408,6 +411,7 @@ export class Bridge {
   private workspaceReview: WorkspaceReviewService | undefined;
   private devPreview: DevPreviewService | undefined;
   private readonly forge: ForgeBridgeService;
+  private readonly terminal: TerminalBridgeService;
   private boundBridgePort = 3780;
   private boundAdminPort = 3781;
 
@@ -455,6 +459,12 @@ export class Bridge {
       workspaceTitle: (workspaceId) => this.workspaces?.list([]).items.find((w) => w.workspaceId === workspaceId)?.title,
       ...(this.config.outboundMaxBytes === undefined ? {} : { maxFrameBytes: this.config.outboundMaxBytes }),
     });
+    this.terminal = new TerminalBridgeService({
+      getService: (name) => this.optionalService(name),
+      getConnection: () => this.ctx.connection,
+      ...(this.config.outboundMaxBytes === undefined ? {} : { maxFrameBytes: this.config.outboundMaxBytes }),
+      log: (level, message) => this.log(level, message),
+    });
     const dshHome = process.env.DSH_HOME ?? join(homedir(), ".dsh");
     this.dataDir = this.config.dataDir ?? join(dshHome, "mobile-bridge");
     this.knowledgeHost = new KnowledgeHost(this.dataDir, this.config.knowledgeRepositories);
@@ -477,6 +487,7 @@ export class Bridge {
     const controller = this.controller, dataDir = this.dataDir, bridge = this;
     return Object.freeze({ ctx, controller, sessions, workspaces, dataDir,
       get files() { return bridge.direct ? bridge.files : undefined; },
+      get terminal() { return bridge.direct ? bridge.terminal : undefined; },
       get pending() { return bridge.direct && bridge.localOrigin ? bridge.pending : undefined; },
       get ownerReady() { return !!bridge.direct && !!bridge.localOrigin && bridge.localOrigin === localWebOrigin(ctx)
         && bridge.pendingFreshness?.available === true && bridge.owner?.ready === true && !bridge.stopped; },
@@ -949,6 +960,9 @@ export class Bridge {
     }
     if (platformPlane && botDshTransport) {
       this.shutdownDisposers.push(platformPlane.authority.onPolicyChange(() => botDshTransport.recheckConnections()));
+    }
+    if (platformPlane) {
+      this.shutdownDisposers.push(platformPlane.authority.onPolicyChange(() => this.terminal.recheckAll()));
     }
     const botTaskTransport = this.taskModeActive && platformPlane && botEndpointConfigured ? new BotDshTransport({
       admission: platformPlane.admission,
@@ -2259,6 +2273,9 @@ export class Bridge {
       if (isForgeMethod(frame.method) && (shared || !this.canUseForge(connection.platformContext))) {
         throw new BridgeError("permission/denied", "forge requires exclusive owner");
       }
+      if (isTerminalMethod(frame.method) && (shared || !this.canUseTerminal(connection.platformContext))) {
+        throw new BridgeError("permission/denied", "terminal requires exclusive owner");
+      }
       if (shared && !PLATFORM_SHARED_METHODS.has(frame.method)) throw new BridgeError("protocol/unknown-method");
       if (["control/catalog", "session/settings/get", "session/settings/update", "command/list", "command/execute", "skill/list"].includes(frame.method)
           && !connection.negotiatedCapabilities.includes(frame.method)) throw new BridgeError("protocol/unsupported-capability");
@@ -2813,6 +2830,8 @@ export class Bridge {
             devPreview: () => this.devPreview,
             forge: () => this.forge,
             canUseForge: (conn) => this.canUseForge(conn.platformContext),
+            terminal: () => this.terminal,
+            canUseTerminal: (conn) => this.canUseTerminal(conn.platformContext),
             setResponseFence: (reqFrame, fence) => this.responseFences.set(reqFrame, fence),
           }, connection, frame);
           if (extensionResponse?.ok) await local?.recheck();
@@ -3101,6 +3120,13 @@ export class Bridge {
     return policy.mode === "exclusive" && policy.exclusiveOwnerAccountId === context.principal.accountId;
   }
 
+  private canUseTerminal(context: AccountContextV2 | undefined): boolean {
+    if (context?.mode !== "exclusive" || !context.actions.includes("session.read")) return false;
+    const policy = this.platformPlane?.authority.effectivePolicy();
+    if (!policy) return false;
+    return policy.mode === "exclusive" && policy.exclusiveOwnerAccountId === context.principal.accountId;
+  }
+
   private collaborationRejection(
     context: AccountContextV2 | undefined,
     method: string,
@@ -3139,6 +3165,7 @@ export class Bridge {
     }
     if (!shared && this.canListSessionReferences(context) && this.sessionReferences.available) base.push(CAP_SESSION_REFERENCES);
     if (!shared && this.canUseForge(context) && this.forge.available) base.push(CAP_FORGE_REVIEW);
+    if (!shared && this.canUseTerminal(context) && this.terminal.available) base.push(CAP_TERMINAL);
     const allowed = shared ? base.filter((cap) => PLATFORM_SHARED_METHODS.has(cap) || [CAP_FILE, CAP_FILE_PREVIEW, CAP_FILE_RESOURCE,
       CAP_SESSION_QUEUE, CAP_SESSION_ATTACHMENT, CAP_SESSION_RESUME, CAP_NOTIFICATION_SUBSCRIBE, CAP_NOTIFICATION_PENDING, CAP_PENDING_INTERACTION_KEY, CAP_PLUGIN_INTERACTIONS, CAP_ATTACHMENT,
       ...SCHEDULE_CAPABILITIES].includes(cap)) : base;
@@ -3355,6 +3382,7 @@ export class Bridge {
       // Negotiated only for the authenticated platform owner, never generic/Bot connections.
       if (collaborationMethods.some(method => method === cap)) continue;
       if (cap === CAP_FORGE_REVIEW) continue;
+      if (cap === CAP_TERMINAL) continue;
       if (cap === CAP_PLUGIN_INTERACTIONS && !this.pluginInteractionsProvided) continue;
       if (SCHEDULE_CAPABILITIES.includes(cap as typeof SCHEDULE_CAPABILITIES[number]) && !this.scheduleCapabilityAvailable(cap)) continue;
       if (cap === CAP_NOTIFICATION_SUBSCRIBE && !this.notifications) continue;
@@ -3441,6 +3469,7 @@ export class Bridge {
     this.sessionAttachments.releaseConnection(connection.id);
     this.deviceTools?.clearConnection(connection.id);
     this.devPreview?.revokeConnection(connection.id);
+    this.terminal.revokeConnection(connection.id);
     this.log("info", "phone disconnected code=" + code);
   }
 
@@ -3710,6 +3739,7 @@ export class Bridge {
     }
     this.filePreviews?.dispose();
     this.devPreview?.dispose();
+    this.terminal.stop();
     this.sessionAttachments.dispose();
     this.notifications?.dispose();
     this.pendingFreshness?.disconnect();

@@ -10,6 +10,7 @@ import type { DeviceConnectionInfo, DeviceToolChannel } from "./device-tools.ts"
 import type { FilePreviewService } from "./file-preview.ts";
 import type { FileService } from "./files.ts";
 import type { ForgeBridgeService } from "./forge.ts";
+import type { TerminalBridgeService } from "./terminal.ts";
 import type { NotificationService } from "./notifications.ts";
 import type { PendingManager } from "./pending.ts";
 import type { PluginActionRegistry } from "./plugin-interactions.ts";
@@ -53,6 +54,8 @@ export interface ExtensionRpcContext {
     devPreview(): DevPreviewService | undefined;
     forge(): ForgeBridgeService | undefined;
     canUseForge(connection: MobileConnection): boolean;
+    terminal(): TerminalBridgeService | undefined;
+    canUseTerminal(connection: MobileConnection): boolean;
     setResponseFence?(frame: ReqFrame, fence: () => void): void;
 }
 export declare function dispatchExtensionRpc(ctx: ExtensionRpcContext, connection: MobileConnection, frame: ReqFrame): Promise<ResFrame | undefined>;

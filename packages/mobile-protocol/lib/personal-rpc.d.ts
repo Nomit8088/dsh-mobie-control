@@ -2,10 +2,10 @@ import { type BotRpcArgsMap } from './bot-frames.ts';
 import { type PersonalKind } from './personal-access.ts';
 import { type PersonalErrorCode } from './personal-handshake.ts';
 import type { MethodArgsMap } from './methods.ts';
-declare const workbench: readonly ["session/list/page", "session/subscribe", "session/unsubscribe", "session/history", "session/send", "session/create", "pending/list", "approval/respond", "question/respond", "file/list", "file/stat", "file/read", "file/read/abort"];
+declare const workbench: readonly ["session/list/page", "session/subscribe", "session/unsubscribe", "session/history", "session/send", "session/create", "pending/list", "approval/respond", "question/respond", "file/list", "file/stat", "file/read", "file/read/abort", "terminal/list", "terminal/environment", "terminal/shells", "terminal/create", "terminal/rename", "terminal/close", "terminal/hand-back", "terminal/attach", "terminal/detach", "terminal/input", "terminal/resize"];
 declare const bot: readonly ["bot/thread/list", "bot/thread/create", "bot/history", "bot/turn/send", "bot/turn/subscribe", "bot/turn/status", "bot/model/options", "bot/model/set"];
 export declare const PERSONAL_METHODS: {
-    readonly workbench: readonly ["personal/operation/get", "personal/device/unbind", "personal/routes/get", "session/list/page", "session/subscribe", "session/unsubscribe", "session/history", "session/send", "session/create", "pending/list", "approval/respond", "question/respond", "file/list", "file/stat", "file/read", "file/read/abort"];
+    readonly workbench: readonly ["personal/operation/get", "personal/device/unbind", "personal/routes/get", "session/list/page", "session/subscribe", "session/unsubscribe", "session/history", "session/send", "session/create", "pending/list", "approval/respond", "question/respond", "file/list", "file/stat", "file/read", "file/read/abort", "terminal/list", "terminal/environment", "terminal/shells", "terminal/create", "terminal/rename", "terminal/close", "terminal/hand-back", "terminal/attach", "terminal/detach", "terminal/input", "terminal/resize"];
     readonly bot: readonly ["personal/operation/get", "personal/device/unbind", "personal/routes/get", "bot/thread/list", "bot/thread/create", "bot/history", "bot/turn/send", "bot/turn/subscribe", "bot/turn/status", "bot/model/options", "bot/model/set"];
 };
 export declare const PERSONAL_WRITES: readonly ["session/send", "session/create", "approval/respond", "question/respond", "bot/thread/create", "bot/turn/send", "bot/model/set", "personal/device/unbind"];

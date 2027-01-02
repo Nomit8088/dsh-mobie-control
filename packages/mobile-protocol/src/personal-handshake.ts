@@ -12,6 +12,7 @@ export const PERSONAL_ERRORS = [
   'auth/binding-revoked', 'auth/expired', 'protocol/incompatible', 'protocol/bad-frame', 'protocol/args-invalid',
   'permission/denied', 'capability/unavailable', 'storage/unavailable', 'operation/conflict', 'operation/unknown',
   'file/conflict', 'turn/model-not-allowed', 'quota/exceeded', 'rate/limited', 'authority/unavailable',
+  'terminal/unavailable', 'terminal/limit-reached', 'terminal/control-unavailable',
 ] as const;
 export type PersonalErrorCode = typeof PERSONAL_ERRORS[number];
 export const isPersonalError = (v: unknown): v is PersonalErrorCode => (PERSONAL_ERRORS as readonly unknown[]).includes(v);

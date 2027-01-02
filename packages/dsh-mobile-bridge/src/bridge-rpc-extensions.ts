@@ -11,6 +11,7 @@ import {
   CAP_FORGE_REVIEW,
   CAP_NOTIFICATION_SUBSCRIBE,
   CAP_PLUGIN_INTERACTIONS,
+  CAP_TERMINAL,
   makeResOk,
   parseDevPreviewCloseArgs,
   parseDevPreviewOpenArgs,
@@ -26,6 +27,17 @@ import {
   parsePluginInteractionsCancelArgs,
   parsePluginInteractionsInvokeArgs,
   parsePluginInteractionsListArgs,
+  parseTerminalAttachArgs,
+  parseTerminalCloseArgs,
+  parseTerminalCreateArgs,
+  parseTerminalDetachArgs,
+  parseTerminalEnvironmentArgs,
+  parseTerminalHandBackArgs,
+  parseTerminalInputArgs,
+  parseTerminalListArgs,
+  parseTerminalRenameArgs,
+  parseTerminalResizeArgs,
+  parseTerminalShellsArgs,
   type DeviceCapabilityReport,
   type FilePreviewArgs,
   type FileResourceArgs,
@@ -38,6 +50,7 @@ import type { DeviceConnectionInfo, DeviceToolChannel } from "./device-tools.ts"
 import type { FilePreviewService } from "./file-preview.ts";
 import type { FileService } from "./files.ts";
 import type { ForgeBridgeService } from "./forge.ts";
+import type { TerminalBridgeService } from "./terminal.ts";
 import type { NotificationService } from "./notifications.ts";
 import type { PendingManager } from "./pending.ts";
 import type { PluginActionRegistry } from "./plugin-interactions.ts";
@@ -90,6 +103,8 @@ export interface ExtensionRpcContext {
   devPreview(): DevPreviewService | undefined;
   forge(): ForgeBridgeService | undefined;
   canUseForge(connection: MobileConnection): boolean;
+  terminal(): TerminalBridgeService | undefined;
+  canUseTerminal(connection: MobileConnection): boolean;
   setResponseFence?(frame: ReqFrame, fence: () => void): void;
 }
 
@@ -375,6 +390,68 @@ export async function dispatchExtensionRpc(
           return makeResOk(id, await service.linkSession(parseForgeSessionLinkArgs(args), authorize, signal));
         case "forge/session/unlink":
           return makeResOk(id, await service.unlinkSession(parseForgeSessionLinkArgs(args), authorize, signal));
+      }
+    }
+
+    case "terminal/list":
+    case "terminal/environment":
+    case "terminal/shells":
+    case "terminal/create":
+    case "terminal/rename":
+    case "terminal/close":
+    case "terminal/hand-back":
+    case "terminal/attach":
+    case "terminal/detach":
+    case "terminal/input":
+    case "terminal/resize": {
+      if (ctx.shared || !ctx.canUseTerminal(connection)) {
+        throw new BridgeError("permission/denied", "terminal requires exclusive owner");
+      }
+      const service = ctx.terminal();
+      if (!service || !service.available) throw new BridgeError("terminal/unavailable");
+      const guard = ctx.objectGuard;
+      const generation = connection.generation;
+      const authorize = () => {
+        guard?.();
+        if (connection.generation !== generation || !ctx.canUseTerminal(connection)) {
+          throw new BridgeError("permission/denied", "terminal requires exclusive owner");
+        }
+        if (!connection.negotiatedCapabilities.includes(CAP_TERMINAL)) {
+          throw new BridgeError("protocol/unsupported-capability");
+        }
+      };
+      authorize();
+      ctx.setResponseFence?.(frame, authorize);
+      const signal = AbortSignal.any([connection.signal, AbortSignal.timeout(15_000)]);
+      switch (method) {
+        case "terminal/list":
+          return makeResOk(id, await service.list(connection.id, parseTerminalListArgs(args), authorize, signal));
+        case "terminal/environment":
+          return makeResOk(id, await service.environment(connection.id, parseTerminalEnvironmentArgs(args), authorize, signal));
+        case "terminal/shells":
+          return makeResOk(id, await service.shells(connection.id, parseTerminalShellsArgs(args), authorize, signal));
+        case "terminal/create":
+          return makeResOk(id, await service.create(connection.id, parseTerminalCreateArgs(args), authorize, signal));
+        case "terminal/rename":
+          return makeResOk(id, await service.rename(connection.id, parseTerminalRenameArgs(args), authorize, signal));
+        case "terminal/close":
+          return makeResOk(id, await service.close(connection.id, parseTerminalCloseArgs(args), authorize, signal));
+        case "terminal/hand-back":
+          return makeResOk(id, await service.handBack(connection.id, parseTerminalHandBackArgs(args), authorize, signal));
+        case "terminal/attach":
+          return makeResOk(id, await service.attach(
+            connection.id,
+            parseTerminalAttachArgs(args),
+            authorize,
+            (eventFrame) => connection.send(eventFrame),
+            signal,
+          ));
+        case "terminal/detach":
+          return makeResOk(id, service.detach(connection.id, parseTerminalDetachArgs(args), authorize));
+        case "terminal/input":
+          return makeResOk(id, service.input(connection.id, parseTerminalInputArgs(args), authorize));
+        case "terminal/resize":
+          return makeResOk(id, service.resize(connection.id, parseTerminalResizeArgs(args), authorize));
       }
     }
 

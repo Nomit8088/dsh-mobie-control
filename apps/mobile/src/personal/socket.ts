@@ -1,4 +1,4 @@
-import { DEFAULT_LIMITS, parseBotServerFrame, parsePersonalHandshake, parsePersonalResponse, parsePersonalRpc, platformExact, utf8,
+import { DEFAULT_LIMITS, isTerminalEventType, parseBotServerFrame, parsePersonalHandshake, parsePersonalResponse, parsePersonalRpc, platformExact, utf8,
   type PersonalContext, type PersonalHandshake, type PersonalKind, type PersonalRpc } from "@dsh-mobile/protocol";
 
 type Device = { keyRef: string; publicKeyB64url: string; revoked?: boolean };
@@ -136,8 +136,8 @@ export class PersonalSocket {
         this.callbacks.onEvent?.(event);
         return;
       }
-      if (this.context.kind === "workbench" && ["event", "assistant", "sub_end", "pending_on_host", "approval/request",
-        "question/request", "interaction/closed"].includes(frame?.t)) {
+      if (this.context.kind === "workbench" && (["event", "assistant", "sub_end", "pending_on_host", "approval/request",
+        "question/request", "interaction/closed"].includes(frame?.t) || isTerminalEventType(frame?.t))) {
         this.callbacks.onEvent?.(frame);
         return;
       }

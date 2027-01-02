@@ -22,6 +22,16 @@ CET-086 一期通过可选能力位 `forge/review/v1` 协商，不升级 `/mobil
 | 连接旧 Bridge、未开启 Forge 的宿主或共享实例 | Bridge 不宣告 `forge/review/v1`（共享端调用 `forge/*` 直接返回 `permission/denied`）；App 自动隐藏右屏「代码评审」看板与轮播圆点，仅保留「正在执行」单卡 |
 | 旧 App 连接新版 Bridge | 忽略新增可选能力位，沿用原有首页与会话列表行为，无破坏性影响 |
 
+## 工作台交互式终端兼容性
+
+CET-085 在托管 `/mobile/v3` 通过可选能力位 `terminal/v1` 协商，在个人直连 `/personal/workbench/v1` 通过方法名协商，不升级线协议版本。Bridge 对 `terminalController`、`typertGateway` 与 `connection` 采用运行时懒探测（不写入 `inject`），未加载终端插件的 DSH 宿主可正常启动并自动隐藏该能力。
+
+| 连接组合 | 行为与降级 |
+| --- | --- |
+| 独占所有者（或已授权个人直连会话）连接支持 `terminal/v1` 的新版 Bridge | 会话右上角工具栏显示「终端」入口，支持多标签、Shell 选择、Agent 终端观察/接管/归还及本机终端样式切换 |
+| 连接旧 Bridge、未挂载终端插件的宿主或共享实例 | Bridge 不宣告 `terminal/v1`（共享或非所有者调用返回 `permission/denied`）；App 自动隐藏会话内终端入口 |
+| 旧 App 连接新版 Bridge | 忽略新增可选能力位，既有会话聊天与审批流程不受影响 |
+
 ## 个人入口与托管共存
 
 CET-078 仍在工作树内开发。当前发行版的版本号不代表包含下列新入口。核实实际安装来源、构建提交、Android 签名和载入的插件产物，参见[验证范围](feature-matrix.md#cet-078-个人直连)。

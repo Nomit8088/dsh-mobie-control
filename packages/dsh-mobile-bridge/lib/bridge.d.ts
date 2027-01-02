@@ -1,5 +1,6 @@
 import { type OutboundFrame } from "@dsh-mobile/protocol";
 import { type DshTimelineBinding, type HostPolicySnapshot } from "@dsh-mobile/protocol";
+import { TerminalBridgeService } from "./terminal.ts";
 import { type MobileInteractionsService } from "./plugin-interactions.ts";
 import { FileService } from "./files.ts";
 import { PendingManager } from "./pending.ts";
@@ -135,6 +136,7 @@ export declare class Bridge {
     private workspaceReview;
     private devPreview;
     private readonly forge;
+    private readonly terminal;
     private boundBridgePort;
     private boundAdminPort;
     private readonly platformTest?;
@@ -153,6 +155,7 @@ export declare class Bridge {
         workspaces: WorkspaceService;
         dataDir: string;
         readonly files: FileService | undefined;
+        readonly terminal: TerminalBridgeService | undefined;
         readonly pending: PendingManager | undefined;
         readonly ownerReady: boolean;
         onPending(listener: (frame: OutboundFrame, sessionId: string) => void): () => void;
@@ -237,6 +240,7 @@ export declare class Bridge {
     private createLocalSession;
     private canListSessionReferences;
     private canUseForge;
+    private canUseTerminal;
     private collaborationRejection;
     private managementMethods;
     private platformCapabilities;

@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- CET-085 新增可选能力位 `terminal/v1` 及 11 项 `terminal/*` 交互式终端 RPC（`terminal/list`、`terminal/environment`、`terminal/shells`、`terminal/create`、`terminal/rename`、`terminal/close`、`terminal/hand-back`、`terminal/attach`、`terminal/detach`、`terminal/input`、`terminal/resize`）与 5 类推送帧（`terminal/snapshot`、`terminal/output`、`terminal/state`、`terminal/ack`、`terminal/closed`），同时支持托管 `/mobile/v3`（独占实例所有者）与个人直连 `/personal/workbench/v1`（任意已授权会话）。运行时懒探测 DSH `0.4.0-rc.1` 的 `terminalController`、`typertGateway` 与 `connection`（不写入 `inject`），按连接维护独立 owner `PeerScope`、大屏分片、20ms/64 KiB 输出合并、严格单调序号与策略变更即时撤权；`detach` 与断连永不终止宿主机 PTY。已重建 `lib/`；真实运行中 DSH 宿主与 Android 真机联调待验。
+
 - CET-066 在[普通派发只读观察](../../docs/bridge/development.md#普通派发只读观察)中核对原请求、运行与任务树的关联。当前轮没有成功写入该树的证据时，不为这笔委托证明进度或清单达成。保留已有会话级只读接口。
 
 - CET-086 新增可选能力位 `forge/review/v1` 及 7 项 `forge/*` 只读评审与会话关联 RPC（`forge/list`、`forge/detail`、`forge/diff/files`、`forge/diff/patch`、`forge/session/bindings`、`forge/session/link`、`forge/session/unlink`）。运行时懒探测 DSH `0.4.0-rc.1` 内置 `ctx.forge` 与 `ctx.forgeSession`（不写入 `inject`），严格限定独占实例所有者（共享或非所有者返回 `permission/denied`），按规范 URL 与 `(forge, host, repository, number)` 隔离跨平台多主机同号请求，单文件 Diff 遵守帧字节预算，多对多会话绑定复用 `forgeSession.track`/`dismiss` 与冷投影。已重建 `lib/`；真实 DSH Forge 仓库联调待验。

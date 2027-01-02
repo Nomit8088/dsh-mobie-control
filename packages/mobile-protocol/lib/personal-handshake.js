@@ -10,6 +10,7 @@ export const PERSONAL_ERRORS = [
     'auth/binding-revoked', 'auth/expired', 'protocol/incompatible', 'protocol/bad-frame', 'protocol/args-invalid',
     'permission/denied', 'capability/unavailable', 'storage/unavailable', 'operation/conflict', 'operation/unknown',
     'file/conflict', 'turn/model-not-allowed', 'quota/exceeded', 'rate/limited', 'authority/unavailable',
+    'terminal/unavailable', 'terminal/limit-reached', 'terminal/control-unavailable',
 ];
 export const isPersonalError = (v) => PERSONAL_ERRORS.includes(v);
 const proof = (v) => isPlatformBase64url(v, 64);

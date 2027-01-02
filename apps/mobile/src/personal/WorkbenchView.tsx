@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { Alert, BackHandler, FlatList, Text, TextInput, View } from "react-native";
+import { Alert, BackHandler, FlatList, Keyboard, Text, TextInput, View } from "react-native";
 import type { PersonalStatus } from "@dsh-mobile/protocol";
 import { buildChatRows, chatTurnActive } from "../chat/index.ts";
 import { messageRunEdges, transcriptRunRole } from "../chat/message-runs.ts";
@@ -7,6 +7,8 @@ import { KeyboardViewport } from "../ui/hooks/KeyboardViewport.tsx";
 import { ChatMessageRow, ChatRow } from "../ui/codex/ChatRows.tsx";
 import { ActionButton, text } from "../ui/codex/Primitives.tsx";
 import { TopBar, TopBarBackButton, TopBarTitle } from "../ui/codex/TopBar.tsx";
+import type { TerminalTransport } from "../store/terminal.ts";
+import { TerminalModal } from "../ui/codex/TerminalModal.tsx";
 import { useCodexColors, useCodexFonts } from "../ui/codex/tokens.ts";
 import type { PersonalWorkbench } from "./workbench.ts";
 import { pendingOperation } from "./operations.ts";
@@ -37,11 +39,16 @@ export function WorkbenchView({ bench, onBack, externalSwitch, onConnectRoute, o
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
   const [showRoutes, setShowRoutes] = useState(false);
+  const [terminalTransport, setTerminalTransport] = useState<TerminalTransport | null>(null);
   const running = useRef(false);
   const submitted = useRef(new Map<string, { id?: string }>());
   const { client } = bench;
   const network = client.routeKind === "systemVpn" ? "系统 VPN" : "局域网";
   const selected = sessions.find(s => s.sessionId === chat?.sessionId);
+  const canUseTerminal = !!selected && bench.supportsTerminal?.() === true;
+  useEffect(() => {
+    setTerminalTransport(null);
+  }, [selected?.sessionId, subscriptionKey, bench]);
   const entry = selected && drafts.get(selected.sessionId);
   const draft = entry?.text ?? "";
   const latest = operations.findLast(r => !selected || r.resourceId === selected.sessionId);
@@ -114,6 +121,7 @@ export function WorkbenchView({ bench, onBack, externalSwitch, onConnectRoute, o
       <TopBarBackButton onPress={back} />
       <TopBarTitle title={selected?.title ?? "工作台"}
         subtitle={selected ? `${client.binding.name} · ${network} · ${selected.canSend ? "可发送" : "只读"}` : `${network} · ${sessions.length} 个授权会话`} />
+      {canUseTerminal && <ActionButton label="终端" size="sm" onPress={() => { Keyboard.dismiss(); setTerminalTransport(bench.createTerminalTransport()); }} />}
       {!selected && <ActionButton label="刷新" size="sm" disabled={busy} onPress={() => void run(() => bench.load())} />}
     </TopBar>
     {(notice || error || pending || latest || settlement || pendingOps.length > 0) && <View style={{ paddingHorizontal: 16, paddingVertical: 8, gap: 6 }}>
@@ -176,5 +184,14 @@ export function WorkbenchView({ bench, onBack, externalSwitch, onConnectRoute, o
       <AlertSettings alerts={bench.alerts} />
       {!busy && <RemovalView native={client.native} keyRef={client.binding.keyRef} client={client} onRemoved={onRemoved} freeze={() => bench.dispose()} />}
     </PersonalTaskHome>
+    {selected && canUseTerminal && terminalTransport && (
+      <TerminalModal
+        visible
+        sessionId={selected.sessionId}
+        sessionTitle={selected.title}
+        transport={terminalTransport}
+        onClose={() => setTerminalTransport(null)}
+      />
+    )}
   </KeyboardViewport>;
 }

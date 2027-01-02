@@ -24,6 +24,17 @@ import {
   normalizeAvatarPreset,
   type AssistantAvatarPreset,
 } from "./appearance-identity.ts";
+import {
+  DEFAULT_TERMINAL_CURSOR_STYLE,
+  DEFAULT_TERMINAL_FONT_SIZE,
+  DEFAULT_TERMINAL_THEME,
+  normalizeTerminalCursorStyle,
+  normalizeTerminalFontSize,
+  normalizeTerminalTheme,
+  type TerminalCursorStyle,
+  type TerminalFontSizeId,
+  type TerminalThemeId,
+} from "./terminal-themes.ts";
 
 /**
  * Logical key inside the bootstrap-provided settings store
@@ -44,6 +55,9 @@ export interface AppearanceSettings {
   showSessionTurnScrubber: boolean;
   assistantName: string;
   assistantAvatarPreset: AssistantAvatarPreset;
+  terminalTheme: TerminalThemeId;
+  terminalFontSize: TerminalFontSizeId;
+  terminalCursorStyle: TerminalCursorStyle;
 }
 
 const DEFAULT_SETTINGS: AppearanceSettings = {
@@ -58,6 +72,9 @@ const DEFAULT_SETTINGS: AppearanceSettings = {
   showSessionTurnScrubber: true,
   assistantName: "",
   assistantAvatarPreset: DEFAULT_AVATAR_PRESET,
+  terminalTheme: DEFAULT_TERMINAL_THEME,
+  terminalFontSize: DEFAULT_TERMINAL_FONT_SIZE,
+  terminalCursorStyle: DEFAULT_TERMINAL_CURSOR_STYLE,
 };
 
 export interface ThemeContextValue {
@@ -83,6 +100,9 @@ export interface ThemeContextValue {
   setAssistantAvatarPreset(preset: AssistantAvatarPreset): void;
   setCustomAssistantAvatar(dataUri: string | null): void;
   resetAssistantIdentity(): void;
+  setTerminalTheme(theme: TerminalThemeId): void;
+  setTerminalFontSize(size: TerminalFontSizeId): void;
+  setTerminalCursorStyle(style: TerminalCursorStyle): void;
 }
 
 const ThemeContext = createContext<ThemeContextValue | null>(null);
@@ -119,6 +139,9 @@ function parseSettings(raw: string | null, hasCustomAvatar: boolean): Appearance
       showSessionTurnScrubber: typeof showSessionTurnScrubber === "boolean" ? showSessionTurnScrubber : DEFAULT_SETTINGS.showSessionTurnScrubber,
       assistantName: normalizeAssistantName(assistantName),
       assistantAvatarPreset: normalizeAvatarPreset(assistantAvatarPreset, hasCustomAvatar),
+      terminalTheme: normalizeTerminalTheme(record.terminalTheme),
+      terminalFontSize: normalizeTerminalFontSize(record.terminalFontSize),
+      terminalCursorStyle: normalizeTerminalCursorStyle(record.terminalCursorStyle),
     };
   } catch {
     return DEFAULT_SETTINGS;
@@ -265,6 +288,18 @@ export function ThemeProvider({ settingsStore, children }: ThemeProviderProps) {
       .catch(() => undefined);
     update({ assistantName: "", assistantAvatarPreset: DEFAULT_AVATAR_PRESET });
   }, [settingsStore, update]);
+  const setTerminalTheme = useCallback(
+    (terminalTheme: TerminalThemeId) => update({ terminalTheme: normalizeTerminalTheme(terminalTheme) }),
+    [update],
+  );
+  const setTerminalFontSize = useCallback(
+    (terminalFontSize: TerminalFontSizeId) => update({ terminalFontSize: normalizeTerminalFontSize(terminalFontSize) }),
+    [update],
+  );
+  const setTerminalCursorStyle = useCallback(
+    (terminalCursorStyle: TerminalCursorStyle) => update({ terminalCursorStyle: normalizeTerminalCursorStyle(terminalCursorStyle) }),
+    [update],
+  );
 
   const resolvedScheme: ResolvedScheme =
     settings.mode === "light" ? "light" : settings.mode === "dark" ? "dark" : systemScheme === "dark" ? "dark" : "light";
@@ -296,6 +331,9 @@ export function ThemeProvider({ settingsStore, children }: ThemeProviderProps) {
       setAssistantAvatarPreset,
       setCustomAssistantAvatar,
       resetAssistantIdentity,
+      setTerminalTheme,
+      setTerminalFontSize,
+      setTerminalCursorStyle,
     }),
     [
       settings,
@@ -319,6 +357,9 @@ export function ThemeProvider({ settingsStore, children }: ThemeProviderProps) {
       setAssistantAvatarPreset,
       setCustomAssistantAvatar,
       resetAssistantIdentity,
+      setTerminalTheme,
+      setTerminalFontSize,
+      setTerminalCursorStyle,
     ],
   );
 
